@@ -9,6 +9,8 @@ mod guard;
 mod icons;
 mod idle_inhibit;
 mod power;
+#[cfg(test)]
+mod test_fence;
 mod theme;
 mod ui;
 mod xinput;
@@ -373,7 +375,15 @@ fn run_main(args: &[String]) -> i32 {
         "--get" => cmd_get(rest),
         "--set" => cmd_set(rest),
         "--do" => cmd_do(rest),
-        "--daemon" => daemon::run_daemon(),
+        "--daemon" => {
+            // The resident handler takes logind inhibitors and drives X blanking: an automation
+            // session may only start it inside a hidden test run (which insists on a private bus).
+            if cooling::in_automation() && !power::in_test() {
+                eprintln!("nfua-power --daemon: refused from an automation session (read-only)");
+                return 3;
+            }
+            daemon::run_daemon()
+        }
         "--start" => guard::start_or_restart(false),
         "--restart" => guard::start_or_restart(true),
         "--quit" => guard::quit_handler(),
@@ -417,7 +427,17 @@ pub fn __nfua_applet_main() -> std::process::ExitCode {
 }
 
 pub(crate) fn is_uk() -> bool {
-    nfua_common_rs::i18n::active_locale() == "uk"
+    nfua_common_rs::i18n::current_locale() == "uk"
+}
+
+#[inline]
+pub(crate) fn tr_tpl(en: &'static str, uk_fallback: &'static str) -> &'static str {
+    let translated = nfua_common_rs::i18n::tr(en);
+    if translated == en && is_uk() {
+        uk_fallback
+    } else {
+        translated
+    }
 }
 
 pub(crate) fn uk_plural(n: i64, one: &'static str, few: &'static str, many: &'static str) -> &'static str {
@@ -440,13 +460,16 @@ fn __nfua_orig_main() {
     std::process::exit(run_main(&args));
 }
 
+/// Every test in this crate that changes the process environment holds this lock.
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
-    use std::sync::Mutex;
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    use crate::TEST_ENV_LOCK as ENV_LOCK;
 
     fn make_temp_dir(tag: &str) -> PathBuf {
         let dir = env::temp_dir().join(format!(
@@ -977,18 +1000,11 @@ mod tests {
     }
 
     #[test]
-    fn test_lid_inhibitor_only_requested_when_upower_reachable_with_lid() {
-        let mut up = power::UpowerState::default();
-        assert_eq!(power::keys_what_for_upower(&up), power::KEYS_WHAT_BASE);
-        up.reachable = true;
-        up.lid_present = false;
-        assert_eq!(power::keys_what_for_upower(&up), power::KEYS_WHAT_BASE);
-        up.reachable = false;
-        up.lid_present = true;
-        assert_eq!(power::keys_what_for_upower(&up), power::KEYS_WHAT_BASE);
-        up.reachable = true;
-        up.lid_present = true;
-        assert_eq!(power::keys_what_for_upower(&up), power::KEYS_WHAT);
+    fn test_lid_switch_is_in_the_key_lock_only_for_a_pc_with_a_lid() {
+        assert_eq!(power::keys_what(false), power::KEYS_WHAT_BASE);
+        assert_eq!(power::keys_what(true), power::KEYS_WHAT);
+        assert!(power::KEYS_WHAT.contains("handle-lid-switch"));
+        assert!(!power::KEYS_WHAT_BASE.contains("handle-lid-switch"));
     }
 
     #[test]

@@ -1,9 +1,12 @@
 //! `nfua-taskmgr-rs`: 1:1 Native Rust Task Manager matching C++/Qt6 `nfua-taskmgr`
 //! at 200% HiDPI with zero uncomposited X11 flicker, zero dotted-zero monospace,
-//! lazy NVML GPU telemetry, and `<= 5 MB` hidden resident footprint.
+//! lazy NVML GPU telemetry, and `<= 5 MB` hidden anonymous footprint (plus ~22 MB for the
+//! NVIDIA driver library while an NVIDIA primary display GPU keeps its history in the tray).
 
 mod bus;
 mod dialogs;
+mod memtools;
+mod trim;
 mod nvml;
 mod render;
 mod telemetry;
@@ -20,6 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use nfua_common_rs::cli::{KeySpec, KeyTable};
+use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::context_menu::{
     save_menu_png_themed, show_context_menu_with_expose, show_menubar_menu_with_tick,
     show_popup_with_tick, MenuItem, MenuMark, MenuOutcome, PopupHostEvent,
@@ -27,6 +31,7 @@ use nfua_common_rs::context_menu::{
 use nfua_common_rs::i18n::{self, t, MsgKey};
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::paths;
 use nfua_common_rs::protected;
 use nfua_common_rs::session;
@@ -47,7 +52,8 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 use crate::render::{
-    auto_fit_column, render_frame_into, HitRect, HitTarget, MainTab, PerfItem, SortCol, UiState,
+    auto_fit_column, hit_search_char_index, render_frame_into, HitRect, HitTarget, MainTab,
+    PerfItem, SortCol, UiState,
 };
 use crate::telemetry::{gpu_metric_label_for, read_process_details, ProcSection, Telemetry};
 use crate::theme_tm::{
@@ -64,6 +70,13 @@ const FEWER_H_LOGICAL: i32 = 480;
 
 const XK_BACKSPACE: u32 = 0xff08;
 const XK_DELETE: u32 = 0xffff;
+const XK_HOME: u32 = 0xff50;
+const XK_END: u32 = 0xff57;
+const XK_KP_HOME: u32 = 0xff95;
+const XK_KP_LEFT: u32 = 0xff96;
+const XK_KP_RIGHT: u32 = 0xff98;
+const XK_KP_END: u32 = 0xff9c;
+const XK_KP_DELETE: u32 = 0xff9f;
 const XK_TAB: u32 = 0xff09;
 const XK_ISO_LEFT_TAB: u32 = 0xfe20;
 const XK_F5: u32 = 0xffc2;
@@ -308,11 +321,16 @@ struct XUi {
     gc: u32,
     atoms: XAtoms,
     pkeys: PhysicalKeys,
+    xkb_event: Option<u8>,
+    keymap: nfua_common_rs::xkb::CoreKeymap,
+    level3: u16,
+    clip: Option<ClipboardManager>,
     surf: ShmSurface,
     text: TextEngine,
     icons: IconLoader,
     cursors: CursorManager,
     scale: f32,
+    win_scale: WindowScale,
     width: u32,
     height: u32,
     mapped: bool,
@@ -327,11 +345,15 @@ impl XUi {
     fn create(
         fewer: bool,
         always_on_top: bool,
-        saved_geom: Option<(i32, i32, u32, u32)>,
+        // The saved geometry for the scale the window opens at (see `saved_normal_geom`).
+        saved_geom: impl Fn(f32) -> Option<(i32, i32, u32, u32)>,
         font_family: &str,
     ) -> Option<Self> {
         let (conn, screen_num) = RustConnection::connect(None).ok()?;
-        let scale = detect_scale_strict(Some(&conn), screen_num);
+        let fallback_scale = detect_scale_strict(Some(&conn), screen_num);
+        let place_hint = saved_geom(fallback_scale)
+            .map(|(gx, gy, gw, gh)| (gx + gw as i32 / 2, gy + gh as i32 / 2));
+        let scale = WindowScale::guess(&conn, screen_num, place_hint);
         let screen = &conn.setup().roots[screen_num];
         let root = screen.root;
         let depth = screen.root_depth;
@@ -349,7 +371,7 @@ impl XUi {
         let def_y = wa.1 + ((wa.3 - def_h as i32) / 2).max(0);
         let min_w = (160.0 * scale).round() as u32;
         let min_h = (110.0 * scale).round() as u32;
-        let (wx, wy, w, h) = match saved_geom {
+        let (wx, wy, w, h) = match saved_geom(scale) {
             Some(g) => clamp_geometry_to_workarea(g, wa, min_w, min_h),
             None => clamp_geometry_to_workarea((def_x, def_y, def_w, def_h), wa, min_w, min_h),
         };
@@ -387,6 +409,7 @@ impl XUi {
         )
         .ok()?;
         conn.create_gc(gc, win, &CreateGCAux::new()).ok()?;
+        let win_scale = WindowScale::attach(&conn, root, win, scale);
 
         let title = i18n::tr("Task Manager");
         let _ = conn.change_property8(
@@ -431,6 +454,10 @@ impl XUi {
         let fam = if font_family.is_empty() { None } else { Some(font_family) };
         let text = TextEngine::new(fam).or_else(|| TextEngine::new(None))?;
         let pkeys = PhysicalKeys::from_connection(&conn);
+        let xkb_event = nfua_common_rs::xkb::enable_xkb_text_input(&conn);
+        let keymap = nfua_common_rs::xkb::CoreKeymap::from_connection(&conn);
+        let level3 = nfua_common_rs::xkb::level3_mask(&conn, &keymap);
+        let clip = ClipboardManager::new(&conn).ok();
         let surf = ShmSurface::new(&conn);
         let icons = IconLoader::new();
         let cursors = CursorManager::new(&conn, screen_num, scale);
@@ -444,11 +471,16 @@ impl XUi {
             gc,
             atoms,
             pkeys,
+            xkb_event,
+            keymap,
+            level3,
+            clip,
             surf,
             text,
             icons,
             cursors,
             scale,
+            win_scale,
             width: w,
             height: h,
             mapped: false,
@@ -733,42 +765,7 @@ impl XUi {
     }
 
     fn find_windows_for_pids(&self, pids: &[u32]) -> Vec<Window> {
-        let mut out = Vec::new();
-        let Ok(cookie) = self.conn.get_property(
-            false,
-            self.root,
-            self.atoms.net_client_list,
-            AtomEnum::WINDOW,
-            0,
-            256,
-        ) else {
-            return out;
-        };
-        let Ok(reply) = cookie.reply() else {
-            return out;
-        };
-        let Some(wins) = reply.value32() else {
-            return out;
-        };
-        for w in wins {
-            if let Ok(pc) = self.conn.get_property(
-                false,
-                w,
-                self.atoms.net_wm_pid,
-                AtomEnum::CARDINAL,
-                0,
-                1,
-            ) {
-                if let Ok(pr) = pc.reply() {
-                    if let Some(p) = pr.value32().and_then(|mut it| it.next()) {
-                        if pids.contains(&p) {
-                            out.push(w);
-                        }
-                    }
-                }
-            }
-        }
-        out
+        windows_for_pids(&self.conn, self.root, &self.atoms, pids).into_iter().map(|(w, _)| w).collect()
     }
 
     fn query_app_pids(&self) -> HashSet<u32> {
@@ -793,6 +790,40 @@ impl XUi {
         self.iconic = false;
         self.paint(tel, cfg, ui);
         self.raise_and_activate(cfg.always_on_top);
+    }
+
+    fn apply_scale_change(&mut self, new_scale: f32, ui: &mut UiState) {
+        self.scale = new_scale;
+        self.icons.clear();
+        self.cursors.release(&self.conn);
+        self.cursors = CursorManager::new(&self.conn, self.screen_num, new_scale);
+        let min_w = (160.0 * new_scale).round() as u32;
+        let min_h = (110.0 * new_scale).round() as u32;
+        let mut hints = [0u32; 18];
+        hints[0] = 1 << 4; // PMinSize
+        hints[5] = min_w;
+        hints[6] = min_h;
+        let _ = self.conn.change_property32(
+            PropMode::REPLACE,
+            self.win,
+            AtomEnum::WM_NORMAL_HINTS,
+            AtomEnum::WM_SIZE_HINTS,
+            &hints,
+        );
+        ui.hover_xy = (-1, -1);
+        ui.last_hover_target = None;
+        ui.hover_col_divider = None;
+        ui.hover_perf_divider = false;
+        ui.dragging_scroll = false;
+        ui.dragging_hscroll = false;
+        ui.dragging_perf_scroll = false;
+        ui.search_dragging = false;
+        ui.active_col_drag = None;
+        ui.active_perf_div_drag = false;
+        ui.drag_side_insert = None;
+        ui.drag_gpu_slot = None;
+        ui.drag_gpu_target = None;
+        ui.active_top_menu = None;
     }
 
     fn paint(&mut self, tel: &Telemetry, cfg: &TaskMgrConfig, ui: &mut UiState) {
@@ -910,21 +941,18 @@ fn spawn_detached(cmd: &str) {
 }
 
 pub(crate) fn in_automation_session() -> Option<&'static str> {
-    for var in [
-        "CLAUDECODE",
-        "CLAUDE_CODE_ENTRYPOINT",
-        "NFUA_TASKMGR_AUTOMATION",
-        "NFUA_TASKMGR_TEST",
-    ] {
+    for var in ["NFUA_TASKMGR_AUTOMATION", "NFUA_TASKMGR_TEST"] {
         if env::var(var).map(|v| !v.is_empty()).unwrap_or(false) {
             return Some(var);
         }
     }
-    for (k, v) in env::vars() {
-        if v.is_empty() {
-            continue;
-        }
-        if k.starts_with("CLAUDE") || k.starts_with("ANTIGRAVITY") || k.starts_with("CODEX") {
+    // Agent-session and tool-family prefixes are hashed (see `agent_gate`).
+    use nfua_common_rs::agent_gate;
+    for (k, v) in env::vars_os() {
+        let (k, v) = (k.as_encoded_bytes(), v.as_encoded_bytes());
+        if (!v.is_empty() && (agent_gate::is_agent_env_key(k) || agent_gate::is_family_env_key(k)))
+            || agent_gate::is_agent_env_pair(k, v)
+        {
             return Some("automation session");
         }
     }
@@ -1135,9 +1163,7 @@ fn execute_run_new_task(xui: &mut XUi, cfg: &TaskMgrConfig, cmd_text: &str, as_a
                 light,
                 i18n::tr("Create new task"),
                 i18n::tr("Administrative task blocked"),
-                &format!(
-                    "Tasks with administrative privileges are not started from an automation session ({marker} is set). Start them from your own desktop session."
-                ),
+                &memtools::tr_with(memtools::Str::AdminBlockedBody, &[("marker", marker)]),
                 || {
                     let _ = surf.present(conn, win, gc, depth);
                 },
@@ -1173,7 +1199,7 @@ fn execute_run_new_task(xui: &mut XUi, cfg: &TaskMgrConfig, cmd_text: &str, as_a
                 light,
                 i18n::tr("Create new task"),
                 i18n::tr("Could not start task with administrative privileges"),
-                &format!("\"{trimmed}\" could not be started via pkexec: {e}"),
+                &memtools::tr_with(memtools::Str::PkexecFailed, &[("name", trimmed), ("error", &e.to_string())]),
                 || {
                     let _ = surf.present(conn, win, gc, depth);
                 },
@@ -1219,7 +1245,7 @@ fn execute_run_new_task(xui: &mut XUi, cfg: &TaskMgrConfig, cmd_text: &str, as_a
                 light,
                 i18n::tr("Create new task"),
                 i18n::tr("Could not open task"),
-                &format!("Cannot find or open \"{trimmed}\": {e}"),
+                &memtools::tr_with(memtools::Str::CannotOpen, &[("name", trimmed), ("error", &e.to_string())]),
                 || {
                     let _ = surf.present(conn, win, gc, depth);
                 },
@@ -1246,26 +1272,17 @@ fn confirm_and_end_pid(
             .find(|p| p.pid == pid)
             .map(|p| p.name.clone())
             .unwrap_or_else(|| format!("PID {pid}"));
-        let heading = if tree {
-            format!("End process tree for \"{pname}\"?")
+        use memtools::Str;
+        let (head_key, body_key) = if tree {
+            (Str::EndTreeHeading, Str::EndTreeBody)
         } else if force {
-            format!("Force kill \"{pname}\" (SIGKILL)?")
+            (Str::ForceKillHeading, Str::ForceKillBody)
         } else {
-            format!("Do you want to end \"{pname}\"?")
+            (Str::EndHeading, Str::EndBody)
         };
-        let body = if tree {
-            format!(
-                "Ending the process tree of \"{pname}\" (PID {pid}) will terminate it and all of its child processes. Unsaved data will be lost."
-            )
-        } else if force {
-            format!(
-                "Force killing \"{pname}\" (PID {pid}) immediately terminates the process without saving data."
-            )
-        } else {
-            format!(
-                "If an open program is associated with \"{pname}\" (PID {pid}), it will close and you will lose any unsaved data."
-            )
-        };
+        let pid_s = pid.to_string();
+        let heading = memtools::tr_with(head_key, &[("name", &pname)]);
+        let body = memtools::tr_with(body_key, &[("name", &pname), ("pid", &pid_s)]);
         let btn = if tree {
             i18n::tr("End process tree")
         } else if force {
@@ -1306,6 +1323,191 @@ fn confirm_and_end_pid(
     }
 }
 
+const TRIM_PROC_ROOT: &str = "/proc";
+
+/// What Trim must leave alone right now: this user's app trees only, never Task Manager, and
+/// never a game of Game Mode or of the scheduler.
+fn trim_exclusions(procs: &[trim::ProcRec]) -> (u32, HashSet<u32>) {
+    let games = trim::game_pids_now(procs, &paths::runtime_dir(), std::path::Path::new(trim::SCHED_STATE));
+    // SAFETY: getuid cannot fail.
+    (unsafe { libc::getuid() }, games)
+}
+
+/// Apps the `Trim Idle Apps` dialog offers: the five app trees of this user using the most
+/// memory, never a protected session process, a game (or its launcher), or this app.
+fn trim_candidates(xui: &XUi) -> Vec<trim::Candidate> {
+    let proc_root = std::path::Path::new(TRIM_PROC_ROOT);
+    let procs = trim::scan_procs(proc_root);
+    let windows = xui.query_app_pids();
+    let (uid, games) = trim_exclusions(&procs);
+    let ex = trim::Exclude {
+        uid,
+        own_pid: std::process::id(),
+        game_pids: &games,
+        // Without a window list (no EWMH window manager), the tops of the user's trees count.
+        window_pids: (!windows.is_empty()).then_some(&windows),
+    };
+    trim::select_candidates(&procs, &ex, |pid| trim::read_pss_kb(proc_root, pid), 5)
+}
+
+/// Ask one app tree to close the way its X button would: `_NET_CLOSE_WINDOW` for each of its
+/// windows that takes `WM_DELETE_WINDOW` (so unsaved work can be saved first), or `SIGTERM`
+/// through a process descriptor to its top process when it has no window.
+///
+/// Everything is checked again first: the process table, the protected list, the games, and that
+/// every process is still the one listed (same start time). A window without `WM_DELETE_WINDOW`
+/// is never asked: the window manager would disconnect its client, losing unsaved work.
+fn close_app_tree(conn: &RustConnection, root: Window, atoms: &XAtoms, net_close: Option<Atom>, c: &trim::Candidate) -> dialogs::TrimClose {
+    use dialogs::TrimClose;
+    if in_automation_session().is_some() || env::var_os("NFUA_TASKMGR_NO_KILL").is_some() {
+        return TrimClose::NotSent;
+    }
+    let proc_root = std::path::Path::new(TRIM_PROC_ROOT);
+    let procs = trim::scan_procs(proc_root);
+    let (uid, games) = trim_exclusions(&procs);
+    let ex = trim::Exclude { uid, own_pid: std::process::id(), game_pids: &games, window_pids: None };
+    let Some(c) = trim::revalidate(c, &procs, &ex) else {
+        return TrimClose::Skipped;
+    };
+    if c.pids.iter().any(|p| *p <= 1 || *p == std::process::id() || protected::is_protected(*p)) {
+        return TrimClose::Skipped;
+    }
+    let wins = windows_for_pids(conn, root, atoms, &c.pids);
+    if wins.is_empty() {
+        return match trim::terminate_verified(proc_root, c.root_pid, c.starts[0]) {
+            Ok(()) => TrimClose::Sent,
+            Err(_) => TrimClose::Skipped,
+        };
+    }
+    let Some(net_close) = net_close else {
+        return TrimClose::Skipped;
+    };
+    if request_window_close(conn, root, atoms, net_close, proc_root, &c, &wins) > 0 && conn.flush().is_ok() {
+        TrimClose::Sent
+    } else {
+        TrimClose::Skipped
+    }
+}
+
+/// `_NET_CLOSE_WINDOW` for each of `wins` that, right before sending, still names a process of
+/// `c` (`_NET_WM_PID`), whose process is still the one listed (start time), and that takes
+/// `WM_DELETE_WINDOW`. Returns how many requests were queued (the caller flushes).
+fn request_window_close(
+    conn: &RustConnection,
+    root: Window,
+    atoms: &XAtoms,
+    net_close: Atom,
+    proc_root: &std::path::Path,
+    c: &trim::Candidate,
+    wins: &[(Window, u32)],
+) -> usize {
+    let mut sent = 0;
+    for &(w, pid) in wins {
+        let same = c.start_of(pid).is_some_and(|s| trim::read_start(proc_root, pid) == Some(s));
+        if !same || !window_pid_is(conn, w, atoms, pid) || !takes_delete_window(conn, w, atoms) {
+            continue;
+        }
+        let ev = ClientMessageEvent::new(32, w, net_close, [x11rb::CURRENT_TIME, 2, 0, 0, 0]);
+        if conn
+            .send_event(false, root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, ev)
+            .is_ok()
+        {
+            sent += 1;
+        }
+    }
+    sent
+}
+
+/// `_NET_WM_PID` of `w` is `pid`.
+fn window_pid_is(conn: &RustConnection, w: Window, atoms: &XAtoms, pid: u32) -> bool {
+    conn.get_property(false, w, atoms.net_wm_pid, AtomEnum::CARDINAL, 0, 1)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .and_then(|r| r.value32()?.next())
+        == Some(pid)
+}
+
+/// `WM_PROTOCOLS` of `w` lists `WM_DELETE_WINDOW`.
+fn takes_delete_window(conn: &RustConnection, w: Window, atoms: &XAtoms) -> bool {
+    conn.get_property(false, w, atoms.wm_protocols, AtomEnum::ATOM, 0, 64)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .and_then(|r| r.value32().map(|mut it| it.any(|a| a == atoms.wm_delete)))
+        .unwrap_or(false)
+}
+
+/// Performance -> Memory -> `Trim Idle Apps...`.
+fn show_trim_apps(xui: &mut XUi, cfg: &TaskMgrConfig, tel: &Telemetry) {
+    let cands = trim_candidates(xui);
+    let proc_root = std::path::Path::new(TRIM_PROC_ROOT);
+    let rows = cands
+        .iter()
+        .enumerate()
+        .map(|(i, c)| dialogs::TrimRow::new(i, trim_app_name(tel, proc_root, c), c.mem_kb))
+        .collect();
+    let net_close = xui
+        .conn
+        .intern_atom(false, b"_NET_CLOSE_WINDOW")
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| r.atom);
+    let (conn, root, atoms) = (&xui.conn, xui.root, &xui.atoms);
+    let (win, gc, depth, surf) = (xui.win, xui.gc, xui.depth, &xui.surf);
+    dialogs::show_trim_dialog(
+        conn,
+        xui.screen_num,
+        win,
+        &mut xui.text,
+        &xui.pkeys,
+        xui.scale,
+        cfg.effective_light(),
+        rows,
+        |i| cands.get(i).map_or(dialogs::TrimClose::NotSent, |c| close_app_tree(conn, root, atoms, net_close, c)),
+        |i| cands.get(i).is_some_and(|c| trim_app_alive(proc_root, c)),
+        || {
+            let _ = surf.present(conn, win, gc, depth);
+        },
+    );
+}
+
+/// The name the Processes tab shows for the app (its `.desktop` Name, or the built-in NFUA app
+/// name: `Paint` for `nfua-paint`), in the current language.
+fn trim_app_name(tel: &Telemetry, proc_root: &std::path::Path, c: &trim::Candidate) -> String {
+    let dir = proc_root.join(c.root_pid.to_string());
+    let cmdline = fs::read(dir.join("cmdline"))
+        .map(|raw| raw.split(|b| *b == 0).filter(|s| !s.is_empty()).map(String::from_utf8_lossy).collect::<Vec<_>>().join(" "))
+        .unwrap_or_default();
+    let exe = fs::read_link(dir.join("exe")).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = tel.friendly_name(&c.name, &cmdline, &exe);
+    i18n::tr_dyn(&name).into_owned()
+}
+
+/// Any process of the app is still the one listed (same PID and start time).
+fn trim_app_alive(proc_root: &std::path::Path, c: &trim::Candidate) -> bool {
+    c.pids.iter().zip(&c.starts).any(|(p, s)| trim::read_start(proc_root, *p) == Some(*s))
+}
+
+/// Client-list windows whose `_NET_WM_PID` is one of `pids`, with that PID (property reads pipelined).
+fn windows_for_pids(conn: &RustConnection, root: Window, atoms: &XAtoms, pids: &[u32]) -> Vec<(Window, u32)> {
+    let wins: Vec<Window> = conn
+        .get_property(false, root, atoms.net_client_list, AtomEnum::WINDOW, 0, 256)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .and_then(|r| r.value32().map(|it| it.collect()))
+        .unwrap_or_default();
+    let cookies: Vec<_> = wins
+        .iter()
+        .map(|&w| (w, conn.get_property(false, w, atoms.net_wm_pid, AtomEnum::CARDINAL, 0, 1).ok()))
+        .collect();
+    cookies
+        .into_iter()
+        .filter_map(|(w, c)| {
+            let pid = c?.reply().ok()?.value32()?.next()?;
+            pids.contains(&pid).then_some((w, pid))
+        })
+        .collect()
+}
+
 fn confirm_and_end_selected(xui: &mut XUi, tel: &Telemetry, cfg: &TaskMgrConfig, ui: &UiState) {
     if let Some(pid) = ui.selected_pid {
         confirm_and_end_pid(xui, tel, cfg, pid, false, false);
@@ -1326,11 +1528,10 @@ fn confirm_and_end_selected(xui: &mut XUi, tel: &Telemetry, cfg: &TaskMgrConfig,
                     xui.scale,
                     cfg.effective_light(),
                     i18n::tr("Task Manager"),
-                    &format!("Do you want to end \"{}\"?", g.display_name),
-                    &format!(
-                        "This will end {} process(es) belonging to \"{}\". Any unsaved data will be lost.",
-                        g.children.len(),
-                        g.display_name
+                    &memtools::tr_with(memtools::Str::EndHeading, &[("name", &g.display_name)]),
+                    &memtools::tr_with(
+                        memtools::Str::EndGroupBody,
+                        &[("count", &g.children.len().to_string()), ("name", &g.display_name)],
                     ),
                     i18n::tr("End task"),
                     false,
@@ -1654,6 +1855,16 @@ fn set_priority_safe(pid: u32, nice: i32) {
     }
 }
 
+/// `start` / `stop` / `restart` as the service messages put it in the active language.
+fn service_verb(verb: &str) -> &'static str {
+    use memtools::Str;
+    memtools::tr(match verb {
+        "start" => Str::VerbStart,
+        "stop" => Str::VerbStop,
+        _ => Str::VerbRestart,
+    })
+}
+
 fn service_control_dbus(unit_short: &str, group: &str, verb: &str) -> Result<(), String> {
     let is_user = group.eq_ignore_ascii_case("user");
     let unit = if unit_short.ends_with(".service") {
@@ -1663,9 +1874,7 @@ fn service_control_dbus(unit_short: &str, group: &str, verb: &str) -> Result<(),
     };
     if !is_user {
         if let Some(marker) = in_automation_session() {
-            return Err(format!(
-                "System service changes are blocked in an automation/test session ({marker}). Open Task Manager directly in your desktop session."
-            ));
+            return Err(memtools::tr_with(memtools::Str::ServiceBlocked, &[("marker", marker)]));
         }
     }
     let method = match verb {
@@ -1674,9 +1883,10 @@ fn service_control_dbus(unit_short: &str, group: &str, verb: &str) -> Result<(),
         "restart" => "RestartUnit",
         _ => return Err(format!("Unknown service action: {verb}")),
     };
+    let verb_ui = service_verb(verb);
     if is_user {
         let conn = crate::bus::session()
-            .map_err(|e| format!("Session D-Bus connection failed: {e}"))?;
+            .map_err(|e| memtools::tr_with(memtools::Str::SessionBusFailed, &[("error", &e.to_string())]))?;
         return conn
             .call_method(
                 Some("org.freedesktop.systemd1"),
@@ -1686,10 +1896,10 @@ fn service_control_dbus(unit_short: &str, group: &str, verb: &str) -> Result<(),
                 &(unit.as_str(), "replace"),
             )
             .map(|_| ())
-            .map_err(|e| format!("Failed to {verb} user service {unit} via systemd1 D-Bus: {e}"));
+            .map_err(|e| memtools::tr_with(memtools::Str::ServiceCallFailed, &[("verb", verb_ui), ("name", &unit), ("error", &e.to_string())]));
     }
     let conn = crate::bus::system()
-        .map_err(|e| format!("System D-Bus connection failed: {e}"))?;
+        .map_err(|e| memtools::tr_with(memtools::Str::SystemBusFailed, &[("error", &e.to_string())]))?;
     let proxy = zbus::blocking::proxy::Builder::<zbus::blocking::Proxy>::new(&conn)
         .destination("org.freedesktop.systemd1")
         .map_err(|e| e.to_string())?
@@ -1710,9 +1920,9 @@ fn service_control_dbus(unit_short: &str, group: &str, verb: &str) -> Result<(),
         .map_err(|e| {
             let s = e.to_string();
             if s.contains("InteractiveAuthenticationRequired") || s.contains("AccessDenied") {
-                format!("Authentication failed or was cancelled while trying to {verb} {unit}.")
+                memtools::tr_with(memtools::Str::ServiceAuthFailed, &[("verb", verb_ui), ("name", &unit)])
             } else {
-                format!("Failed to {verb} {unit} via systemd1 D-Bus: {s}")
+                memtools::tr_with(memtools::Str::ServiceCallFailed, &[("verb", verb_ui), ("name", &unit), ("error", &s)])
             }
         })
 }
@@ -2188,11 +2398,11 @@ fn show_top_menu(
             let ap = xui.query_app_pids();
             tel.sample_sys(true, Some(&ap));
         }
-        "speed_4" => { cfg.speed = 4; cfg.save(); }
-        "speed_0" => { cfg.speed = 0; cfg.save(); }
-        "speed_1" => { cfg.speed = 1; cfg.save(); }
-        "speed_2" => { cfg.speed = 2; cfg.save(); }
-        "speed_3" => { cfg.speed = 3; cfg.save(); }
+        "speed_4" => { cfg.set_speed(4); cfg.save(); }
+        "speed_0" => { cfg.set_speed(0); cfg.save(); }
+        "speed_1" => { cfg.set_speed(1); cfg.save(); }
+        "speed_2" => { cfg.set_speed(2); cfg.save(); }
+        "speed_3" => { cfg.set_speed(3); cfg.save(); }
         s if s.starts_with("span_") => {
             if let Ok(n) = s.trim_start_matches("span_").parse::<usize>() {
                 cfg.span = normalize_span(n);
@@ -2264,7 +2474,7 @@ fn show_speed_menu(
     let (rx, ry) = xui.translate_to_root(ax as i16, (ay - 125).max(0) as i16);
     if let Some(v) = show_menu_on_xui(xui, &items, rx, ry, tel, cfg, ui, last_tick, tray_handle) {
         if let Ok(n) = v.parse::<usize>() {
-            cfg.speed = n.min(4);
+            cfg.set_speed(n);
             cfg.save();
         }
     }
@@ -2426,9 +2636,7 @@ fn show_tab_context_menu(
             let is_stopped = proc_opt.as_ref().is_some_and(|p| p.status.eq_ignore_ascii_case("Suspended"));
             let svc_unit = proc_opt
                 .as_ref()
-                .map(|p| p.cgroup_unit.as_str())
-                .filter(|u| u.ends_with(".service"))
-                .map(|u| u.trim_end_matches(".service").to_string());
+                .and_then(|p| resolve_service_unit(&p.cgroup_unit));
             let rad = |b: bool| if b { MenuMark::Radio } else { MenuMark::None };
             let chk = |b: bool| if b { MenuMark::Check } else { MenuMark::None };
             let items = vec![
@@ -2594,7 +2802,7 @@ fn show_tab_context_menu(
                                     xui.scale,
                                     light,
                                     i18n::tr("Services"),
-                                    &format!("Could not {verb} {}", svc.name),
+                                    &memtools::tr_with(memtools::Str::ServiceFailed, &[("verb", service_verb(verb)), ("name", &svc.name)]),
                                     &err,
                                     || {
                                         let _ = surf.present(conn, win, gc, depth);
@@ -2773,8 +2981,8 @@ fn show_tab_context_menu(
                                     xui.scale,
                                     light,
                                     i18n::tr("Sign out"),
-                                    "Sign out blocked in automation session",
-                                    &format!("Cannot sign out from an automation/test session ({marker})."),
+                                    memtools::tr(memtools::Str::SignOutBlocked),
+                                    &memtools::tr_with(memtools::Str::SignOutBlockedBody, &[("marker", marker)]),
                                     || {
                                         let _ = surf.present(conn, win, gc, depth);
                                     },
@@ -2950,11 +3158,11 @@ fn show_tab_context_menu(
                         cfg.show_side_graphs = ui.show_side_graphs;
                         cfg.save();
                     }
-                    "speed_4" => { cfg.speed = 4; cfg.save(); }
-        "speed_0" => { cfg.speed = 0; cfg.save(); }
-                    "speed_1" => { cfg.speed = 1; cfg.save(); }
-                    "speed_2" => { cfg.speed = 2; cfg.save(); }
-                    "speed_3" => { cfg.speed = 3; cfg.save(); }
+                    "speed_4" => { cfg.set_speed(4); cfg.save(); }
+                    "speed_0" => { cfg.set_speed(0); cfg.save(); }
+                    "speed_1" => { cfg.set_speed(1); cfg.save(); }
+                    "speed_2" => { cfg.set_speed(2); cfg.save(); }
+                    "speed_3" => { cfg.set_speed(3); cfg.save(); }
                     s if s.starts_with("span_") => {
                         if let Ok(n) = s.trim_start_matches("span_").parse::<usize>() {
                             cfg.span = normalize_span(n);
@@ -3189,6 +3397,11 @@ fn switch_main_tab(x: &mut XUi, ui: &mut UiState, tel: &mut Telemetry, t: MainTa
     ui.h_scroll = 0;
     ui.hover_col_divider = None;
     x.set_cursor(CursorKind::Arrow);
+    if !t.has_filter() {
+        ui.search_focused = false;
+        ui.search_dragging = false;
+        ui.search_sel_anchor = None;
+    }
     if t == MainTab::Startup {
         tel.ensure_startup_loaded();
     } else if t == MainTab::Services {
@@ -3214,30 +3427,109 @@ fn cycle_main_tab(t: MainTab, back: bool) -> MainTab {
     ORDER[if back { (i + n - 1) % n } else { (i + 1) % n }]
 }
 
-/// What a key press does to the search box text. Ctrl+letter must never be
-/// typed as a plain letter: Ctrl+A / Ctrl+U / Ctrl+Backspace clear the box
-/// (it has no caret or selection), other Ctrl chords are ignored.
+/// What a key press does to the search box text, caret, selection, and clipboard.
 #[derive(Debug, PartialEq, Eq)]
 enum SearchEdit {
     Clear,
-    Pop,
-    Push(char),
+    SelectAll,
+    Copy,
+    Cut,
+    Paste,
+    Backspace,
+    DeleteForward,
+    MoveLeft { extend: bool },
+    MoveRight { extend: bool },
+    MoveHome { extend: bool },
+    MoveEnd { extend: bool },
+    Insert(char),
     Ignore,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SearchClipAction {
+    Copy(String),
+    Paste,
+}
+
+#[cfg(test)]
 fn search_edit_for_key(ks: u32, ctrl: bool) -> SearchEdit {
+    search_edit_for_event(ks, ks, false, ctrl, keycode_to_char(ks))
+}
+
+fn search_edit_for_event(
+    ks: u32,
+    xkb_ks: u32,
+    shift: bool,
+    ctrl: bool,
+    typed_char: Option<char>,
+) -> SearchEdit {
     if ks == XK_BACKSPACE {
-        return if ctrl { SearchEdit::Clear } else { SearchEdit::Pop };
+        return if ctrl { SearchEdit::Clear } else { SearchEdit::Backspace };
     }
     if ctrl {
         return match ks {
-            k if k == b'a' as u32 || k == b'A' as u32 || k == b'u' as u32 || k == b'U' as u32 => SearchEdit::Clear,
+            k if k == b'a' as u32 || k == b'A' as u32 => SearchEdit::SelectAll,
+            k if k == b'c' as u32 || k == b'C' as u32 => SearchEdit::Copy,
+            k if k == b'x' as u32 || k == b'X' as u32 => SearchEdit::Cut,
+            k if k == b'v' as u32 || k == b'V' as u32 => SearchEdit::Paste,
+            k if k == b'u' as u32 || k == b'U' as u32 => SearchEdit::Clear,
             _ => SearchEdit::Ignore,
         };
     }
-    match keycode_to_char(ks) {
-        Some(ch) => SearchEdit::Push(ch),
-        None => SearchEdit::Ignore,
+    if let Some(ch) = typed_char.filter(|c| !c.is_control()) {
+        return SearchEdit::Insert(ch);
+    }
+    let nav_ks = if (0xff80..=0xffbd).contains(&xkb_ks) { xkb_ks } else { ks };
+    match nav_ks {
+        XK_DELETE | XK_KP_DELETE => SearchEdit::DeleteForward,
+        XK_LEFT | XK_KP_LEFT => SearchEdit::MoveLeft { extend: shift },
+        XK_RIGHT | XK_KP_RIGHT => SearchEdit::MoveRight { extend: shift },
+        XK_HOME | XK_KP_HOME => SearchEdit::MoveHome { extend: shift },
+        XK_END | XK_KP_END => SearchEdit::MoveEnd { extend: shift },
+        _ => SearchEdit::Ignore,
+    }
+}
+
+fn apply_search_edit(ui: &mut UiState, edit: SearchEdit) -> (bool, Option<SearchClipAction>) {
+    match edit {
+        SearchEdit::Clear => {
+            let changed = !ui.search_text.is_empty();
+            ui.search_clear();
+            (changed, None)
+        }
+        SearchEdit::SelectAll => {
+            ui.search_select_all();
+            (false, None)
+        }
+        SearchEdit::Copy => (false, ui.search_selected_text().map(SearchClipAction::Copy)),
+        SearchEdit::Cut => {
+            if let Some(txt) = ui.search_cut() {
+                (true, Some(SearchClipAction::Copy(txt)))
+            } else {
+                (false, None)
+            }
+        }
+        SearchEdit::Paste => (false, Some(SearchClipAction::Paste)),
+        SearchEdit::Backspace => (ui.search_backspace(), None),
+        SearchEdit::DeleteForward => (ui.search_delete_forward(), None),
+        SearchEdit::MoveLeft { extend } => {
+            ui.search_move_left(extend);
+            (false, None)
+        }
+        SearchEdit::MoveRight { extend } => {
+            ui.search_move_right(extend);
+            (false, None)
+        }
+        SearchEdit::MoveHome { extend } => {
+            ui.search_move_home(extend);
+            (false, None)
+        }
+        SearchEdit::MoveEnd { extend } => {
+            ui.search_move_end(extend);
+            (false, None)
+        }
+        SearchEdit::Insert(ch) => (ui.search_insert_char(ch), None),
+        SearchEdit::Ignore => (false, None),
     }
 }
 
@@ -3289,6 +3581,15 @@ struct LaunchOpts {
     shot_path: Option<PathBuf>,
 }
 
+fn resolve_service_unit(cgroup_unit: &str) -> Option<String> {
+    let trimmed = cgroup_unit.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.trim_end_matches(".service").to_string())
+    }
+}
+
 fn tray_tooltip(tel: &Telemetry) -> String {
     let mem_pct = if tel.mem_total_kb > 0 {
         (tel.mem_used_kb as f64 * 100.0 / tel.mem_total_kb as f64).round() as i32
@@ -3298,11 +3599,12 @@ fn tray_tooltip(tel: &Telemetry) -> String {
     let cpu = tel.cpu_pct.round() as i32;
     let l_cpu = i18n::tr("CPU");
     let l_mem = i18n::tr("Memory");
-    if let Some(gpu) = tel.primary_gpu() {
+    let has_awake_gpu = tel.gpus.iter().any(|g| g.sample.available && !g.sample.asleep);
+    if tel.is_gpu_active() && has_awake_gpu {
         format!(
-            "{l_cpu} {cpu}%   {l_mem} {mem_pct}%   {} {:.0}%",
+            "{l_cpu} {cpu}%   {l_mem} {mem_pct}%   {} {}%",
             i18n::tr("GPU"),
-            gpu.sample.util_3d
+            tel.total_gpu_pct()
         )
     } else {
         format!("{l_cpu} {cpu}%   {l_mem} {mem_pct}%")
@@ -3377,19 +3679,20 @@ fn save_window_state(
     if let Some(x) = xui {
         if ui.summary_mode == 1 {
             if let Some((gx, gy, gw, gh)) = saved_summary_geom {
-                cfg.set_normal_geom(gx, gy, gw, gh);
+                cfg.set_normal_geom(gx, gy, gw, gh, x.scale);
             }
         } else if ui.fewer {
             cfg.fewer_w = Some(x.width);
             cfg.fewer_h = Some(x.height);
         } else {
             let (gx, gy, gw, gh) = x.query_outer_geometry();
-            cfg.set_normal_geom(gx, gy, gw, gh);
+            cfg.set_normal_geom(gx, gy, gw, gh, x.scale);
         }
     }
     cfg.last_tab = ui.tab.key().to_string();
     cfg.last_perf_page = perf_item_key(&ui.perf_sel);
     cfg.show_side_graphs = ui.show_side_graphs;
+    cfg.perf_side_w_log = ui.perf_side_w_log;
     cfg.save();
 }
 
@@ -3439,6 +3742,7 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
     let mut ui = UiState {
         col_widths: ColumnWidths::load(),
         show_side_graphs: cfg.show_side_graphs,
+        perf_side_w_log: cfg.perf_side_w_log,
         ..UiState::default()
     };
     if let Some(t) = opts.initial_tab {
@@ -3467,12 +3771,8 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
 
     if visible {
         tel.set_gpu_active(true);
-        let init_geom = if opts.shot_path.is_some() {
-            None
-        } else {
-            cfg.saved_normal_geom()
-        };
-        xui = XUi::create(ui.fewer, cfg.always_on_top, init_geom, &cfg.font_family);
+        let shot = opts.shot_path.is_some();
+        xui = XUi::create(ui.fewer, cfg.always_on_top, |s| if shot { None } else { cfg.saved_normal_geom(s) }, &cfg.font_family);
         if let Some(ref mut x) = xui {
             let mut ap = x.query_app_pids();
             include_self_if_mapped(&mut ap, true, std::process::id());
@@ -3495,7 +3795,8 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
             }
         }
     } else {
-        // Initial lightweight sample (skipping DRM/NVML GPU scans so sleeping dGPUs stay asleep!)
+        // Initial lightweight sample (only the awake primary display GPU is polled, so sleeping
+        // dGPUs stay asleep!)
         tel.sample_tray();
     }
 
@@ -3515,8 +3816,14 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
     let mut drag_side: Option<(usize, i32, PerfItem)> = None;
     let mut drag_gpu: Option<(usize, i32, i32)> = None;
     let mut col_drag: Option<ColDrag> = None;
+    let mut perf_div_drag: Option<(i32, i32, bool)> = None; // (start_x_px, start_w_log, moved)
+    let mut pressed_action: Option<HitTarget> = None;
+    // "Free RAM" waits for the root helper (and its password prompt) on its own thread.
+    let mut free_ram_job: Option<memtools::BgCall<Result<memtools::Reclaimed, memtools::ReclaimError>>> = None;
     let mut saved_summary_geom: Option<(i32, i32, u32, u32)> = None;
-    let mut last_click: Option<(Instant, i32, i32)> = None;
+    let mut last_click_time: Option<Instant> = None;
+    let mut last_click_xy: (i32, i32) = (0, 0);
+    let mut last_click_count: u8 = 0;
 
     while !quit && !STOP_REQUESTED.load(Ordering::SeqCst) {
         // Pull any X11 events that `conn.sync()` buffered in userspace memory during `present()`
@@ -3572,8 +3879,20 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                 revents: 0,
             });
         }
+        if let Some(ref job) = free_ram_job {
+            fds.push(libc::pollfd {
+                fd: job.fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
         unsafe {
             libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait_ms);
+        }
+        if let Some(result) = free_ram_job.as_ref().and_then(|j| j.take()) {
+            free_ram_job = None;
+            ui.free_ram.finish(result, memtools::is_uk());
+            dirty = true;
         }
 
         // 2. Handle IPC messages + tray events
@@ -3707,28 +4026,56 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                 return Some("OK".into());
             }
             if let Some(rest) = trimmed.strip_prefix("SHOT ") {
-                need_shot = Some(PathBuf::from(rest.trim()));
+                if !is_taskmgr_test_mode() {
+                    return Some("ERR SHOT disabled outside test mode".into());
+                }
+                let p = PathBuf::from(rest.trim());
+                if let Err(e) = validate_shot_dest(&p) {
+                    return Some(format!("ERR {e}"));
+                }
+                need_shot = Some(p);
                 return Some("OK".into());
             }
             if let Some(rest) = trimmed.strip_prefix("SHOT_OPTIONS_MENU ") {
-                need_opt_menu_shot = Some(PathBuf::from(rest.trim()));
+                if !is_taskmgr_test_mode() {
+                    return Some("ERR SHOT disabled outside test mode".into());
+                }
+                let p = PathBuf::from(rest.trim());
+                if let Err(e) = validate_shot_dest(&p) {
+                    return Some(format!("ERR {e}"));
+                }
+                need_opt_menu_shot = Some(p);
                 return Some("OK".into());
             }
             if let Some(rest) = trimmed.strip_prefix("SHOT_AFFINITY ") {
+                if !is_taskmgr_test_mode() {
+                    return Some("ERR SHOT disabled outside test mode".into());
+                }
                 let mut parts = rest.trim().splitn(2, ' ');
                 if let (Some(ps), Some(path)) = (parts.next(), parts.next()) {
                     if let Ok(pid) = ps.parse::<u32>() {
-                        need_aff_shot = Some((pid, PathBuf::from(path.trim())));
+                        let p = PathBuf::from(path.trim());
+                        if let Err(e) = validate_shot_dest(&p) {
+                            return Some(format!("ERR {e}"));
+                        }
+                        need_aff_shot = Some((pid, p));
                         return Some("OK".into());
                     }
                 }
                 return Some("ERR args".into());
             }
             if let Some(rest) = trimmed.strip_prefix("SHOT_PROPERTIES ") {
+                if !is_taskmgr_test_mode() {
+                    return Some("ERR SHOT disabled outside test mode".into());
+                }
                 let mut parts = rest.trim().splitn(2, ' ');
                 if let (Some(ps), Some(path)) = (parts.next(), parts.next()) {
                     if let Ok(pid) = ps.parse::<u32>() {
-                        need_props_shot = Some((pid, PathBuf::from(path.trim())));
+                        let p = PathBuf::from(path.trim());
+                        if let Err(e) = validate_shot_dest(&p) {
+                            return Some(format!("ERR {e}"));
+                        }
+                        need_props_shot = Some((pid, p));
                         return Some("OK".into());
                     }
                 }
@@ -3946,7 +4293,7 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
             visible = true;
             tel.set_gpu_active(true);
             if xui.is_none() {
-                xui = XUi::create(ui.fewer, cfg.always_on_top, cfg.saved_normal_geom(), &cfg.font_family);
+                xui = XUi::create(ui.fewer, cfg.always_on_top, |s| cfg.saved_normal_geom(s), &cfg.font_family);
             }
             if let Some(ref mut x) = xui {
                 let mut ap = x.query_app_pids();
@@ -3963,7 +4310,8 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
             if let Some(x) = xui.take() {
                 x.destroy();
             }
-            tel.set_gpu_active(false);
+            tel.save_app_history_to_disk();
+    tel.set_gpu_active(false);
             tel.release_hidden_caches();
             shm_surface::trim_heap();
             dirty = false;
@@ -3971,22 +4319,24 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
         if let Some(sp) = need_shot {
             if let Some(ref mut x) = xui {
                 x.paint(&tel, &cfg, &mut ui);
-                let _ = x.surf.save_png(&sp);
+                let _ = save_via_exclusive_temp(&sp, |tmp| x.surf.save_png(tmp));
             }
         }
         if let Some(mp) = need_opt_menu_shot {
             if let Some(ref mut x) = xui {
                 let items = build_options_menu(&cfg);
-                let _ = save_menu_png_themed(
-                    &x.conn,
-                    &mut x.text,
-                    &mut x.icons,
-                    &items,
-                    None,
-                    x.scale,
-                    Some(cfg.effective_light()),
-                    &mp,
-                );
+                let _ = save_via_exclusive_temp(&mp, |tmp| {
+                    save_menu_png_themed(
+                        &x.conn,
+                        &mut x.text,
+                        &mut x.icons,
+                        &items,
+                        None,
+                        x.scale,
+                        Some(cfg.effective_light()),
+                        tmp,
+                    )
+                });
             }
         }
         if let Some((pid, path)) = need_aff_shot {
@@ -3997,29 +4347,35 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                     .find(|p| p.pid == pid)
                     .map(|p| p.name.clone())
                     .unwrap_or_else(|| format!("PID {pid}"));
-                dialogs::save_affinity_dialog_png(
-                    &x.conn,
-                    &mut x.text,
-                    x.scale,
-                    cfg.effective_light(),
-                    pid,
-                    &name,
-                    tel.cpu_meta.logical as usize,
-                    &path,
-                );
+                let _ = save_via_exclusive_temp(&path, |tmp| {
+                    dialogs::save_affinity_dialog_png(
+                        &x.conn,
+                        &mut x.text,
+                        x.scale,
+                        cfg.effective_light(),
+                        pid,
+                        &name,
+                        tel.cpu_meta.logical as usize,
+                        tmp,
+                    );
+                    Ok(())
+                });
             }
         }
         if let Some((pid, path)) = need_props_shot {
             if let Some(ref mut x) = xui {
                 if let Some(info) = read_process_details(pid, &tel.procs, tel.cpu_meta.logical as usize) {
-                    dialogs::save_properties_dialog_png(
-                        &x.conn,
-                        &mut x.text,
-                        x.scale,
-                        cfg.effective_light(),
-                        &info,
-                        &path,
-                    );
+                    let _ = save_via_exclusive_temp(&path, |tmp| {
+                        dialogs::save_properties_dialog_png(
+                            &x.conn,
+                            &mut x.text,
+                            x.scale,
+                            cfg.effective_light(),
+                            &info,
+                            tmp,
+                        );
+                        Ok(())
+                    });
                 }
             }
         }
@@ -4040,6 +4396,15 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                     pending_xevents.push_back(ev);
                 }
                 while let Some(ev) = pending_xevents.pop_front() {
+                    if let Some(ch) = x.win_scale.on_event(&x.conn, &ev) {
+                        x.apply_scale_change(ch.new, &mut ui);
+                        drag_side = None;
+                        drag_gpu = None;
+                        col_drag = None;
+                        perf_div_drag = None;
+                        pressed_action = None;
+                        dirty = true;
+                    }
                     match ev {
                         Event::Expose(_) => {
                             dirty = true;
@@ -4076,10 +4441,31 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                         Event::MapNotify(e) if e.window == x.win => {
                             restored |= x.set_iconic(false);
                         }
+                        Event::SelectionRequest(req) => {
+                            if let Some(ref clip) = x.clip {
+                                let _ = clip.handle_selection_request(&x.conn, &req);
+                            }
+                        }
+                        Event::SelectionClear(ev) => {
+                            if let Some(ref mut clip) = x.clip {
+                                clip.handle_selection_clear(&ev);
+                            }
+                        }
+                        Event::MappingNotify(_) => {
+                            x.pkeys = PhysicalKeys::from_connection(&x.conn);
+                            x.keymap = nfua_common_rs::xkb::CoreKeymap::from_connection(&x.conn);
+                            x.level3 = nfua_common_rs::xkb::level3_mask(&x.conn, &x.keymap);
+                        }
+                        ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, x.xkb_event) => {
+                            x.pkeys = PhysicalKeys::from_connection(&x.conn);
+                            x.keymap = nfua_common_rs::xkb::CoreKeymap::from_connection(&x.conn);
+                            x.level3 = nfua_common_rs::xkb::level3_mask(&x.conn, &x.keymap);
+                        }
                         Event::LeaveNotify(_) => {
-                            if col_drag.is_none() {
+                            if col_drag.is_none() && perf_div_drag.is_none() && !ui.search_dragging && !ui.dragging_perf_scroll {
                                 x.set_cursor(CursorKind::Arrow);
-                                let div_changed = ui.hover_col_divider.take().is_some();
+                                let div_changed = ui.hover_col_divider.take().is_some()
+                                    || std::mem::take(&mut ui.hover_perf_divider);
                                 if ui.last_hover_target.is_some() || div_changed {
                                     ui.hover_xy = (-1, -1);
                                     ui.last_hover_target = None;
@@ -4093,7 +4479,32 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                             let mx = e.event_x as i32;
                             let my = e.event_y as i32;
                             ui.hover_xy = (mx, my);
-                            if let Some(ref mut drag) = col_drag {
+                            if let Some((start_x_px, start_w_log, ref mut moved)) = perf_div_drag {
+                                let sc = x.scale.max(0.5);
+                                let dx_log = ((mx - start_x_px) as f32 / sc).round() as i32;
+                                let max_log = (((x.width as f32 / sc) * 0.58).round() as i32).clamp(140, 520);
+                                let new_w = (start_w_log + dx_log).clamp(140, max_log);
+                                if ui.perf_side_w_log != Some(new_w) {
+                                    ui.perf_side_w_log = Some(new_w);
+                                    *moved = true;
+                                    dirty = true;
+                                }
+                                x.set_cursor(CursorKind::ResizeEW);
+                            } else if ui.dragging_perf_scroll {
+                                let max_sc = ui.perf_total_cards.saturating_sub(ui.perf_vis_cards);
+                                let next = crate::render::scroll_offset_for_drag(
+                                    my,
+                                    ui.perf_scroll_grab_off,
+                                    ui.perf_scroll_track_y,
+                                    ui.perf_scroll_track_h,
+                                    ui.perf_scroll_thumb_h,
+                                    max_sc as i64,
+                                ) as usize;
+                                if ui.perf_side_scroll != next {
+                                    ui.perf_side_scroll = next;
+                                    dirty = true;
+                                }
+                            } else if let Some(ref mut drag) = col_drag {
                                 let dx_log = ((mx - drag.start_x_px) as f32 / x.scale.max(0.5)).round() as i32;
                                 let new_w = (drag.start_w_log + dx_log).clamp(COL_MIN_LOGICAL, COL_MAX_LOGICAL);
                                 if ui.col_widths.set_col(drag.tab, drag.col, new_w, drag.tw_log) {
@@ -4101,6 +4512,13 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                                     dirty = true;
                                 }
                                 x.set_cursor(CursorKind::ResizeEW);
+                            } else if ui.search_dragging {
+                                let pos = hit_search_char_index(&ui, &mut x.text, mx, x.scale);
+                                if ui.search_cursor != pos {
+                                    ui.search_cursor = pos;
+                                    dirty = true;
+                                }
+                                x.set_cursor(CursorKind::Text);
                             } else if ui.dragging_scroll {
                                 if update_scroll_from_y(&mut ui, my) {
                                     dirty = true;
@@ -4140,13 +4558,20 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                                     Some(HitTarget::ColDivider { tab, col }) => Some((*tab, *col)),
                                     _ => None,
                                 };
-                                x.set_cursor(if new_div.is_some() {
+                                let new_perf_div = matches!(new_hov, Some(HitTarget::PerfSideDivider));
+                                x.set_cursor(if new_div.is_some() || new_perf_div {
                                     CursorKind::ResizeEW
+                                } else if matches!(new_hov, Some(HitTarget::SearchBox)) {
+                                    CursorKind::Text
                                 } else {
                                     CursorKind::Arrow
                                 });
                                 if new_div != ui.hover_col_divider {
                                     ui.hover_col_divider = new_div;
+                                    dirty = true;
+                                }
+                                if new_perf_div != ui.hover_perf_divider {
+                                    ui.hover_perf_divider = new_perf_div;
                                     dirty = true;
                                 }
                                 if new_hov != ui.last_hover_target {
@@ -4155,7 +4580,26 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                                 }
                             }
                         }
-                        Event::ButtonRelease(_) => {
+                        Event::ButtonRelease(e) => {
+                            if ui.search_dragging {
+                                ui.search_dragging = false;
+                                if ui.search_sel_anchor == Some(ui.search_cursor) {
+                                    ui.search_sel_anchor = None;
+                                }
+                                dirty = true;
+                            }
+                            if let Some((_, _, moved)) = perf_div_drag.take() {
+                                ui.active_perf_div_drag = false;
+                                if moved {
+                                    cfg.perf_side_w_log = ui.perf_side_w_log;
+                                    cfg.save();
+                                }
+                                dirty = true;
+                            }
+                            if ui.dragging_perf_scroll {
+                                ui.dragging_perf_scroll = false;
+                                dirty = true;
+                            }
                             if let Some(drag) = col_drag.take() {
                                 ui.active_col_drag = None;
                                 if drag.moved {
@@ -4197,6 +4641,83 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                                     dirty = true;
                                 }
                             }
+                            if e.detail == 1 {
+                                if let Some(armed) = pressed_action.take() {
+                                    let mx = e.event_x as i32;
+                                    let my = e.event_y as i32;
+                                    let now_hit = x.hit_at(mx, my).map(|h| h.target);
+                                    if now_hit.as_ref() == Some(&armed) {
+                                        match armed {
+                                            HitTarget::FooterAction => {
+                                                if !ui.fewer && ui.tab == MainTab::Startup {
+                                                    if let Some(i) = ui.selected_startup {
+                                                        tel.toggle_startup(i);
+                                                    }
+                                                } else {
+                                                    confirm_and_end_selected(x, &tel, &cfg, &ui);
+                                                }
+                                            }
+                                            HitTarget::MemFreeRam => {
+                                                if ui.free_ram.start() {
+                                                    match memtools::BgCall::spawn("nfua-tm-freeram", memtools::reclaim_memory) {
+                                                        Ok(job) => free_ram_job = Some(job),
+                                                        Err(e) => ui.free_ram.finish(
+                                                            Err(memtools::ReclaimError::Failed(e.to_string())),
+                                                            memtools::is_uk(),
+                                                        ),
+                                                    }
+                                                }
+                                            }
+                                            HitTarget::MemTrimApps => {
+                                                show_trim_apps(x, &cfg, &tel);
+                                            }
+                                            HitTarget::ClearAppHistory => {
+                                                let is_uk = i18n::active_locale() == "uk";
+                                                let conn = &x.conn;
+                                                let win = x.win;
+                                                let gc = x.gc;
+                                                let depth = x.depth;
+                                                let surf = &x.surf;
+                                                let ok = dialogs::show_confirm_dialog(
+                                                    conn,
+                                                    x.screen_num,
+                                                    win,
+                                                    &mut x.text,
+                                                    &x.pkeys,
+                                                    x.scale,
+                                                    cfg.effective_light(),
+                                                    i18n::tr("Task Manager"),
+                                                    if is_uk {
+                                                        "Видалити журнал використання?"
+                                                    } else {
+                                                        "Delete usage history?"
+                                                    },
+                                                    if is_uk {
+                                                        "Усі збережені лічильники ЦП, мережі та ГП для програм буде очищено. Цю дію неможливо скасувати."
+                                                    } else {
+                                                        "This clears all recorded CPU, network, and GPU usage counters for apps. This cannot be undone."
+                                                    },
+                                                    i18n::tr("Delete"),
+                                                    true,
+                                                    || {
+                                                        let _ = surf.present(conn, win, gc, depth);
+                                                    },
+                                                );
+                                                if ok {
+                                                    tel.clear_app_history();
+                                                }
+                                            }
+                                            HitTarget::SearchClear => {
+                                                ui.search_clear();
+                                                ui.scroll_row = 0;
+                                                ui.search_focused = true;
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    dirty = true;
+                                }
+                            }
                         }
                         Event::ButtonPress(e) => {
                             let mx = e.event_x as i32;
@@ -4228,7 +4749,7 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                                     dirty = true;
                                     continue;
                                 }
-                                let side_w = (250.0 * x.scale).round() as i32;
+                                let side_w = ui.last_perf_side_w_px.max((140.0 * x.scale).round() as i32);
                                 if ui.tab == MainTab::Performance && ui.summary_mode != 2 && mx < side_w {
                                     if down {
                                         ui.perf_side_scroll = ui.perf_side_scroll.saturating_add(1);
@@ -4333,15 +4854,27 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                             }
                             if e.detail == 1 {
                                 let now_click = Instant::now();
-                                let is_dbl_click = last_click.is_some_and(|(t, lx, ly)| {
+                                let same_spot = last_click_time.is_some_and(|t| {
                                     now_click.duration_since(t) <= Duration::from_millis(400)
-                                        && (mx - lx).abs() <= (10.0 * x.scale).round() as i32
-                                        && (my - ly).abs() <= (10.0 * x.scale).round() as i32
+                                        && (mx - last_click_xy.0).abs() <= (10.0 * x.scale).round() as i32
+                                        && (my - last_click_xy.1).abs() <= (10.0 * x.scale).round() as i32
                                 });
-                                last_click = if is_dbl_click { None } else { Some((now_click, mx, my)) };
+                                last_click_count = if same_spot { (last_click_count % 3) + 1 } else { 1 };
+                                last_click_time = Some(now_click);
+                                last_click_xy = (mx, my);
+                                let is_dbl_click = last_click_count == 2;
+                                let click_shift = (u16::from(e.state) & 1) != 0;
 
-                                ui.search_focused = false;
-                                if let Some(hit) = x.hit_at(mx, my) {
+                                let hit = x.hit_at(mx, my);
+                                if !matches!(
+                                    hit.as_ref().map(|h| &h.target),
+                                    Some(HitTarget::SearchBox | HitTarget::SearchClear)
+                                ) {
+                                    ui.search_focused = false;
+                                    ui.search_dragging = false;
+                                    ui.search_sel_anchor = None;
+                                }
+                                if let Some(hit) = hit {
                                     match hit.target {
                                         HitTarget::Menu(idx) => {
                                             deferred_menu = Some((idx, hit.x, hit.y + hit.h));
@@ -4357,6 +4890,33 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                                         }
                                         HitTarget::SearchBox => {
                                             ui.search_focused = true;
+                                            let pos = hit_search_char_index(&ui, &mut x.text, mx, x.scale);
+                                            if last_click_count == 3 {
+                                                ui.search_select_all();
+                                                ui.search_dragging = false;
+                                            } else if last_click_count == 2 {
+                                                ui.search_select_word_at(pos);
+                                                ui.search_dragging = false;
+                                            } else if click_shift {
+                                                let len = ui.search_char_len();
+                                                if ui.search_sel_anchor.is_none() {
+                                                    ui.search_sel_anchor = Some(ui.search_cursor.min(len));
+                                                }
+                                                ui.search_cursor = pos;
+                                                if ui.search_sel_anchor == Some(ui.search_cursor) {
+                                                    ui.search_sel_anchor = None;
+                                                }
+                                                ui.search_dragging = true;
+                                            } else {
+                                                ui.search_cursor = pos;
+                                                ui.search_sel_anchor = Some(pos);
+                                                ui.search_dragging = true;
+                                            }
+                                        }
+                                        HitTarget::SearchClear => {
+                                            ui.search_focused = true;
+                                            ui.search_dragging = false;
+                                            pressed_action = Some(HitTarget::SearchClear);
                                         }
                                         HitTarget::ColDivider { tab, col } => {
                                             if is_dbl_click {
@@ -4474,6 +5034,41 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                                                 toggle_summary_view(x, &mut ui, &tel, &mut saved_summary_geom);
                                             }
                                         }
+                                        HitTarget::PerfSidebarScroll => {
+                                            ui.dragging_perf_scroll = true;
+                                            let ty = ui.perf_scroll_thumb_y;
+                                            let th = ui.perf_scroll_thumb_h;
+                                            if my >= ty && my < ty + th {
+                                                ui.perf_scroll_grab_off = my - ty;
+                                            } else {
+                                                ui.perf_scroll_grab_off = th / 2;
+                                                let max_sc = ui.perf_total_cards.saturating_sub(ui.perf_vis_cards);
+                                                ui.perf_side_scroll = crate::render::scroll_offset_for_drag(
+                                                    my,
+                                                    ui.perf_scroll_grab_off,
+                                                    ui.perf_scroll_track_y,
+                                                    ui.perf_scroll_track_h,
+                                                    th,
+                                                    max_sc as i64,
+                                                ) as usize;
+                                            }
+                                        }
+                                        HitTarget::PerfSideDivider => {
+                                            if is_dbl_click {
+                                                perf_div_drag = None;
+                                                ui.active_perf_div_drag = false;
+                                                ui.perf_side_w_log = None;
+                                                cfg.perf_side_w_log = None;
+                                                cfg.save();
+                                            } else {
+                                                let cur_w_log = ((ui.last_perf_side_w_px as f32) / x.scale.max(0.5))
+                                                    .round()
+                                                    .clamp(140.0, 520.0) as i32;
+                                                perf_div_drag = Some((mx, cur_w_log, false));
+                                                ui.active_perf_div_drag = true;
+                                                x.set_cursor(CursorKind::ResizeEW);
+                                            }
+                                        }
                                         HitTarget::PerfGraphArea => {
                                             if is_dbl_click {
                                                 toggle_graph_summary_view(x, &mut ui, &tel, &mut saved_summary_geom);
@@ -4495,7 +5090,7 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                                         HitTarget::ToggleFewer => {
                                             if !ui.fewer {
                                                 let (gx, gy, gw, gh) = x.query_outer_geometry();
-                                                cfg.set_normal_geom(gx, gy, gw, gh);
+                                                cfg.set_normal_geom(gx, gy, gw, gh, x.scale);
                                                 ui.fewer = true;
                                                 // The compact list shows apps only: a row picked
                                                 // on another tab must not stay the hidden target
@@ -4506,7 +5101,7 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                                                 cfg.fewer_w = Some(x.width);
                                                 cfg.fewer_h = Some(x.height);
                                                 ui.fewer = false;
-                                                if let Some((gx, gy, gw, gh)) = cfg.saved_normal_geom() {
+                                                if let Some((gx, gy, gw, gh)) = cfg.saved_normal_geom(x.scale) {
                                                     x.set_geometry_px(gx, gy, gw, gh);
                                                 } else {
                                                     x.resize_logical(WIN_W_LOGICAL, WIN_H_LOGICAL);
@@ -4515,13 +5110,7 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                                             cfg.save();
                                         }
                                         HitTarget::FooterAction => {
-                                            if !ui.fewer && ui.tab == MainTab::Startup {
-                                                if let Some(i) = ui.selected_startup {
-                                                    tel.toggle_startup(i);
-                                                }
-                                            } else {
-                                                confirm_and_end_selected(x, &tel, &cfg, &ui);
-                                            }
+                                            pressed_action = Some(HitTarget::FooterAction);
                                         }
                                         HitTarget::FooterResmon => spawn_detached("nfua-resmon"),
                                         HitTarget::FooterServices => spawn_detached("nfua-services"),
@@ -4532,7 +5121,13 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                                             deferred_speed = Some((hit.x, hit.y));
                                         }
                                         HitTarget::ClearAppHistory => {
-                                            tel.clear_app_history();
+                                            pressed_action = Some(HitTarget::ClearAppHistory);
+                                        }
+                                        HitTarget::MemFreeRam => {
+                                            pressed_action = Some(HitTarget::MemFreeRam);
+                                        }
+                                        HitTarget::MemTrimApps => {
+                                            pressed_action = Some(HitTarget::MemTrimApps);
                                         }
                                         HitTarget::ScrollbarTrack => {
                                             ui.dragging_scroll = true;
@@ -4548,20 +5143,37 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                             }
                         }
                         Event::KeyPress(e) => {
-                            let shift = (u16::from(e.state) & 1) != 0;
-                            let ctrl = (u16::from(e.state) & 4) != 0;
+                            let st_bits = u16::from(e.state);
+                            let shift = (st_bits & 1) != 0;
+                            let ctrl = (st_bits & 4) != 0;
+                            let alt = (st_bits & 8) != 0;
                             let ks = x.pkeys.shifted_keysym(e.detail, shift);
                             if ctrl && (ks == b'q' as u32 || ks == b'Q' as u32) {
                                 quit = true;
                             } else if ctrl && (ks == b'f' as u32 || ks == b'F' as u32) {
-                                ui.search_focused = true;
-                                dirty = true;
+                                if !ui.fewer && ui.tab.has_filter() {
+                                    ui.search_focused = true;
+                                    ui.search_select_all();
+                                    dirty = true;
+                                }
                             } else if ks == XK_F5 {
                                 let ap = x.query_app_pids();
                                 tel.sample_sys(true, Some(&ap));
                                 dirty = true;
                             } else if ks == XK_ESCAPE {
-                                if let Some(drag) = col_drag.take() {
+                                if let Some((_, _, moved)) = perf_div_drag.take() {
+                                ui.active_perf_div_drag = false;
+                                if moved {
+                                    cfg.perf_side_w_log = ui.perf_side_w_log;
+                                    cfg.save();
+                                }
+                                dirty = true;
+                            }
+                            if ui.dragging_perf_scroll {
+                                ui.dragging_perf_scroll = false;
+                                dirty = true;
+                            }
+                            if let Some(drag) = col_drag.take() {
                                     ui.active_col_drag = None;
                                     ui.col_widths.set_col(drag.tab, drag.col, drag.start_w_log, drag.tw_log);
                                     x.set_cursor(CursorKind::Arrow);
@@ -4570,15 +5182,15 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                                     set_summary_mode(x, &mut ui, &tel, &mut saved_summary_geom, 0);
                                     dirty = true;
                                 } else if !ui.search_text.is_empty() {
-                                    ui.search_text.clear();
+                                    ui.search_clear();
                                     ui.search_focused = false;
                                     ui.scroll_row = 0;
                                     dirty = true;
                                 } else if ui.search_focused {
                                     ui.search_focused = false;
+                                    ui.search_sel_anchor = None;
+                                    ui.search_dragging = false;
                                     dirty = true;
-                                } else {
-                                    close_requested = true;
                                 }
                             } else if ctrl && (ks == XK_TAB || ks == XK_ISO_LEFT_TAB) {
                                 if !ui.fewer && ui.summary_mode == 0 {
@@ -4587,24 +5199,53 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                                     dirty = true;
                                 }
                             } else if ui.search_focused {
-                                if ks == XK_RETURN {
+                                if ks == XK_RETURN || ks == 0xff8d {
                                     ui.search_focused = false;
+                                    ui.search_sel_anchor = None;
+                                    ui.search_dragging = false;
                                     dirty = true;
                                 } else {
-                                    match search_edit_for_key(ks, ctrl) {
-                                        SearchEdit::Clear => ui.search_text.clear(),
-                                        SearchEdit::Pop => {
-                                            ui.search_text.pop();
+                                    let xkb_ks = x.keymap.lookup_with_level3(e.detail, st_bits, x.level3);
+                                    let typed_ch = if !ctrl && !alt {
+                                        if xkb_ks != 0 {
+                                            nfua_common_rs::xkb::keysym_to_char(xkb_ks)
+                                        } else {
+                                            keycode_to_char(ks)
                                         }
-                                        SearchEdit::Push(ch) => {
-                                            if ui.search_text.chars().count() < 48 {
-                                                ui.search_text.push(ch);
+                                    } else {
+                                        None
+                                    };
+                                    let edit = search_edit_for_event(ks, xkb_ks, shift, ctrl, typed_ch);
+                                    if edit != SearchEdit::Ignore {
+                                        let (text_changed, clip_act) = apply_search_edit(&mut ui, edit);
+                                        if text_changed {
+                                            ui.scroll_row = 0;
+                                        }
+                                        if let Some(act) = clip_act {
+                                            match act {
+                                                SearchClipAction::Copy(txt) => {
+                                                    if let Some(ref mut clip) = x.clip {
+                                                        clip.set_text(&x.conn, x.win, txt);
+                                                    }
+                                                }
+                                                SearchClipAction::Paste => {
+                                                    if let Some(ref clip) = x.clip {
+                                                        if let Some(pasted) = clip.read_text(
+                                                            &x.conn,
+                                                            x.win,
+                                                            false,
+                                                            Duration::from_millis(200),
+                                                        ) {
+                                                            if ui.search_insert_str(&pasted) {
+                                                                ui.scroll_row = 0;
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
-                                        SearchEdit::Ignore => {}
+                                        dirty = true;
                                     }
-                                    ui.scroll_row = 0;
-                                    dirty = true;
                                 }
                             } else if ks == XK_DELETE {
                                 if delete_key_ends_task(&ui) {
@@ -4612,11 +5253,15 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                                 }
                                 dirty = true;
                             } else if ks == XK_UP {
-                                ui.scroll_row = ui.scroll_row.saturating_sub(1);
+                                if !ui.step_row_selection(-1) {
+                                    ui.scroll_row = ui.scroll_row.saturating_sub(1);
+                                }
                                 dirty = true;
                             } else if ks == XK_DOWN {
-                                let max_sc = ui.last_total_rows.saturating_sub(ui.last_vis_rows);
-                                ui.scroll_row = (ui.scroll_row + 1).min(max_sc);
+                                if !ui.step_row_selection(1) {
+                                    let max_sc = ui.last_total_rows.saturating_sub(ui.last_vis_rows);
+                                    ui.scroll_row = (ui.scroll_row + 1).min(max_sc);
+                                }
                                 dirty = true;
                             } else if ks == XK_LEFT {
                                 let max_h = (ui.last_table_total_w_log - ui.last_table_view_w_log).max(0);
@@ -4729,7 +5374,8 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                 if let Some(x) = xui.take() {
                     x.destroy();
                 }
-                tel.set_gpu_active(false);
+                tel.save_app_history_to_disk();
+    tel.set_gpu_active(false);
                 tel.release_hidden_caches();
                 shm_surface::trim_heap();
                 dirty = false;
@@ -4741,7 +5387,8 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                     if let Some(x) = xui.take() {
                         x.destroy();
                     }
-                    tel.set_gpu_active(false);
+                    tel.save_app_history_to_disk();
+    tel.set_gpu_active(false);
                     tel.release_hidden_caches();
                     shm_surface::trim_heap();
                     dirty = false;
@@ -4763,7 +5410,8 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                 }
             } else if !visible || cfg.speed != 3 {
                 // Hidden / minimized: tray-only 1 Hz ring sample (zero /proc/<pid> scan, zero
-                // cpufreq / hwmon reads, zero NVML, zero repaint); full scan resumes on show.
+                // cpufreq reads, zero repaint; GPU telemetry only from the awake primary display
+                // GPU, other dGPUs untouched so they reach D3); full scan resumes on show.
                 tel.sample_tray();
             }
             if let Some(ref mut tr) = tray_handle {
@@ -4790,7 +5438,7 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                     tel.record_app_history = cfg.record_app_history;
                     cfg.confirm_end_task = fresh.confirm_end_task;
                     cfg.tray_icon = fresh.tray_icon;
-                    cfg.speed = fresh.speed;
+                    cfg.set_speed(fresh.speed);
                     cfg.span = fresh.span;
                     cfg.net_unit = fresh.net_unit;
                 }
@@ -4853,6 +5501,7 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
     if let Some(x) = xui {
         x.destroy();
     }
+    tel.save_app_history_to_disk();
     tel.set_gpu_active(false);
     let _ = fs::remove_file(&sock);
     0
@@ -4939,7 +5588,7 @@ fn apply_live_config_key(
             if n > 4 {
                 return Err("speed must be 0..=4".into());
             }
-            cfg.speed = n;
+            cfg.set_speed(n);
         }
         "span" => {
             let n = as_u64().ok_or("span needs integer")? as usize;
@@ -5431,6 +6080,64 @@ fn __nfua_orig_main() {
     }
 }
 
+fn is_taskmgr_test_mode() -> bool {
+    paths::in_test()
+        || ipc::display_id(None)
+            .parse::<u32>()
+            .is_ok_and(|n| n >= 100)
+}
+
+fn validate_shot_dest(path: &std::path::Path) -> Result<(), String> {
+    if !path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+    {
+        return Err("shot path must end with .png".into());
+    }
+    if fs::symlink_metadata(path).is_ok() {
+        return Err("shot path already exists".into());
+    }
+    Ok(())
+}
+
+fn create_exclusive_shot_file(path: &std::path::Path) -> Result<fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    validate_shot_dest(path)?;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| format!("create png: {e}"))
+}
+
+fn save_via_exclusive_temp<F>(dest: &std::path::Path, write_fn: F) -> Result<(), String>
+where
+    F: FnOnce(&std::path::Path) -> Result<(), String>,
+{
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    validate_shot_dest(dest)?;
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let tmp = parent.join(format!(
+        ".nfua-tm-shot-{}-{}.png",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _reserved = create_exclusive_shot_file(&tmp)?;
+    drop(_reserved);
+    let res = write_fn(&tmp).and_then(|()| {
+        // POSIX hard_link atomically fails with EEXIST if dest already exists or is a symlink!
+        fs::hard_link(&tmp, dest).map_err(|e| format!("link shot: {e}"))
+    });
+    let _ = fs::remove_file(&tmp);
+    res
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5781,6 +6488,7 @@ mod tests {
 
     #[test]
     fn test_three_section_processes_and_network_unit_formatting() {
+        let _lg = LocaleTestGuard::set("en");
         let mut tel = Telemetry::new();
         tel.sample_sys(true, None);
         let has_sys = tel.groups.iter().any(|g| g.section == ProcSection::System);
@@ -5794,6 +6502,7 @@ mod tests {
 
     #[test]
     fn test_memory_composition_dmi_and_pools() {
+        let _lg = LocaleTestGuard::set("en");
         let sample_dmi = "\
 Memory Device
 \tSize: No Module Installed
@@ -5811,7 +6520,7 @@ Memory Device
 \tConfigured Memory Speed: 3200 MT/s
 ";
         let (spd, slots, ff) = crate::telemetry::parse_dmi_memory(sample_dmi);
-        assert_eq!(spd, "3200 MHz");
+        assert_eq!(spd, "3200 MT/s");
         assert_eq!(slots, "2 of 4");
         assert_eq!(ff, "DIMM");
 
@@ -5825,6 +6534,7 @@ Memory Device
 
     #[test]
     fn test_disk_transfer_rate_rings_and_mount_formatting() {
+        let _lg = LocaleTestGuard::set("en");
         assert_eq!(
             crate::telemetry::compact_mounts(&["/".into(), "/boot/efi".into()], true),
             "C: (/, /boot/efi)"
@@ -6223,7 +6933,7 @@ Memory Device
         }
         assert_eq!(
             TableKind::Processes.default_widths(1043),
-            vec![273, 76, 64, 92, 76, 78, 56, 124, 92, 112]
+            vec![219, 76, 64, 92, 76, 78, 56, 124, 114, 144]
         );
         assert_eq!(
             TableKind::AppHistory.default_widths(1043),
@@ -6348,6 +7058,15 @@ Memory Device
     #[test]
     fn test_derive_friendly_name_standalone_rs_binaries() {
         let reg = crate::telemetry::DesktopRegistry::default();
+        assert_eq!(
+            crate::telemetry::derive_friendly_name_and_icon(
+                "nfua-dictate",
+                "/usr/bin/nfua-dictate",
+                "/usr/bin/nfua-dictate",
+                &reg,
+            ),
+            ("Dictation".to_string(), "nfua-dictate".to_string())
+        );
         assert_eq!(
             crate::telemetry::derive_friendly_name_and_icon(
                 "nfua-taskmgr-rs",
@@ -6561,6 +7280,7 @@ Memory Device
         let mut uproc = kproc.clone();
         uproc.pid = 1234;
         uproc.ppid = 1;
+        uproc.is_kthread = false;
         uproc.cmdline = "/usr/bin/app".into();
         assert!(!crate::telemetry::is_kernel_thread(&uproc));
     }
@@ -6581,6 +7301,7 @@ Memory Device
             gpu_pct: 0.0,
             gpu_engine: String::new(),
             power_score: 0.0,
+            power_trend_score: 0.0,
         }
     }
 
@@ -6652,13 +7373,167 @@ Memory Device
 
     #[test]
     fn test_search_box_ctrl_keys_are_not_typed() {
-        assert_eq!(search_edit_for_key(b'a' as u32, true), SearchEdit::Clear);
+        assert_eq!(search_edit_for_key(b'a' as u32, true), SearchEdit::SelectAll);
+        assert_eq!(search_edit_for_key(b'c' as u32, true), SearchEdit::Copy);
+        assert_eq!(search_edit_for_key(b'x' as u32, true), SearchEdit::Cut);
+        assert_eq!(search_edit_for_key(b'v' as u32, true), SearchEdit::Paste);
         assert_eq!(search_edit_for_key(b'U' as u32, true), SearchEdit::Clear);
         assert_eq!(search_edit_for_key(XK_BACKSPACE, true), SearchEdit::Clear);
-        assert_eq!(search_edit_for_key(b'c' as u32, true), SearchEdit::Ignore);
-        assert_eq!(search_edit_for_key(b'a' as u32, false), SearchEdit::Push('a'));
-        assert_eq!(search_edit_for_key(XK_BACKSPACE, false), SearchEdit::Pop);
+        assert_eq!(search_edit_for_key(b'z' as u32, true), SearchEdit::Ignore);
+        assert_eq!(search_edit_for_key(b'a' as u32, false), SearchEdit::Insert('a'));
+        assert_eq!(search_edit_for_key(XK_BACKSPACE, false), SearchEdit::Backspace);
+        assert_eq!(search_edit_for_key(XK_DELETE, false), SearchEdit::DeleteForward);
         assert_eq!(search_edit_for_key(0xffc2, false), SearchEdit::Ignore);
+        assert_eq!(search_edit_for_event(0, 0, false, false, Some('Ї')), SearchEdit::Insert('Ї'));
+        assert_eq!(search_edit_for_event(0, 0, false, true, Some('Ї')), SearchEdit::Ignore);
+
+        let mut ui = UiState { last_total_rows: 5, last_vis_rows: 2, ..UiState::default() };
+        ui.rendered_rows = vec![
+            None,
+            Some(crate::render::SelectableRow::Detail { pid: 10 }),
+            Some(crate::render::SelectableRow::Detail { pid: 20 }),
+            None,
+            Some(crate::render::SelectableRow::Detail { pid: 30 }),
+        ];
+        assert!(ui.step_row_selection(1));
+        assert_eq!(ui.selected_pid, Some(10));
+        assert_eq!(ui.scroll_row, 0);
+        assert!(ui.step_row_selection(1));
+        assert_eq!(ui.selected_pid, Some(20));
+        assert_eq!(ui.scroll_row, 1);
+        assert!(ui.step_row_selection(1));
+        assert_eq!(ui.selected_pid, Some(30));
+        assert_eq!(ui.scroll_row, 3);
+        assert!(ui.step_row_selection(-1));
+        assert_eq!(ui.selected_pid, Some(20));
+        assert_eq!(ui.scroll_row, 2);
+    }
+
+    #[test]
+    fn test_search_box_mouse_caret_selection_arrows_and_ukrainian_numpad() {
+        use crate::render::nearest_char_boundary;
+        use nfua_common_rs::xkb::{CoreKeymap, STATE_MOD2, STATE_SHIFT};
+
+        // 1. Caret placement via nearest character boundary
+        let cum = [0, 10, 22, 34, 46];
+        assert_eq!(nearest_char_boundary(-5, &cum), 0);
+        assert_eq!(nearest_char_boundary(0, &cum), 0);
+        assert_eq!(nearest_char_boundary(4, &cum), 0);
+        assert_eq!(nearest_char_boundary(5, &cum), 1);
+        assert_eq!(nearest_char_boundary(15, &cum), 1);
+        assert_eq!(nearest_char_boundary(16, &cum), 2);
+        assert_eq!(nearest_char_boundary(40, &cum), 4);
+        assert_eq!(nearest_char_boundary(999, &cum), 4);
+
+        // 2. Typing English, Ukrainian, and NumPad digits at caret + selection replace
+        let km = CoreKeymap::from_parts(
+            10,
+            4,
+            vec![
+                0x0061, 0x0041, 0x06c6, 0x06e6, // 10: a A ф Ф
+                0x0073, 0x0053, 0x06a6, 0x06b6, // 11: s S і І
+                0xff9c, 0xffb1, 0, 0,           // 12: KP_End / KP_1
+                0xff99, 0xffb2, 0, 0,           // 13: KP_Down / KP_2
+                0xff9f, 0xffae, 0, 0,           // 14: KP_Delete / KP_Decimal
+            ],
+        );
+        let g1 = 1u16 << 13;
+
+        let mut ui = UiState { search_focused: true, ..UiState::default() };
+        // Type Ukrainian "Фі" + NumPad "12." with NumLock ON
+        for (kc, st) in [
+            (10, g1 | STATE_SHIFT),
+            (11, g1),
+            (12, g1 | STATE_MOD2),
+            (13, STATE_MOD2),
+            (14, STATE_MOD2),
+        ] {
+            let xkb_ks = km.lookup(kc, st);
+            let ch = nfua_common_rs::xkb::keysym_to_char(xkb_ks);
+            let edit = search_edit_for_event(0, xkb_ks, (st & STATE_SHIFT) != 0, false, ch);
+            let (changed, _) = apply_search_edit(&mut ui, edit);
+            assert!(changed);
+        }
+        assert_eq!(ui.search_text, "Фі12.");
+        assert_eq!(ui.search_cursor, 5);
+        assert_eq!(ui.search_sel_range(), None);
+
+        // 3. Shift+Left extends selection, typing replaces active selection
+        let (_, _) = apply_search_edit(&mut ui, search_edit_for_event(XK_LEFT, XK_LEFT, true, false, None));
+        let (_, _) = apply_search_edit(&mut ui, search_edit_for_event(XK_LEFT, XK_LEFT, true, false, None));
+        assert_eq!(ui.search_sel_range(), Some((3, 5)));
+        assert_eq!(ui.search_selected_text().as_deref(), Some("2."));
+        // Copy returns selected text
+        let (changed, clip) = apply_search_edit(&mut ui, search_edit_for_event(b'c' as u32, 0, false, true, None));
+        assert!(!changed);
+        assert_eq!(clip, Some(SearchClipAction::Copy("2.".into())));
+        // Replace selection with '9'
+        let (changed, _) = apply_search_edit(&mut ui, SearchEdit::Insert('9'));
+        assert!(changed);
+        assert_eq!(ui.search_text, "Фі19");
+        assert_eq!(ui.search_cursor, 4);
+        assert_eq!(ui.search_sel_range(), None);
+
+        // 4. Home / Shift+Right / Cut / Paste / Backspace / Delete
+        apply_search_edit(&mut ui, search_edit_for_event(XK_HOME, XK_HOME, false, false, None));
+        assert_eq!(ui.search_cursor, 0);
+        apply_search_edit(&mut ui, search_edit_for_event(XK_RIGHT, XK_RIGHT, true, false, None));
+        apply_search_edit(&mut ui, search_edit_for_event(XK_RIGHT, XK_RIGHT, true, false, None));
+        assert_eq!(ui.search_selected_text().as_deref(), Some("Фі"));
+        let (changed, clip) = apply_search_edit(&mut ui, search_edit_for_event(b'x' as u32, 0, false, true, None));
+        assert!(changed);
+        assert_eq!(clip, Some(SearchClipAction::Copy("Фі".into())));
+        assert_eq!(ui.search_text, "19");
+        assert_eq!(ui.search_cursor, 0);
+        // Paste at caret (index 0)
+        assert!(ui.search_insert_str("abc "));
+        assert_eq!(ui.search_text, "abc 19");
+        assert_eq!(ui.search_cursor, 4);
+        // DeleteForward removes '1'
+        apply_search_edit(&mut ui, search_edit_for_event(XK_DELETE, XK_DELETE, false, false, None));
+        assert_eq!(ui.search_text, "abc 9");
+        // Backspace removes ' '
+        apply_search_edit(&mut ui, search_edit_for_event(XK_BACKSPACE, XK_BACKSPACE, false, false, None));
+        assert_eq!(ui.search_text, "abc9");
+        assert_eq!(ui.search_cursor, 3);
+
+        // 5. Double-click word select and Ctrl+A select-all + Backspace
+        ui.search_text = "alpha beta 42".into();
+        ui.search_select_word_at(7); // inside "beta"
+        assert_eq!(ui.search_selected_text().as_deref(), Some("beta"));
+        assert_eq!(ui.search_sel_range(), Some((6, 10)));
+        // Ctrl+A selects all
+        apply_search_edit(&mut ui, search_edit_for_event(b'a' as u32, 0, false, true, None));
+        assert_eq!(ui.search_sel_range(), Some((0, 13)));
+        assert_eq!(ui.search_selected_text().as_deref(), Some("alpha beta 42"));
+        // Shift+Home from End collapses selection to empty at 0
+        apply_search_edit(&mut ui, search_edit_for_event(XK_HOME, XK_HOME, true, false, None));
+        assert_eq!(ui.search_cursor, 0);
+        assert_eq!(ui.search_sel_range(), None);
+        // Shift+End selects all again, then Backspace clears
+        apply_search_edit(&mut ui, search_edit_for_event(XK_END, XK_END, true, false, None));
+        assert_eq!(ui.search_sel_range(), Some((0, 13)));
+        apply_search_edit(&mut ui, search_edit_for_event(XK_BACKSPACE, XK_BACKSPACE, false, false, None));
+        assert_eq!(ui.search_text, "");
+        assert_eq!(ui.search_cursor, 0);
+
+        // 6. NumLock OFF + KP_Delete deletes forward; NumLock ON + Shift + KP_End extends to End
+        ui.search_text = "task".into();
+        ui.search_cursor = 1;
+        let del_ks = km.lookup(14, 0); // KP_Delete
+        assert_eq!(del_ks, XK_KP_DELETE);
+        let edit = search_edit_for_event(0, del_ks, false, false, nfua_common_rs::xkb::keysym_to_char(del_ks));
+        assert_eq!(edit, SearchEdit::DeleteForward);
+        apply_search_edit(&mut ui, edit);
+        assert_eq!(ui.search_text, "tsk");
+
+        let end_ks = km.lookup(12, STATE_MOD2 | STATE_SHIFT); // KP_End with Shift
+        assert_eq!(end_ks, XK_KP_END);
+        let edit = search_edit_for_event(0, end_ks, true, false, nfua_common_rs::xkb::keysym_to_char(end_ks));
+        assert_eq!(edit, SearchEdit::MoveEnd { extend: true });
+        apply_search_edit(&mut ui, edit);
+        assert_eq!(ui.search_sel_range(), Some((1, 3)));
+        assert_eq!(ui.search_selected_text().as_deref(), Some("sk"));
     }
 
     #[test]
@@ -6929,5 +7804,1069 @@ Memory Device
         let fewer_hits = render_frame_with(&mut surf, &mut text, &mut icons, &tel, &cfg, &mut ui_fewer, &pal, scale);
         assert!(fewer_hits.iter().any(|r| matches!(r.target, HitTarget::ToggleFewer)));
         assert!(fewer_hits.iter().any(|r| matches!(r.target, HitTarget::FooterAction)));
+    }
+
+    /// The Memory page "Free RAM" / "Trim Idle Apps..." buttons fit and stay hard-edged at 100-200 %
+    /// in English and Ukrainian, in every button state. At the standard size they sit inline in the
+    /// "Memory" header between the title and the total, so the graph starts exactly where the CPU
+    /// graph does; in a narrow window they drop onto their own row under the header. Never overlap.
+    #[test]
+    fn test_memory_page_free_ram_row_fits_every_scale_and_language() {
+        use crate::memtools::{FreeRamState, Reclaimed};
+        use crate::render::{render_frame_with, MEM_ACTIONS_H, PT_TO_PX};
+        use nfua_common_rs::text::FontRole;
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut icons = IconLoader::new();
+        let tel = Telemetry::new();
+        let cfg = TaskMgrConfig::default();
+        let pal = TmPalette::for_mode(false);
+        let states = [
+            FreeRamState::Idle,
+            FreeRamState::Running,
+            FreeRamState::Done(Reclaimed { before_kb: 1, after_kb: 655_361, freed_kb: 655_360, compact_skipped: false }),
+            // The longest result line: freed, but a game kept compaction out.
+            FreeRamState::Done(Reclaimed { before_kb: 1, after_kb: 25_165_825, freed_kb: 25_165_824, compact_skipped: true }),
+            FreeRamState::Failed("Could not free memory: the memory service is not installed".into()),
+        ];
+        let tot_gb = tel.mem_total_kb as f64 / (1024.0 * 1024.0);
+        for loc in ["en", "uk"] {
+            let _lg = LocaleTestGuard::set(loc);
+            // "62.7 GB" / "62,7 ГБ" as the page shows it.
+            let total = crate::telemetry::loc_units(format!("{tot_gb:.1} GB"));
+            let uk = loc == "uk";
+            let mut saw_fallback = false;
+            for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+                let s = |v: i32| ((v as f32) * scale).round() as i32;
+                let px = scale * PT_TO_PX;
+                let title_w = text.measure_width(nfua_common_rs::i18n::tr("Memory"), 18.0, px, FontRole::UiRegular);
+                let total_w = text.measure_width(&total, 10.5, px, FontRole::UiRegular);
+                // Standard size first, then a window too narrow for the inline buttons.
+                for (wl, standard) in [(WIN_W_LOGICAL, true), (640, false)] {
+                    let w = (wl as f32 * scale).round() as u32;
+                    let h = (WIN_H_LOGICAL as f32 * scale).round() as u32;
+                    let mut surf = ShmSurface::new_offscreen(w, h);
+                    // Where every other page's graph starts: right under the header and its caption.
+                    let mut cpu_ui = UiState { tab: MainTab::Performance, perf_sel: PerfItem::Cpu, ..UiState::default() };
+                    let cpu_hits = render_frame_with(&mut surf, &mut text, &mut icons, &tel, &cfg, &mut cpu_ui, &pal, scale);
+                    let cpu_top = cpu_hits
+                        .iter()
+                        .filter(|r| matches!(r.target, HitTarget::PerfGraphArea))
+                        .map(|r| r.y)
+                        .min()
+                        .expect("CPU graph");
+                    let head_y = cpu_top - s(16) - s(34);
+                    for st in &states {
+                        let mut ui = UiState {
+                            tab: MainTab::Performance,
+                            perf_sel: PerfItem::Memory,
+                            free_ram: st.clone(),
+                            ..UiState::default()
+                        };
+                        let hits = render_frame_with(&mut surf, &mut text, &mut icons, &tel, &cfg, &mut ui, &pal, scale);
+                        let tag = format!("{loc} {scale} {wl} {st:?}");
+                        let graph = hits.iter().find(|r| matches!(r.target, HitTarget::PerfGraphArea)).unwrap();
+                        let trim = hits.iter().find(|r| matches!(r.target, HitTarget::MemTrimApps)).expect("Trim Idle Apps button");
+                        let need = text.measure_width(crate::memtools::tr_in(crate::memtools::Str::TrimApps, uk), 9.0, px, FontRole::UiRegular);
+                        assert!(trim.w >= need + s(16), "trim label does not fit ({tag})");
+                        assert!(trim.x + trim.w <= w as i32, "trim button off the window ({tag})");
+                        // "Free RAM" sits just left of "Trim Idle Apps..." (it cannot be clicked while it runs).
+                        let btn = hits.iter().find(|r| matches!(r.target, HitTarget::MemFreeRam));
+                        if st.running() {
+                            assert!(btn.is_none(), "a running request cannot be clicked again ({tag})");
+                        } else {
+                            let btn = btn.unwrap_or_else(|| panic!("no Free RAM button ({tag})"));
+                            let label = ui.free_ram.button_label(uk);
+                            let need = text.measure_width(label, 9.0, px, FontRole::UiRegular);
+                            assert!(btn.w >= need + s(16), "label does not fit ({tag})");
+                            assert!(btn.x >= 0 && btn.x + btn.w + s(8) == trim.x, "button placement ({tag})");
+                            assert_eq!((trim.y, trim.h), (btn.y, btn.h), "one row ({tag})");
+                        }
+                        let inline = trim.y + trim.h <= cpu_top - s(16) && trim.y >= head_y;
+                        if standard {
+                            assert!(inline, "buttons not in the header at the standard size ({tag})");
+                        }
+                        if inline {
+                            // Between the title and the total, centred on the header row, and the
+                            // graph reclaims the whole action row: same top as the CPU graph.
+                            if let Some(b) = btn {
+                                assert_eq!(b.x, graph.x + title_w + s(14), "{tag}");
+                            }
+                            assert!(trim.x + trim.w + s(12) <= graph.x + graph.w - total_w, "buttons run into the total ({tag})");
+                            assert_eq!(trim.y, head_y + (s(34) - trim.h) / 2, "not centred on the header ({tag})");
+                            assert_eq!(graph.y, cpu_top, "graph not at the standard top ({tag})");
+                            // An English result is read in full at the standard size (a longer
+                            // Ukrainian one may end in "..." before the total).
+                            if let (Some((msg, false)), false, true) = (ui.free_ram.status(uk), uk, standard) {
+                                let room = graph.x + graph.w - total_w - s(12) - (trim.x + trim.w + s(12));
+                                let mw = text.measure_width(&msg, 9.0, px, FontRole::UiRegular);
+                                assert!(mw <= room, "result line cut ({tag}): {msg} {mw} > {room}");
+                            }
+                        } else {
+                            // Own row under the header, aligned with the page, above the graph.
+                            saw_fallback = true;
+                            if let Some(b) = btn {
+                                assert!(
+                                    graph.x + title_w + s(14) + (trim.x + trim.w - b.x) + s(12) > graph.x + graph.w - total_w,
+                                    "fell back although the buttons fit inline ({tag})"
+                                );
+                            }
+                            assert!(trim.y >= head_y + s(34), "row overlaps the header ({tag})");
+                            assert!(trim.y + trim.h <= graph.y - s(16), "row overlaps the graph caption ({tag})");
+                            if let Some(b) = btn {
+                                assert_eq!(b.x, graph.x, "button aligned with the page ({tag})");
+                            }
+                            assert_eq!(graph.y, cpu_top + s(MEM_ACTIONS_H), "{tag}");
+                        }
+                        // The (red) error line is drawn on the buttons' row and stops at least
+                        // 12 px before the total, never touching it.
+                        if matches!(st, FreeRamState::Failed(_)) {
+                            let limit = if inline { graph.x + graph.w - total_w - s(12) } else { graph.x + graph.w };
+                            let mut red_right = None;
+                            for yy in trim.y..trim.y + trim.h {
+                                for xx in trim.x + trim.w..w as i32 {
+                                    let p = &surf.pixels()[((yy * w as i32 + xx) * 4) as usize..][..3];
+                                    if (p[2], p[1], p[0]) == (0xd8, 0x3b, 0x3b) {
+                                        red_right = Some(red_right.map_or(xx, |r: i32| r.max(xx)));
+                                    }
+                                }
+                            }
+                            // (A very narrow window may leave no room for it at all.)
+                            assert!(red_right.is_some() || !standard, "no error line ({tag})");
+                            if let Some(r) = red_right {
+                                assert!(r < limit, "error line runs into the total ({tag}): {r} >= {limit}");
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(saw_fallback, "the narrow window never dropped the buttons to their own row ({loc})");
+        }
+    }
+
+    /// The "Trim Idle Apps" dialog fits five long-named apps at 100-200 % in English and Ukrainian:
+    /// every Close button and "Done" lie inside the window, a closing row has no button, and the
+    /// hover note stays above "Done".
+    #[test]
+    fn trim_rows_leave_when_their_app_ends_and_closing_times_out() {
+        use crate::dialogs::{refresh_trim_rows, TrimRow, TRIM_CLOSING_TIMEOUT};
+        let t0 = std::time::Instant::now();
+        let mut rows: Vec<TrimRow> = (0..3).map(|i| TrimRow::new(i, format!("App {i}"), 100_000)).collect();
+        rows[1].closing = true;
+        rows[1].closing_at = Some(t0);
+        // Nothing ended, nothing timed out.
+        assert!(!refresh_trim_rows(&mut rows, t0, |_| true));
+        // App 1 closed: its row leaves, the other ids stay with their apps.
+        assert!(refresh_trim_rows(&mut rows, t0, |id| id != 1));
+        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), [0, 2]);
+        // App 2 asked to close but still running after the timeout: the button comes back.
+        rows[1].closing = true;
+        rows[1].closing_at = Some(t0);
+        assert!(!refresh_trim_rows(&mut rows, t0 + TRIM_CLOSING_TIMEOUT / 2, |_| true));
+        assert!(rows[1].closing);
+        assert!(refresh_trim_rows(&mut rows, t0 + TRIM_CLOSING_TIMEOUT, |_| true));
+        assert!(!rows[1].closing && rows[1].closing_at.is_none());
+    }
+
+    #[test]
+    fn trim_rows_show_the_app_name_not_the_process() {
+        let tel = Telemetry::new();
+        let root = std::env::temp_dir().join(format!("nfua-tm-trim-name-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("4242")).unwrap();
+        fs::write(root.join("4242/cmdline"), b"nfua-paint\0/home/u/a.png\0").unwrap();
+        let c = trim::Candidate { root_pid: 4242, name: "nfua-paint".into(), pids: vec![4242], starts: vec![7], mem_kb: 1 };
+        let _lg = LocaleTestGuard::set("en");
+        assert_eq!(trim_app_name(&tel, &root, &c), "Paint");
+        // The start time is checked too: the same PID with another start is a different process.
+        fs::write(root.join("4242/stat"), "4242 (nfua-paint) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 7 20").unwrap();
+        assert!(trim_app_alive(&root, &c));
+        fs::write(root.join("4242/stat"), "4242 (nfua-paint) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 99 20").unwrap();
+        assert!(!trim_app_alive(&root, &c));
+        fs::remove_dir_all(root.join("4242")).unwrap();
+        assert!(!trim_app_alive(&root, &c), "ended");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_trim_dialog_fits_every_scale_and_language() {
+        use crate::dialogs::{render_trim_frame, trim_dialog_size, TrimHit, TrimRow};
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let pal = TmPalette::for_mode(false);
+        let mut rows: Vec<TrimRow> = (0..5)
+            .map(|i| {
+                TrimRow::new(
+                    i as usize,
+                    format!("a-very-long-application-process-name-number-{i}-that-must-ellipsize"),
+                    3_400_000 - i * 600_000,
+                )
+            })
+            .collect();
+        rows[2].closing = true;
+        rows[3].skipped = true;
+        for loc in ["en", "uk"] {
+            let _lg = LocaleTestGuard::set(loc);
+            for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+                for (n, list) in [(5usize, &rows[..]), (0, &rows[..0])] {
+                    let (w, h) = trim_dialog_size(&mut text, n, scale);
+                    let mut surf = ShmSurface::new_offscreen(w, h);
+                    // Hover the first Close button to get the longest note.
+                    let probe = render_trim_frame(&mut surf, &mut text, &pal, scale, w as i32, h as i32, list, (-1, -1));
+                    let hover = probe
+                        .iter()
+                        .find(|r| r.tag == TrimHit::Close(0))
+                        .map_or((-1, -1), |r| (r.x + 2, r.y + 2));
+                    let hits = render_trim_frame(&mut surf, &mut text, &pal, scale, w as i32, h as i32, list, hover);
+                    let closes: Vec<_> = hits.iter().filter(|r| matches!(r.tag, TrimHit::Close(_))).collect();
+                    assert_eq!(closes.len(), if n == 0 { 0 } else { 3 }, "{loc} {scale} {n}");
+                    assert!(!hits.iter().any(|r| r.tag == TrimHit::Close(2)), "closing row has no button");
+                    assert!(!hits.iter().any(|r| r.tag == TrimHit::Close(3)), "skipped row has no button");
+                    let done = hits.iter().find(|r| r.tag == TrimHit::Done).expect("Done");
+                    // The heading and the hover notes fit the dialog width / their reserved lines.
+                    let px = scale * crate::render::PT_TO_PX;
+                    let pad = (16.0 * scale).round() as i32;
+                    let heading = crate::memtools::tr(crate::memtools::Str::TrimHeading);
+                    let hw = text.measure_width(heading, 10.5, px, nfua_common_rs::text::FontRole::UiBold);
+                    assert!(hw <= w as i32 - pad * 2, "heading cut ({loc} {scale}): {hw}");
+                    for key in [crate::memtools::Str::CloseBody, crate::memtools::Str::SkippedBody, crate::memtools::Str::TrimEmpty] {
+                        let note = crate::memtools::tr(key).replace("{name}", &rows[0].name);
+                        let words_fit = note.split_whitespace().all(|wd| {
+                            text.measure_width(wd, 9.0, px, nfua_common_rs::text::FontRole::UiRegular) <= w as i32 - pad * 2
+                        });
+                        let lines = crate::dialogs::wrap_lines_for_test(&mut text, &note, w as i32 - pad * 2, 9.0, px);
+                        assert!(words_fit && lines <= crate::dialogs::TRIM_NOTE_LINES, "note needs {lines} lines ({loc} {scale}): {note}");
+                    }
+                    for r in &hits {
+                        assert!(r.x >= 0 && r.y >= 0 && r.x + r.w <= w as i32 && r.y + r.h <= h as i32, "{loc} {scale}");
+                    }
+                    for c in &closes {
+                        assert!(c.y + c.h <= done.y, "rows above Done ({loc} {scale})");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Names the telemetry builds in English read in Ukrainian; a user-given drive name stays.
+    #[test]
+    fn test_uk_disk_service_and_dialog_texts() {
+        use crate::memtools::{tr_with, Str};
+        let lg = LocaleTestGuard::set("uk");
+        assert_eq!(crate::render::disk_title("Disk 1 (Torrent)"), "Диск 1 (Torrent)");
+        assert_eq!(crate::render::disk_title("Disk Archive"), "Disk Archive");
+        assert_eq!(tr_with(Str::ServiceHost, &[("name", "cups.service")]), "Вузол служби: cups.service");
+        assert_eq!(
+            tr_with(Str::ServiceFailed, &[("verb", tr_with(Str::VerbRestart, &[]).as_str()), ("name", "cups")]),
+            "Не вдалося перезапустити cups"
+        );
+        drop(lg);
+        let _lg = LocaleTestGuard::set("en");
+        assert_eq!(crate::render::disk_title("Disk 1 (Torrent)"), "Disk 1 (Torrent)");
+        assert_eq!(tr_with(Str::EndTreeHeading, &[("name", "game")]), "End process tree for \"game\"?");
+    }
+
+    /// Hovering "Free RAM" shows the honest explanation right away, on top of the graph.
+    #[test]
+    fn test_memory_page_free_ram_hint_box_on_hover() {
+        use crate::render::render_frame_with;
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let _lg = LocaleTestGuard::set("en");
+        let mut icons = IconLoader::new();
+        let tel = Telemetry::new();
+        let cfg = TaskMgrConfig::default();
+        let pal = TmPalette::for_mode(false);
+        let scale = 2.0;
+        let mut surf = ShmSurface::new_offscreen(2120, 1400);
+        let mut ui = UiState { tab: MainTab::Performance, perf_sel: PerfItem::Memory, ..UiState::default() };
+        let hits = render_frame_with(&mut surf, &mut text, &mut icons, &tel, &cfg, &mut ui, &pal, scale);
+        let btn = hits.iter().find(|r| matches!(r.target, HitTarget::MemFreeRam)).unwrap().clone();
+        let probe = (btn.x + 4, btn.y + btn.h + 20);
+        let before = surf.pixels()[((probe.1 * 2120 + probe.0) * 4) as usize..][..3].to_vec();
+        ui.hover_xy = (btn.x + btn.w / 2, btn.y + btn.h / 2);
+        render_frame_with(&mut surf, &mut text, &mut icons, &tel, &cfg, &mut ui, &pal, scale);
+        let px = &surf.pixels()[((probe.1 * 2120 + probe.0) * 4) as usize..][..3];
+        // The box's panel colour now covers the graph below the button.
+        assert_eq!((px[2], px[1], px[0]), pal.panel, "no hint box under the button");
+        assert_ne!(before.as_slice(), px);
+    }
+
+    #[test]
+    fn test_taskmgr_shot_validation_enforces_png_nofollow_and_excl() {
+        use std::os::unix::fs::symlink;
+        let dir = env::temp_dir().join(format!("nfua-tm-shot-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(validate_shot_dest(&dir.join("bad.txt")).is_err());
+        let ok = dir.join("ok.png");
+        assert!(validate_shot_dest(&ok).is_ok());
+        assert!(create_exclusive_shot_file(&ok).is_ok());
+        // Already exists -> refused (O_EXCL)
+        assert!(validate_shot_dest(&ok).is_err());
+        assert!(create_exclusive_shot_file(&ok).is_err());
+        // Symlink -> refused (O_NOFOLLOW)
+        let sym = dir.join("sym.png");
+        symlink(&ok, &sym).unwrap();
+        assert!(validate_shot_dest(&sym).is_err());
+        assert!(create_exclusive_shot_file(&sym).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn units_and_span_read_in_ukrainian() {
+        use crate::telemetry::{fmt_bytes, fmt_net_col, fmt_rate_bytes, units_uk};
+        assert_eq!(units_uk("190.7 MB/s"), "190,7 МБ/с");
+        assert_eq!(units_uk("19.0/62.7 GB (30%)"), "19,0/62,7 ГБ (30%)");
+        assert_eq!(units_uk("27% 3.91 GHz (76 °C)"), "27% 3,91 ГГц (76 °C)");
+        assert_eq!(units_uk("1.0 Mbps"), "1,0 Мбіт/с");
+        assert_eq!(units_uk("0 B"), "0 Б");
+        assert_eq!(units_uk("NVMe SSD"), "NVMe SSD", "only whole unit words");
+        assert_eq!(crate::render::span_pill_label(60, true), "Проміжок: 60 с");
+        assert_eq!(crate::render::span_pill_label(300, true), "Проміжок: 5 хв");
+        assert_eq!(crate::render::span_pill_label(60, false), "Span: 60s");
+        {
+            let _lg = LocaleTestGuard::set("uk");
+            assert_eq!(fmt_bytes(1_610_612_736.0, 1), "1,5 ГБ");
+            assert_eq!(fmt_rate_bytes(190.7 * 1024.0 * 1024.0), "190,7 МБ/с");
+            assert_eq!(fmt_net_col(1024.0 * 1024.0, 5), "1,00 МБ/с");
+        }
+        let _lg = LocaleTestGuard::set("en");
+        assert_eq!(fmt_bytes(1_610_612_736.0, 1), "1.5 GB");
+    }
+
+    #[test]
+    fn test_proc_net_col_dash_when_zero_and_respects_unit_when_active() {
+        let _lg = LocaleTestGuard::set("en");
+        use crate::telemetry::fmt_net_col;
+        for unit in 0..=5 {
+            assert_eq!(fmt_net_col(0.0, unit), "—", "unit {unit} must show em-dash when 0");
+            assert_eq!(fmt_net_col(-1.0, unit), "—");
+        }
+        // When populated, respects cfg.net_unit cleanly
+        assert_eq!(fmt_net_col(125_000.0, 0), "1.0 Mbps");
+        assert_eq!(fmt_net_col(1024.0 * 1024.0, 5), "1.00 MB/s");
+    }
+
+    #[test]
+    fn test_perf_span_label_wall_clock_and_pause_preserves_window() {
+        use crate::render::fmt_span_label;
+        // X-axis label comes from cfg.span (wall-clock seconds), never sample count
+        assert_eq!(fmt_span_label(60), "60 seconds");
+        assert_eq!(fmt_span_label(120), "2 minutes");
+        assert_eq!(fmt_span_label(300), "5 minutes");
+        assert_eq!(fmt_span_label(1800), "30 minutes");
+
+        // Pause must preserve previous active speed window instead of collapsing to 2 points
+        let mut cfg = TaskMgrConfig { span: 60, ..TaskMgrConfig::default() };
+        cfg.set_speed(4); // Ultra High 0.1s => 600 samples
+        assert_eq!(cfg.chart_span_samples(), 600);
+        cfg.set_speed(3); // Paused
+        assert_eq!(cfg.interval_ms(), 60_000);
+        assert_eq!(cfg.chart_interval_ms(), 100);
+        assert_eq!(cfg.chart_span_samples(), 600, "Pause must freeze 600-sample window");
+
+        // Default speed (1 = 1s) paused keeps 60 samples
+        let mut cfg2 = TaskMgrConfig { span: 60, ..TaskMgrConfig::default() };
+        cfg2.set_speed(3);
+        assert_eq!(cfg2.chart_span_samples(), 60);
+    }
+
+    #[test]
+    fn test_memory_available_cached_shmem_and_commit_limit_consistency() {
+        use crate::telemetry::effective_commit_limit_kb;
+        let mut tel = Telemetry::new();
+        tel.mem_total_kb = 64 * 1024 * 1024;
+        tel.mem_free_kb = 10 * 1024 * 1024;
+        tel.mem_buffers_kb = 2 * 1024 * 1024;
+        tel.mem_cached_raw_kb = 20 * 1024 * 1024;
+        tel.mem_sreclaim_kb = 4 * 1024 * 1024;
+        tel.mem_shmem_kb = 6 * 1024 * 1024;
+        tel.mem_dirty_kb = 512 * 1024;
+        tel.mem_writeback_kb = 0;
+
+        let (in_use, modified, standby, free) = tel.mem_composition_kb();
+        let avail = standby + free;
+        assert_eq!(
+            in_use + modified + avail,
+            tel.mem_total_kb,
+            "In use + Modified + Available must equal MemTotal exactly"
+        );
+        // Cached excludes Shmem (2 + 20 + 4 - 6 = 20 GB)
+        let cached_no_shmem = tel
+            .mem_buffers_kb
+            .saturating_add(tel.mem_cached_raw_kb)
+            .saturating_add(tel.mem_sreclaim_kb)
+            .saturating_sub(tel.mem_shmem_kb);
+        assert_eq!(cached_no_shmem, 20 * 1024 * 1024);
+
+        // Commit limit: RAM+Swap for overcommit_memory 0 or 1; kernel CommitLimit for strict mode 2
+        let ram = 64 * 1024 * 1024;
+        let swap = 8 * 1024 * 1024;
+        let kern_lim = 40 * 1024 * 1024; // 50% RAM + Swap
+        assert_eq!(effective_commit_limit_kb(ram, swap, kern_lim, 0), ram + swap);
+        assert_eq!(effective_commit_limit_kb(ram, swap, kern_lim, 1), ram + swap);
+        assert_eq!(effective_commit_limit_kb(ram, swap, kern_lim, 2), kern_lim);
+    }
+
+    #[test]
+    fn test_network_pct_unknown_speed_wifi_and_vpn_skip_and_dead_nic_ordering() {
+        use crate::telemetry::{discover_nets_at, parse_iw_link_mbps};
+
+        assert_eq!(
+            parse_iw_link_mbps("Connected to aa:bb:cc\n\ttx bitrate: 866.7 MBit/s VHT-MCS 9\n"),
+            Some(867)
+        );
+        assert_eq!(parse_iw_link_mbps("Not connected.\n"), None);
+
+        // Dead `enp3s0` before live `enp42s0` alphabetically must NOT steal "Ethernet"
+        let root = mk_tmp_dir("net-order");
+        fs::create_dir_all(root.join("sys/class/net/enp3s0")).unwrap();
+        fs::write(root.join("sys/class/net/enp3s0/operstate"), "down\n").unwrap();
+        fs::write(root.join("sys/class/net/enp3s0/speed"), "-1\n").unwrap();
+        fs::create_dir_all(root.join("sys/class/net/enp42s0")).unwrap();
+        fs::write(root.join("sys/class/net/enp42s0/operstate"), "up\n").unwrap();
+        fs::write(root.join("sys/class/net/enp42s0/speed"), "2500\n").unwrap();
+
+        let nets = discover_nets_at(&root);
+        assert_eq!(nets.len(), 1);
+        assert_eq!(nets[0].iface, "enp42s0");
+        assert_eq!(nets[0].label, "Ethernet");
+        assert_eq!(nets[0].link_mbps, 2500);
+        let _ = fs::remove_dir_all(&root);
+
+        // Unknown-speed NIC (link_mbps == 0) must fall back to 1000 Mbps, NEVER 1 Mbps (100% lie!)
+        let root2 = mk_tmp_dir("net-wifi-vpn");
+        fs::create_dir_all(root2.join("sys/class/net/wlan0/wireless")).unwrap();
+        fs::write(root2.join("sys/class/net/wlan0/operstate"), "up\n").unwrap();
+        fs::write(root2.join("sys/class/net/wlan0/speed"), "-1\n").unwrap();
+        fs::create_dir_all(root2.join("sys/class/net/wg0")).unwrap();
+        fs::write(root2.join("sys/class/net/wg0/operstate"), "unknown\n").unwrap();
+
+        let mut tel = Telemetry::new();
+        tel.nets = discover_nets_at(&root2);
+        let _ = fs::remove_dir_all(&root2);
+        assert_eq!(tel.nets.len(), 2);
+        for n in &mut tel.nets {
+            if n.iface == "wlan0" {
+                n.rx_bps = 1_250_000.0; // 10 Mbps => 1% of 1000 Mbps fallback (NOT 100%!)
+            } else if n.iface == "wg0" {
+                n.rx_bps = 50_000_000.0; // virtual tunnel with unknown speed skipped when real NIC exists
+            }
+        }
+        assert_eq!(tel.total_net_pct(), 1);
+    }
+
+    #[test]
+    fn test_parse_loginctl_sessions_json_short_format() {
+        use crate::telemetry::parse_loginctl_sessions_json;
+        let sample = br#"[
+            {"session":"c1","uid":120,"user":"lightdm","seat":"seat0","tty":null,"state":"active","idle":false,"class":"greeter"},
+            {"session":"2","uid":1000,"user":"alice","seat":"seat0","tty":"tty2","state":"active","idle":false,"class":"user"},
+            {"session":"5","uid":1001,"user":"bob","seat":null,"tty":"pts/0","state":"active","idle":true,"class":"user"}
+        ]"#;
+        let users = parse_loginctl_sessions_json(sample);
+        assert_eq!(
+            users,
+            vec![
+                (1000, "alice".to_string(), "Active".to_string()),
+                (1001, "bob".to_string(), "Idle".to_string()),
+            ]
+        );
+    }
+
+    /// Worst-case GPU details table (`Not used by the Linux driver` is the longest value).
+    fn gpu_details_fixture() -> (Vec<(&'static str, String)>, [&'static str; 6]) {
+        let pairs = vec![
+            (i18n::tr("Driver version:"), "620.73.04".to_string()),
+            (i18n::tr("Shared GPU memory:"), i18n::tr("Not used by the Linux driver").to_string()),
+            (i18n::tr("PCIe link:"), "Gen 4 x16".to_string()),
+            (i18n::tr("Power limit:"), "240 W".to_string()),
+        ];
+        let labels = [
+            i18n::tr("Utilization"),
+            i18n::tr("GPU Temperature"),
+            i18n::tr("Fan speed"),
+            i18n::tr("Dedicated GPU memory"),
+            i18n::tr("Power draw"),
+            i18n::tr("Clock speeds"),
+        ];
+        (pairs, labels)
+    }
+
+    #[test]
+    fn test_gpu_shared_memory_value_never_ellipsized_100_to_200_en_uk() {
+        use crate::render::{gpu_stats_layout, GPU_PAIR_PT, PT_TO_PX};
+        use nfua_common_rs::text::FontRole;
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        for loc in ["en", "uk"] {
+            let _lg = LocaleTestGuard::set(loc);
+            let (pairs, labels) = gpu_details_fixture();
+            for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+                let s = |v: i32| (v as f32 * scale).round() as i32;
+                let px = scale * PT_TO_PX;
+                // Same pane geometry as `render_performance` with the default 250 px side list.
+                for pw_log in (560..=1600).step_by(7) {
+                    let rx = s(250) + s(22);
+                    let rw = (s(pw_log) - rx - s(14)).max(s(160));
+                    let l = gpu_stats_layout(&mut text, scale, rx, rw, labels, &pairs);
+                    let ctx = format!("{loc} {scale} pw={pw_log} {l:?}");
+                    // Windows from the user's saved 751 px width up always show the table.
+                    if pw_log >= 700 {
+                        assert!(l.show_pairs, "{ctx}: details table hidden");
+                    }
+                    // From that width up it is the third column and costs the graphs nothing.
+                    if pw_log >= 751 {
+                        assert!(!l.stacked, "{ctx}: table below the tiles");
+                        assert_eq!(l.block_h, s(148), "{ctx}");
+                    }
+                    if !l.show_pairs {
+                        continue;
+                    }
+                    let vx = l.pairs_x + l.val_dx;
+                    let mut lines = 0;
+                    for (i, (k, v)) in pairs.iter().enumerate() {
+                        let kw = text.measure_width(k, GPU_PAIR_PT, px, FontRole::UiRegular);
+                        let vw = text.measure_width(v, GPU_PAIR_PT, px, FontRole::UiRegular);
+                        if l.split & (1 << i) != 0 {
+                            assert!(l.pairs_x + kw <= rx + rw, "{ctx}: key {k:?} clipped");
+                            for word in v.split_whitespace() {
+                                let ww = text.measure_width(word, GPU_PAIR_PT, px, FontRole::UiRegular);
+                                assert!(l.pairs_x + ww <= rx + rw, "{ctx}: word {word:?} clipped");
+                            }
+                            // Label line plus at most two value lines at these widths.
+                            lines += 3;
+                        } else {
+                            assert!(l.pairs_x + kw <= vx - s(4), "{ctx}: key {k:?} overlaps value");
+                            assert!(vx + vw <= rx + rw, "{ctx}: value {v:?} clipped ({} > {})", vx + vw, rx + rw);
+                            lines += 1;
+                        }
+                    }
+                    // Only the long shared-memory sentence may ever need splitting.
+                    if pw_log >= 751 {
+                        assert_eq!(l.split & !0b10, 0, "{ctx}");
+                        assert!(lines * s(19) <= s(120) + s(19), "{ctx}: taller than the tiles");
+                    }
+                    if l.stacked {
+                        assert_eq!(l.pairs_x, rx, "{ctx}");
+                        assert!(l.pairs_dy >= s(120), "{ctx}: table overlaps the third tile row");
+                        let rows = 4 + l.split.count_ones() as i32;
+                        assert!(l.block_h >= l.pairs_dy + rows * s(19), "{ctx}: no room reserved");
+                    } else {
+                        assert_eq!((l.pairs_x, l.pairs_dy, l.block_h), (l.col3, 0, s(148)), "{ctx}");
+                    }
+                }
+                // Default 1060 px window keeps the classic side-by-side layout in English.
+                if loc == "en" {
+                    let rx = s(272);
+                    let l = gpu_stats_layout(&mut text, scale, rx, s(1060) - rx - s(14), labels, &pairs);
+                    assert!(l.show_pairs && !l.stacked && l.split == 0, "{scale}: {l:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_gpu_page_renders_details_without_ellipsis_at_saved_narrow_width() {
+        use crate::nvml::{GpuSample, GPU_HAS_PCIE, GPU_HAS_POWER_LIMIT, GPU_HAS_VRAM};
+        use crate::render::{gpu_stats_layout, render_frame_with};
+        use crate::telemetry::GpuState;
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut icons = IconLoader::new();
+        let cfg = TaskMgrConfig { theme_mode: "dark".into(), ..TaskMgrConfig::default() };
+        let mut tel = Telemetry::new();
+        tel.gpus = vec![GpuState::new(GpuSample {
+            available: true,
+            is_nvml: true,
+            name: "Test GPU".into(),
+            driver: "620.73.04".into(),
+            has: GPU_HAS_VRAM | GPU_HAS_PCIE | GPU_HAS_POWER_LIMIT,
+            vram_used_kb: 1 << 20,
+            vram_total_kb: 12 << 20,
+            pcie_gen: 4,
+            pcie_width: 16,
+            power_limit_w: 240.0,
+            ..Default::default()
+        })];
+        let pal = TmPalette::for_mode(false);
+        for loc in ["en", "uk"] {
+            let _lg = LocaleTestGuard::set(loc);
+            let (pairs, labels) = gpu_details_fixture();
+            for scale in [1.0f32, 1.5, 2.0] {
+                let s = |v: i32| (v as f32 * scale).round() as i32;
+                let (w, h) = (s(751), s(648));
+                let mut ui = UiState { tab: MainTab::Performance, perf_sel: PerfItem::Gpu(0), ..UiState::default() };
+                let mut surf = ShmSurface::new_offscreen(w as u32, h as u32);
+                render_frame_with(&mut surf, &mut text, &mut icons, &tel, &cfg, &mut ui, &pal, scale);
+                // The frame used the default side list, so this is the layout it drew.
+                assert_eq!(ui.last_perf_side_w_px, s(250), "{loc} {scale}");
+                let rx = s(250) + s(22);
+                let l = gpu_stats_layout(&mut text, scale, rx, w - rx - s(14), labels, &pairs);
+                assert!(l.show_pairs, "{loc} {scale}: {l:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_tray_tooltip_omits_gpu_when_hidden_and_uses_max_awake_gpu_when_active() {
+        let _lg = LocaleTestGuard::set("en");
+        use crate::nvml::GpuSample;
+        use crate::telemetry::GpuState;
+
+        let mut tel = Telemetry::new();
+        tel.cpu_pct = 12.0;
+        tel.mem_total_kb = 1000;
+        tel.mem_used_kb = 400;
+        tel.gpus = vec![
+            GpuState::new(GpuSample {
+                available: true,
+                util_3d: 5.0,
+                ..Default::default()
+            }),
+            GpuState::new(GpuSample {
+                available: true,
+                util_3d: 10.0,
+                util_enc: 68.0,
+                ..Default::default()
+            }),
+            GpuState::new(GpuSample {
+                available: true,
+                asleep: true,
+                util_3d: 99.0, // asleep GPU must be ignored!
+                ..Default::default()
+            }),
+        ];
+
+        assert_eq!(tel.total_gpu_pct(), 68, "total_gpu_pct must take max across all awake GPUs");
+
+        // Hidden (gpu_active == false): must NOT display bogus GPU 0%
+        tel.set_gpu_active(false);
+        let tip_hidden = tray_tooltip(&tel);
+        assert!(!tip_hidden.contains("GPU"), "hidden tray tooltip must omit GPU: {tip_hidden}");
+
+        // Visible (gpu_active == true): displays real max awake GPU util (68%)
+        tel.set_gpu_active(true);
+        let tip_active = tray_tooltip(&tel);
+        assert!(tip_active.contains("GPU 68%"), "active tray tooltip must show GPU 68%: {tip_active}");
+    }
+
+    #[test]
+    fn test_processes_status_sort_details_status_and_users_sort() {
+        use crate::render::{build_details_rows, cmp_group_metric, group_status_label, sort_users};
+        use crate::telemetry::{ProcEntry, UserRow};
+
+        let mk_proc = |pid: u32, name: &str, status: &str, rss_anon: u64, kthread: bool| ProcEntry {
+            pid,
+            ppid: 1,
+            name: name.into(),
+            group_key: name.into(),
+            icon_key: String::new(),
+            cgroup_unit: String::new(),
+            cmdline: name.into(),
+            exe_path: String::new(),
+            uid: 1000,
+            user: "alice".into(),
+            status: status.into(),
+            is_app: false,
+            is_kthread: kthread,
+            cpu_pct: 0.0,
+            mem_kb: rss_anon + 4096,
+            rss_anon_kb: rss_anon,
+            rss_shmem_kb: 4096,
+            rss_kb: rss_anon + 4096,
+            vsize_kb: 0,
+            disk_bps: 0.0,
+            net_bps: 0.0,
+            gpu_pct: 0.0,
+            gpu_engine: String::new(),
+            power_score: 0.0,
+            power_trend_score: 0.0,
+            threads: 1,
+            nice: 0,
+            start_ticks: 0,
+            cpu_ticks: 0,
+            priority: "Normal".into(),
+        };
+
+        let mut g_run = mk_group("Alpha", "app:alpha", 1.0, 1024);
+        g_run.children.push(mk_proc(10, "alpha", "Running", 1000, false));
+        let mut g_sus = mk_group("Beta", "app:beta", 1.0, 1024);
+        g_sus.children.push(mk_proc(11, "beta", "Suspended", 1000, false));
+        assert_eq!(group_status_label(&g_run), "");
+        assert_eq!(group_status_label(&g_sus), "Suspended");
+        assert_eq!(
+            cmp_group_metric(&g_run, &g_sus, SortCol::Status),
+            std::cmp::Ordering::Less
+        );
+
+        // Details: exact rss_anon_kb sort (quantum 1, no 102.4 KB inversion) + Status sort + show_kernel_threads toggle
+        let mut tel = Telemetry::new();
+        tel.procs = vec![
+            mk_proc(2, "kthreadd", "Running", 0, true),
+            mk_proc(100, "a", "Running", 500, false),
+            mk_proc(101, "b", "Suspended", 520, false),
+            mk_proc(102, "c", "Zombie", 510, false),
+        ];
+
+        let mut ui = UiState {
+            show_kernel_threads: false,
+            sort_col: SortCol::Memory,
+            sort_asc: false,
+            ..UiState::default()
+        };
+        let rows = build_details_rows(&tel, &ui);
+        let pids: Vec<u32> = rows.iter().map(|p| p.pid).collect();
+        assert_eq!(pids, vec![101, 102, 100], "Details Memory must sort exact rss_anon_kb descending and hide kthreads");
+
+        ui.show_kernel_threads = true;
+        let rows_with_kt = build_details_rows(&tel, &ui);
+        assert_eq!(rows_with_kt.len(), 4, "Show kernel threads ON must include kthreadd");
+        assert!(rows_with_kt.iter().any(|p| p.pid == 2));
+
+        ui.show_kernel_threads = false;
+        ui.sort_col = SortCol::Status;
+        ui.sort_asc = true;
+        let rows_st = build_details_rows(&tel, &ui);
+        let statuses: Vec<&str> = rows_st.iter().map(|p| p.status.as_str()).collect();
+        assert_eq!(statuses, vec!["Running", "Suspended", "Zombie"]);
+
+        // Users tab sorting by CPU descending
+        let u1 = UserRow {
+            uid: 1000,
+            user: "alice".into(),
+            status: "Active".into(),
+            proc_count: 10,
+            cpu_pct: 5.0,
+            mem_kb: 1000,
+            disk_bps: 0.0,
+            net_bps: 0.0,
+            gpu_pct: 0.0,
+            groups: Vec::new(),
+        };
+        let u2 = UserRow {
+            uid: 1001,
+            user: "bob".into(),
+            status: "Idle".into(),
+            proc_count: 20,
+            cpu_pct: 45.0,
+            mem_kb: 2000,
+            disk_bps: 0.0,
+            net_bps: 0.0,
+            gpu_pct: 0.0,
+            groups: Vec::new(),
+        };
+        let users = [u1, u2];
+        let sorted = sort_users(&users, SortCol::Cpu, false);
+        assert_eq!(sorted[0].user, "bob");
+        assert_eq!(sorted[1].user, "alice");
+    }
+
+    #[test]
+    fn test_go_to_service_unit_resolution() {
+        assert_eq!(resolve_service_unit(""), None);
+        assert_eq!(resolve_service_unit("   "), None);
+        assert_eq!(resolve_service_unit("NetworkManager"), Some("NetworkManager".into()));
+        assert_eq!(resolve_service_unit("ssh.service"), Some("ssh".into()));
+    }
+
+    #[test]
+    fn test_services_classification_and_startup_desktop_parsing() {
+        use crate::telemetry::{
+            classify_service_startup_type, classify_service_status, parse_autostart_desktop,
+        };
+
+        assert_eq!(classify_service_startup_type("enabled"), "Automatic");
+        assert_eq!(classify_service_startup_type("static"), "Manual");
+        assert_eq!(classify_service_startup_type("indirect"), "Manual");
+        assert_eq!(classify_service_startup_type("enabled-runtime"), "Manual");
+        assert_eq!(classify_service_startup_type("disabled"), "Disabled");
+        assert_eq!(classify_service_startup_type("masked"), "Disabled");
+
+        assert_eq!(classify_service_status("active", "running"), "Running");
+        assert_eq!(classify_service_status("active", "exited"), "Finished");
+        assert_eq!(classify_service_status("failed", "failed"), "Failed");
+        assert_eq!(classify_service_status("activating", "start-pre"), "Starting");
+        assert_eq!(classify_service_status("deactivating", "stop-sigterm"), "Stopping");
+        assert_eq!(classify_service_status("inactive", "dead"), "Stopped");
+
+        // Startup desktop parser: must ignore [Desktop Action ...] sections and respect OnlyShowIn/NotShowIn
+        let desktop_xfce = "\
+[Desktop Entry]
+Type=Application
+Name=My Tool
+Exec=/usr/bin/mytool
+OnlyShowIn=XFCE;NFUA;
+[Desktop Action Extra]
+Name=Wrong Action Name
+Hidden=true
+";
+        let xfce = vec!["xfce".to_string()];
+        let gnome = vec!["gnome".to_string()];
+        let parsed = parse_autostart_desktop(desktop_xfce, true, &xfce).expect("visible on XFCE");
+        assert_eq!(parsed.0, "My Tool");
+        assert!(parsed.4, "Hidden=true in [Desktop Action] must NOT disable entry");
+        assert!(
+            parse_autostart_desktop(desktop_xfce, true, &gnome).is_none(),
+            "OnlyShowIn=XFCE must hide on GNOME"
+        );
+
+        let desktop_not = "\
+[Desktop Entry]
+Name=KDE Only Helper
+Exec=/usr/bin/kde-helper
+NotShowIn=XFCE;
+";
+        assert!(parse_autostart_desktop(desktop_not, false, &xfce).is_none());
+        assert!(parse_autostart_desktop(desktop_not, false, &gnome).is_some());
+    }
+
+    #[test]
+    fn test_disk_partition_exact_match_and_lvm_luks_slaves_system_disk() {
+        use crate::telemetry::{discover_disks_at, is_partition_of};
+
+        // Prefix collision guards
+        assert!(is_partition_of("nvme0n1", "nvme0n1"));
+        assert!(is_partition_of("nvme0n1p1", "nvme0n1"));
+        assert!(!is_partition_of("nvme0n10", "nvme0n1"));
+        assert!(!is_partition_of("nvme0n10p1", "nvme0n1"));
+        assert!(is_partition_of("sda1", "sda"));
+        assert!(!is_partition_of("sdaa", "sda"));
+        assert!(!is_partition_of("sdaa1", "sda"));
+
+        // LVM/LUKS `/` mounted on `/dev/dm-0` -> slaves `dm-1` -> slaves `nvme0n1p2` -> marks `nvme0n1` as System disk!
+        let root = mk_tmp_dir("disk-luks");
+        fs::create_dir_all(root.join("proc")).unwrap();
+        fs::write(root.join("proc/mounts"), "/dev/dm-0 / ext4 rw 0 0\n").unwrap();
+        fs::create_dir_all(root.join("sys/block/dm-0/slaves")).unwrap();
+        fs::create_dir_all(root.join("sys/block/dm-0/slaves/dm-1")).unwrap();
+        fs::create_dir_all(root.join("sys/block/dm-1/slaves/nvme0n1p2")).unwrap();
+        fs::create_dir_all(root.join("sys/block/nvme0n1/device")).unwrap();
+        fs::write(root.join("sys/block/nvme0n1/size"), "1000000000\n").unwrap();
+        fs::write(root.join("sys/block/nvme0n1/device/model"), "NVMe Root\n").unwrap();
+        fs::create_dir_all(root.join("sys/block/nvme0n10/device")).unwrap();
+        fs::write(root.join("sys/block/nvme0n10/size"), "1000000000\n").unwrap();
+        fs::write(root.join("sys/block/nvme0n10/device/model"), "NVMe Data\n").unwrap();
+
+        let disks = discover_disks_at(&root);
+        assert_eq!(disks.len(), 2);
+        assert_eq!(disks[0].dev, "nvme0n1");
+        assert!(disks[0].is_system, "backing NVMe of dm-0/dm-1 must be System disk");
+        assert_eq!(disks[1].dev, "nvme0n10");
+        assert!(!disks[1].is_system, "nvme0n10 must NOT collide with nvme0n1");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_group_gpu_engine_picks_highest_gpu_pct_child_and_p2_cleanups() {
+        use crate::telemetry::{pick_group_gpu_engine, read_cpu_meta_at, ProcEntry};
+
+        let mk = |pid: u32, pct: f32, eng: &str| ProcEntry {
+            pid,
+            ppid: 1,
+            name: "p".into(),
+            group_key: "p".into(),
+            icon_key: String::new(),
+            cgroup_unit: String::new(),
+            cmdline: String::new(),
+            exe_path: String::new(),
+            uid: 1000,
+            user: "u".into(),
+            status: "Running".into(),
+            is_app: false,
+            is_kthread: false,
+            cpu_pct: 0.0,
+            mem_kb: 0,
+            rss_anon_kb: 0,
+            rss_shmem_kb: 0,
+            rss_kb: 0,
+            vsize_kb: 0,
+            disk_bps: 0.0,
+            net_bps: 0.0,
+            gpu_pct: pct,
+            gpu_engine: eng.into(),
+            power_score: 0.0,
+            power_trend_score: 0.0,
+            threads: 1,
+            nice: 0,
+            start_ticks: 0,
+            cpu_ticks: 0,
+            priority: "Normal".into(),
+        };
+        let eng = pick_group_gpu_engine(&[
+            mk(1, 0.0, "GPU 0 - 3D"),
+            mk(2, 48.0, "GPU 0 - Video Encode"),
+            mk(3, 12.0, "GPU 0 - Video Decode"),
+        ]);
+        assert_eq!(eng, "GPU 0 - Video Encode");
+
+        // P2 cleanup: virtualization uses word boundary (no false match on `svm_lock`),
+        // missing freq/L1 returns 0.0 and "—" instead of fabricated 3.5 GHz / cores*64KB
+        let root = mk_tmp_dir("cpu-p2");
+        fs::create_dir_all(root.join("proc")).unwrap();
+        fs::write(
+            root.join("proc/cpuinfo"),
+            "processor\t: 0\nmodel name\t: Test CPU\nflags\t\t: fpu svm_lock vmx_fake sse2\n",
+        )
+        .unwrap();
+        let meta = read_cpu_meta_at(&root);
+        assert_eq!(meta.virtualization, "Not capable");
+        assert_eq!(meta.base_ghz, 0.0);
+        assert_eq!(meta.l1_cache, "—");
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod trim_x11_tests {
+    use super::*;
+    use std::path::Path;
+    use std::process::Stdio;
+    use x11rb::protocol::xproto::ChangeWindowAttributesAux;
+
+    /// A hidden X server of this test, ended by PID.
+    struct Xvfb(std::process::Child, String);
+
+    impl Drop for Xvfb {
+        fn drop(&mut self) {
+            // SIGTERM first, so the server removes its lock file.
+            if let Ok(pid) = libc::pid_t::try_from(self.0.id()) {
+                // SAFETY: our own child, by PID.
+                unsafe { libc::kill(pid, libc::SIGTERM) };
+            }
+            for _ in 0..40 {
+                if matches!(self.0.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn start_xvfb() -> Option<Xvfb> {
+        for d in 150..160 {
+            if Path::new(&format!("/tmp/.X{d}-lock")).exists() || Path::new(&format!("/tmp/.X11-unix/X{d}")).exists() {
+                continue;
+            }
+            let child = Command::new("Xvfb")
+                .args([&format!(":{d}"), "-nolisten", "tcp", "-screen", "0", "320x240x24"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+            let mut x = Xvfb(child, format!(":{d}"));
+            for _ in 0..100 {
+                if RustConnection::connect(Some(&x.1)).is_ok() {
+                    return Some(x);
+                }
+                if matches!(x.0.try_wait(), Ok(Some(_))) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        None
+    }
+
+    /// Only a listed window that still names the listed process, whose process is still the one
+    /// listed, and that takes `WM_DELETE_WINDOW` is asked to close.
+    #[test]
+    fn trim_asks_only_verified_windows_that_take_delete_window() {
+        let Some(x) = start_xvfb() else {
+            eprintln!("no free hidden Xvfb display in :150-:159; skipped");
+            return;
+        };
+        let (conn, screen) = RustConnection::connect(Some(&x.1)).unwrap();
+        let root = conn.setup().roots[screen].root;
+        let atoms = XAtoms::intern(&conn).unwrap();
+        let net_close = conn.intern_atom(false, b"_NET_CLOSE_WINDOW").unwrap().reply().unwrap().atom;
+        // A stand-in window manager receives the close requests.
+        let (wm, _) = RustConnection::connect(Some(&x.1)).unwrap();
+        wm.change_window_attributes(root, &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_REDIRECT))
+            .unwrap()
+            .check()
+            .unwrap();
+
+        let me = std::process::id();
+        let proc_root = Path::new("/proc");
+        let start = trim::read_start(proc_root, me).unwrap();
+        let mk = |pid: u32, delete: bool| -> Window {
+            let w = conn.generate_id().unwrap();
+            conn.create_window(0, w, root, 0, 0, 10, 10, 0, WindowClass::INPUT_OUTPUT, 0, &CreateWindowAux::new())
+                .unwrap();
+            conn.change_property32(PropMode::REPLACE, w, atoms.net_wm_pid, AtomEnum::CARDINAL, &[pid]).unwrap();
+            if delete {
+                conn.change_property32(PropMode::REPLACE, w, atoms.wm_protocols, AtomEnum::ATOM, &[atoms.wm_delete])
+                    .unwrap();
+            }
+            w
+        };
+        let polite = mk(me, true);
+        let no_delete = mk(me, false);
+        // Listed for this process, but its _NET_WM_PID names another one now.
+        let moved = mk(me.wrapping_add(1), true);
+        let wins = [(polite, me), (no_delete, me), (moved, me)];
+        let c = trim::Candidate { root_pid: me, name: "t".into(), pids: vec![me], starts: vec![start], mem_kb: 1 };
+
+        assert_eq!(request_window_close(&conn, root, &atoms, net_close, proc_root, &c, &wins), 1);
+        // The process behind the PID is another one than listed: nothing is asked.
+        let stale = trim::Candidate { starts: vec![start + 1], ..c.clone() };
+        assert_eq!(request_window_close(&conn, root, &atoms, net_close, proc_root, &stale, &wins), 0);
+        conn.flush().unwrap();
+        conn.get_input_focus().unwrap().reply().unwrap();
+        wm.get_input_focus().unwrap().reply().unwrap();
+
+        let mut asked = Vec::new();
+        while let Ok(Some(ev)) = wm.poll_for_event() {
+            if let Event::ClientMessage(m) = ev {
+                if m.type_ == net_close {
+                    asked.push(m.window);
+                }
+            }
+        }
+        assert_eq!(asked, [polite]);
+        drop(x);
+    }
+
+    #[test]
+    fn scale_change_renders_crisp_across_scales_and_preserves_tab_state() {
+        use nfua_common_rs::monitor_scale::WindowScaleValue;
+        let tel = Telemetry::new();
+        let cfg = TaskMgrConfig::default();
+        let mut ui = UiState {
+            tab: MainTab::Performance,
+            search_text: "nfua".into(),
+            ..Default::default()
+        };
+        let mut text = TextEngine::new(None).expect("TextEngine");
+        let mut icons = IconLoader::new();
+        let pal = TmPalette::current(false);
+        let mut ws = WindowScale::detached(21, 2.0);
+        for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+            let ch = ws.apply(WindowScaleValue { pct, gen: 1, monitor: 1 }).expect("scale change");
+            assert!((ch.new - want).abs() < 1e-4);
+            icons.clear();
+            let w = (980.0 * ch.new).round() as u32;
+            let h = (640.0 * ch.new).round() as u32;
+            let mut surf = ShmSurface::new_offscreen(w, h);
+            let mut hits = Vec::new();
+            render_frame_into(&mut surf, &mut text, &mut icons, &tel, &cfg, &mut ui, &pal, ch.new, &mut hits);
+            assert!(!hits.is_empty());
+            assert_eq!(ui.tab, MainTab::Performance);
+            assert_eq!(ui.search_text, "nfua");
+        }
+        let src = include_str!("lib.rs");
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        assert!(code.contains("WindowScale::attach(&conn, root, win, scale)"));
+        assert!(code.contains("x.win_scale.on_event(&x.conn, &ev)"));
     }
 }

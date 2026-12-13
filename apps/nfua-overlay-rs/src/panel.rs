@@ -1,4 +1,4 @@
-//! Hyper-Minimal 3-Big-Tile `Alt+Z` NFUA Overlay Dock:
+//! Hyper-Minimal 3-Big-Tile `Alt+Shift+Z` NFUA Overlay Dock:
 //! - Tile 1: Instant Replay (emerald active rim + 1-click `Save (Alt+F10)` micro-button when ON)
 //! - Tile 2: Record (crimson active rim + pulsing dot & live `MM:SS` timer when recording)
 //! - Tile 3: Perf HUD (electric cyan active rim, 1-click cycle `Off -> Minimal -> Full`)
@@ -181,7 +181,7 @@ pub const READONLY_GATED: &[&str] = &[
 
 pub const LEAVES: &[&str] = &["replay_install", "folder", "settings", "shot", "open"];
 
-const RAIL_KEYS: &[&str] = &["mic", "folder", "settings", "close"];
+const RAIL_KEYS: &[&str] = &["shot", "mic", "folder", "settings", "close"];
 
 pub struct PanelState {
     pub cfg: OverlaySettings,
@@ -196,6 +196,7 @@ pub struct PanelState {
     pub focus_key: String,
     pub kbd_focus: bool,
     pub hover_key: Option<String>,
+    pub pressed_key: Option<String>,
     pub readonly: Option<String>,
     pub grabbed: bool,
     pub mouse_grabbed: bool,
@@ -240,6 +241,7 @@ impl PanelState {
             focus_key: "replay_toggle".to_string(),
             kbd_focus: false,
             hover_key: None,
+            pressed_key: None,
             readonly,
             grabbed: false,
             mouse_grabbed: false,
@@ -420,7 +422,7 @@ impl PanelState {
     }
 
     pub fn set_drawer(&mut self, next: Option<Drawer>) {
-        // The minimal 3-tile dock keeps deep settings in settings_win.rs (no drawers on Alt+Z).
+        // The minimal 3-tile dock keeps deep settings in settings_win.rs (no drawers on Alt+Shift+Z).
         self.open_drawer = next;
     }
 
@@ -599,10 +601,10 @@ impl PanelState {
         }
     }
 
-    /// Render the hyper-minimal 3-Big-Tile `Alt+Z` Esports Overlay Dock and update hit rects.
+    /// Render the hyper-minimal 3-Big-Tile `Alt+Shift+Z` Esports Overlay Dock and update hit rects.
     ///
     /// When `backdrop` contains pre-blurred underlying BGRA pixels matching `(pw, ph)`, composites
-    /// frosted dark-obsidian glass (`0.72` chassis / `0.64` tiles) with opaque neon rims & icons;
+    /// frosted dark-obsidian glass (`0.82` chassis / `0.80–0.86` tiles) with opaque neon rims & icons;
     /// otherwise falls back cleanly to solid obsidian `#090c12`.
     #[allow(clippy::too_many_arguments)]
     pub fn render(
@@ -631,7 +633,7 @@ impl PanelState {
         self.opacity_slider_rect = None;
         self.mic_gain_slider_rect = None;
 
-        // Frosted dark obsidian glass (`rgba(9, 12, 18, 0.72)` chassis / `rgba(14, 18, 26, 0.64)` tiles)
+        // Frosted dark obsidian glass (`rgba(9, 12, 18, 0.82)` chassis / `rgba(14, 18, 26, 0.80+)` tiles)
         let dock_bg: Rgb = if tok.is_light { tok.canvas } else { (9, 12, 18) };
         let dock_bdr: Rgb = if tok.is_light {
             tok.border_strong
@@ -655,7 +657,7 @@ impl PanelState {
         let r_win = ModernTokens::radius_px(tok.r_window, pw, ph, scale);
         if let Some(bg_px) = raw_bg {
             surf.pixels_mut().copy_from_slice(bg_px);
-            let chassis_alpha = if tok.is_light { 0.80 } else { 0.72 };
+            let chassis_alpha = if tok.is_light { 0.84 } else { 0.82 };
             draw::fill_frosted_rounded_rect(
                 surf,
                 Some(bg_px),
@@ -718,19 +720,21 @@ impl PanelState {
             };
             let en = self.is_enabled(key);
             let hov = self.hover_key.as_deref() == Some(key) && en;
+            let prs = self.pressed_key.as_deref() == Some(key) && en;
             let sel = self.kbd_focus && self.focus_key == key;
             let active = self.cap.replay;
             let accent = if self.cap.waiting { amber } else { emerald };
 
-            let bg = tile_fill(tile_base, tile_hover_bg, accent, active, hov, tok.is_light);
+            let base_bg = tile_fill(tile_base, tile_hover_bg, accent, active, hov, tok.is_light);
+            let bg = if prs { mix_rgb(base_bg, accent, 0.24) } else { base_bg };
             let tile_alpha = if !frosted {
                 1.0
             } else if tok.is_light {
-                0.76
-            } else if active || hov {
-                0.68
+                0.84
+            } else if active || hov || prs {
+                0.86
             } else {
-                0.64
+                0.80
             };
             let eff_bg = draw::region_bright_bg(
                 raw_bg,
@@ -880,21 +884,26 @@ impl PanelState {
                 let btn_y = pad_y + tile_h - s(12.0) - btn_h;
                 let s_en = self.is_enabled("sall");
                 let s_hov = self.hover_key.as_deref() == Some("sall") && s_en;
+                let s_prs = self.pressed_key.as_deref() == Some("sall") && s_en;
                 let s_sel = self.kbd_focus && self.focus_key == "sall";
 
                 let s_fill_alpha = if !frosted {
                     1.0
+                } else if s_prs {
+                    0.92
                 } else if s_hov {
-                    0.82
+                    0.86
                 } else {
-                    0.72
+                    0.80
                 };
-                let s_bg = if s_hov {
+                let s_bg = if s_prs {
+                    mix_rgb(bg, accent, 0.48)
+                } else if s_hov {
                     mix_rgb(bg, accent, 0.34)
                 } else {
                     mix_rgb(bg, accent, 0.22)
                 };
-                let s_bdr = if s_sel {
+                let s_bdr = if s_sel || s_prs {
                     tok.text
                 } else if s_hov {
                     accent
@@ -964,18 +973,20 @@ impl PanelState {
             let key = "record_toggle";
             let en = self.is_enabled(key);
             let hov = self.hover_key.as_deref() == Some(key) && en;
+            let prs = self.pressed_key.as_deref() == Some(key) && en;
             let sel = self.kbd_focus && self.focus_key == key;
             let active = self.cap.recording;
 
-            let bg = tile_fill(tile_base, tile_hover_bg, crimson, active, hov, tok.is_light);
+            let base_bg = tile_fill(tile_base, tile_hover_bg, crimson, active, hov, tok.is_light);
+            let bg = if prs { mix_rgb(base_bg, crimson, 0.24) } else { base_bg };
             let tile_alpha = if !frosted {
                 1.0
             } else if tok.is_light {
-                0.76
-            } else if active || hov {
-                0.68
+                0.84
+            } else if active || hov || prs {
+                0.86
             } else {
-                0.64
+                0.80
             };
             let eff_bg = draw::region_bright_bg(
                 raw_bg,
@@ -1135,19 +1146,21 @@ impl PanelState {
             let key = "hud_cycle";
             let en = self.is_enabled(key);
             let hov = self.hover_key.as_deref() == Some(key) && en;
+            let prs = self.pressed_key.as_deref() == Some(key) && en;
             let sel = self.kbd_focus && self.focus_key == key;
             let mode = self.hud_mode();
             let active = mode != "off";
 
-            let bg = tile_fill(tile_base, tile_hover_bg, cyan, active, hov, tok.is_light);
+            let base_bg = tile_fill(tile_base, tile_hover_bg, cyan, active, hov, tok.is_light);
+            let bg = if prs { mix_rgb(base_bg, cyan, 0.24) } else { base_bg };
             let tile_alpha = if !frosted {
                 1.0
             } else if tok.is_light {
-                0.76
-            } else if active || hov {
-                0.68
+                0.84
+            } else if active || hov || prs {
+                0.86
             } else {
-                0.64
+                0.80
             };
             let eff_bg = draw::region_bright_bg(
                 raw_bg,
@@ -1282,14 +1295,15 @@ impl PanelState {
         }
 
         // -----------------------------------------------------------------
-        // Compact Vertical Utility Rail (4 stacked icon buttons + tooltips)
+        // Compact Vertical Utility Rail (5 stacked icon buttons + tooltips)
         // -----------------------------------------------------------------
-        let btn_h = s(30.0);
-        let btn_gap = s(6.0);
-        let r_rail = ModernTokens::radius_px(8, rail_w, btn_h, scale);
+        let btn_h = s(24.0);
+        let btn_gap = s(4.5);
+        let r_rail = ModernTokens::radius_px(7, rail_w, btn_h, scale);
         let mic_live = self.mic_on();
 
-        let rail_specs: [(&str, &str, Rgb, bool); 4] = [
+        let rail_specs: [(&str, &str, Rgb, bool); 5] = [
+            ("shot", "shot", idle_icon_col, false),
             (
                 "mic",
                 if mic_live { "mic" } else { "mic_off" },
@@ -1312,48 +1326,70 @@ impl PanelState {
             };
             let en = self.is_enabled(key);
             let hov = self.hover_key.as_deref() == Some(key) && en;
+            let prs = self.pressed_key.as_deref() == Some(key) && en;
             let sel = self.kbd_focus && self.focus_key == key;
 
-            let (bg, bdr, ic_col, cur_bw) = if key == "close" && hov {
-                let (cbg, cfg) = theme::solid_pill_pair(crimson);
-                (cbg, cbg, cfg, bw)
+            let (bg, bdr, ic_col, cur_bw) = if key == "close" && (hov || prs) {
+                let (cbg, cfg) = theme::solid_pill_pair(if prs {
+                    mix_rgb(crimson, (0, 0, 0), 0.18)
+                } else {
+                    crimson
+                });
+                (cbg, cbg, cfg, if prs { active_bw } else { bw })
             } else if tint_active && en {
-                let tbg = mix_rgb(tile_base, icon_tint, if hov { 0.24 } else { 0.14 });
-                let tbdr = if sel {
+                let tbg = mix_rgb(
+                    tile_base,
+                    icon_tint,
+                    if prs { 0.34 } else if hov { 0.24 } else { 0.14 },
+                );
+                let tbdr = if sel || prs {
                     tok.accent
                 } else if hov {
                     icon_tint
                 } else {
                     mix_rgb(tile_idle_bdr, icon_tint, 0.50)
                 };
-                (tbg, tbdr, theme::ensure_aa_fg(icon_tint, tbg), if sel { active_bw } else { bw })
+                (
+                    tbg,
+                    tbdr,
+                    theme::ensure_aa_fg(icon_tint, tbg),
+                    if sel || prs { active_bw } else { bw },
+                )
             } else {
-                let b_bg = if hov { tile_hover_bg } else { tile_base };
-                let b_bdr = if sel || hov {
+                let b_bg = if prs {
+                    mix_rgb(tile_base, tok.accent, 0.26)
+                } else if hov {
+                    tile_hover_bg
+                } else {
+                    tile_base
+                };
+                let b_bdr = if sel || hov || prs {
                     tok.accent
                 } else {
                     tile_idle_bdr
                 };
                 let b_ic = if !en {
                     pal.text_disabled
-                } else if hov {
+                } else if hov || prs {
                     tok.text
                 } else {
                     icon_tint
                 };
-                (b_bg, b_bdr, b_ic, if sel { active_bw } else { bw })
+                (b_bg, b_bdr, b_ic, if sel || prs { active_bw } else { bw })
             };
 
             let r_alpha = if !frosted {
                 1.0
-            } else if key == "close" && hov {
-                0.92
+            } else if key == "close" && (hov || prs) {
+                0.94
+            } else if prs {
+                0.90
             } else if tint_active && en {
-                0.68
+                0.84
             } else if hov {
-                0.70
+                0.86
             } else {
-                0.64
+                0.80
             };
             draw::fill_frosted_rounded_rect(
                 surf,
@@ -1366,7 +1402,7 @@ impl PanelState {
                 bg,
                 r_alpha,
             );
-            if frosted && !sel && !hov && !tint_active {
+            if frosted && !sel && !hov && !prs && !tint_active {
                 draw::stroke_rounded_rect_alpha(
                     surf,
                     rect.x,
@@ -1382,7 +1418,7 @@ impl PanelState {
                 stroke_rounded_rect(surf, rect.x, rect.y, rect.w, rect.h, r_rail, cur_bw, bdr);
             }
 
-            if let Some(ic) = icons.get(icon_name, s(15.0) as u32, ic_col) {
+            if let Some(ic) = icons.get(icon_name, s(14.0) as u32, ic_col) {
                 surf.blit_icon(
                     rect.x + (rect.w - ic.w as i32) / 2,
                     rect.y + (rect.h - ic.h as i32) / 2,
@@ -1393,6 +1429,7 @@ impl PanelState {
             if hov {
                 hovered_rail = Some((
                     match key {
+                        "shot" => "shot",
                         "mic" => "mic",
                         "folder" => "folder",
                         "settings" => "settings",
@@ -1408,6 +1445,15 @@ impl PanelState {
         // Hover tooltip pill floated cleanly beside the hovered rail button
         if let Some((rkey, rrect)) = hovered_rail {
             let tip = match rkey {
+                "shot" => {
+                    let hk = self.cfg.key_for("screenshot");
+                    let lbl = i18n::tr("Screenshot");
+                    if hk.is_empty() {
+                        lbl.to_string()
+                    } else {
+                        format!("{lbl} ({hk})")
+                    }
+                }
                 "mic" => {
                     let hk = self.cfg.key_for("mic");
                     let state_lbl = i18n::tr(if mic_live { "Mic: Live" } else { "Mic: Muted" });

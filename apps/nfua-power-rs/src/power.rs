@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zbus::blocking::Connection;
 use zbus::zvariant::{OwnedFd as ZOwnedFd, OwnedValue};
 
@@ -270,8 +270,8 @@ pub fn key_table() -> KeyTable {
     let mut t = KeyTable::new();
     t.insert("button", KeySpec::word("ask", ACTIONS, "When I press the power button (plugged in)"));
     t.insert("button_battery", KeySpec::word("ask", ACTIONS, "When I press the power button (on battery)"));
-    t.insert("sleep_button", KeySpec::word("nothing", ACTIONS, "When I press the sleep button (plugged in)"));
-    t.insert("sleep_button_battery", KeySpec::word("nothing", ACTIONS, "When I press the sleep button (on battery)"));
+    t.insert("sleep_button", KeySpec::word("sleep", ACTIONS, "When I press the sleep button (plugged in)"));
+    t.insert("sleep_button_battery", KeySpec::word("sleep", ACTIONS, "When I press the sleep button (on battery)"));
     t.insert("lid", KeySpec::word("sleep", LID_ACTIONS, "When I close the lid (plugged in; laptops)"));
     t.insert("lid_battery", KeySpec::word("sleep", LID_ACTIONS, "When I close the lid (on battery; laptops)"));
     t.insert("display_off", KeySpec::int(10, 0, 300, "Turn off the display after N minutes (0 = Never; plugged in)"));
@@ -409,33 +409,204 @@ pub fn parse_many_settings(values: &Map<String, Value>) -> Result<Map<String, Va
 
 // ------------------------------------------------------------------ logind (system bus)
 
-static CAN_CACHE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+const CAN_CACHE_TTL: Duration = Duration::from_secs(30);
+static CAN_CACHE: Mutex<Option<HashMap<String, (String, Instant)>>> = Mutex::new(None);
 
-/// Safe system bus connection: refuses real system bus inside hidden test sessions unless
-/// `DBUS_SYSTEM_BUS_ADDRESS` points to a private test bus.
-pub fn safe_system_bus() -> Result<Connection, String> {
-    if in_test() {
+/// Clear cached `CanSuspend` / `CanHibernate` results (e.g. after logind restarts).
+pub fn clear_can_cache() {
+    if let Ok(mut guard) = CAN_CACHE.lock() {
+        if let Some(m) = guard.as_mut() {
+            m.clear();
+        }
+    }
+}
+
+/// Method-call timeout of the resident daemon's own system-bus connection: a hung logind,
+/// UPower or broker can never stall the power-button loop for longer than this.
+pub const DAEMON_METHOD_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Decode the `%XX` escapes of one D-Bus address value. `None` on a malformed escape.
+fn bus_addr_unescape(v: &str) -> Option<String> {
+    let b = v.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hex = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Lexical `.` / `..` / `//` normalisation for a path that cannot be canonicalised (yet).
+fn lexical_normalize(p: &Path) -> PathBuf {
+    let mut out = PathBuf::from("/");
+    for c in p.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::Normal(n) => out.push(n),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Resolve a socket path as far as the filesystem allows: the full path when it exists, else
+/// the canonical parent directory plus the file name, else a lexical normalisation.
+fn resolve_socket_path(p: &Path) -> PathBuf {
+    if let Ok(c) = fs::canonicalize(p) {
+        return c;
+    }
+    let lex = lexical_normalize(p);
+    match (lex.parent(), lex.file_name()) {
+        (Some(dir), Some(name)) => fs::canonicalize(dir)
+            .map(|d| d.join(name))
+            .unwrap_or(lex.clone()),
+        _ => lex,
+    }
+}
+
+/// True when a socket path is (or resolves into) one of `host_dirs`, or is the very same inode
+/// as one of `host_sockets` (hard link, bind mount).
+fn is_host_socket_in(p: &Path, host_dirs: &[&Path], host_sockets: &[PathBuf]) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let resolved = resolve_socket_path(p);
+    for sys in host_dirs {
+        let sys_c = fs::canonicalize(sys).unwrap_or_else(|_| sys.to_path_buf());
+        if resolved.starts_with(sys) || resolved.starts_with(&sys_c) {
+            return true;
+        }
+    }
+    let Ok(a) = fs::metadata(&resolved) else {
+        return false;
+    };
+    host_sockets.iter().any(|h| {
+        fs::metadata(h).is_ok_and(|b| a.dev() == b.dev() && a.ino() == b.ino())
+    })
+}
+
+/// True when a socket path is (or resolves into) the host's system-bus directory, or is the
+/// very same inode as the host system-bus socket.
+pub fn is_host_bus_socket(p: &Path) -> bool {
+    is_host_socket_in(
+        p,
+        &[Path::new("/run/dbus"), Path::new("/var/run/dbus")],
+        &[PathBuf::from("/run/dbus/system_bus_socket")],
+    )
+}
+
+/// True when a D-Bus address can only reach a private (stand-in) bus. Every `unix:path=` entry
+/// must resolve (after `//`, `..`, `%XX` escapes and symlinks) outside `/run/dbus`; abstract
+/// sockets, `unixexec:`, `systemd:`, `autolaunch:` and unknown transports are refused.
+pub fn is_private_bus_address(addr: &str) -> bool {
+    address_avoids(addr, &is_host_bus_socket)
+}
+
+/// [`is_private_bus_address`] for a session bus: no entry may reach `/run/user` (the real
+/// per-user runtime directories) or the real session-bus socket.
+pub fn is_private_session_bus_address(addr: &str) -> bool {
+    let real = PathBuf::from(format!("/run/user/{}/bus", paths::real_uid()));
+    address_avoids(addr, &|p: &Path| {
+        is_host_socket_in(p, &[Path::new("/run/user"), Path::new("/var/run/user")], std::slice::from_ref(&real))
+    })
+}
+
+fn address_avoids(addr: &str, is_host: &dyn Fn(&Path) -> bool) -> bool {
+    let addr = addr.trim();
+    if addr.is_empty() {
+        return false;
+    }
+    let mut any = false;
+    for entry in addr.split(';').map(str::trim).filter(|e| !e.is_empty()) {
+        let Some((transport, params)) = entry.split_once(':') else {
+            return false;
+        };
+        match transport {
+            "unix" => {
+                let mut path = None;
+                for kv in params.split(',').filter(|kv| !kv.is_empty()) {
+                    let Some((k, v)) = kv.split_once('=') else {
+                        return false;
+                    };
+                    let Some(v) = bus_addr_unescape(v) else {
+                        return false;
+                    };
+                    match k {
+                        "path" => path = Some(v),
+                        "guid" => {}
+                        _ => return false,
+                    }
+                }
+                let Some(p) = path else {
+                    return false;
+                };
+                let p = Path::new(&p);
+                if !p.is_absolute() || is_host(p) {
+                    return false;
+                }
+            }
+            "tcp" | "nonce-tcp" => {}
+            _ => return false,
+        }
+        any = true;
+    }
+    any
+}
+
+fn system_bus_with(timeout: Option<Duration>) -> Result<Connection, String> {
+    use zbus::blocking::connection::Builder;
+    let with_timeout = |b: Builder<'static>| match timeout {
+        Some(t) => b.method_timeout(t),
+        None => b,
+    };
+    // Unit tests of this crate always count as a test session, whatever `cargo test` inherited.
+    if cfg!(test) || in_test() {
         let addr = env::var("DBUS_SYSTEM_BUS_ADDRESS").unwrap_or_default();
-        if addr.is_empty() || addr.contains("/run/dbus") {
+        if !is_private_bus_address(&addr) {
             return Err(
                 "nfua-power: a test session without private DBUS_SYSTEM_BUS_ADDRESS (refusing the real logind)"
                     .into(),
             );
         }
-        return zbus::blocking::connection::Builder::address(addr.as_str())
-            .map_err(|e| format!("invalid DBUS_SYSTEM_BUS_ADDRESS: {e}"))?
-            .build()
-            .map_err(|e| format!("failed to connect to test system bus: {e}"));
+        return with_timeout(
+            Builder::address(addr.as_str())
+                .map_err(|e| format!("invalid DBUS_SYSTEM_BUS_ADDRESS: {e}"))?,
+        )
+        .build()
+        .map_err(|e| format!("failed to connect to test system bus: {e}"));
     }
     if let Ok(addr) = env::var("DBUS_SYSTEM_BUS_ADDRESS") {
         if !addr.is_empty() {
-            return zbus::blocking::connection::Builder::address(addr.as_str())
-                .map_err(|e| format!("invalid DBUS_SYSTEM_BUS_ADDRESS: {e}"))?
-                .build()
-                .map_err(|e| format!("failed to connect to DBUS_SYSTEM_BUS_ADDRESS: {e}"));
+            return with_timeout(
+                Builder::address(addr.as_str())
+                    .map_err(|e| format!("invalid DBUS_SYSTEM_BUS_ADDRESS: {e}"))?,
+            )
+            .build()
+            .map_err(|e| format!("failed to connect to DBUS_SYSTEM_BUS_ADDRESS: {e}"));
         }
     }
-    Connection::system().map_err(|e| format!("system bus unavailable: {e}"))
+    with_timeout(Builder::system().map_err(|e| format!("system bus unavailable: {e}"))?)
+        .build()
+        .map_err(|e| format!("system bus unavailable: {e}"))
+}
+
+/// Safe system bus connection: refuses real system bus inside hidden test sessions unless
+/// `DBUS_SYSTEM_BUS_ADDRESS` points to a private test bus ([`is_private_bus_address`]).
+pub fn safe_system_bus() -> Result<Connection, String> {
+    system_bus_with(None)
+}
+
+/// [`safe_system_bus`] for the resident daemon: every method call is bounded by
+/// [`DAEMON_METHOD_TIMEOUT`], so a stuck service can never wedge the power-button loop.
+pub fn daemon_system_bus() -> Result<Connection, String> {
+    system_bus_with(Some(DAEMON_METHOD_TIMEOUT))
 }
 
 #[derive(Debug, Clone)]
@@ -518,38 +689,65 @@ pub fn logind_prop_string(bus: Option<&Connection>, name: &str) -> Option<String
     String::try_from(val).ok()
 }
 
-pub fn can(what: &str) -> String {
-    if let Ok(guard) = CAN_CACHE.lock() {
-        if let Some(v) = guard.as_ref().and_then(|m| m.get(what)) {
+fn can_with<F>(
+    cache: &mut HashMap<String, (String, Instant)>,
+    now: Instant,
+    what: &str,
+    query: F,
+) -> String
+where
+    F: FnOnce(&str) -> Option<String>,
+{
+    if let Some((v, at)) = cache.get(what) {
+        if v != "unknown" && now.duration_since(*at) < CAN_CACHE_TTL {
             return v.clone();
         }
     }
+    let val = query(what).unwrap_or_else(|| "unknown".into());
+    // Never cache a failed/unknown probe for the process lifetime so a transient D-Bus or logind
+    // hiccup cannot permanently break suspend/lid handling.
+    if val != "unknown" {
+        cache.insert(what.to_string(), (val.clone(), now));
+    } else {
+        cache.remove(what);
+    }
+    val
+}
+
+pub fn can(what: &str) -> String {
     let method = match what {
         "suspend" => "CanSuspend",
         "hibernate" => "CanHibernate",
         _ => return "unknown".into(),
     };
-    let val = safe_system_bus()
-        .ok()
-        .and_then(|bus| {
-            bus.call_method(
-                Some("org.freedesktop.login1"),
-                "/org/freedesktop/login1",
-                Some("org.freedesktop.login1.Manager"),
-                method,
-                &(),
-            )
-            .ok()
-        })
-        .and_then(|r| r.body().deserialize::<String>().ok())
-        .unwrap_or_else(|| "unknown".into());
-
-    if let Ok(mut guard) = CAN_CACHE.lock() {
-        guard
-            .get_or_insert_with(HashMap::new)
-            .insert(what.to_string(), val.clone());
+    let now = Instant::now();
+    if let Ok(guard) = CAN_CACHE.lock() {
+        if let Some((v, at)) = guard.as_ref().and_then(|m| m.get(what)) {
+            if v != "unknown" && now.duration_since(*at) < CAN_CACHE_TTL {
+                return v.clone();
+            }
+        }
     }
-    val
+    let query = |_: &str| {
+        safe_system_bus()
+            .ok()
+            .and_then(|bus| {
+                bus.call_method(
+                    Some("org.freedesktop.login1"),
+                    "/org/freedesktop/login1",
+                    Some("org.freedesktop.login1.Manager"),
+                    method,
+                    &(),
+                )
+                .ok()
+            })
+            .and_then(|r| r.body().deserialize::<String>().ok())
+    };
+    if let Ok(mut guard) = CAN_CACHE.lock() {
+        let map = guard.get_or_insert_with(HashMap::new);
+        return can_with(map, now, what, query);
+    }
+    query(what).unwrap_or_else(|| "unknown".into())
 }
 
 pub fn possible(action: &str) -> bool {
@@ -613,8 +811,10 @@ pub fn pid_alive(pid: u32) -> bool {
     true
 }
 
-pub fn keys_what_for_upower(up: &UpowerState) -> &'static str {
-    if up.reachable && up.lid_present {
+/// The logind `what` list of the key lock: the lid switch only on a PC known to have a lid.
+/// (The daemon decides "known" stickily, so a failed UPower read never narrows the lock.)
+pub fn keys_what(include_lid: bool) -> &'static str {
+    if include_lid {
         KEYS_WHAT
     } else {
         KEYS_WHAT_BASE
@@ -665,8 +865,10 @@ pub fn which(name: &str) -> Option<PathBuf> {
         return if is_executable(&p) { Some(p) } else { None };
     }
     if let Ok(path_var) = env::var("PATH") {
-        for d in path_var.split(':') {
-            let p = Path::new(if d.is_empty() { "." } else { d }).join(name);
+        // Empty and relative PATH entries are skipped: the daemon must never run a program
+        // from whatever directory it happens to be in.
+        for d in path_var.split(':').filter(|d| d.starts_with('/')) {
+            let p = Path::new(d).join(name);
             if is_executable(&p) {
                 return Some(p);
             }
@@ -977,15 +1179,57 @@ pub fn ppd_target_for_plan(plan: &str, ppd_offered: &[String]) -> Option<&'stati
     }
 }
 
+/// Upper bound for one `powerprofilesctl` call (it talks to a D-Bus service that may hang).
+pub const PPD_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `Command::output` with a hard deadline: on timeout the child is killed and reaped and a
+/// `TimedOut` error returned. stdout/stderr are drained on helper threads so a chatty child can
+/// never deadlock on a full pipe.
+pub fn output_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let out_t = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err_t = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("timed out after {} ms", timeout.as_millis()),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: out_t.join().unwrap_or_default(),
+        stderr: err_t.join().unwrap_or_default(),
+    })
+}
+
 pub fn plans() -> PlansInfo {
     let persisted = saved_plan(None);
     let all_plans: Vec<String> = PLANS.iter().map(|s| (*s).to_string()).collect();
     let tool = ppd_tool();
-    let out = match Command::new(&tool)
-        .arg("list")
-        .stdin(Stdio::null())
-        .output()
-    {
+    let out = match output_with_timeout(Command::new(&tool).arg("list"), PPD_TIMEOUT) {
         Ok(o) => o,
         Err(e) => {
             return PlansInfo {
@@ -1091,6 +1335,17 @@ fn apply_max_performance_xset() {
     }
 }
 
+/// True only for `sd*` block devices that explicitly report `queue/rotational == "1"` (spinning HDDs).
+/// SATA SSDs (`rotational == "0"`) and NVMe drives are never touched by `hdparm`.
+pub fn is_rotational_sd_device(sys_block_dir: &Path, name: &str) -> bool {
+    if !name.starts_with("sd") {
+        return false;
+    }
+    fs::read_to_string(sys_block_dir.join(name).join("queue/rotational"))
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false)
+}
+
 fn apply_hdd_keep_awake() {
     if cooling::in_automation() || in_test() {
         return;
@@ -1098,13 +1353,14 @@ fn apply_hdd_keep_awake() {
     let Some(hdparm) = which("hdparm") else {
         return;
     };
-    let Ok(entries) = fs::read_dir("/sys/block") else {
+    let sys_block = Path::new("/sys/block");
+    let Ok(entries) = fs::read_dir(sys_block) else {
         return;
     };
     for ent in entries.flatten() {
         let name = ent.file_name();
         let Some(s) = name.to_str() else { continue };
-        if !s.starts_with("sd") {
+        if !is_rotational_sd_device(sys_block, s) {
             continue;
         }
         let dev = PathBuf::from("/dev").join(s);
@@ -1144,6 +1400,26 @@ pub fn set_plan_ex(
     gpu_wait: Option<Duration>,
     apply_plan_defaults: bool,
 ) -> (bool, String) {
+    set_plan_inner(name, gpu_wait, apply_plan_defaults, false)
+}
+
+/// Automatic plan switch made by the resident daemon itself (battery saver, AC/battery
+/// auto-profile). Unlike [`set_plan_ex`] it
+/// - keeps the user's `lock_on_idle` / `hdd_spindown` choices (no plan defaults),
+/// - never runs the cooling sync that may ask polkit for admin rights: the daemon's own
+///   `apply_all` runs the background-safe sync once it sees the new plan,
+/// - never asks the daemon's own socket (`PLAN_CHANGED` would stall its loop for 1 s),
+/// - bounds `powerprofilesctl set` by [`PPD_TIMEOUT`].
+pub fn set_plan_auto(name: &str) -> (bool, String) {
+    set_plan_inner(name, None, false, true)
+}
+
+fn set_plan_inner(
+    name: &str,
+    gpu_wait: Option<Duration>,
+    apply_plan_defaults: bool,
+    from_daemon: bool,
+) -> (bool, String) {
     let norm = normalize_plan(name);
     if !PLANS.contains(&norm.as_str()) {
         return (
@@ -1160,10 +1436,7 @@ pub fn set_plan_ex(
         None
     };
     if let Some(ppd_target) = ppd_target {
-        let _ = Command::new(ppd_tool())
-            .args(["set", ppd_target])
-            .stdin(Stdio::null())
-            .output();
+        let _ = output_with_timeout(Command::new(ppd_tool()).args(["set", ppd_target]), PPD_TIMEOUT);
     }
 
     let cfg = config_file();
@@ -1210,11 +1483,16 @@ pub fn set_plan_ex(
             .unwrap_or("auto");
         let cooling_plan = if is_max { "performance" } else { norm.as_str() };
         let fb_eff = if is_max && fb == "auto" { "on" } else { fb };
-        cooling::sync_for_plan(cooling_plan, None, true, fb_eff, vf);
+        if !from_daemon {
+            cooling::sync_for_plan(cooling_plan, None, true, fb_eff, vf);
+        }
         if is_max {
             apply_max_performance_xset();
             apply_hdd_keep_awake();
         }
+    }
+    if from_daemon {
+        return (true, norm);
     }
     let s = daemon_socket_path();
     let daemon_took_it = s.exists()
@@ -1239,7 +1517,10 @@ pub fn timeouts_for_plan(plan: Option<&str>, data: Option<&Map<String, Value>>) 
             &owned
         }
     };
-    let mut p = normalize_plan(plan.unwrap_or(&active_plan()));
+    let mut p = match plan {
+        Some(name) => normalize_plan(name),
+        None => normalize_plan(&active_plan()),
+    };
     if !PLANS.contains(&p.as_str()) {
         p = "balanced".into();
     }
@@ -1638,4 +1919,209 @@ pub fn full_status() -> Map<String, Value> {
     };
     st.insert("handler_pid".into(), hpid);
     st
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_private_bus_address_passes_the_test_bus_check() {
+        let base = env::temp_dir().join(format!("nfua-power-busaddr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let private = base.join("system_bus_socket");
+        fs::write(&private, b"").unwrap();
+        let ok = format!("unix:path={}", private.display());
+        assert!(is_private_bus_address(&ok));
+        assert!(is_private_bus_address(&format!("{ok},guid=0123456789abcdef")));
+
+        for bad in [
+            "",
+            "unix:path=/run/dbus/system_bus_socket",
+            "unix:path=/run//dbus/system_bus_socket",
+            "unix:path=/run/./dbus/system_bus_socket",
+            "unix:path=/tmp/../run/dbus/system_bus_socket",
+            "unix:path=/var/run/dbus/system_bus_socket",
+            "unix:path=%2frun%2fdbus%2fsystem_bus_socket",
+            "unix:path=/run/dbus/../dbus/system_bus_socket",
+            "unix:abstract=/tmp/dbus-test",
+            "unix:runtime=yes",
+            "unix:path=relative/socket",
+            "unixexec:path=/usr/bin/dbus-daemon",
+            "systemd:",
+            "autolaunch:",
+            "unix:path=%zz",
+        ] {
+            assert!(!is_private_bus_address(bad), "{bad:?} must be refused");
+        }
+        // A multi-address list is refused if any entry reaches the real bus.
+        assert!(!is_private_bus_address(&format!(
+            "{ok};unix:path=/run/dbus/system_bus_socket"
+        )));
+        // A symlink into the real bus directory is refused too.
+        let link = base.join("link");
+        std::os::unix::fs::symlink("/run/dbus/system_bus_socket", &link).unwrap();
+        assert!(!is_private_bus_address(&format!("unix:path={}", link.display())));
+        let dirlink = base.join("dirlink");
+        std::os::unix::fs::symlink("/run/dbus", &dirlink).unwrap();
+        assert!(!is_private_bus_address(&format!(
+            "unix:path={}/system_bus_socket",
+            dirlink.display()
+        )));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn session_bus_check_refuses_the_real_runtime_dir() {
+        let uid = paths::real_uid();
+        assert!(!is_private_session_bus_address(&format!("unix:path=/run/user/{uid}/bus")));
+        assert!(!is_private_session_bus_address(&format!("unix:path=/run//user/{uid}/bus")));
+        assert!(!is_private_session_bus_address("unix:path=/run/user/12345/bus"));
+        assert!(is_private_session_bus_address("unix:path=/tmp/nfua-test-private/bus"));
+    }
+
+    #[test]
+    fn bounded_command_is_killed_at_its_deadline() {
+        let t0 = Instant::now();
+        let err = output_with_timeout(
+            Command::new("/bin/sleep").arg("5"),
+            Duration::from_millis(150),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        let out = output_with_timeout(
+            Command::new("/bin/echo").arg("hi"),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hi");
+    }
+
+    #[test]
+    fn sleep_button_defaults_to_sleep() {
+        let eff = key_table().effective(&Map::new());
+        assert_eq!(eff.get("sleep_button").and_then(Value::as_str), Some("sleep"));
+        assert_eq!(eff.get("sleep_button_battery").and_then(Value::as_str), Some("sleep"));
+    }
+
+    #[test]
+    fn can_cache_never_caches_unknown_and_respects_ttl() {
+        let mut cache = HashMap::new();
+        let t0 = Instant::now();
+        let mut calls = 0;
+
+        // First call fails -> "unknown", must NOT be cached.
+        let r1 = can_with(&mut cache, t0, "suspend", |_| {
+            calls += 1;
+            None
+        });
+        assert_eq!(r1, "unknown");
+        assert_eq!(calls, 1);
+        assert!(cache.is_empty());
+
+        // Next call immediately retries and succeeds -> cached.
+        let r2 = can_with(&mut cache, t0, "suspend", |_| {
+            calls += 1;
+            Some("yes".into())
+        });
+        assert_eq!(r2, "yes");
+        assert_eq!(calls, 2);
+
+        // Within TTL: served from cache without calling query again.
+        let r3 = can_with(&mut cache, t0 + Duration::from_secs(5), "suspend", |_| {
+            calls += 1;
+            Some("no".into())
+        });
+        assert_eq!(r3, "yes");
+        assert_eq!(calls, 2);
+
+        // After TTL expires: re-queried.
+        let r4 = can_with(&mut cache, t0 + CAN_CACHE_TTL + Duration::from_secs(1), "suspend", |_| {
+            calls += 1;
+            Some("no".into())
+        });
+        assert_eq!(r4, "no");
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn hdd_keep_awake_skips_sata_ssds_and_nvme() {
+        let root = env::temp_dir().join(format!("nfua-power-rot-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("sda/queue")).unwrap();
+        fs::create_dir_all(root.join("sdb/queue")).unwrap();
+        fs::create_dir_all(root.join("sdc/queue")).unwrap();
+        fs::create_dir_all(root.join("nvme0n1/queue")).unwrap();
+        fs::write(root.join("sda/queue/rotational"), "0\n").unwrap(); // SATA SSD
+        fs::write(root.join("sdb/queue/rotational"), "1\n").unwrap(); // Spinning HDD
+        // sdc has no rotational file
+        fs::write(root.join("nvme0n1/queue/rotational"), "1\n").unwrap(); // Non-sd device
+
+        assert!(!is_rotational_sd_device(&root, "sda"), "SATA SSD must be skipped");
+        assert!(is_rotational_sd_device(&root, "sdb"), "spinning HDD allowed");
+        assert!(!is_rotational_sd_device(&root, "sdc"), "unknown rotational skipped");
+        assert!(!is_rotational_sd_device(&root, "nvme0n1"), "non-sd skipped");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explicit_plan_timeouts_never_spawn_powerprofilesctl() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = env::temp_dir().join(format!(
+            "nfua-power-no-ppctl-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let hit = dir.join("ppctl-called");
+        let fake_ppctl = dir.join("fake-ppctl.sh");
+        fs::write(
+            &fake_ppctl,
+            format!("#!/bin/sh\necho called >> '{}'\nexit 1\n", hit.display()),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&fake_ppctl).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_ppctl, perms).unwrap();
+
+        let _env = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_ppctl = env::var_os("NFUA_POWER_PPCTL");
+        let prev_cfg = env::var_os("XDG_CONFIG_HOME");
+        // SAFETY: Test-only env setup; restored before return.
+        unsafe {
+            env::set_var("NFUA_POWER_PPCTL", &fake_ppctl);
+            env::set_var("XDG_CONFIG_HOME", &dir);
+        }
+
+        let empty = Map::new();
+        let bal = timeouts_for_plan(Some("balanced"), Some(&empty));
+        assert!(bal.contains_key("display_off"));
+        let all = all_plan_timeouts(Some(&empty));
+        assert_eq!(all.len(), PLANS.len());
+        let eff = settings(Some("balanced"), Some(&empty));
+        assert!(eff.contains_key("display_off"));
+
+        // Restore env before asserting so cleanup always runs cleanly.
+        unsafe {
+            match prev_ppctl {
+                Some(v) => env::set_var("NFUA_POWER_PPCTL", v),
+                None => env::remove_var("NFUA_POWER_PPCTL"),
+            }
+            match prev_cfg {
+                Some(v) => env::set_var("XDG_CONFIG_HOME", v),
+                None => env::remove_var("XDG_CONFIG_HOME"),
+            }
+        }
+
+        let spawned = hit.exists();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            !spawned,
+            "timeouts_for_plan / all_plan_timeouts / settings with explicit plan must NEVER spawn powerprofilesctl"
+        );
+    }
 }

@@ -503,6 +503,9 @@ impl WheelBurstCoalescer {
 }
 
 fn open_url_detached(url: &str) {
+    if !(url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:")) {
+        return;
+    }
     if let Ok(log_path) = env::var("NFUA_TERMINAL_OPEN_LOG") {
         if !log_path.is_empty() {
             if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
@@ -1775,9 +1778,7 @@ fn run_terminal(opts: LaunchOpts) -> i32 {
                     pkeys = PhysicalKeys::from_connection(&conn);
                 }
                 // XKB-aware clients get XKB NewKeyboardNotify / MapNotify instead.
-                Event::Unknown(ref raw)
-                    if xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) =>
-                {
+                ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
                     keymap = CoreKeymap::from_connection(&conn);
                     level3_mask = xkb::level3_mask(&conn, &keymap);
                     pkeys = PhysicalKeys::from_connection(&conn);
@@ -1891,6 +1892,14 @@ fn run_terminal(opts: LaunchOpts) -> i32 {
                                     .collect::<Vec<_>>()
                                     .join(" ")
                                     + " ";
+                                if cfg.safe_paste_warn {
+                                    let chk = inspect_paste(&joined);
+                                    if chk.needs_confirm {
+                                        modal = TermModal::SafePaste(chk);
+                                        need_repaint = true;
+                                        continue;
+                                    }
+                                }
                                 tabs[active_tab].active_pane().write_paste(&joined);
                                 need_repaint = true;
                                 continue;

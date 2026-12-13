@@ -4,7 +4,7 @@
 //! physical keys in every keyboard layout.
 
 use crate::snap::Dir;
-use nfua_common_rs::shm_surface::{PhysicalKeys, XK_DOWN, XK_LEFT, XK_RIGHT, XK_SPACE, XK_UP};
+use nfua_common_rs::shm_surface::{PhysicalKeys, XK_DOWN, XK_HOME, XK_LEFT, XK_RIGHT, XK_SPACE, XK_UP};
 use x11rb::protocol::xproto::{ConnectionExt as _, GrabMode, ModMask, Window};
 use x11rb::rust_connection::RustConnection;
 
@@ -20,7 +20,10 @@ const REAL: u16 = SHIFT | CTRL | ALT | SUPER;
 
 const XK_F4: u32 = 0xffc1;
 const XK_D: u32 = 0x64;
+const XK_M: u32 = 0x6d;
 const XK_Z: u32 = 0x7a;
+const XK_PAUSE: u32 = 0xff13;
+const XK_PRINT: u32 = 0xff61;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -32,11 +35,21 @@ pub enum Action {
     /// Desktop `n` places further.
     Desktop(i32),
     ShowDesktop,
+    /// Minimize all normal visible windows on the current desktop (`Super+M`).
+    MinimizeAll,
+    /// Restore windows minimized by `Super+M` (`Super+Shift+M`).
+    RestoreMinimizedAll,
+    /// Minimize all other windows on the current desktop, or restore them (`Super+Home`).
+    MinimizeOthersToggle,
+    /// Open Settings on the System About page (`Super+Pause`).
+    OpenSystemAbout,
+    /// Capture and save an instant full-screen screenshot (`Super+Print`).
+    QuickFullScreenshot,
     /// Carry the window to the monitor `n` places further (left to right, wrapping).
     MoveMonitor(i32),
 }
 
-const TABLE: [(u32, u16, &str, Action); 12] = [
+const TABLE: [(u32, u16, &str, Action); 17] = [
     (XK_F4, ALT, "Alt+F4", Action::Close),
     (XK_SPACE, ALT, "Alt+Space", Action::Menu),
     (XK_LEFT, SUPER, "Super+Left", Action::Snap(Dir::Left)),
@@ -47,6 +60,11 @@ const TABLE: [(u32, u16, &str, Action); 12] = [
     (XK_LEFT, SUPER | CTRL, "Super+Ctrl+Left", Action::Desktop(-1)),
     (XK_RIGHT, SUPER | CTRL, "Super+Ctrl+Right", Action::Desktop(1)),
     (XK_D, SUPER, "Super+D", Action::ShowDesktop),
+    (XK_M, SUPER, "Super+M", Action::MinimizeAll),
+    (XK_M, SUPER | SHIFT, "Super+Shift+M", Action::RestoreMinimizedAll),
+    (XK_HOME, SUPER, "Super+Home", Action::MinimizeOthersToggle),
+    (XK_PAUSE, SUPER, "Super+Pause", Action::OpenSystemAbout),
+    (XK_PRINT, SUPER, "Super+Print", Action::QuickFullScreenshot),
     (XK_LEFT, SUPER | SHIFT, "Super+Shift+Left", Action::MoveMonitor(-1)),
     (XK_RIGHT, SUPER | SHIFT, "Super+Shift+Right", Action::MoveMonitor(1)),
 ];
@@ -163,6 +181,42 @@ mod tests {
         assert_eq!(keys.find(114, SUPER | SHIFT | LOCK), Some(Action::MoveMonitor(1)));
         assert_eq!(keys.find(113, SUPER), Some(Action::Snap(Dir::Left)));
         assert_eq!(keys.find(114, SUPER | SHIFT | CTRL), None);
+    }
+
+    #[test]
+    fn super_everyday_shortcuts_are_bound_cleanly_without_collisions() {
+        let row = |name: &str| TABLE.iter().find(|t| t.2 == name).copied().unwrap();
+        assert_eq!(row("Super+M"), (XK_M, SUPER, "Super+M", Action::MinimizeAll));
+        assert_eq!(row("Super+Shift+M"), (XK_M, SUPER | SHIFT, "Super+Shift+M", Action::RestoreMinimizedAll));
+        assert_eq!(row("Super+Home"), (XK_HOME, SUPER, "Super+Home", Action::MinimizeOthersToggle));
+        assert_eq!(row("Super+Pause"), (XK_PAUSE, SUPER, "Super+Pause", Action::OpenSystemAbout));
+        assert_eq!(row("Super+Print"), (XK_PRINT, SUPER, "Super+Print", Action::QuickFullScreenshot));
+
+        // Super+M and Super+Shift+M share a physical keycode but stay distinct by modifier mask,
+        // while Super+Print never matches an unmodified Print press.
+        let keys = Keys {
+            bound: vec![
+                (58, SUPER, Action::MinimizeAll),
+                (58, SUPER | SHIFT, Action::RestoreMinimizedAll),
+                (110, SUPER, Action::MinimizeOthersToggle),
+                (127, SUPER, Action::OpenSystemAbout),
+                (107, SUPER, Action::QuickFullScreenshot),
+            ],
+            ..Keys::default()
+        };
+        assert_eq!(keys.find(58, SUPER), Some(Action::MinimizeAll));
+        assert_eq!(keys.find(58, SUPER | NUM | LOCK), Some(Action::MinimizeAll));
+        assert_eq!(keys.find(58, SUPER | SHIFT), Some(Action::RestoreMinimizedAll));
+        assert_eq!(keys.find(58, SUPER | SHIFT | GROUP), Some(Action::RestoreMinimizedAll));
+        assert_eq!(keys.find(58, SUPER | CTRL), None);
+        assert_eq!(keys.find(110, SUPER), Some(Action::MinimizeOthersToggle));
+        assert_eq!(keys.find(110, SUPER | NUM), Some(Action::MinimizeOthersToggle));
+        assert_eq!(keys.find(110, SUPER | SHIFT), None);
+        assert_eq!(keys.find(127, SUPER), Some(Action::OpenSystemAbout));
+        assert_eq!(keys.find(127, SUPER | LOCK), Some(Action::OpenSystemAbout));
+        assert_eq!(keys.find(107, SUPER), Some(Action::QuickFullScreenshot));
+        assert_eq!(keys.find(107, SUPER | NUM), Some(Action::QuickFullScreenshot));
+        assert_eq!(keys.find(107, 0), None);
     }
 
     #[test]

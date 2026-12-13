@@ -66,11 +66,31 @@ pub fn classify_caption_press(prev: Option<CaptionClick>, now: Instant, rx: i32,
     }
 }
 
+/// Which frameless caption button is armed by a left mouse-down, waiting for mouse-up inside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptionButton {
+    Min,
+    Max,
+    Close,
+}
+
+impl CaptionButton {
+    pub fn from_hit_id(id: &str) -> Option<Self> {
+        match id {
+            "btn:min" => Some(Self::Min),
+            "btn:max" => Some(Self::Max),
+            "btn:close" => Some(Self::Close),
+            _ => None,
+        }
+    }
+}
+
 /// Caption press state for one frameless window.
 #[derive(Debug, Default)]
 pub struct CaptionState {
     last: Option<CaptionClick>,
     pending: Option<PendingCaptionMove>,
+    pressed_btn: Option<CaptionButton>,
 }
 
 impl CaptionState {
@@ -104,6 +124,20 @@ impl CaptionState {
         Some(p)
     }
 
+    /// Arm a caption button (`min`, `max`, `close`) on mouse-down; it only triggers on mouse-up inside the same button.
+    pub fn press_button(&mut self, btn: CaptionButton) {
+        self.last = None;
+        self.pending = None;
+        self.pressed_btn = Some(btn);
+    }
+
+    /// Complete a caption button click on mouse-up: returns `Some(btn)` only if the pointer is still on `btn`.
+    pub fn release_button(&mut self, released_hit_id: Option<&str>) -> Option<CaptionButton> {
+        let armed = self.pressed_btn.take()?;
+        let hit = released_hit_id.and_then(CaptionButton::from_hit_id)?;
+        (hit == armed).then_some(armed)
+    }
+
     /// Button released (or the press otherwise ended) without a move.
     pub fn release(&mut self) {
         self.pending = None;
@@ -113,6 +147,7 @@ impl CaptionState {
     pub fn reset(&mut self) {
         self.last = None;
         self.pending = None;
+        self.pressed_btn = None;
     }
 
     pub fn is_pending(&self) -> bool {
@@ -226,5 +261,24 @@ mod tests {
         s.press(t0, 400, 10, SLOP);
         s.reset();
         assert_eq!(s.press(t0 + Duration::from_millis(50), 400, 10, SLOP), CaptionPress::ArmMove);
+    }
+
+    #[test]
+    fn caption_buttons_fire_only_on_matching_mouseup() {
+        let mut s = CaptionState::default();
+        // Press Close, release outside -> cancelled
+        s.press_button(CaptionButton::Close);
+        assert_eq!(s.release_button(None), None);
+        // Press Close, drag onto Max and release -> cancelled
+        s.press_button(CaptionButton::Close);
+        assert_eq!(s.release_button(Some("btn:max")), None);
+        // Press Close, release on Close -> fires once
+        s.press_button(CaptionButton::Close);
+        assert_eq!(s.release_button(Some("btn:close")), Some(CaptionButton::Close));
+        assert_eq!(s.release_button(Some("btn:close")), None);
+        // Focus loss resets armed button
+        s.press_button(CaptionButton::Min);
+        s.reset();
+        assert_eq!(s.release_button(Some("btn:min")), None);
     }
 }

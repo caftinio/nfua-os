@@ -30,6 +30,8 @@ pub const RESERVED: &[&str] = &[
     "syslog",
     "polkitd",
     "lightdm",
+    "nfua-dm",
+    "_nfua-dm",
     "sshd",
     "administrator",
     "guest",
@@ -310,6 +312,8 @@ mod tests {
         assert!(problem("alice", &[], &[]).is_none());
         assert!(problem("Alice", &[], &[]).is_some());
         assert!(problem("root", &[], &[]).is_some());
+        assert!(problem("nfua-dm", &[], &[]).is_some());
+        assert!(problem("_nfua-dm", &[], &[]).is_some());
         assert!(problem("alice", &["alice".into()], &[]).is_some());
         assert!(problem("devs", &[], &["devs".into()]).is_some());
         assert!(display_problem("Alice Smith").is_none());

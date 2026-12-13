@@ -51,6 +51,8 @@ pub mod postinstall;
 pub mod probe;
 pub mod runner;
 pub mod shrink;
+pub mod squashfs;
+pub mod stale_mounts;
 pub mod system;
 pub mod ui;
 

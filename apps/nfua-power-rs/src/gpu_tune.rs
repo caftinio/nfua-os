@@ -21,7 +21,7 @@
 //!    without a method (or no helper at all) is ignored quietly, and one failing call never stops
 //!    the other.
 //!
-//! Unit tests, hidden test sessions, automation sessions (`CLAUDE*`, `NFUA_AUTOMATION`),
+//! Unit tests, hidden test sessions, automation sessions (agent-session env, `NFUA_AUTOMATION`),
 //! `NFUA_POWER_TEST` and `NFUA_POWER_DRY_RUN` never reach the real tool or the real bus.
 
 use crate::cooling;
@@ -33,7 +33,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -236,18 +236,105 @@ pub fn plan_steps(plan: &str, gpu_json: Option<&Value>, nvidia_present: bool) ->
     plan_steps_for(plan, PowerSource::DESKTOP, gpu_json, nvidia_present)
 }
 
+const PCI_DEVICES_DIR: &str = "/sys/bus/pci/devices";
+const NVIDIA_VENDOR: &str = "0x10de";
+
+fn normal_pci_bus(bus: &str) -> String {
+    let b = bus.trim().to_ascii_lowercase();
+    match b.split_once(':') {
+        Some((dom, rest)) if rest.matches(':').count() == 1 => match u32::from_str_radix(dom, 16) {
+            Ok(d) => format!("{d:04x}:{rest}"),
+            Err(_) => b,
+        },
+        _ => b,
+    }
+}
+
+/// Detect the 0-based NVIDIA GPU index for `nvidia-settings` (`[gpu:<idx>]`) without waking
+/// RTD3-suspended cards:
+/// 1. Explicit `gpu_index` in `gpu.json` if set.
+/// 2. Matching `card` PCI bus in `gpu.json` against NVIDIA display PCI devices (sorted by bus).
+/// 3. The NVIDIA display PCI device with `boot_vga == 1` on multi-GPU setups.
+/// 4. Safe fallback to `0` (`[gpu:0]`).
+pub fn detect_nvidia_gpu_index_in(pci_dir: &Path, gpu_json: Option<&Value>) -> u32 {
+    if let Some(idx) = gpu_json
+        .and_then(|v| v.get("gpu_index"))
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+    {
+        return idx;
+    }
+    let Ok(rd) = fs::read_dir(pci_dir) else {
+        return 0;
+    };
+    let read = |p: PathBuf| fs::read_to_string(p).map(|s| s.trim().to_string()).unwrap_or_default();
+    let mut nv_gpus: Vec<(String, bool)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_string();
+            let dir = e.path();
+            let vendor = read(dir.join("vendor"));
+            let class = read(dir.join("class"));
+            if vendor.eq_ignore_ascii_case(NVIDIA_VENDOR)
+                && class.to_ascii_lowercase().starts_with("0x03")
+            {
+                let boot_vga = read(dir.join("boot_vga")) == "1";
+                Some((normal_pci_bus(&name), boot_vga))
+            } else {
+                None
+            }
+        })
+        .collect();
+    nv_gpus.sort_by(|a, b| a.0.cmp(&b.0));
+    if nv_gpus.is_empty() {
+        return 0;
+    }
+    if let Some(card) = gpu_json.and_then(|v| v.get("card")).and_then(Value::as_str) {
+        let want = normal_pci_bus(card);
+        if let Some(pos) = nv_gpus.iter().position(|(bus, _)| *bus == want) {
+            return pos as u32;
+        }
+    }
+    nv_gpus
+        .iter()
+        .position(|(_, boot_vga)| *boot_vga)
+        .map(|pos| pos as u32)
+        .unwrap_or(0)
+}
+
+pub fn detect_nvidia_gpu_index(gpu_json: Option<&Value>) -> u32 {
+    detect_nvidia_gpu_index_in(Path::new(PCI_DEVICES_DIR), gpu_json)
+}
+
 /// [`plan_steps`] for a given power source.
+#[cfg(test)]
 pub fn plan_steps_for(
     plan: &str,
     src: PowerSource,
     gpu_json: Option<&Value>,
     nvidia_present: bool,
 ) -> Option<Steps> {
+    let idx = gpu_json
+        .and_then(|v| v.get("gpu_index"))
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0);
+    plan_steps_for_gpu(plan, src, gpu_json, nvidia_present, idx)
+}
+
+/// [`plan_steps_for`] targeting a specific detected NVIDIA GPU index (`[gpu:<gpu_index>]`).
+pub fn plan_steps_for_gpu(
+    plan: &str,
+    src: PowerSource,
+    gpu_json: Option<&Value>,
+    nvidia_present: bool,
+    gpu_index: u32,
+) -> Option<Steps> {
     let g = gpu_plan_for_source(plan, src)?;
     let nvidia_args = (nvidia_present && powermizer_follows_plan(gpu_json)).then(|| {
         vec![
             "-a".to_string(),
-            format!("[gpu:0]/GpuPowerMizerMode={}", g.powermizer.value()),
+            format!("[gpu:{gpu_index}]/GpuPowerMizerMode={}", g.powermizer.value()),
         ]
     });
     Some(Steps {
@@ -347,42 +434,137 @@ pub fn dispatch_for(plan: &str, src: PowerSource, wait: Option<Duration>) -> Out
     dispatch_with_gate(plan, src, wait, Gate::current())
 }
 
+struct DesiredJob {
+    plan: String,
+    src: PowerSource,
+    nv: Option<PathBuf>,
+    steps: Steps,
+}
+
+struct WorkerSlot {
+    desired: Option<DesiredJob>,
+    waiters: Vec<mpsc::Sender<Vec<String>>>,
+}
+
+/// Single dedicated serialized worker consuming a coalesced latest-desired `(plan, PowerSource)` slot
+/// so rapid plan / AC-battery transitions never race out-of-order across detached threads.
+struct GpuWorker {
+    slot: Mutex<WorkerSlot>,
+    cv: Condvar,
+}
+
+impl GpuWorker {
+    fn start<F>(exec: F) -> Arc<Self>
+    where
+        F: Fn(DesiredJob) -> Vec<String> + Send + 'static,
+    {
+        let w = Arc::new(Self {
+            slot: Mutex::new(WorkerSlot {
+                desired: None,
+                waiters: Vec::new(),
+            }),
+            cv: Condvar::new(),
+        });
+        let bg = Arc::clone(&w);
+        let _ = thread::Builder::new()
+            .name("nfua-power-gpu".into())
+            .spawn(move || loop {
+                let (job, waiters) = {
+                    let mut g = bg.slot.lock().unwrap_or_else(|e| {
+                        eprintln!("nfua-powerd: warning: GpuWorker mutex poisoned; recovering");
+                        e.into_inner()
+                    });
+                    while g.desired.is_none() {
+                        g = bg.cv.wait(g).unwrap_or_else(|e| {
+                            eprintln!("nfua-powerd: warning: GpuWorker condvar mutex poisoned; recovering");
+                            e.into_inner()
+                        });
+                    }
+                    let job = g.desired.take().unwrap();
+                    let waiters = std::mem::take(&mut g.waiters);
+                    (job, waiters)
+                };
+                let notes = exec(job);
+                for tx in waiters {
+                    let _ = tx.send(notes.clone());
+                }
+            });
+        w
+    }
+
+    fn submit(&self, job: DesiredJob, wait: Option<Duration>) -> Outcome {
+        let rx = {
+            let mut g = self.slot.lock().unwrap_or_else(|e| {
+                eprintln!("nfua-powerd: warning: GpuWorker mutex poisoned; recovering");
+                e.into_inner()
+            });
+            g.desired = Some(job);
+            let rx = if wait.is_some() {
+                let (tx, rx) = mpsc::channel();
+                g.waiters.push(tx);
+                Some(rx)
+            } else {
+                None
+            };
+            self.cv.notify_one();
+            rx
+        };
+        match (wait, rx) {
+            (Some(d), Some(rx)) => match rx.recv_timeout(d.min(TIMEOUT)) {
+                Ok(notes) => Outcome::Done(notes),
+                Err(_) => Outcome::Pending,
+            },
+            _ => Outcome::Pending,
+        }
+    }
+}
+
+fn live_worker() -> &'static Arc<GpuWorker> {
+    static WORKER: OnceLock<Arc<GpuWorker>> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        GpuWorker::start(|job| {
+            let _ = (&job.plan, job.src);
+            let deadline = Instant::now() + TIMEOUT;
+            let mut notes = Vec::new();
+            if let (Some(exe), Some(args)) = (job.nv, job.steps.nvidia_args.as_ref()) {
+                if let Err(e) = run_nvidia_settings(&exe, args, deadline) {
+                    notes.push(e);
+                }
+            }
+            match power::safe_system_bus() {
+                Ok(bus) => {
+                    notes.extend(run_helper_calls(&job.steps, |m, p| call_helper(&bus, m, p)))
+                }
+                Err(e) => notes.push(e),
+            }
+            notes
+        })
+    })
+}
+
 pub fn dispatch_with_gate(plan: &str, src: PowerSource, wait: Option<Duration>, gate: Gate) -> Outcome {
     if let Some(why) = gate.refusal() {
         return Outcome::Skipped(format!("GPU tuning skipped ({why})"));
     }
     let gpu_json = read_gpu_json(&gpu_settings_file());
     let nv = nvidia_settings_exe();
-    let Some(steps) = plan_steps_for(plan, src, gpu_json.as_ref(), nv.is_some()) else {
+    let gpu_index = if nv.is_some() {
+        detect_nvidia_gpu_index(gpu_json.as_ref())
+    } else {
+        0
+    };
+    let Some(steps) = plan_steps_for_gpu(plan, src, gpu_json.as_ref(), nv.is_some(), gpu_index) else {
         return Outcome::Skipped(format!("GPU tuning skipped (unknown plan {plan:?})"));
     };
-    let (tx, rx) = mpsc::channel();
-    let spawned = thread::Builder::new()
-        .name("nfua-power-gpu".into())
-        .spawn(move || {
-            let deadline = Instant::now() + TIMEOUT;
-            let mut notes = Vec::new();
-            if let (Some(exe), Some(args)) = (nv, steps.nvidia_args.as_ref()) {
-                if let Err(e) = run_nvidia_settings(&exe, args, deadline) {
-                    notes.push(e);
-                }
-            }
-            match power::safe_system_bus() {
-                Ok(bus) => notes.extend(run_helper_calls(&steps, |m, p| call_helper(&bus, m, p))),
-                Err(e) => notes.push(e),
-            }
-            let _ = tx.send(notes);
-        });
-    if spawned.is_err() {
-        return Outcome::Skipped("GPU tuning skipped (no thread)".into());
-    }
-    match wait {
-        Some(d) => match rx.recv_timeout(d.min(TIMEOUT)) {
-            Ok(notes) => Outcome::Done(notes),
-            Err(_) => Outcome::Pending,
+    live_worker().submit(
+        DesiredJob {
+            plan: plan.to_string(),
+            src,
+            nv,
+            steps,
         },
-        None => Outcome::Pending,
-    }
+        wait,
+    )
 }
 
 #[cfg(test)]
@@ -423,6 +605,67 @@ mod tests {
         assert_eq!(gpu_plan_for("BALANCED").unwrap().helper_plan, "balanced");
         assert_eq!(gpu_plan_for("turbo"), None);
         assert_eq!(gpu_plan_for(""), None);
+    }
+
+    #[test]
+    fn test_serialized_worker_coalesces_to_latest_desired_plan() {
+        let log = Arc::new(Mutex::new(Vec::<(String, PowerSource)>::new()));
+        let gate_rx = Arc::new((Mutex::new(false), Condvar::new()));
+        let log_bg = Arc::clone(&log);
+        let gate_bg = Arc::clone(&gate_rx);
+        let worker = GpuWorker::start(move |job| {
+            let is_first = {
+                let mut l = log_bg.lock().unwrap();
+                l.push((job.plan.clone(), job.src));
+                l.len() == 1
+            };
+            if is_first {
+                let (m, cv) = &*gate_bg;
+                let mut g = m.lock().unwrap();
+                while !*g {
+                    g = cv.wait(g).unwrap();
+                }
+            }
+            Vec::new()
+        });
+        let mk = |plan: &str, src: PowerSource| DesiredJob {
+            plan: plan.into(),
+            src,
+            nv: None,
+            steps: plan_steps_for(plan, src, None, false).unwrap(),
+        };
+        let _ = worker.submit(mk("power-saver", PowerSource::LAPTOP_BATTERY), None);
+        let dl = Instant::now() + Duration::from_secs(1);
+        while log.lock().unwrap().is_empty() && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let _ = worker.submit(mk("balanced", PowerSource::LAPTOP_AC), None);
+        let _ = worker.submit(mk("performance", PowerSource::LAPTOP_AC), None);
+        let w_handle = {
+            let w2 = Arc::clone(&worker);
+            thread::spawn(move || {
+                w2.submit(
+                    mk("max-performance", PowerSource::LAPTOP_AC),
+                    Some(Duration::from_secs(2)),
+                )
+            })
+        };
+        thread::sleep(Duration::from_millis(20));
+        {
+            let (m, cv) = &*gate_rx;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        assert_eq!(w_handle.join().unwrap(), Outcome::Done(Vec::new()));
+        let seen = log.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![
+                ("power-saver".to_string(), PowerSource::LAPTOP_BATTERY),
+                ("max-performance".to_string(), PowerSource::LAPTOP_AC),
+            ],
+            "intermediate rapid plans must coalesce to latest desired slot"
+        );
     }
 
     #[test]
@@ -602,5 +845,42 @@ mod tests {
         assert!(is_benign_dbus_error("org.freedesktop.DBus.Error.ServiceUnknown"));
         assert!(!is_benign_dbus_error("org.freedesktop.DBus.Error.AccessDenied"));
         assert!(is_benign_dbus_error("org.freedesktop.DBus.Error.UnknownObject"));
+    }
+
+    #[test]
+    fn test_multi_gpu_index_detection_and_fallback() {
+        let root = std::env::temp_dir().join(format!("nfua-power-nvidx-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        // Empty / missing dir falls back safely to [gpu:0].
+        assert_eq!(detect_nvidia_gpu_index_in(&root, None), 0);
+
+        // Two NVIDIA GPUs where the second drives the display (boot_vga=1) + an NVIDIA audio function.
+        let mk = |bus: &str, vendor: &str, class: &str, boot: &str| {
+            let d = root.join(bus);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("vendor"), format!("{vendor}\n")).unwrap();
+            fs::write(d.join("class"), format!("{class}\n")).unwrap();
+            fs::write(d.join("boot_vga"), format!("{boot}\n")).unwrap();
+        };
+        mk("0000:00:02.0", "0x8086", "0x030000", "0"); // Intel iGPU ignored
+        mk("0000:0a:00.0", "0x10de", "0x030200", "0"); // NVIDIA GPU 0 (compute)
+        mk("0000:0a:00.1", "0x10de", "0x040300", "0"); // NVIDIA audio ignored
+        mk("0000:2b:00.0", "0x10de", "0x030000", "1"); // NVIDIA GPU 1 (display)
+
+        assert_eq!(detect_nvidia_gpu_index_in(&root, None), 1);
+        let steps = plan_steps_for_gpu("max-performance", PowerSource::DESKTOP, None, true, 1).unwrap();
+        assert_eq!(steps.nvidia_args.unwrap()[1], "[gpu:1]/GpuPowerMizerMode=1");
+
+        // Matching card PCI bus in gpu.json overrides boot_vga.
+        let pick0 = json!({"card": "00000000:0A:00.0"});
+        assert_eq!(detect_nvidia_gpu_index_in(&root, Some(&pick0)), 0);
+
+        // Explicit gpu_index overrides everything.
+        let explicit = json!({"gpu_index": 2});
+        assert_eq!(detect_nvidia_gpu_index_in(&root, Some(&explicit)), 2);
+        let s2 = plan_steps_for("performance", PowerSource::DESKTOP, Some(&explicit), true).unwrap();
+        assert_eq!(s2.nvidia_args.unwrap()[1], "[gpu:2]/GpuPowerMizerMode=0");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

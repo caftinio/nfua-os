@@ -1483,6 +1483,7 @@ pub fn render_error_box(
     sugs: &[Suggestion],
     hover: Option<ErrorHit>,
     pressed: Option<ErrorHit>,
+    focus: ErrorHit,
     pal: &Palette,
     scale: f32,
 ) {
@@ -1552,6 +1553,7 @@ pub fn render_error_box(
             let Some(sug) = sugs.get(i) else { break };
             let is_hov = hover == Some(ErrorHit::Suggest(i));
             let is_prs = pressed == Some(ErrorHit::Suggest(i));
+            let is_foc = focus == ErrorHit::Suggest(i);
             if modern {
                 let bg = if is_prs {
                     mix_rgb(tok.card2, tok.accent, 0.22)
@@ -1560,16 +1562,16 @@ pub fn render_error_box(
                 } else {
                     tok.card2
                 };
-                let bdr = if is_prs {
-                    tok.accent
+                let (bw, bdr) = if is_prs || is_foc {
+                    (focus_border_px(scale), tok.accent)
                 } else if is_hov {
-                    mix_rgb(tok.border_strong, tok.accent, 0.45)
+                    (b1, mix_rgb(tok.border_strong, tok.accent, 0.45))
                 } else {
-                    tok.border_strong
+                    (b1, tok.border_strong)
                 };
                 let rr = ModernTokens::radius_px(tok.r_input, r.w, r.h, scale);
                 fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rr, bg);
-                stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, rr, b1, bdr);
+                stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, rr, bw, bdr);
             } else {
                 let bg = if is_prs {
                     pal.pressed
@@ -1578,13 +1580,15 @@ pub fn render_error_box(
                 } else {
                     pal.button
                 };
-                let bdr = if is_hov {
+                let bdr = if is_foc {
+                    pal.accent
+                } else if is_hov {
                     pal.button_hover_line
                 } else {
                     pal.button_border
                 };
                 surf.fill_rect(r.x, r.y, r.w, r.h, bg);
-                surf.stroke_rect(r.x, r.y, r.w, r.h, b1, bdr);
+                surf.stroke_rect(r.x, r.y, r.w, r.h, if is_foc { b1.max(2) } else { b1 }, bdr);
             }
             let lbl = if !sug.detail.is_empty() && !sug.detail.eq_ignore_ascii_case(&sug.label) {
                 let det_tr = i18n::tr_dyn(&sug.detail);
@@ -1618,8 +1622,8 @@ pub fn render_error_box(
             None,
             false,
             true,
-            false,
-            false,
+            focus == ErrorHit::Search,
+            focus == ErrorHit::Search,
             hover == Some(ErrorHit::Search),
             pressed == Some(ErrorHit::Search),
             pal,
@@ -1634,8 +1638,8 @@ pub fn render_error_box(
         None,
         false,
         true,
-        true,
-        true,
+        focus == ErrorHit::Ok,
+        focus == ErrorHit::Ok,
         hover == Some(ErrorHit::Ok),
         pressed == Some(ErrorHit::Ok),
         pal,
@@ -1696,7 +1700,7 @@ mod tests {
         assert_eq!(i18n::tr_locale("uk", "Run"), "Виконати");
         assert_eq!(
             i18n::tr_locale("uk", DESCRIPTION),
-            "Введіть назву програми, папки, документа або вебадресу, і вона відкриється."
+            "Введіть назву програми, теки, документа або вебадресу, і вона відкриється."
         );
         assert_eq!(i18n::tr_locale("uk", "Open:"), "Відкрити:");
         assert_eq!(i18n::tr_locale("uk", "Browse..."), "Огляд...");

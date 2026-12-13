@@ -1790,6 +1790,7 @@ fn show_choice_popup(
     };
 
     let mut result: Option<Choice> = None;
+    let mut pressed_row: Option<usize> = None;
     let mut open = true;
     while open {
         let mut dirty = false;
@@ -1832,19 +1833,24 @@ fn show_choice_popup(
                     if rx < 0 || rx >= pop_w || ry < 0 || ry >= pop_h {
                         open = false;
                     } else if bp.detail == 1 {
-                        if let Some(idx) = row_at(ry) {
-                            result = Some(choices[idx].0);
-                            open = false;
+                        // Arm on press; commit only on matching ButtonRelease over the same row.
+                        pressed_row = row_at(ry);
+                        if pressed_row != hover {
+                            hover = pressed_row;
+                            dirty = true;
                         }
                     }
                 }
                 Event::ButtonRelease(br) if br.detail == 1 => {
+                    let pr = pressed_row.take();
                     let rx = i32::from(br.root_x) - px;
                     let ry = i32::from(br.root_y) - py;
                     if rx >= 0 && rx < pop_w && ry >= 0 && ry < pop_h {
                         if let Some(idx) = row_at(ry) {
-                            result = Some(choices[idx].0);
-                            open = false;
+                            if pr == Some(idx) {
+                                result = Some(choices[idx].0);
+                                open = false;
+                            }
                         }
                     }
                 }
@@ -2011,6 +2017,8 @@ pub fn run_window(opts: RunOpts) -> Result<(), String> {
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
     let pkeys = PhysicalKeys::from_connection(&conn);
     let mut last_refresh = Instant::now();
+    let mut pressed_target: Option<HoverTarget> = None;
+    let mut right_press_app: Option<usize> = None;
     let mut running = true;
     let mut x_lost: Option<String> = None;
 
@@ -2100,6 +2108,7 @@ pub fn run_window(opts: RunOpts) -> Result<(), String> {
                         }
                         let ly = ly_view + app.scroll_y;
                         let strips = app.strip_items();
+                        let mut hit_strip = false;
                         for (idx, rc, _) in app.strip_cells(&lay) {
                             if rc.contains(lx, ly) {
                                 app.drag = Some(DragState {
@@ -2110,9 +2119,33 @@ pub fn run_window(opts: RunOpts) -> Result<(), String> {
                                     cur_ly: ly,
                                     active: false,
                                 });
+                                hit_strip = true;
                                 break;
                             }
                         }
+                        if !hit_strip {
+                            let target = app.hit_test(lx, ly_view);
+                            pressed_target = match target {
+                                HoverTarget::Toggle
+                                | HoverTarget::AppCombo(_)
+                                | HoverTarget::SysCombo(_) => Some(target),
+                                _ => None,
+                            };
+                        } else {
+                            pressed_target = None;
+                        }
+                    } else if bp.detail == 3 {
+                        let lay = app.layout();
+                        let ly = ly_view + app.scroll_y;
+                        right_press_app = if ly >= lay.app_list_y
+                            && ly < lay.app_list_y + lay.app_list_h
+                            && lx >= PAD_L
+                            && lx < PAD_L + lay.content_w
+                        {
+                            Some(((ly - lay.app_list_y) / ITEM_ROW_H) as usize)
+                        } else {
+                            None
+                        };
                     }
                 }
                 Event::ButtonRelease(br) if br.event == zwin.window => {
@@ -2121,6 +2154,7 @@ pub fn run_window(opts: RunOpts) -> Result<(), String> {
                     let ly = ly_view + app.scroll_y;
 
                     if br.detail == 1 {
+                        let armed_target = pressed_target.take();
                         if app.scroll_drag.take().is_some() {
                             dirty = true;
                             continue;
@@ -2163,32 +2197,35 @@ pub fn run_window(opts: RunOpts) -> Result<(), String> {
                         }
 
                         let lay = app.layout();
-                        // Toggle click
-                        if LRect::new(PAD_L, lay.toggle_y, lay.content_w, TOGGLE_H).contains(lx, ly)
+                        let release_target = app.hit_test(lx, ly_view);
+                        if armed_target != Some(release_target) {
+                            continue;
+                        }
+                        // Toggle click (only when press+release matched Toggle)
+                        if release_target == HoverTarget::Toggle
+                            && LRect::new(PAD_L, lay.toggle_y, lay.content_w, TOGGLE_H)
+                                .contains(lx, ly)
                         {
                             app.on_toggle_hide_new();
                             dirty = true;
                             continue;
                         }
 
-                        // Combo click (app or system list)
-                        let mut picked_combo: Option<(String, Choice, bool, LRect)> = None;
-                        for (i, it) in app.apps.iter().enumerate() {
-                            let cr = lay.combo_rect(lay.app_list_y, i);
-                            if !it.locked && cr.contains(lx, ly) {
-                                picked_combo = Some((it.id.clone(), it.choice, false, cr));
-                                break;
-                            }
-                        }
-                        if picked_combo.is_none() {
-                            for (i, it) in app.sysi.iter().enumerate() {
-                                let cr = lay.combo_rect(lay.sys_list_y, i);
-                                if !it.locked && cr.contains(lx, ly) {
-                                    picked_combo = Some((it.id.clone(), it.choice, true, cr));
-                                    break;
-                                }
-                            }
-                        }
+                        // Combo click (only when press+release matched the same combo)
+                        let picked_combo: Option<(String, Choice, bool, LRect)> =
+                            match release_target {
+                                HoverTarget::AppCombo(i) => app.apps.get(i).and_then(|it| {
+                                    let cr = lay.combo_rect(lay.app_list_y, i);
+                                    (!it.locked && cr.contains(lx, ly))
+                                        .then(|| (it.id.clone(), it.choice, false, cr))
+                                }),
+                                HoverTarget::SysCombo(i) => app.sysi.get(i).and_then(|it| {
+                                    let cr = lay.combo_rect(lay.sys_list_y, i);
+                                    (!it.locked && cr.contains(lx, ly))
+                                        .then(|| (it.id.clone(), it.choice, true, cr))
+                                }),
+                                _ => None,
+                            };
                         if let Some((iid, cur_ch, is_sys, cr)) = picked_combo {
                             let (win_rx, win_ry) = conn
                                 .translate_coordinates(zwin.window, zwin.root, 0, 0)
@@ -2228,6 +2265,7 @@ pub fn run_window(opts: RunOpts) -> Result<(), String> {
                             dirty = true;
                         }
                     } else if br.detail == 3 {
+                        let armed_row = right_press_app.take();
                         // Right-click on a non-running app row -> Forget confirmation (No default)
                         let lay = app.layout();
                         if ly >= lay.app_list_y
@@ -2236,6 +2274,9 @@ pub fn run_window(opts: RunOpts) -> Result<(), String> {
                             && lx < PAD_L + lay.content_w
                         {
                             let idx = ((ly - lay.app_list_y) / ITEM_ROW_H) as usize;
+                            if armed_row != Some(idx) {
+                                continue;
+                            }
                             if let Some(it) = app.apps.get(idx) {
                                 if !it.system && !it.running {
                                     let iid = it.id.clone();

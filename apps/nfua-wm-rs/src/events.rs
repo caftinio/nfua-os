@@ -4,7 +4,9 @@ use crate::client::WinType;
 use crate::ewmh::{Atoms, ALL_DESKTOPS};
 use crate::frame::{edge_cursor, Button, Hit};
 use crate::geom::{Extents, Rect, ResizeEdges, MAX_DIM};
-use crate::wm::{buttons_of, debug, is_alt_drag_press, may_move, DragOp, GeomRequest, Leave, Wm, WM_STATE_ICONIC};
+use crate::wm::{
+    buttons_of, debug, is_alt_drag_press, may_move, user_resizing, DragOp, GeomRequest, Leave, Wm, WM_STATE_ICONIC,
+};
 use crate::xi2;
 use nfua_common_rs::xcursor::CursorKind;
 use std::time::Instant;
@@ -51,6 +53,8 @@ pub struct Pointer {
     /// Right button went down on this window's title bar.
     menu_press: Option<Window>,
     keymap_changed: bool,
+    /// One or more non-grab FocusIn/FocusOut events arrived; coalesce into one `sync_focus()`.
+    focus_dirty: bool,
 }
 
 /// Whether `ev` may be handled before a motion still waiting during a drag. Only what the moving
@@ -86,6 +90,7 @@ impl Wm {
             match self.next_event()? {
                 Some(Event::MotionNotify(m)) => {
                     saw_event = true;
+                    self.note_server_time(m.time);
                     if self.drag.is_some() {
                         self.record_drag_motion(m.root_x.into(), m.root_y.into(), m.time);
                     }
@@ -106,10 +111,13 @@ impl Wm {
                 None if ptr.motion.is_some() => self.flush_motion(ptr),
                 // These ask the server questions, which can bring in further events.
                 None if std::mem::take(&mut ptr.keymap_changed) => self.keymap_changed(),
+                None if std::mem::take(&mut ptr.focus_dirty) => self.sync_focus(),
                 None if !self.recheck.is_empty() => self.settle_redirects(),
                 None => break,
             }
         }
+        self.paint_pending();
+        self.flush_alpha_shapes(Instant::now());
         self.sync_shm_idle(Instant::now(), saw_event);
         self.x.conn.flush().map_err(|e| format!("lost the X connection: {e}"))?;
         Ok(Flow::Continue)
@@ -131,48 +139,90 @@ impl Wm {
             Event::DestroyNotify(e) => e.event,
             _ => return,
         };
-        if self.clients.contains_key(&parent) {
+        // Embedded children (Chromium, Electron) reconfigure on every tick of an interactive resize:
+        // looking again then would ask the server about every child per tick. `end_drag` looks once.
+        if self.clients.contains_key(&parent) && !user_resizing(self.drag.as_ref(), self.glued(), parent) {
             self.recheck.insert(parent);
         }
     }
 
+    fn note_event_time(&mut self, ev: &Event) {
+        let time = match ev {
+            Event::MotionNotify(e) => e.time,
+            Event::ButtonPress(e) => e.time,
+            Event::ButtonRelease(e) => e.time,
+            Event::KeyPress(e) => e.time,
+            Event::KeyRelease(e) => e.time,
+            Event::PropertyNotify(e) => e.time,
+            Event::EnterNotify(e) => e.time,
+            Event::LeaveNotify(e) => e.time,
+            _ => 0,
+        };
+        self.note_server_time(time);
+    }
+
     fn handle(&mut self, ev: Event, ptr: &mut Pointer) -> Flow {
+        self.note_event_time(&ev);
         self.note_child_change(&ev);
         match ev {
             Event::SelectionClear(e) if e.owner == self.x.check => return Flow::Replaced,
             Event::MapRequest(e) => self.on_map_request(e),
             Event::UnmapNotify(e) => self.on_unmap(e),
             Event::DestroyNotify(e) => {
+                self.alpha_destroyed(e.window);
                 self.popup_gone(e.window);
                 self.unmanage(e.window, Leave::Gone);
                 self.sync.forget(&self.x.conn, e.window);
             }
             // Menus and other unmanaged windows have frame counters as well.
             Event::MapNotify(e) if e.event == self.x.root => {
-                self.watch_unmanaged(e.window);
+                self.watch_unmanaged(e.window, true);
                 if e.override_redirect {
                     self.popup_mapped(e.window);
+                    self.consider_alpha_shape(e.window);
                 }
             }
             Event::ReparentNotify(e) => {
-                // Somebody (an embedder, a tray) took the window out of our frame.
-                if self.clients.get(&e.window).is_some_and(|c| c.frame != e.parent) {
+                // Somebody (an embedder, a tray) took the window out of our current frame.
+                // Match `e.event == c.frame` so a stale ReparentNotify from an earlier unmanage
+                // cannot destroy a freshly re-managed window.
+                if self.clients.get(&e.window).is_some_and(|c| e.event == c.frame && e.parent != c.frame) {
                     self.unmanage(e.window, Leave::Gone);
                 }
+                // Taken away from the root (not into one of our frames): its alpha watch ends, its
+                // destruction would no longer be seen.
+                if e.parent != self.x.root && !self.frames.contains_key(&e.parent) {
+                    self.alpha_left(e.window);
+                }
                 // An embedded window still waits for its answers.
-                self.watch_unmanaged(e.window);
+                self.watch_unmanaged(e.window, e.parent == self.x.root);
             }
             Event::ConfigureRequest(e) => self.on_configure_request(e),
             Event::ConfigureNotify(e) if e.window == self.x.root => self.screen_changed(),
             Event::ConfigureNotify(e) => {
+                // Real size changes only (any client can send a synthetic one); a managed popup
+                // reports through its frame.
+                let real = e.response_type & 0x80 == 0;
+                let framed = self.clients.get(&e.window).is_some_and(|c| c.frame == e.event);
+                if real && (e.event == e.window || e.event == self.x.root || framed) {
+                    self.alpha_resized(e.window, e.width, e.height);
+                }
+                // A menu or tooltip with a frame counter moved: pace it by the output it is on now.
+                if e.event == self.x.root && self.sync.watches(e.window) && !self.clients.contains_key(&e.window) {
+                    let r = Rect::new(e.x.into(), e.y.into(), e.width.into(), e.height.into());
+                    self.sync.place(e.window, r);
+                }
                 let client = self.clients.get_mut(&e.window).filter(|c| c.frame == e.event);
                 if let Some(r) = client.and_then(|c| c.redirect.as_mut()) {
                     r.configured(&self.x.conn, (e.width.into(), e.height.into()));
                 }
             }
             Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => self.screen_changed(),
-            Event::ShapeNotify(e) if self.clients.contains_key(&e.affected_window) => {
-                self.refresh_shape(e.affected_window);
+            Event::ShapeNotify(e) => {
+                self.alpha_shape_changed(e.affected_window, e.shape_kind, e.sequence);
+                if self.clients.contains_key(&e.affected_window) {
+                    self.refresh_shape(e.affected_window);
+                }
             }
             Event::PropertyNotify(e) => self.on_property(e),
             Event::ClientMessage(e) => self.on_message(&e),
@@ -193,16 +243,19 @@ impl Wm {
                 self.refresh_drag_modifiers();
             }
             Event::XinputRawKeyRelease(e) => {
-                let hook = self.raw.as_mut().and_then(|r| r.released(e.detail));
+                let hook = self.raw.as_mut().and_then(|r| r.released(&self.x.conn, self.x.root, e.detail));
                 hook.into_iter().for_each(|h| xi2::launch(h, self.conf.raw_input_hooks));
                 self.refresh_drag_modifiers();
             }
             Event::XinputRawButtonPress(_) => {
                 if let Some(r) = self.raw.as_mut() {
-                    r.button();
+                    r.button(&self.x.conn, self.x.root);
                 }
             }
             Event::DamageNotify(e) => {
+                if self.alpha_damaged(e.damage, e.drawable, e.area) {
+                    return Flow::Continue;
+                }
                 if self.client_painted(e.drawable, e.damage) {
                     return Flow::Continue;
                 }
@@ -268,14 +321,14 @@ impl Wm {
                 }
                 if self.frames.contains_key(&e.event) && self.drag.is_none() && e.mode == NotifyMode::NORMAL {
                     self.set_hover(None);
-                    self.cursors.set(&self.x.conn, e.event, CursorKind::Arrow);
+                    self.set_frame_cursor(e.event, CursorKind::Arrow);
                 }
             }
             Event::FocusIn(e) | Event::FocusOut(e) => {
                 let grab = e.mode == NotifyMode::GRAB || e.mode == NotifyMode::UNGRAB;
                 let noise = e.detail == NotifyDetail::INFERIOR || e.detail == NotifyDetail::POINTER;
                 if !grab && !noise {
-                    self.sync_focus();
+                    ptr.focus_dirty = true;
                 }
             }
             Event::Error(e) => debug(&format!("X error: {e:?}")),
@@ -298,6 +351,9 @@ impl Wm {
     }
 
     fn on_unmap(&mut self, e: UnmapNotifyEvent) {
+        if e.event == self.x.root && !self.clients.contains_key(&e.window) {
+            self.alpha_left(e.window);
+        }
         let Some(c) = self.clients.get_mut(&e.window) else { return self.popup_gone(e.window) };
         let synthetic = e.response_type & 0x80 != 0;
         if synthetic {
@@ -358,6 +414,20 @@ impl Wm {
 
     fn on_property(&mut self, e: PropertyNotifyEvent) {
         let win = e.window;
+        if win == self.x.root && e.atom == self.x.atoms._NFUA_FULLSCREEN_ACTIVE {
+            let expected = u32::from(self.fullscreen_active());
+            let current = self.x.get32(
+                self.x.root,
+                self.x.atoms._NFUA_FULLSCREEN_ACTIVE,
+                AtomEnum::CARDINAL,
+                1,
+            );
+            if current != [expected] {
+                self.x
+                    .set_cardinals(self.x.root, self.x.atoms._NFUA_FULLSCREEN_ACTIVE, &[expected]);
+            }
+            return;
+        }
         if !self.clients.contains_key(&win) {
             return;
         }
@@ -434,6 +504,7 @@ impl Wm {
         self.write_allowed_actions(win);
         self.update_title(win);
         self.update_grab(win);
+        self.update_alt_drag_grab(win);
         self.update_grip(win);
         self.recheck.insert(win);
     }
@@ -457,10 +528,9 @@ impl Wm {
             t if t == a.WM_PROTOCOLS && d[0] == a._NET_WM_PING => return self.pong(d[2]),
             t if t == a._NET_REQUEST_FRAME_EXTENTS => return self.answer_frame_extents(win),
             t if t == a._NFUA_APP_STARTING => return self.on_app_starting(d[0]),
-            t if t == a._NFUA_WM_RELOAD => {
-                self.reload_requested = true;
-                return;
-            }
+            // Untrusted X11 ClientMessage for _NFUA_WM_RELOAD is intentionally ignored;
+            // reload is accepted exclusively over the authenticated 0600 LineServer IPC socket.
+            t if t == a._NFUA_WM_RELOAD => return,
             _ => {}
         }
         if !self.clients.contains_key(&win) {
@@ -491,7 +561,9 @@ impl Wm {
                 });
             }
             t if t == a._NET_WM_MOVERESIZE => self.on_moveresize(win, &d),
-            t if t == a._NFUA_WM_SNAP_RECT => self.on_snap_rect_message(win, &d),
+            // Untrusted X11 ClientMessage for _NFUA_WM_SNAP_RECT is intentionally ignored;
+            // snap requests are accepted exclusively over the authenticated LineServer IPC socket.
+            t if t == a._NFUA_WM_SNAP_RECT => {}
             _ => {}
         }
     }
@@ -561,7 +633,14 @@ impl Wm {
         }
         let transient = self.x.read_transient(win).is_some();
         let decorated = self.x.read_kind(win, transient).framed() && self.x.read_motif(win).decorated;
-        let e = self.renderer.metrics.extents(decorated, false);
+        // Asked before the window is mapped: the scale of where it is going to be (its own spot, or
+        // the pointer's monitor where unplaced windows open).
+        let at = self.x.conn.get_geometry(win).ok().and_then(|c| c.reply().ok());
+        let scale = match at {
+            Some(g) if g.x != 0 || g.y != 0 => self.scale_of_rect(Rect::new(g.x.into(), g.y.into(), g.width.into(), g.height.into())),
+            _ => self.scale_at_pointer(),
+        };
+        let e = self.metrics_for(scale).extents(decorated, false);
         let v = [e.left as u32, e.right as u32, e.top as u32, e.bottom as u32];
         self.x.set_cardinals(win, self.x.atoms._NET_FRAME_EXTENTS, &v);
     }
@@ -574,14 +653,14 @@ impl Wm {
         let win = *self.frames.get(&frame)?;
         let c = self.clients.get(&win)?;
         let size = (c.outer.w, c.outer.h);
-        let m = &self.renderer.metrics;
+        let m = &self.metrics_of(c);
         Some((win, m.hit(x.into(), y.into(), size, c.extents, buttons_of(c), c.can_resize())))
     }
 
     /// Edges the pointer is at on a resize ring window.
     fn ring_hit(&self, win: Window, x: i16, y: i16) -> ResizeEdges {
         let c = &self.clients[&win];
-        self.renderer.metrics.ring_hit(x.into(), y.into(), (c.outer.w, c.outer.h))
+        self.metrics_of(c).ring_hit(x.into(), y.into(), (c.outer.w, c.outer.h))
     }
 
     fn on_press(&mut self, e: &ButtonPressEvent, ptr: &mut Pointer) {
@@ -599,6 +678,12 @@ impl Wm {
         if self.flyout.is_some() {
             self.close_flyout();
             if e.event == self.x.root {
+                if let Some(r) = self.raw.as_mut() {
+                    r.button(&self.x.conn, self.x.root);
+                }
+                if self.drag.is_none() {
+                    let _ = self.x.conn.allow_events(Allow::REPLAY_POINTER, e.time);
+                }
                 return;
             }
         }
@@ -619,7 +704,8 @@ impl Wm {
         if let Some(&win) = self.frames.get(&e.event) {
             if self.drag.is_none() && is_alt_drag_press(u16::from(e.state), e.detail) {
                 // Alt + left drag: move from anywhere on the window, title bar or not.
-                let movable = self.conf.alt_drag && self.clients.get(&win).is_some_and(may_move);
+                let movable = self.conf.alt_drag
+                    && self.clients.get(&win).is_some_and(|c| may_move(c, &self.monitors));
                 if !movable {
                     let _ = self.x.conn.allow_events(Allow::REPLAY_POINTER, e.time);
                     return;
@@ -630,11 +716,22 @@ impl Wm {
                 return;
             }
         }
+        if e.event == self.x.root {
+            if let Some(r) = self.raw.as_mut() {
+                r.button(&self.x.conn, self.x.root);
+            }
+            if self.drag.is_none() {
+                let _ = self.x.conn.allow_events(Allow::REPLAY_POINTER, e.time);
+            }
+            return;
+        }
         if !self.frames.contains_key(&e.event) {
             if self.drag.is_none() {
-                // Click-to-focus grab: act on it, then let the client have the very same click.
+                // Click-to-focus grab: restack and focus, then let the client have the very same click
+                // at once. The title repaints of the focus change wait for the end of the drain.
                 self.clicked(e.event);
                 let _ = self.x.conn.allow_events(Allow::REPLAY_POINTER, e.time);
+                let _ = self.x.conn.flush();
             }
             return;
         }
@@ -659,7 +756,7 @@ impl Wm {
                 self.update_title(win);
             }
             Hit::Title => {
-                let near = (6.0 * self.renderer.metrics.scale) as i32;
+                let near = (6.0 * self.clients.get(&win).map_or(self.renderer.metrics.scale, |c| c.dpi.scale)) as i32;
                 let double = ptr.last_title_click.take().is_some_and(|(w, t, x, y)| {
                     w == win
                         && e.time.wrapping_sub(t) <= DOUBLE_CLICK_MS
@@ -725,7 +822,7 @@ impl Wm {
         }
         if let Some(&win) = self.grips.get(&e.event) {
             let edges = self.ring_hit(win, e.event_x, e.event_y);
-            return self.cursors.set(&self.x.conn, e.event, edge_cursor(edges));
+            return self.set_frame_cursor(e.event, edge_cursor(edges));
         }
         let Some((win, hit)) = self.hit(e.event, e.event_x, e.event_y) else { return };
         if self.clients.get(&win).is_some_and(|c| c.extents == Extents::NONE) {
@@ -738,7 +835,7 @@ impl Wm {
         };
         self.set_hover(hover);
         if self.pressed.is_none() {
-            self.cursors.set(&self.x.conn, e.event, hit.cursor());
+            self.set_frame_cursor(e.event, hit.cursor());
         }
     }
 
@@ -766,8 +863,24 @@ impl Wm {
             if let Some(c) = self.clients.get(&w) {
                 if c.kind == WinType::Dock {
                     dock = Some(w);
-                } else if self.focus != Some(w) {
-                    self.mark_active(Some(w));
+                } else if let Some(active) = focus_owner(c.kind, c.transient_for, |p| self.clients.contains_key(&p), w) {
+                    // A managed menu / toast / splash that focused itself is not the window in use:
+                    // its parent is (or nobody new). A background program grabbing the keyboard
+                    // over a fullscreen game gives it straight back and only asks for attention.
+                    if self.focus != Some(active) && self.fullscreen_blocks_focus(active) {
+                        if let Some(game) = self.focus {
+                            self.set_focus(Some(game));
+                        }
+                        self.set_state(active, |s| s.attention = true);
+                    } else if self.secure_keeps_focus(active) {
+                        // Nothing takes the keyboard from a password prompt behind the user's back.
+                        if let Some(prompt) = self.focus {
+                            self.set_focus(Some(prompt));
+                        }
+                        self.set_state(active, |s| s.attention = true);
+                    } else if self.focus != Some(active) {
+                        self.mark_active(Some(active));
+                    }
                 }
                 break;
             }
@@ -778,6 +891,17 @@ impl Wm {
             }
         }
         self.set_focused_dock(dock);
+    }
+}
+
+/// The window that becomes the active one when the client `w` of `kind` gets the keyboard by its
+/// own `XSetInputFocus`: itself when it is a window one focuses (normal, dialog, toolbar, ...),
+/// its managed transient parent for a popup or splash, else nobody (the active window stays).
+pub fn focus_owner(kind: WinType, transient_for: Option<Window>, managed: impl Fn(Window) -> bool, w: Window) -> Option<Window> {
+    if kind.takes_focus_on_click() {
+        Some(w)
+    } else {
+        transient_for.filter(|p| managed(*p))
     }
 }
 

@@ -884,12 +884,7 @@ fn dnd_blocked_by_env() -> bool {
     if in_harness() || paths::in_test() || paths::in_automation() {
         return true;
     }
-    for (k, v) in env::vars_os() {
-        if !v.is_empty() && k.to_str().is_some_and(|ks| ks.starts_with("CLAUDE")) {
-            return true;
-        }
-    }
-    false
+    nfua_common_rs::agent_gate::current_env_is_agent()
 }
 
 fn default_dnd_runner(argv: &[String]) -> bool {

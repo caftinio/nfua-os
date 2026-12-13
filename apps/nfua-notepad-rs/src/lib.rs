@@ -14,6 +14,7 @@
 mod dialogs;
 mod doc;
 mod fonts;
+mod linelayout;
 mod markdown;
 mod menus;
 mod session;
@@ -37,6 +38,7 @@ use nfua_common_rs::context_menu::{
 use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::paths;
 use nfua_common_rs::shm_surface::{
     self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DELETE, XK_DOWN, XK_END, XK_ESCAPE,
@@ -614,7 +616,16 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
         height: i32::from(screen.height_in_pixels),
     };
     let wa = workarea(&conn, root, full_screen);
-    let scale = detect_scale_strict(Some(&conn), screen_num);
+    // Positions are saved in session-scale logical px (one mapping for the whole desktop); sizes
+    // follow the scale of the monitor the window is on.
+    let pos_scale = detect_scale_strict(Some(&conn), screen_num);
+    let saved_centre = st.x.zip(st.y).map(|(x, y)| {
+        let l = |v: i32| ((v as f32) * pos_scale).round() as i32;
+        (l(x + st.width / 2), l(y + st.height / 2))
+    });
+    let scale = WindowScale::guess(&conn, screen_num, saved_centre);
+    // Changes when the WM moves the window to a monitor of another scale; the closures below read it.
+    let scale_cell = std::cell::Cell::new(scale);
     let pkeys = PhysicalKeys::from_connection(&conn);
     // XKB-aware client: the server then reports the active layout group (US / UA) in key
     // states, which `decode_keypress_char` needs. Without it every key typed Latin letters.
@@ -740,11 +751,11 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
     let raw_h = ((st.height as f32) * scale).round().max(240.0) as u32;
     let raw_x = st
         .x
-        .map(|v| ((v as f32) * scale).round() as i32)
+        .map(|v| ((v as f32) * pos_scale).round() as i32)
         .unwrap_or(wa.x + (wa.width - raw_w as i32) / 2);
     let raw_y = st
         .y
-        .map(|v| ((v as f32) * scale).round() as i32)
+        .map(|v| ((v as f32) * pos_scale).round() as i32)
         .unwrap_or(wa.y + (wa.height - raw_h as i32) / 2);
     let (init_x, init_y, mut win_w, mut win_h) = clamp_window_rect(raw_x, raw_y, raw_w, raw_h, wa);
     let min_w = (320.0 * scale).round() as u32;
@@ -780,6 +791,8 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
         &aux,
     );
     let _ = conn.create_gc(gc, win, &CreateGCAux::new().graphics_exposures(0));
+    // Before the first map: the WM then pushes the scale of the monitor the window is on.
+    let mut win_scale = WindowScale::attach(&conn, root, win, scale);
     let _ = conn.change_property32(
         PropMode::REPLACE,
         win,
@@ -934,6 +947,8 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
         .is_some_and(|r| r.focus == win);
     let mut pending_destructive = PendingDestructive::None;
     let mut last_normal_geom: (i32, i32, u32, u32) = (init_x, init_y, win_w, win_h);
+    // The scale `last_normal_geom`'s size was measured at.
+    let mut last_normal_scale = scale;
     let mut geom_dirty_since: Option<Instant> = None;
     // An event x11rb had already queued when the loop was about to sleep (see step 6).
     let mut carry_ev: Option<Event> = None;
@@ -946,12 +961,15 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
         }
     };
 
+    // `geom`'s size is in px at `scale`: the scale the window had when that normal rect was taken,
+    // which is not the current one when it was maximized on a monitor of another scale since.
     let save_window_geometry = |st: &mut NotepadSettings,
                                 geom: (i32, i32, u32, u32),
+                                scale: f32,
                                 maximized: bool| {
         let (ox, oy, pw, ph) = geom;
-        let lx = ((ox as f32) / scale).round() as i32;
-        let ly = ((oy as f32) / scale).round() as i32;
+        let lx = ((ox as f32) / pos_scale).round() as i32;
+        let ly = ((oy as f32) / pos_scale).round() as i32;
         let lw = ((pw as f32) / scale).round().clamp(320.0, 3840.0) as i32;
         let lh = ((ph as f32) / scale).round().clamp(240.0, 2160.0) as i32;
         st.x = Some(lx);
@@ -982,6 +1000,8 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                pending_destructive: &mut PendingDestructive,
                                text: &mut TextEngine,
                                surf: &ShmSurface| {
+        // The scale of now, not of when the window opened.
+        let scale = scale_cell.get();
         let mut pump = || pump_parent_expose(&conn, win, gc, depth, surf, &atoms, own_clip);
         if !doc.is_modified() {
             finish_destructive(action, doc, st, ui, running, &mut pump);
@@ -1083,6 +1103,8 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                           ed_font: &mut EditorFont,
                           surf: &ShmSurface,
                           layout: &mut FrameLayout| {
+        // The scale of now, not of when the window opened.
+        let scale = scale_cell.get();
         let sync_lay = |layout: &mut FrameLayout,
                         text: &mut TextEngine,
                         ed_font: &mut EditorFont,
@@ -1599,8 +1621,11 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
         session_has_entry,
     );
 
+    // A repaint owed by an iteration that restarted at a new scale.
+    let mut repaint_carry = false;
     while running && !STOP.load(Ordering::SeqCst) {
-        let mut need_repaint = false;
+        let mut need_repaint = std::mem::take(&mut repaint_carry);
+        let scale = scale_cell.get();
 
         // Live SIGUSR1 settings reload (`nfua-notepad-rs --set ...`)
         if RELOAD_SETTINGS.swap(false, Ordering::SeqCst) {
@@ -1645,6 +1670,25 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
 
         // 1. Drain ALL pending X11 events before repainting (prevents MotionNotify flood & flicker!)
         while let Some(ev) = carry_ev.take().or_else(|| conn.poll_for_event().ok().flatten()) {
+            // Moved to a monitor of another scale: new cursors and size hints now; the WM's
+            // ConfigureNotify with the new size follows in this same drain.
+            if let Some(ch) = win_scale.on_event(&conn, &ev) {
+                scale_cell.set(ch.new);
+                cursors.release(&conn);
+                cursors = CursorSet::new(&conn, screen_num, ch.new);
+                let (mw, mh) = ((320.0 * ch.new).round() as u32, (240.0 * ch.new).round() as u32);
+                let (ox, oy, _, _) = last_normal_geom;
+                set_wm_normal_hints(&conn, win, ox, oy, win_w, win_h, mw, mh, None, false);
+                layout_dirty = true;
+                need_repaint = true;
+                // Everything after this event is handled at the new scale (next iteration),
+                // including this event itself when it is the ConfigureNotify that brought the new
+                // scale (a WM that sends no per-window scale): its size must not be lost.
+                if matches!(ev, Event::ConfigureNotify(_)) {
+                    carry_ev = Some(ev);
+                }
+                break;
+            }
             match ev {
                 Event::Expose(e) if e.count == 0 => {
                     need_repaint = true;
@@ -1662,8 +1706,9 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                     if !is_maximized(&conn, win, &atoms) {
                         let (ox, oy) = outer_window_origin(&conn, win, root, &atoms);
                         let new_geom = (ox, oy, win_w, win_h);
-                        if new_geom != last_normal_geom {
+                        if new_geom != last_normal_geom || last_normal_scale != scale_cell.get() {
                             last_normal_geom = new_geom;
+                            last_normal_scale = scale_cell.get();
                             geom_dirty_since = Some(Instant::now());
                         }
                     }
@@ -3159,31 +3204,11 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                         doc.doc_end()
                                     };
                                     doc.set_cursor(edge, shift);
-                                } else if let Some(&vr) = layout.visual_rows.get(next_r) {
-                                    if let Some(line_str) = doc.lines.get(vr.line) {
-                                        let xs = ui::line_char_xs(
-                                            &mut ed_font,
-                                            line_str,
-                                            ui::editor_logical_px(&st),
-                                            scale,
-                                        );
-                                        let max_col = xs.len().saturating_sub(1);
-                                        let c0 = vr.col_start.min(max_col);
-                                        let c1 = vr.col_end.min(max_col).max(c0);
-                                        let rel_x = (want_x - layout.text_x0 + ui.scroll_x).max(0)
-                                            + xs[c0];
-                                        let mut best_c = c1;
-                                        for c in c0..c1 {
-                                            if rel_x < (xs[c] + xs[c + 1]) / 2 {
-                                                best_c = c;
-                                                break;
-                                            }
-                                        }
-                                        best_c = best_c
-                                            .min(ui::row_caret_end(&layout.visual_rows, next_r));
-                                        doc.set_cursor(Pos::new(vr.line, best_c), shift);
-                                        doc.want_x = Some(want_x);
-                                    }
+                                } else if let Some(p) = ui::row_col_at_window_x(
+                                    &mut ed_font, &doc, &st, &ui, &layout, scale, next_r, want_x,
+                                ) {
+                                    doc.set_cursor(p, shift);
+                                    doc.want_x = Some(want_x);
                                 }
                                 doc.break_typing();
                                 ensure_caret_visible(
@@ -3353,13 +3378,17 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                 _ => {}
             }
         }
+        if scale_cell.get() != scale {
+            repaint_carry = need_repaint;
+            continue;
+        }
 
         // 2. Debounced geometry persistence on move/resize
         if let Some(since) = geom_dirty_since {
             if since.elapsed() >= Duration::from_millis(500) {
                 geom_dirty_since = None;
                 let max_now = is_maximized(&conn, win, &atoms);
-                save_window_geometry(&mut st, last_normal_geom, max_now);
+                save_window_geometry(&mut st, last_normal_geom, last_normal_scale, max_now);
             }
         }
 
@@ -3488,8 +3517,9 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
     if !max_final {
         let (ox, oy) = outer_window_origin(&conn, win, root, &atoms);
         last_normal_geom = (ox, oy, win_w, win_h);
+        last_normal_scale = scale_cell.get();
     }
-    save_window_geometry(&mut st, last_normal_geom, max_final);
+    save_window_geometry(&mut st, last_normal_geom, last_normal_scale, max_final);
 
     if let Some(ref sp) = opts.test_sock {
         let _ = std::fs::remove_file(sp);
@@ -3707,6 +3737,30 @@ fn __nfua_orig_main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The scale change handler never drops the event that brought the new scale: a ConfigureNotify
+    /// (a WM that pushes no per-window scale) is handled again at the new scale, with its size.
+    #[test]
+    fn a_scale_change_keeps_the_configure_notify_that_brought_it() {
+        let src = include_str!("lib.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        let block = code.split("if let Some(ch) = win_scale.on_event(&conn, &ev) {").nth(1).unwrap();
+        let block = &block[..block.find("break;").unwrap()];
+        assert!(block.contains("if matches!(ev, Event::ConfigureNotify(_)) {\n                    carry_ev = Some(ev);"), "{block}");
+    }
+
+    /// What is saved is the normal rect with the scale it was measured at, not the current scale
+    /// (maximized on a 200 % monitor, moved to a 100 % one: the saved size must not double).
+    #[test]
+    fn the_normal_rect_is_saved_with_its_own_scale() {
+        let src = include_str!("lib.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        assert_eq!(code.matches("save_window_geometry(&mut st, last_normal_geom, last_normal_scale,").count(), 2);
+        let f = code.split("let save_window_geometry = |").nth(1).unwrap();
+        let f = &f[..f.find("};").unwrap()];
+        assert!(!f.contains("scale_cell"), "the current scale is never used for the saved size: {f}");
+        assert_eq!(code.matches("last_normal_scale = scale_cell.get();").count(), 2);
+    }
     use crate::doc::{Document, Eol, Pos, TypingKind};
     use std::sync::Mutex;
 
@@ -3733,10 +3787,17 @@ mod tests {
     }
 
     #[test]
+    fn status_position_stays_ln_col_in_english() {
+        let _guard = LocaleTestGuard::set("en");
+        assert_eq!(ui::status_position_text(Pos::new(0, 0)), "Ln 1, Col 1");
+    }
+
+    #[test]
     fn test_uk_i18n_menus_doc_and_bars() {
         let _guard = LocaleTestGuard::set("uk");
         let doc = Document::new_empty(Eol::Lf);
         assert_ne!(doc.title_name(), "Untitled");
+        assert_eq!(ui::status_position_text(Pos::new(2, 6)), "Рядок 3, стовпець 7");
         assert!(doc.window_title().ends_with(i18n::tr("Notepad")));
 
         let st = NotepadSettings::default();

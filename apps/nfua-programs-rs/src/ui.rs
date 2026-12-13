@@ -24,7 +24,8 @@ pub const PROG_COLUMNS: &[&str] = &["Name", "Publisher", "Installed On", "Size",
 pub const PROG_DEFAULT_WIDTHS: &[i32] = &[225, 145, 92, 78, 120, 112];
 
 pub const UPD_COLUMNS: &[&str] = &["Name", "Version", "Previous version", "Installed On", "Installed by"];
-pub const UPD_DEFAULT_WIDTHS: &[i32] = &[260, 170, 170, 96, 240];
+/// Name is wide enough for "Removed old kernels (<one kernel>)" in English and Ukrainian, bold.
+pub const UPD_DEFAULT_WIDTHS: &[i32] = &[280, 170, 170, 96, 240];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewKind {
@@ -57,11 +58,11 @@ impl SourceFilter {
         match self {
             Self::All => i18n::tr("All sources"),
             Self::Deb => i18n::tr("APT packages"),
-            Self::Flatpak => i18n::tr("Flatpak"),
-            Self::Snap => i18n::tr("Snap"),
+            Self::Flatpak => "Flatpak",
+            Self::Snap => "Snap",
             Self::AppImageAndFolder => i18n::tr("AppImage & Folders"),
-            Self::Steam => i18n::tr("Steam"),
-            Self::Shell => i18n::tr("NFUA OS"),
+            Self::Steam => "Steam",
+            Self::Shell => "NFUA OS",
         }
     }
 

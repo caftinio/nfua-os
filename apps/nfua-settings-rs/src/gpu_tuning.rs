@@ -613,7 +613,7 @@ pub fn intel_rows(c: &GpuCard, t: &IntelTelemetry) -> Vec<(&'static str, String)
 pub const AMD_PLANS: [(&str, &str, &str); 4] = [
     ("power-saver", "Power Saver (low)", "low"),
     ("balanced", "Balanced Snappy (auto)", "auto"),
-    ("performance", "High Performance (profile_standard)", "profile_standard"),
+    ("performance", "High Performance (3D Fullscreen)", "auto"),
     ("max-performance", "Max Performance (high — No Downclock)", "high"),
 ];
 
@@ -940,6 +940,11 @@ mod tests {
             assert_eq!(amd_active_plan(lvl), Some(want));
         }
         assert_eq!(amd_active_plan("manual"), None);
+        assert!(AMD_PLANS.iter().any(|(p, l, _)| *p == "performance" && *l == "High Performance (3D Fullscreen)"));
+        assert_eq!(
+            crate::l10n::tr_gpu_amd_plan_label("uk", "performance", "High Performance (3D Fullscreen)"),
+            "Висока продуктивність (3D Fullscreen)"
+        );
     }
 
     #[test]

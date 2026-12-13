@@ -14,7 +14,9 @@ use nfua_common_rs::scrollbar::{clamp_len, HScrollbar, VScrollbar};
 use nfua_common_rs::text::{FontRole, TextEngine};
 
 use crate::icons::FirewallIcons;
+use crate::live::LiveState;
 use crate::model::{rows_for_direction, sorted_rule_rows, FirewallState, RuleRow, Settings};
+use crate::tr_tpl;
 use crate::theme::{px, Palette, Rgb};
 use crate::ui_cpl::tr_profile_ui;
 use crate::ui_draw::{
@@ -22,7 +24,7 @@ use crate::ui_draw::{
     draw_card_tinted_clipped, draw_danger_button_clipped, draw_hscrollbar,
     draw_search_box_clipped, draw_sort_triangle_clipped, draw_text_centered_y_clipped,
     draw_text_elided_cy_clipped, draw_triangle_clipped, draw_vscrollbar_clipped,
-    draw_wrapped_clipped, fill_rect_clipped, fill_rounded_rect_clipped,
+    draw_wrapped_clipped, fill_rect_clipped, fill_rounded_rect_clipped, measure_wrapped_height,
     stroke_rounded_rect_clipped, PixelTarget, TableGeom, UiRect,
 };
 
@@ -64,9 +66,25 @@ pub enum AdvNode {
     Outbound,
     Monitoring,
     MonitorFw,
+    /// App Network Access (App Guard rules).
+    AppAccess,
+    /// Live Connections.
+    Live,
+    /// Blocked Activity.
+    Blocked,
 }
 
 impl AdvNode {
+    /// The App Guard views (their own tables and actions).
+    pub fn is_guard(self) -> bool {
+        matches!(self, Self::AppAccess | Self::Live | Self::Blocked)
+    }
+
+    /// The views that poll the live monitor while visible.
+    pub fn needs_monitor(self) -> bool {
+        matches!(self, Self::Live | Self::Blocked)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Root => "root",
@@ -74,6 +92,9 @@ impl AdvNode {
             Self::Outbound => "out",
             Self::Monitoring => "monitoring",
             Self::MonitorFw => "monitor_fw",
+            Self::AppAccess => "apps",
+            Self::Live => "live",
+            Self::Blocked => "blocked",
         }
     }
 
@@ -83,6 +104,9 @@ impl AdvNode {
             "out" => Self::Outbound,
             "monitoring" => Self::Monitoring,
             "monitor_fw" => Self::MonitorFw,
+            "apps" => Self::AppAccess,
+            "live" => Self::Live,
+            "blocked" => Self::Blocked,
             _ => Self::Root,
         }
     }
@@ -115,6 +139,8 @@ pub enum AdvHit {
     QuickFilter(AdvQuickFilter),
     InlineToggle(String, bool), // (rule_id, target_enabled)
     InlineDelete(String),       // (rule_id)
+    /// App Guard views.
+    Guard(crate::ui_live::GuardHit),
 }
 
 #[derive(Debug, Clone)]
@@ -179,6 +205,7 @@ pub struct AdvView {
     pub middle_rect: UiRect,
     pub visible_row_cache: Vec<RuleRow>,
     pub hits: Vec<AdvHitEntry>,
+    pub guard: crate::ui_live::GuardView,
 }
 
 impl AdvView {
@@ -187,8 +214,8 @@ impl AdvView {
             node: AdvNode::Root,
             show_tree: true,
             show_actions,
-            tree_w_logical: if i18n::current_locale() == "en" { 236 } else { 268 },
-            actions_w_logical: if i18n::current_locale() == "en" { 210 } else { 244 },
+            tree_w_logical: default_pane_widths(i18n::current_locale()).0,
+            actions_w_logical: default_pane_widths(i18n::current_locale()).1,
             sort_col: 0,
             sort_asc: true,
             selected_ids: HashSet::new(),
@@ -223,6 +250,7 @@ impl AdvView {
             middle_rect: UiRect::default(),
             visible_row_cache: Vec::new(),
             hits: Vec::new(),
+            guard: crate::ui_live::GuardView::default(),
         }
     }
 
@@ -238,7 +266,7 @@ impl AdvView {
         }
     }
 
-    fn push_hit(&mut self, rect: UiRect, clip: UiRect, hit: AdvHit, cursor: AdvCursor) {
+    pub(crate) fn push_hit(&mut self, rect: UiRect, clip: UiRect, hit: AdvHit, cursor: AdvCursor) {
         let clipped = rect.intersect(clip);
         if !clipped.is_empty() {
             self.hits.push(AdvHitEntry {
@@ -399,7 +427,7 @@ impl AdvView {
         r.name.to_lowercase().contains(&q)
             || i18n::tr_dyn(&r.name).to_lowercase().contains(&q)
             || r.group.to_lowercase().contains(&q)
-            || i18n::tr_dyn(&r.group).to_lowercase().contains(&q)
+            || crate::group_ui(&r.group).to_lowercase().contains(&q)
             || r.local_port.to_lowercase().contains(&q)
             || r.remote_port.to_lowercase().contains(&q)
             || r.protocol.to_lowercase().contains(&q)
@@ -508,7 +536,7 @@ impl AdvView {
             });
         }
         if !f.group.is_empty() {
-            parts.push(format!("{}: {}", i18n::tr("Group"), i18n::tr_dyn(&f.group)));
+            parts.push(format!("{}: {}", i18n::tr("Group"), crate::group_ui(&f.group)));
         }
         if parts.is_empty() {
             String::new()
@@ -524,6 +552,7 @@ impl AdvView {
         text: &mut TextEngine,
         icons: &mut FirewallIcons,
         state: &FirewallState,
+        live: &LiveState,
         settings: &Settings,
         gate: Option<&str>,
         busy_title: Option<&str>,
@@ -643,7 +672,7 @@ impl AdvView {
         // Middle Pane
         self.middle_rect = UiRect::new(mid_x, body_top, mid_w, body_h);
         self.draw_middle(
-            surf, text, icons, state, settings, gate, mid_x, body_top, mid_w, body_h, scale, pal,
+            surf, text, icons, state, live, settings, gate, mid_x, body_top, mid_w, body_h, scale, pal,
         );
 
         // Right Actions Pane
@@ -661,7 +690,7 @@ impl AdvView {
                 AdvCursor::ResizeEW,
             );
             self.draw_actions_pane(
-                surf, text, icons, state, gate, right_x, body_top, w - right_x, body_h, scale, pal,
+                surf, text, icons, state, live, gate, right_x, body_top, w - right_x, body_h, scale, pal,
             );
         }
     }
@@ -803,11 +832,10 @@ impl AdvView {
 
         let pad_x = px(10, scale);
         let item_w = (w - pad_x * 2).max(40);
-        let row_h = px(34, scale);
+        let base_row_h = px(34, scale);
         let gap_y = px(4, scale);
         let ic_sz = px(16, scale);
         let bar_w = px(pal.tok.accent_bar_w, scale).max(3);
-        let pill_r = ModernTokens::radius_px(pal.tok.r_tile, item_w, row_h, scale);
 
         let in_count = rows_for_direction(state, "in").len();
         let out_count = rows_for_direction(state, "out").len();
@@ -821,8 +849,11 @@ impl AdvView {
             ),
             (AdvNode::Inbound, i18n::tr("Inbound Rules"), "inbound", Some(in_count)),
             (AdvNode::Outbound, i18n::tr("Outbound Rules"), "outbound", Some(out_count)),
+            (AdvNode::AppAccess, tr_tpl("App Network Access", "Доступ програм до мережі"), "app_generic", None),
             (AdvNode::Monitoring, i18n::tr("Monitoring"), "activity", None),
             (AdvNode::MonitorFw, i18n::tr("Active Rules"), "wall", None),
+            (AdvNode::Live, tr_tpl("Live Connections", "Активні з'єднання"), "host", None),
+            (AdvNode::Blocked, tr_tpl("Blocked Activity", "Заблокована активність"), "close_conn", None),
         ];
 
         let footer_h = px(62, scale);
@@ -830,13 +861,36 @@ impl AdvView {
 
         let mut cy = y + px(12, scale);
         for &(node, label, icon, count_opt) in items {
+            let sel = self.node == node;
+            let role = if sel { FontRole::UiBold } else { FontRole::UiRegular };
+            let badge_w = count_opt.map(|cnt| {
+                let s = cnt.to_string();
+                (text.measure_width(&s, 10.5, scale, FontRole::UiBold) + px(12, scale))
+                    .max(px(24, scale))
+            });
+            let badge_space = badge_w.map(|bw| bw + px(12, scale)).unwrap_or(px(10, scale));
+            let ix = x + pad_x + px(14, scale);
+            let tx = ix + ic_sz + px(9, scale);
+            let avail_lbl_w = (x + pad_x + item_w - tx - badge_space).max(24);
+            let fits_one_line = text.measure_width(label, 12.5, scale, role) <= avail_lbl_w;
+            let wrap_h = if fits_one_line {
+                0
+            } else {
+                measure_wrapped_height(text, label, avail_lbl_w, 11.5, scale, role)
+            };
+            let row_h = if fits_one_line {
+                base_row_h
+            } else {
+                base_row_h.max(wrap_h + px(12, scale))
+            };
+            let pill_r = ModernTokens::radius_px(pal.tok.r_tile, item_w, row_h, scale);
+
             let r = UiRect::new(x + pad_x, cy, item_w, row_h);
             let row_clip = r.intersect(list_clip);
             if row_clip.is_empty() {
                 cy += row_h + gap_y;
                 continue;
             }
-            let sel = self.node == node;
             let hov = row_clip.contains(self.hover_x, self.hover_y);
             if sel {
                 fill_rounded_rect_clipped(surf, r, pill_r, list_clip, pal.tok.accent_soft);
@@ -858,7 +912,6 @@ impl AdvView {
                 fill_rounded_rect_clipped(surf, r, pill_r, list_clip, pal.tok.hover);
             }
 
-            let ix = r.x + px(14, scale);
             icons.blit_clipped(
                 surf,
                 ix,
@@ -869,10 +922,8 @@ impl AdvView {
                 pal,
             );
 
-            let badge_space = if let Some(cnt) = count_opt {
+            if let (Some(cnt), Some(bw)) = (count_opt, badge_w) {
                 let s = cnt.to_string();
-                let bw = (text.measure_width(&s, 10.5, scale, FontRole::UiBold) + px(12, scale))
-                    .max(px(24, scale));
                 let bh = px(18, scale);
                 let br = UiRect::new(
                     r.right() - px(8, scale) - bw,
@@ -894,26 +945,41 @@ impl AdvView {
                     scale,
                     pal.corner_style.is_rounded(),
                 );
-                bw + px(12, scale)
-            } else {
-                px(10, scale)
-            };
+            }
 
-            let tx = ix + ic_sz + px(9, scale);
-            draw_text_elided_cy_clipped(
-                surf,
-                text,
-                tx,
-                cy,
-                row_h,
-                (r.right() - tx - badge_space).max(0),
-                row_clip,
-                label,
-                12.5,
-                scale,
-                if sel { FontRole::UiBold } else { FontRole::UiRegular },
-                if sel || hov { pal.tok.text } else { pal.tok.muted },
-            );
+            let fg = if sel || hov { pal.tok.text } else { pal.tok.muted };
+            if fits_one_line {
+                draw_text_elided_cy_clipped(
+                    surf,
+                    text,
+                    tx,
+                    cy,
+                    row_h,
+                    avail_lbl_w,
+                    row_clip,
+                    label,
+                    12.5,
+                    scale,
+                    role,
+                    fg,
+                );
+            } else {
+                let wy = cy + ((row_h - wrap_h) / 2).max(px(4, scale));
+                draw_wrapped_clipped(
+                    surf,
+                    text,
+                    tx,
+                    wy,
+                    avail_lbl_w,
+                    row_clip,
+                    label,
+                    11.5,
+                    scale,
+                    role,
+                    fg,
+                    false,
+                );
+            }
             self.push_hit(r, list_clip, AdvHit::TreeNode(node), AdvCursor::Pointer);
             cy += row_h + gap_y;
         }
@@ -953,11 +1019,7 @@ impl AdvView {
             tree_clip,
             st_col,
         );
-        let st_txt = if state.enabled {
-            i18n::tr("Firewall Active")
-        } else {
-            i18n::tr("Firewall Off")
-        };
+        let st_txt = crate::status_short_in(i18n::current_locale(), state.live_status());
         draw_text_elided_cy_clipped(
             surf,
             text,
@@ -981,6 +1043,7 @@ impl AdvView {
         text: &mut TextEngine,
         icons: &mut FirewallIcons,
         state: &FirewallState,
+        live: &LiveState,
         settings: &Settings,
         gate: Option<&str>,
         x: i32,
@@ -1007,6 +1070,9 @@ impl AdvView {
             AdvNode::Outbound => format!("{}{}", i18n::tr("Outbound Rules"), self.filter_suffix_ui(settings)),
             AdvNode::Monitoring => i18n::tr("Monitoring & Logs").to_string(),
             AdvNode::MonitorFw => i18n::tr("Active Firewall Rules").to_string(),
+            AdvNode::AppAccess => tr_tpl("App Network Access", "Доступ програм до мережі").to_string(),
+            AdvNode::Live => tr_tpl("Live Connections", "Активні з'єднання").to_string(),
+            AdvNode::Blocked => tr_tpl("Blocked Activity", "Заблокована активність").to_string(),
         };
         let dir_badge: Option<(&str, Rgb)> = match self.node {
             AdvNode::Inbound => Some((i18n::tr("Inbound"), pal.tok.accent)),
@@ -1055,7 +1121,13 @@ impl AdvView {
 
         let body_y = y + head_h;
         let body_h = (h - head_h).max(1);
-        if matches!(self.node, AdvNode::Root | AdvNode::Monitoring) {
+        if self.node == AdvNode::Live {
+            self.draw_live(surf, text, icons, live, gate, x, body_y, w, body_h, scale, pal);
+        } else if self.node == AdvNode::AppAccess {
+            self.draw_apps_guard(surf, text, live, gate, x, body_y, w, body_h, scale, pal);
+        } else if self.node == AdvNode::Blocked {
+            self.draw_blocked(surf, text, live, x, body_y, w, body_h, scale, pal);
+        } else if matches!(self.node, AdvNode::Root | AdvNode::Monitoring) {
             self.draw_overview(surf, text, icons, state, x, body_y, w, body_h, scale, pal);
         } else {
             self.draw_rules_pane(
@@ -1090,9 +1162,34 @@ impl AdvView {
         let mut cy = start_y;
 
         // Hero status card
-        let on = state.enabled;
+        let on = state.is_live_active();
         let st_col = if on { pal.tok.success } else { pal.tok.warning };
-        let hero_h = px(74, scale);
+        let ic_box = px(42, scale);
+        let tx = inner_x + px(14, scale) + ic_box + px(14, scale);
+        let props_lbl = i18n::tr("Firewall Properties");
+        let props_w = button_width(text, props_lbl, false, scale);
+        let props_h = px(30, scale);
+        let props_x = inner_x + inner_w - px(14, scale) - props_w;
+        let tw = (props_x - tx - px(12, scale)).max(60);
+        let sub = if i18n::current_locale() == "en" {
+            format!(
+                "Default: {} inbound  \u{00b7}  {} outbound  \u{00b7}  Logging: {}",
+                state.defaults.incoming, state.defaults.outgoing, state.logging
+            )
+        } else {
+            format!(
+                "{}: {} ({})  \u{00b7}  {} ({})  \u{00b7}  {}: {}",
+                i18n::tr("Default"),
+                state.defaults.incoming,
+                i18n::tr("Inbound"),
+                state.defaults.outgoing,
+                i18n::tr("Outbound"),
+                i18n::tr("Kernel Log Level"),
+                state.logging
+            )
+        };
+        let sub_h = measure_wrapped_height(text, &sub, tw, 12.0, scale, FontRole::UiRegular);
+        let hero_h = px(74, scale).max(px(14, scale) + px(22, scale) + px(4, scale) + sub_h + px(14, scale));
         let hero_r = UiRect::new(inner_x, cy, inner_w, hero_h);
         if !hero_r.intersect(ov_clip).is_empty() {
             let hero_bg = if on {
@@ -1102,7 +1199,6 @@ impl AdvView {
             };
             let hero_bdr = mix_rgb(pal.tok.border, st_col, if on { 0.45 } else { 0.58 });
             draw_card_tinted_clipped(surf, hero_r, ov_clip, hero_bg, hero_bdr, scale, &pal.tok);
-            let ic_box = px(42, scale);
             let ic_r = UiRect::new(
                 inner_x + px(14, scale),
                 cy + (hero_h - ic_box) / 2,
@@ -1127,12 +1223,8 @@ impl AdvView {
                 ic_sz as u32,
                 pal,
             );
-            let tx = ic_r.right() + px(14, scale);
-            let props_lbl = i18n::tr("Firewall Properties");
-            let props_w = button_width(text, props_lbl, false, scale);
-            let props_h = px(30, scale);
             let props_r = UiRect::new(
-                inner_x + inner_w - px(14, scale) - props_w,
+                props_x,
                 cy + (hero_h - props_h) / 2,
                 props_w,
                 props_h,
@@ -1158,12 +1250,7 @@ impl AdvView {
                 AdvCursor::Pointer,
             );
 
-            let tw = (props_r.x - tx - px(12, scale)).max(60);
-            let headline = if on {
-                i18n::tr("Firewall Active")
-            } else {
-                i18n::tr("Firewall Off (Manual)")
-            };
+            let headline = crate::status_title_in(i18n::current_locale(), state.live_status());
             draw_text_elided_cy_clipped(
                 surf,
                 text,
@@ -1178,29 +1265,11 @@ impl AdvView {
                 FontRole::UiBold,
                 pal.tok.text,
             );
-            let sub = if i18n::current_locale() == "en" {
-                format!(
-                    "Default: {} inbound  \u{00b7}  {} outbound  \u{00b7}  Logging: {}",
-                    state.defaults.incoming, state.defaults.outgoing, state.logging
-                )
-            } else {
-                format!(
-                    "{}: {} ({})  \u{00b7}  {} ({})  \u{00b7}  {}: {}",
-                    i18n::tr("Default"),
-                    state.defaults.incoming,
-                    i18n::tr("Inbound"),
-                    state.defaults.outgoing,
-                    i18n::tr("Outbound"),
-                    i18n::tr("Kernel Log Level"),
-                    state.logging
-                )
-            };
-            draw_text_elided_cy_clipped(
+            draw_wrapped_clipped(
                 surf,
                 text,
                 tx,
-                cy + px(38, scale),
-                px(20, scale),
+                cy + px(40, scale),
                 tw,
                 ov_clip,
                 &sub,
@@ -1208,6 +1277,7 @@ impl AdvView {
                 scale,
                 FontRole::UiRegular,
                 pal.tok.muted,
+                false,
             );
         }
         cy += hero_h + px(14, scale);
@@ -1295,16 +1365,20 @@ impl AdvView {
                 let state_txt = if i18n::current_locale() == "en" {
                     format!(
                         "NFUA Firewall is {}.",
-                        if state.enabled { "active" } else { "off" }
+                        if state.is_live_active() {
+                            "active"
+                        } else if state.status == "inactive" {
+                            "off"
+                        } else {
+                            "unverified"
+                        }
                     )
-                } else if state.enabled {
-                    i18n::tr("Firewall Active").to_string()
                 } else {
-                    i18n::tr("Firewall Off").to_string()
+                    crate::status_short_in(i18n::current_locale(), state.live_status()).to_string()
                 };
 
                 let rows = [
-                    (if state.enabled { "shield_on" } else { "shield_amber" }, state_txt.as_str()),
+                    (if state.is_live_active() { "shield_on" } else { "shield_amber" }, state_txt.as_str()),
                     ("block", in_txt),
                     (if out_allow { "allow" } else { "block" }, out_txt),
                     ("lan", net_txt.as_str()),
@@ -1370,16 +1444,16 @@ impl AdvView {
                 .count();
             let info_s = if i18n::current_locale() == "en" {
                 format!(
-                    "Active rules: {n_active} (+ {} built-in Core Networking rules)  \u{00b7}  IPv6: {}  \u{00b7}  Kernel logs: [UFW BLOCK] via Event Viewer or journalctl -k.",
+                    "Active rules: {n_active} (+ {} built-in Core Networking rules)  \u{00b7}  IPv6: {}  \u{00b7}  Kernel logs: [NFUA-FW BLOCK] via Event Viewer or journalctl -k.",
                     state.builtin.len(),
                     if state.ipv6 { "On" } else { "Off" }
                 )
             } else {
                 format!(
-                    "{}: {n_active} (+ {} {})  \u{00b7}  IPv6: {}  \u{00b7}  [UFW BLOCK]: {}",
+                    "{}: {n_active} (+ {} {})  \u{00b7}  IPv6: {}  \u{00b7}  [NFUA-FW BLOCK]: {}",
                     i18n::tr("Active Rules"),
                     state.builtin.len(),
-                    i18n::tr("Core Networking (ufw before.rules)"),
+                    crate::core_networking_label(),
                     if state.ipv6 { i18n::tr("On") } else { i18n::tr("Off") },
                     i18n::tr("Event Viewer")
                 )
@@ -1389,7 +1463,7 @@ impl AdvView {
                 FontRole::UiRegular, pal.tok.muted, false,
             );
             cy += ih + px(12, scale);
-            let lbl = i18n::tr("Inspect Raw Ruleset (ufw status verbose)");
+            let lbl = crate::tr_tpl("Inspect Raw Ruleset", "Переглянути необроблений набір правил");
             let bw = button_width(text, lbl, true, scale);
             let r = UiRect::new(inner_x, cy, bw, btn_h);
             let hov = r.intersect(ov_clip).contains(self.hover_x, self.hover_y);
@@ -1914,7 +1988,7 @@ impl AdvView {
                     i18n::tr("Outbound")
                 };
                 let name_ui = i18n::tr_dyn(&r.name);
-                let group_ui = i18n::tr_dyn(&r.group);
+                let group_ui = crate::group_ui(&r.group);
                 let profile_ui = tr_profile_ui(&r.profile);
                 let program_ui = i18n::tr_dyn(&r.program);
                 let laddr_ui = i18n::tr_dyn(&r.local_address);
@@ -2245,6 +2319,7 @@ impl AdvView {
         text: &mut TextEngine,
         icons: &mut FirewallIcons,
         state: &FirewallState,
+        live: &LiveState,
         gate: Option<&str>,
         x: i32,
         y: i32,
@@ -2327,6 +2402,9 @@ impl AdvView {
                     ],
                 ));
             }
+            AdvNode::AppAccess | AdvNode::Live | AdvNode::Blocked => {
+                sections.extend(self.guard_action_sections(live, can_edit));
+            }
         }
 
         let sel_rows: Vec<RuleRow> = self.selected_rows().into_iter().cloned().collect();
@@ -2359,7 +2437,6 @@ impl AdvView {
         let body_clip = UiRect::new(x, y + head_h, w, (h - head_h).max(0));
         let pad_x = px(8, scale);
         let sec_h = px(28, scale);
-        let item_h = px(28, scale);
         let ic_sz = px(15, scale);
         let mut cy = y + head_h + px(8, scale);
 
@@ -2413,7 +2490,12 @@ impl AdvView {
                 if cy >= body_clip.bottom() {
                     break;
                 }
-                let ir = UiRect::new(x + pad_x, cy, (w - pad_x * 2).max(0), item_h);
+                let iw = (w - pad_x * 2).max(0);
+                let lbl_w = action_label_width(iw, scale);
+                // A label too long for one line (a longer language, a narrow pane) wraps
+                // instead of losing its end.
+                let (one_line, item_h) = action_item_layout(text, label, lbl_w, scale);
+                let ir = UiRect::new(x + pad_x, cy, iw, item_h);
                 let ir_clip = ir.intersect(body_clip);
                 let hov = en && ir_clip.contains(self.hover_x, self.hover_y);
                 if hov {
@@ -2429,26 +2511,25 @@ impl AdvView {
                     ic_sz as u32,
                     pal,
                 );
-                draw_text_elided_cy_clipped(
-                    surf,
-                    text,
-                    ir.x + px(10, scale) + ic_sz + px(8, scale),
-                    ir.y,
-                    item_h,
-                    (ir.w - ic_sz - px(24, scale)).max(0),
-                    ir_clip,
-                    label,
-                    12.0,
-                    scale,
-                    FontRole::UiRegular,
-                    if !en {
-                        pal.disabled_text
-                    } else if hov {
-                        pal.tok.text
-                    } else {
-                        pal.tok.muted
-                    },
-                );
+                let fg = if !en {
+                    pal.disabled_text
+                } else if hov {
+                    pal.tok.text
+                } else {
+                    pal.tok.muted
+                };
+                let lx = ir.x + px(10, scale) + ic_sz + px(8, scale);
+                if one_line {
+                    draw_text_elided_cy_clipped(
+                        surf, text, lx, ir.y, item_h, lbl_w, ir_clip, label, 12.0, scale, FontRole::UiRegular, fg,
+                    );
+                } else {
+                    let wrap_h = measure_wrapped_height(text, label, lbl_w, 12.0, scale, FontRole::UiRegular);
+                    draw_wrapped_clipped(
+                        surf, text, lx, ir.y + (item_h - wrap_h) / 2, lbl_w, ir_clip, label, 12.0, scale,
+                        FontRole::UiRegular, fg, false,
+                    );
+                }
                 if en {
                     self.push_hit(ir, body_clip, AdvHit::ActionItem(key.into(), ir_clip), AdvCursor::Pointer);
                 }
@@ -2461,6 +2542,33 @@ impl AdvView {
 
 /// Map a rule's display action string (`Allow`, `Block`, `Block (reject)`, `Allow (rate-limited)`)
 /// to a crisp pill label and semantic color.
+/// Logical widths of the tree and the actions pane a new window starts with in `lang`; other
+/// languages than English run longer, so their panes start wider.
+pub(crate) fn default_pane_widths(lang: &str) -> (i32, i32) {
+    if lang == "en" {
+        (236, 210)
+    } else {
+        (292, 244)
+    }
+}
+
+/// Room for an action label in an item `item_w` wide: 10 px before the 15 px icon, 8 px after
+/// it and 6 px at the end.
+pub(crate) fn action_label_width(item_w: i32, scale: f32) -> i32 {
+    (item_w - px(15, scale) - px(24, scale)).max(0)
+}
+
+/// Whether an action label fits on one line in `lbl_w`, and the item's height: 28 px, or the
+/// wrapped lines plus 5 px above and below.
+pub(crate) fn action_item_layout(text: &mut TextEngine, label: &str, lbl_w: i32, scale: f32) -> (bool, i32) {
+    let base = px(28, scale);
+    if text.measure_width(label, 12.0, scale, FontRole::UiRegular) <= lbl_w {
+        return (true, base);
+    }
+    let wrap_h = measure_wrapped_height(text, label, lbl_w, 12.0, scale, FontRole::UiRegular);
+    (false, base.max(wrap_h + px(10, scale)))
+}
+
 fn action_badge_style(action: &str, pal: &Palette) -> (&'static str, Rgb) {
     let low = action.to_ascii_lowercase();
     if low.contains("rate") || low.contains("limit") {

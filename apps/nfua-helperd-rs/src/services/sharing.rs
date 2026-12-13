@@ -21,6 +21,7 @@ use zbus::message::Body;
 const READ: &str = "io.github.nfuaos.sharing.read";
 const SESSIONS: &str = "io.github.nfuaos.sharing.sessions";
 const CHANGE: &str = "io.github.nfuaos.sharing.change";
+const SECURITY: &str = "io.github.nfuaos.sharing.security";
 const PASSWORD: &str = "io.github.nfuaos.sharing.password";
 
 /// Interface version the clients read.
@@ -336,7 +337,33 @@ impl Sharing {
 
     fn reload(&self) -> Result<()> {
         if self.units()?.0.active && self.has(Tool::SmbControl) {
-            self.run(Tool::SmbControl, &["smbd", "reload-config"])?;
+            let out = self.run(Tool::SmbControl, &["smbd", "reload-config"])?;
+            if !out.ok {
+                return Err(HelperError::failed(format!("smbcontrol smbd reload-config: {}", out.why())));
+            }
+        }
+        Ok(())
+    }
+
+    /// Ensure the original `smb.conf` backup (and its state directory) is private (`0o700` dir / `0o600` file).
+    fn tighten_backup(&self, dir: &std::path::Path, keep: &std::path::Path) -> std::io::Result<()> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        store::ensure_private_dir(dir)?;
+        if let Ok(m) = std::fs::symlink_metadata(keep) {
+            if m.file_type().is_file() {
+                let f = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(keep)?;
+                let fm = f.metadata()?;
+                // SAFETY: `geteuid` has no preconditions.
+                if unsafe { libc::geteuid() } == 0 && (fm.uid() != 0 || fm.gid() != 0) {
+                    std::os::unix::fs::fchown(&f, Some(0), Some(0))?;
+                }
+                if fm.permissions().mode() & 0o7777 != 0o600 {
+                    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                }
+            }
         }
         Ok(())
     }
@@ -355,12 +382,16 @@ impl Sharing {
             let ours = include_text(true, &self.login_homes()?);
             changes.push(store::Change::write(self.cfg.path(INCLUDE), ours));
         }
+        let dir = self.cfg.state_dir(INFO.state_dir);
+        let keep = dir.join(BACKUP);
+        if std::fs::symlink_metadata(&keep).is_ok() {
+            self.tighten_backup(&dir, &keep)
+                .map_err(|e| HelperError::failed(format!("the backup permissions could not be secured: {e}")))?;
+        }
         if new != text {
-            let dir = self.cfg.state_dir(INFO.state_dir);
-            let keep = dir.join(BACKUP);
             if !keep.exists() {
-                store::ensure_dir(&dir, 0o755)
-                    .and_then(|()| store::write_atomic(&keep, text.as_bytes(), 0o644))
+                store::ensure_private_dir(&dir)
+                    .and_then(|()| store::write_atomic(&keep, text.as_bytes(), 0o600))
                     .map_err(|e| HelperError::failed(format!("the backup could not be made: {e}")))?;
             }
             changes.push(store::Change::write(self.cfg.path(SMB_CONF), new));
@@ -372,7 +403,12 @@ impl Sharing {
         if let Some(why) = self.refused() {
             return Err(store::undo(&applied, format!("the file server refused the sharing settings: {why}")));
         }
-        self.reload()
+        if let Err(e) = self.reload() {
+            let err = store::undo(&applied, format!("the file server could not reload its settings: {}", e.message));
+            let _ = self.reload();
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// File sharing is only switched on behind the private-network limit and hardened Samba defaults.
@@ -470,7 +506,19 @@ impl Sharing {
             }
             return Err(e);
         }
-        self.reload()
+        if let Err(e) = self.reload() {
+            let mut err = HelperError::failed(format!("the file server could not reload its settings: {}", e.message));
+            match self.write(INCLUDE, &old) {
+                Ok(()) => {
+                    let _ = self.reload();
+                }
+                Err(back) => {
+                    err.message.push_str(&format!(" The old settings could not be put back: {}", back.message));
+                }
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Only ever the caller's own account; the password travels on standard input.
@@ -492,10 +540,10 @@ impl Service for Sharing {
     }
 
     fn prepare(self: Arc<Self>, method: &str, body: &Body) -> Result<Prepared> {
-        let switch = |run: fn(&Sharing, bool) -> Result<()>| -> Result<Prepared> {
+        let switch = |action_for: fn(bool) -> &'static str, run: fn(&Sharing, bool) -> Result<()>| -> Result<Prepared> {
             let (on,): (bool,) = args(body)?;
             let me = self.clone();
-            Ok(Prepared::new(Access::Change(CHANGE), json!({"on": on}), move |_| {
+            Ok(Prepared::new(Access::Change(action_for(on)), json!({"on": on}), move |_| {
                 run(&me, on).map(|()| Reply::Empty)
             }))
         };
@@ -506,26 +554,35 @@ impl Service for Sharing {
             "GetSessions" => Ok(Prepared::new(Access::ReadAsk(SESSIONS), json!({}), move |_| {
                 self.sessions().map(|v| Reply::Text(v.to_string()))
             })),
-            "SetFileSharing" => switch(|s, on| {
-                s.packaged_setup()?;
-                if on {
-                    s.check_private()?;
-                }
-                s.switch(SMBD, on)?;
-                s.advertise(on).map_err(|mut e| {
-                    let state = if on { "on" } else { "off" };
-                    e.message = format!("File sharing is {state}, but the network announcement was not updated: {}", e.message);
-                    e
-                })
-            }),
-            "SetDiscovery" => switch(|s, on| {
-                s.packaged_setup()?;
-                if on {
-                    s.check_private()?;
-                }
-                s.switch(WSDD, on)
-            }),
-            "SetPasswordProtected" => switch(Sharing::set_protected),
+            "SetFileSharing" => switch(
+                |on| if on { SECURITY } else { CHANGE },
+                |s, on| {
+                    s.packaged_setup()?;
+                    if on {
+                        s.check_private()?;
+                    }
+                    s.switch(SMBD, on)?;
+                    s.advertise(on).map_err(|mut e| {
+                        let state = if on { "on" } else { "off" };
+                        e.message = format!("File sharing is {state}, but the network announcement was not updated: {}", e.message);
+                        e
+                    })
+                },
+            ),
+            "SetDiscovery" => switch(
+                |_| CHANGE,
+                |s, on| {
+                    s.packaged_setup()?;
+                    if on {
+                        s.check_private()?;
+                    }
+                    s.switch(WSDD, on)
+                },
+            ),
+            "SetPasswordProtected" => switch(
+                |on| if !on { SECURITY } else { CHANGE },
+                Sharing::set_protected,
+            ),
             "SetPassword" => {
                 let (password,): (String,) = args(body)?;
                 check_password(&password)?;
@@ -815,5 +872,68 @@ mod tests {
         assert_eq!(b.json("GetState", &())["mdns"], json!({"installed": false, "advertised": false}));
         b.call("SetFileSharing", &(true,)).unwrap();
         assert!(!r.path("/elsewhere/smb.service").exists());
+    }
+
+    #[test]
+    fn polkit_actions_separate_security_weakening_from_normal_changes() {
+        let r = root("sh-polkit");
+        let b = bench(&r, system(true), true);
+        b.call("SetFileSharing", &(true,)).unwrap();
+        b.call("SetFileSharing", &(false,)).unwrap();
+        b.call("SetPasswordProtected", &(false,)).unwrap();
+        b.call("SetPasswordProtected", &(true,)).unwrap();
+        b.call("SetDiscovery", &(true,)).unwrap();
+        b.call("SetDiscovery", &(false,)).unwrap();
+        let asked: Vec<String> = b.auth.asked.lock().unwrap().iter().map(|(a, _)| a.clone()).collect();
+        assert_eq!(
+            asked,
+            vec![
+                SECURITY.to_string(),
+                CHANGE.to_string(),
+                SECURITY.to_string(),
+                CHANGE.to_string(),
+                CHANGE.to_string(),
+                CHANGE.to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn smb_conf_backup_is_private_and_reload_failure_rolls_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = root("sh-priv-bak");
+        // Pre-existing backup with overly broad permissions must be tightened to 0700 / 0600.
+        let dir = r.path("/var/lib/nfua-sharing");
+        let bak = dir.join(BACKUP);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&bak, CONF).unwrap();
+        std::fs::set_permissions(&bak, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let b = bench(&r, system(true), true);
+        b.call("SetFileSharing", &(true,)).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o7777, 0o700);
+        assert_eq!(std::fs::metadata(&bak).unwrap().permissions().mode() & 0o7777, 0o600);
+
+        // Fresh backup is also created with 0700 dir / 0600 file.
+        let r2 = root("sh-priv-new");
+        let b2 = bench(&r2, system(true), true);
+        b2.call("SetFileSharing", &(true,)).unwrap();
+        assert_eq!(std::fs::metadata(r2.path("/var/lib/nfua-sharing")).unwrap().permissions().mode() & 0o7777, 0o700);
+        assert_eq!(std::fs::metadata(r2.path(&format!("/var/lib/nfua-sharing/{BACKUP}"))).unwrap().permissions().mode() & 0o7777, 0o600);
+
+        // If `smbcontrol smbd reload-config` fails while smbd is active, SetPasswordProtected restores old config.
+        let old = r2.read(INCLUDE);
+        let failing_reload = MockRunner::new(|t, a| match (t, a.first().copied()) {
+            (Tool::Systemctl, Some("show")) => ok(&format!(
+                "Id={SMBD}\nLoadState=loaded\nActiveState=active\nUnitFileState=enabled\n\n\
+                 Id={WSDD}\nLoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\n"
+            )),
+            (Tool::SmbControl, _) => fail("smbd rejected reload"),
+            _ => ok(""),
+        });
+        let b3 = bench(&r2, failing_reload, false);
+        assert_eq!(b3.error("SetPasswordProtected", &(false,)), "Failed");
+        assert_eq!(r2.read(INCLUDE), old);
     }
 }

@@ -32,7 +32,7 @@ pub const VOL_COL_NAMES: &[&str] = &[
     "Free Space",
     "% Free",
 ];
-pub const VOL_COL_DEFAULT_W: &[i32] = &[165, 68, 56, 114, 190, 90, 116, 108];
+pub const VOL_COL_DEFAULT_W: &[i32] = &[165, 68, 56, 136, 190, 90, 116, 108];
 
 pub const DISK_COL_NAMES: &[&str] = &[
     "Disk",
@@ -199,6 +199,7 @@ pub struct UiState {
     pub hover_menu: Option<usize>,
     pub active_menu: Option<usize>,
     pub hover_tool: Option<ToolId>,
+    pub pressed_tool: Option<ToolId>,
     pub hover_splitter: bool,
     pub dragging_splitter: bool,
     pub hover_vol_col_sep: Option<usize>,
@@ -240,6 +241,7 @@ impl Default for UiState {
             hover_menu: None,
             active_menu: None,
             hover_tool: None,
+            pressed_tool: None,
             hover_splitter: false,
             dragging_splitter: false,
             hover_vol_col_sep: None,
@@ -1127,6 +1129,7 @@ struct ToolbarSpec {
     enabled: bool,
     locked: bool,
     primary: bool,
+    danger: bool,
     tooltip: Option<String>,
 }
 
@@ -1270,15 +1273,21 @@ fn build_toolbar_specs(lay: &Layout, selected: Option<&str>, compact: bool) -> V
             enabled: open_en,
             locked: false,
             primary: false,
+            danger: false,
             tooltip: open_tip,
         },
         ToolbarSpec {
             id: ToolId::Resize,
             glyph: ToolGlyph::Resize,
-            label: i18n::tr("Resize").into(),
+            label: if compact && i18n::current_locale() == "uk" {
+                "Розмір".into()
+            } else {
+                i18n::tr("Resize").into()
+            },
             enabled: resize_en,
             locked: resize_locked,
             primary: false,
+            danger: false,
             tooltip: resize_tip,
         },
         ToolbarSpec {
@@ -1288,6 +1297,7 @@ fn build_toolbar_specs(lay: &Layout, selected: Option<&str>, compact: bool) -> V
             enabled: letter_en,
             locked: letter_locked,
             primary: false,
+            danger: false,
             tooltip: letter_tip,
         },
         ToolbarSpec {
@@ -1297,15 +1307,25 @@ fn build_toolbar_specs(lay: &Layout, selected: Option<&str>, compact: bool) -> V
             enabled: mount_en,
             locked: mount_locked,
             primary: false,
+            danger: false,
             tooltip: mount_tip,
         },
         ToolbarSpec {
             id: ToolId::AutoMount,
             glyph: ToolGlyph::Mount,
-            label: if compact { i18n::tr("Auto-Mount").into() } else { i18n::tr("Auto-Mount at Boot").into() },
+            label: if compact {
+                if i18n::current_locale() == "uk" {
+                    "Автомонт.".into()
+                } else {
+                    i18n::tr("Auto-Mount").into()
+                }
+            } else {
+                i18n::tr("Auto-Mount at Boot").into()
+            },
             enabled: auto_en,
             locked: auto_locked,
             primary: false,
+            danger: false,
             tooltip: auto_tip,
         },
         ToolbarSpec {
@@ -1315,6 +1335,7 @@ fn build_toolbar_specs(lay: &Layout, selected: Option<&str>, compact: bool) -> V
             enabled: fmt_en,
             locked: fmt_locked,
             primary: false,
+            danger: true,
             tooltip: fmt_tip,
         },
         ToolbarSpec {
@@ -1324,6 +1345,7 @@ fn build_toolbar_specs(lay: &Layout, selected: Option<&str>, compact: bool) -> V
             enabled: new_en,
             locked: new_locked,
             primary: new_en,
+            danger: false,
             tooltip: new_tip,
         },
         ToolbarSpec {
@@ -1333,6 +1355,7 @@ fn build_toolbar_specs(lay: &Layout, selected: Option<&str>, compact: bool) -> V
             enabled: props_en,
             locked: false,
             primary: false,
+            danger: false,
             tooltip: props_tip,
         },
         ToolbarSpec {
@@ -1342,6 +1365,7 @@ fn build_toolbar_specs(lay: &Layout, selected: Option<&str>, compact: bool) -> V
             enabled: true,
             locked: false,
             primary: false,
+            danger: false,
             tooltip: None,
         },
     ]
@@ -1357,32 +1381,59 @@ fn draw_toolbar_pill(
     enabled: bool,
     locked: bool,
     primary: bool,
+    danger: bool,
     hovered: bool,
+    pressed: bool,
     scale: f32,
     pal: &Palette,
 ) {
     let one = px(1, scale).max(1);
     let rad = r.h / 2;
     let font_lpx = 11.5f32;
+    let active_press = enabled && pressed && hovered;
 
     let (bg, border, fg, on_accent) = if !enabled {
         (
             pal.pill_disabled_bg,
             if locked && hovered {
                 pal.warn_border
+            } else if hovered {
+                pal.border
             } else {
                 pal.line
             },
             pal.disabled_text,
             false,
         )
+    } else if danger {
+        if active_press {
+            (pal.bad, pal.bad, pal.on_accent, true)
+        } else if hovered {
+            (
+                blend_rgb(pal.bad, pal.pill_bg, 0.78),
+                pal.bad,
+                pal.bad,
+                false,
+            )
+        } else {
+            (
+                blend_rgb(pal.bad, pal.pill_bg, 0.89),
+                blend_rgb(pal.bad, pal.pill_border, 0.45),
+                pal.bad,
+                false,
+            )
+        }
     } else if primary {
-        let base = if hovered {
+        let base = if active_press {
+            blend_rgb(pal.accent, (0, 0, 0), 0.14)
+        } else if hovered {
             blend_rgb(pal.accent, (255, 255, 255), 0.14)
         } else {
             pal.accent
         };
         (base, base, pal.on_accent, true)
+    } else if active_press {
+        (pal.pressed, pal.accent, pal.text, false)
     } else if hovered {
         (pal.button_hover, pal.tb_hover_border, pal.text, false)
     } else {
@@ -1398,6 +1449,11 @@ fn draw_toolbar_pill(
     let iy = r.y + (r.h - ic) / 2;
     if locked {
         draw_padlock(surf, r.x + pad_l, iy, ic);
+    } else if danger && enabled && !on_accent {
+        let mut danger_pal = *pal;
+        danger_pal.glyph = pal.bad;
+        danger_pal.glyph_blue = pal.bad;
+        draw_tool_glyph(surf, r.x + pad_l, iy, ic, glyph, enabled, false, &danger_pal);
     } else {
         draw_tool_glyph(surf, r.x + pad_l, iy, ic, glyph, enabled, on_accent, pal);
     }
@@ -1489,7 +1545,6 @@ pub fn render_main_window(
         let pad_r = px(12, scale);
         let ic_gap = px(5, scale);
         let btn_gap = px(6, scale);
-        let compact = logical_w < 890;
         let tb_font = 11.5f32;
 
         // Right-aligned Refresh pill
@@ -1508,7 +1563,9 @@ pub fn render_main_window(
             true,
             false,
             false,
+            false,
             ui.hover_tool == Some(ToolId::Refresh),
+            ui.pressed_tool == Some(ToolId::Refresh),
             scale,
             pal,
         );
@@ -1520,18 +1577,30 @@ pub fn render_main_window(
             tooltip: None,
         });
 
-        // Left contextual action pills
-        let specs = build_toolbar_specs(lay, ui.selected.as_deref(), compact);
-        let mut bx = px(10, scale);
+        // Left contextual action pills — measure full translated width first so
+        // long localized labels automatically switch to compact before any button is dropped.
+        let left_margin = px(10, scale);
         let max_right = ref_r.x - px(10, scale);
+        let avail_w = (max_right - left_margin).max(0);
+        let mut compact = logical_w < 890;
+        let mut specs = build_toolbar_specs(lay, ui.selected.as_deref(), compact);
+        if !compact {
+            let full_w = measure_toolbar_width(
+                text, &specs, tb_font, scale, pad_l, ic, ic_gap, pad_r, btn_gap,
+            );
+            if full_w > avail_w {
+                compact = true;
+                specs = build_toolbar_specs(lay, ui.selected.as_deref(), true);
+            }
+        }
+        let (use_pad_l, use_pad_r, use_btn_gap) = if compact {
+            (px(8, scale), px(10, scale), px(5, scale))
+        } else {
+            (pad_l, pad_r, btn_gap)
+        };
+        let mut bx = left_margin;
         for spec in specs {
-            let role = if spec.primary {
-                FontRole::UiBold
-            } else {
-                FontRole::UiRegular
-            };
-            let tw = text.layout_line(&spec.label, tb_font, scale, role).width_phys;
-            let bw = pad_l + ic + ic_gap + tw + pad_r;
+            let bw = toolbar_pill_width(text, &spec, tb_font, scale, use_pad_l, ic, ic_gap, use_pad_r);
             if bx + bw > max_right {
                 break;
             }
@@ -1545,7 +1614,9 @@ pub fn render_main_window(
                 spec.enabled,
                 spec.locked,
                 spec.primary,
+                spec.danger,
                 ui.hover_tool == Some(spec.id),
+                ui.pressed_tool == Some(spec.id),
                 scale,
                 pal,
             );
@@ -1556,7 +1627,7 @@ pub fn render_main_window(
                 locked: spec.locked,
                 tooltip: spec.tooltip,
             });
-            bx += bw + btn_gap;
+            bx += bw + use_btn_gap;
         }
         y += tb_h;
     }
@@ -1655,6 +1726,15 @@ pub fn render_main_window(
     let lm = text.layout_line(i18n::tr("Primary"), sb_font, scale, FontRole::UiRegular);
     let sb_text_top = sb_y + (sb_h - lm.line_height_phys) / 2;
 
+    let hover_disabled_tip = if ui.status_msg.is_empty() && ui.active_menu.is_none() && !ui.dragging_splitter {
+        ui.hover_tool
+            .and_then(|tid| hits.tool_hit(tid))
+            .filter(|tb| !tb.enabled)
+            .and_then(|tb| tb.tooltip.as_deref())
+    } else {
+        None
+    };
+
     if !ui.status_msg.is_empty() {
         let smsg = i18n::tr_dyn(&ui.status_msg);
         draw_clipped_text(
@@ -1668,6 +1748,20 @@ pub fn render_main_window(
             scale,
             FontRole::UiRegular,
             pal.text,
+            false,
+        );
+    } else if let Some(tip) = hover_disabled_tip {
+        draw_clipped_text(
+            surf,
+            text,
+            px(10, scale),
+            sb_text_top,
+            w - px(28, scale),
+            tip,
+            sb_font,
+            scale,
+            FontRole::UiRegular,
+            pal.text_dim,
             false,
         );
     } else {
@@ -3102,5 +3196,155 @@ fn paint_segment_box(
     } else {
         let brd = if hovered { pal.tb_hover_border } else { pal.part_line };
         stroke_rounded_rect(surf, r, rad, one, brd);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn toolbar_pill_width(
+    text: &mut TextEngine,
+    spec: &ToolbarSpec,
+    tb_font: f32,
+    scale: f32,
+    pad_l: i32,
+    ic: i32,
+    ic_gap: i32,
+    pad_r: i32,
+) -> i32 {
+    let role = if spec.primary {
+        FontRole::UiBold
+    } else {
+        FontRole::UiRegular
+    };
+    let tw = text.layout_line(&spec.label, tb_font, scale, role).width_phys;
+    pad_l + ic + ic_gap + tw + pad_r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn measure_toolbar_width(
+    text: &mut TextEngine,
+    specs: &[ToolbarSpec],
+    tb_font: f32,
+    scale: f32,
+    pad_l: i32,
+    ic: i32,
+    ic_gap: i32,
+    pad_r: i32,
+    btn_gap: i32,
+) -> i32 {
+    let mut total = 0;
+    for (idx, spec) in specs.iter().enumerate() {
+        if idx > 0 {
+            total += btn_gap;
+        }
+        total += toolbar_pill_width(text, spec, tb_font, scale, pad_l, ic, ic_gap, pad_r);
+    }
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static LOCALE_LOCK: Mutex<()> = Mutex::new(());
+
+    struct LocaleRestore(&'static str);
+    impl Drop for LocaleRestore {
+        fn drop(&mut self) {
+            let _ = i18n::set_active_locale(self.0);
+        }
+    }
+
+    #[test]
+    fn test_toolbar_all_buttons_fit_at_default_width_en_and_uk() {
+        let _lock = LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = LocaleRestore(i18n::current_locale());
+        let lay = Layout {
+            disks: Vec::new(),
+            roms: Vec::new(),
+            volumes: Vec::new(),
+            volume_map: std::collections::HashMap::new(),
+            keep: Vec::new(),
+            keep_notes: std::collections::HashMap::new(),
+            reboot: std::collections::HashMap::new(),
+            reboot_names: std::collections::HashMap::new(),
+            reboot_cmd: String::new(),
+            user: String::new(),
+            root_prefix: String::new(),
+            proc_dir: std::path::PathBuf::new(),
+        };
+        let mut text = TextEngine::new(None).expect("TextEngine init");
+        let pal = Palette::dark_with_accent((56, 189, 248));
+
+        for loc in ["en", "uk"] {
+            let _ = i18n::set_active_locale(loc);
+            for scale in [1.0f32, 2.0f32] {
+                let w = (1100.0 * scale).round() as u32;
+                let h = (680.0 * scale).round() as u32;
+                let mut surf = ShmSurface::new_offscreen(w, h);
+                let mut ui = UiState::default();
+                let hits = render_main_window(&mut surf, &mut text, &lay, &mut ui, scale, &pal);
+
+                let expected_ids = [
+                    ToolId::Refresh,
+                    ToolId::Open,
+                    ToolId::Resize,
+                    ToolId::ChangeLetter,
+                    ToolId::MountToggle,
+                    ToolId::AutoMount,
+                    ToolId::Format,
+                    ToolId::NewVolume,
+                    ToolId::Properties,
+                    ToolId::WriteIso,
+                ];
+                assert_eq!(
+                    hits.tool_rects.len(),
+                    expected_ids.len(),
+                    "locale={loc} scale={scale}: expected all {} toolbar pills to fit at 1100 lpx, got {}",
+                    expected_ids.len(),
+                    hits.tool_rects.len()
+                );
+                for id in expected_ids {
+                    assert!(
+                        hits.tool_rects.iter().any(|b| b.id == id),
+                        "locale={loc} scale={scale}: missing toolbar button {id:?}"
+                    );
+                }
+                let ref_r = hits
+                    .tool_rects
+                    .iter()
+                    .find(|b| b.id == ToolId::Refresh)
+                    .unwrap()
+                    .rect;
+                for btn in hits.tool_rects.iter().filter(|b| b.id != ToolId::Refresh) {
+                    assert!(
+                        btn.rect.right() <= ref_r.x - px(10, scale),
+                        "locale={loc} scale={scale}: button {:?} right={} overlaps Refresh x={}",
+                        btn.id,
+                        btn.rect.right(),
+                        ref_r.x
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_file_system_column_default_width_fits_uk_header() {
+        let _lock = LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = LocaleRestore(i18n::current_locale());
+        assert_eq!(VOL_COL_DEFAULT_W[3], 136);
+        let _ = i18n::set_active_locale("uk");
+        let mut text = TextEngine::new(None).expect("TextEngine init");
+        let hdr = vol_col_label(VOL_COL_NAMES[3]);
+        assert_eq!(hdr, "Файлова система");
+        let tw_200 = text
+            .layout_line(hdr, 12.0, 2.0, FontRole::UiBold)
+            .width_phys;
+        assert!(
+            tw_200 + px(16, 2.0) <= px(VOL_COL_DEFAULT_W[3], 2.0),
+            "UK File System header width ({tw_200} + 32) must fit in {}px",
+            px(VOL_COL_DEFAULT_W[3], 2.0)
+        );
     }
 }

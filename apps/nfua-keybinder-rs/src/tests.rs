@@ -486,6 +486,22 @@ fn test_remap_injection_and_corrupt_inputs_are_refused() {
 #[test]
 fn test_overlay_settings_and_layer_of() {
     let _g = env_lock();
+    // Put the environment back even if an assertion fails: later tests read the bus and
+    // automation variables through the write gate.
+    struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            for (k, v) in self.0.drain(..) {
+                match v {
+                    Some(v) => env::set_var(k, v),
+                    None => env::remove_var(k),
+                }
+            }
+        }
+    }
+    let _restore = Restore(
+        ["XDG_CONFIG_HOME", "NFUA_AUTOMATION", "DBUS_SESSION_BUS_ADDRESS"].into_iter().map(|k| (k, env::var_os(k))).collect(),
+    );
     let tmp = TempDir::new("ov");
     env::set_var("XDG_CONFIG_HOME", tmp.path.join("config"));
     env::set_var("NFUA_AUTOMATION", "1");
@@ -1410,4 +1426,278 @@ fn test_laser43_cad_lock_remap_targets_import_dryrun_and_export_perms() {
     match prev_sys { Some(v) => env::set_var("XDG_CONFIG_DIRS", v), None => env::remove_var("XDG_CONFIG_DIRS") }
     match prev_data { Some(v) => env::set_var("XDG_DATA_HOME", v), None => env::remove_var("XDG_DATA_HOME") }
     match prev_toml { Some(v) => env::set_var("NFUA_KEYBINDER_APPS_TOML", v), None => env::remove_var("NFUA_KEYBINDER_APPS_TOML") }
+}
+
+/// Restores the named variables when dropped (also on a failed assert).
+struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+impl EnvRestore {
+    fn save(keys: &[&'static str]) -> Self {
+        Self(keys.iter().map(|k| (*k, env::var_os(k))).collect())
+    }
+}
+
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        for (k, v) in &self.0 {
+            match v {
+                Some(v) => env::set_var(k, v),
+                None => env::remove_var(k),
+            }
+        }
+    }
+}
+
+#[test]
+fn test_gate_display_parser_judges_the_real_target() {
+    for (d, want) in [
+        (":100", Some(100)),
+        (":100.0", Some(100)),
+        (":526", Some(526)),
+        ("unix:161", Some(161)),
+        ("unix:161.1", Some(161)),
+        (":0", Some(0)),
+        (":99", Some(99)),
+        ("", None),
+        (":", None),
+        (":abc", None),
+        (":100.", None),
+        (":+100", None),
+        (": 100", None),
+        (":100x", None),
+        ("/tmp/.X11-unix/X0:100", None),
+        ("/tmp/.X11-unix/X0", None),
+        ("unix:/tmp/.X11-unix/X0", None),
+        ("host:100", None),
+        ("localhost:100", None),
+        ("tcp/localhost:100", None),
+        ("unix/:100", None),
+        ("[::1]:100", None),
+        ("::100", None),
+        (":99999999999999999999", None),
+    ] {
+        assert_eq!(gate::hidden_display_number(d), want, "{d:?}");
+    }
+
+    let _g = env_lock();
+    let tmp = TempDir::new("gate-disp");
+    let _env = EnvRestore::save(&["NFUA_AUTOMATION", "DBUS_SESSION_BUS_ADDRESS", "XDG_CONFIG_HOME", "DISPLAY"]);
+    env::set_var("NFUA_AUTOMATION", "1");
+    env::set_var("DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/private-test-bus");
+    env::set_var("XDG_CONFIG_HOME", tmp.path.join("cfg"));
+    for d in ["/tmp/.X11-unix/X0:100", "localhost:161", "unix:/tmp/.X11-unix/X0", ":0", ""] {
+        env::set_var("DISPLAY", d);
+        let (ok, why) = gate::writes_allowed(true);
+        assert!(!ok, "{d:?} must not pass as a hidden screen");
+        assert!(why.contains("not a hidden test screen"), "{why}");
+    }
+    env::set_var("DISPLAY", ":161");
+    assert!(gate::writes_allowed(true).0);
+}
+
+#[test]
+fn test_gate_real_bus_spellings_and_generic_refusal() {
+    let _g = env_lock();
+    let tmp = TempDir::new("gate-bus");
+    let _env = EnvRestore::save(&["NFUA_AUTOMATION", "DBUS_SESSION_BUS_ADDRESS", "XDG_CONFIG_HOME", "DISPLAY"]);
+    env::set_var("NFUA_AUTOMATION", "1");
+    env::set_var("XDG_CONFIG_HOME", tmp.path.join("cfg"));
+    let uid = unsafe { libc::getuid() };
+    for bus in [
+        format!("unix:path=/run/user/{uid}/bus"),
+        format!("unix:path=/run/user/{uid}//bus"),
+        format!("unix:path=/run/user/{uid}/./bus"),
+        format!("unix:path=/run//user/{uid}/bus,guid=0123"),
+        format!("unix:path=/tmp/private-test-bus;unix:path=/run/user/{uid}/./bus"),
+        "unix:runtime=yes".to_string(),
+        String::new(),
+    ] {
+        env::set_var("DBUS_SESSION_BUS_ADDRESS", &bus);
+        let (ok, why) = gate::writes_allowed(false);
+        assert!(!ok, "{bus:?} is the real bus");
+        // The refusal names no environment variable, only the generic reason.
+        assert!(why.starts_with("started from an automation session:"), "{why}");
+        assert!(!why.contains("NFUA_AUTOMATION"), "{why}");
+        for (k, _) in env::vars() {
+            if k.len() > 3 && nfua_common_rs::agent_gate::is_agent_env_key(k.as_bytes()) {
+                assert!(!why.contains(&k), "refusal leaks a variable name");
+            }
+        }
+    }
+    env::set_var("DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/private-test-bus,guid=1");
+    assert!(gate::writes_allowed(false).0);
+}
+
+#[test]
+fn test_reset_remaps_without_x_still_clears_files_and_autostart() {
+    let _g = env_lock();
+    let tmp = TempDir::new("reset-nox");
+    let _env = EnvRestore::save(&[
+        "NFUA_AUTOMATION",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_CONFIG_HOME",
+        "XDG_CONFIG_DIRS",
+        "XDG_DATA_HOME",
+        "DISPLAY",
+        "NFUA_KEYBINDER_XFCONF",
+        "NFUA_KEYBINDER_XKB",
+    ]);
+    env::set_var("NFUA_AUTOMATION", "1");
+    env::set_var("DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/private-test-bus-nfua-kb");
+    env::set_var("XDG_CONFIG_HOME", tmp.path.join("config"));
+    env::set_var("XDG_CONFIG_DIRS", tmp.path.join("sys"));
+    env::set_var("XDG_DATA_HOME", tmp.path.join("share"));
+    env::set_var("NFUA_KEYBINDER_XFCONF", "session");
+    env::set_var("NFUA_KEYBINDER_XKB", "rules=evdev;model=pc105;layout=us,ua;variant=;options=");
+    // A hidden display number where no server runs: X is unreachable, as from a text console
+    // after the X server died.
+    let dead = ":16999";
+    assert!(!Path::new("/tmp/.X11-unix/X16999").exists());
+    env::set_var("DISPLAY", dead);
+
+    let mut rem = BTreeMap::new();
+    rem.insert("CAPS".to_string(), "Menu".to_string());
+    store::write_remaps(&rem).unwrap();
+    store::write_file(&store::autostart_path(), Some(&store::autostart_text())).unwrap();
+
+    // Adding a remap needs the live keyboard map: without X it is rolled back whole.
+    let mut more = rem.clone();
+    more.insert("SCLK".to_string(), "Delete".to_string());
+    assert!(apply::run(&apply::remap_ops(&more), "add a remap", "red", false).is_err());
+    assert_eq!(store::read_remaps(), rem, "failed add rolled back");
+    assert!(store::autostart_path().exists());
+
+    // Clearing them is the recovery path: files and the sign-in entry go even without X.
+    let e = apply::reset_remaps().expect("reset works without X");
+    assert!(store::read_remaps().is_empty());
+    assert!(!store::autostart_path().exists(), "sign-in entry removed");
+    let why = apply::x_reload_error(&e).expect("the step says the live map was not reloaded");
+    assert!(!why.is_empty());
+    let sym = fs::read_to_string(store::symbols_dir().join("symbols/nfua-keybinder")).unwrap();
+    assert!(!sym.contains("key <CAPS>"), "symbols cleared too");
+    // No temp files are left next to the durable writes.
+    for dir in [store::folder(), store::symbols_dir().join("symbols")] {
+        for ent in fs::read_dir(&dir).unwrap().flatten() {
+            assert!(!ent.file_name().to_string_lossy().contains(".tmp"), "{:?}", ent.path());
+        }
+    }
+
+    // The same through the command. In an automation session a reset with no display at all is
+    // still refused (only a hidden screen is a stand-in); with the dead hidden display it runs.
+    store::write_remaps(&rem).unwrap();
+    store::write_file(&store::autostart_path(), Some(&store::autostart_text())).unwrap();
+    env::remove_var("DISPLAY");
+    assert_eq!(crate::write_command("--reset-remaps", &["--reset-remaps".into()]), 1);
+    assert_eq!(store::read_remaps(), rem, "refused: nothing touched");
+    env::set_var("DISPLAY", dead);
+    assert_eq!(crate::write_command("--reset-remaps", &["--reset-remaps".into()]), 0);
+    assert!(store::read_remaps().is_empty());
+    assert!(!store::autostart_path().exists());
+    env::remove_var("DISPLAY");
+
+    // Loading remaps with no display fails at once instead of waiting.
+    store::write_remaps(&rem).unwrap();
+    let t0 = std::time::Instant::now();
+    assert_eq!(crate::cmd_apply_remaps(false), 1);
+    env::set_var("DISPLAY", dead);
+    assert_eq!(crate::cmd_apply_remaps(false), 1, "unreachable X is an error");
+    assert!(t0.elapsed() < std::time::Duration::from_secs(5), "{:?}", t0.elapsed());
+}
+
+#[test]
+fn test_journal_ids_stay_unique_under_parallel_writers() {
+    let _g = env_lock();
+    let tmp = TempDir::new("journal-par");
+    let _env = EnvRestore::save(&["XDG_CONFIG_HOME"]);
+    env::set_var("XDG_CONFIG_HOME", tmp.path.join("config"));
+    let threads: Vec<_> = (0..8)
+        .map(|t| {
+            std::thread::spawn(move || {
+                for i in 0..10 {
+                    let mut e = serde_json::Map::new();
+                    e.insert("what".into(), json!(format!("t{t} #{i}")));
+                    e.insert("ops".into(), json!([]));
+                    journal::add(e).unwrap();
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    let es = journal::entries();
+    assert_eq!(es.len(), 80, "every line whole");
+    let mut ids: Vec<u64> = es.iter().map(|e| e["id"].as_u64().unwrap()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids, (1..=80).collect::<Vec<_>>());
+}
+
+#[test]
+fn test_tool_runs_are_time_limited() {
+    let t0 = std::time::Instant::now();
+    let r = xkbapply::run_cmd_within("sleep", &["30".into()], None, std::time::Duration::from_millis(300));
+    assert!(r.unwrap_err().contains("did not finish"));
+    assert!(t0.elapsed() < std::time::Duration::from_secs(4), "{:?}", t0.elapsed());
+    let ok = xkbapply::run_cmd_within("cat", &[], Some("hello"), std::time::Duration::from_secs(5)).unwrap();
+    assert_eq!(ok.stdout, b"hello");
+}
+
+#[test]
+fn test_json_only_shapes_other_commands() {
+    let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert!(crate::lists_bindings(&a(&["--json"])));
+    assert!(crate::lists_bindings(&a(&["--list"])));
+    assert!(crate::lists_bindings(&a(&["--json", "--layer", "alt"])));
+    for cmd in [
+        &["--import", "f.json", "--json"][..],
+        &["--status", "--json"],
+        &["--changes", "--json"],
+        &["--plan", "Alt+K=none", "--json"],
+        &["--export", "x.json", "--json"],
+    ] {
+        assert!(!crate::lists_bindings(&a(cmd)), "{cmd:?}");
+    }
+}
+
+#[test]
+fn test_rectf_snap_edges_eliminates_fractional_hidpi_seams() {
+    for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+        let header = crate::draw::RectF::new(10.0 * scale, 100.0 * scale, 501.0 * scale, 25.0 * scale);
+        let body = crate::draw::RectF::new(
+            header.x,
+            header.bottom(),
+            header.w,
+            151.0 * scale,
+        );
+        let full = crate::draw::RectF::new(header.x, header.y, header.w, header.h + body.h);
+        let (hx, hy, hw, hh) = header.snap_edges();
+        let (bx, by, bw, bh) = body.snap_edges();
+        let (fx, fy, fw, fh) = full.snap_edges();
+        assert_eq!(hx, bx, "scale={scale}");
+        assert_eq!(hw, bw, "scale={scale}");
+        assert_eq!(hy + hh, by, "zero vertical seam between header and body at scale={scale}");
+        assert_eq!((fx, fy, fw, fh), (hx, hy, hw, hh + bh), "scale={scale}");
+        let caret_w = scale.round().max(1.0) as i32;
+        assert!(caret_w >= 1 && (scale < 1.5 || caret_w >= 2), "scale={scale} caret_w={caret_w}");
+    }
+}
+
+#[test]
+fn scale_change_updates_window_scale_and_wiring() {
+    use nfua_common_rs::monitor_scale::{WindowScale, WindowScaleValue};
+    let mut ws = WindowScale::detached(1, 2.0);
+    for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+        let ch = ws
+            .apply(WindowScaleValue { pct, gen: 1, monitor: 1 })
+            .expect("scale change");
+        assert!((ch.new - want).abs() < 1e-4);
+        let min_w = (960.0 * ch.new).round() as u32;
+        let min_h = (560.0 * ch.new).round() as u32;
+        assert_eq!(min_w, (960.0 * want).round() as u32);
+        assert_eq!(min_h, (560.0 * want).round() as u32);
+    }
+    let src = include_str!("ui.rs");
+    assert!(src.contains("WindowScale::attach(&conn, win.root, win.window, scale)"));
+    assert!(src.contains("win_scale.on_event(&conn, &ev)"));
 }

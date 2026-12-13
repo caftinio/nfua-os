@@ -341,6 +341,7 @@ fn tool_error(tool: &str, e: &std::io::Error) -> String {
 fn run_tool(tool: &str, args: &[&str], path: &Path, tail: &[&str]) -> Result<String, String> {
     let out = Command::new(tool)
         .args(args)
+        .arg("--")
         .arg(path)
         .args(tail)
         .stdin(Stdio::null())
@@ -577,11 +578,11 @@ fn run_file_dialog(start_dir: Option<&Path>) -> Result<Option<PathBuf>, String> 
             i18n::tr("PDF file")
         };
         let filter_arg = format!("{filter_name}|*.pdf;*.PDF");
-        cmd.args(["--open", "--title", title, "--filter", &filter_arg]);
+        cmd.args(["--open", "--json", "--title", title, "--filter", &filter_arg]);
         if let Some(dir) = start_dir {
             cmd.arg("--dir").arg(dir);
         }
-        if let Some(choice) = dialog_choice(&mut cmd) {
+        if let Some(choice) = dialog_choice_json(&mut cmd) {
             return Ok(choice);
         }
     }
@@ -616,6 +617,26 @@ pub fn zenity_args(start_dir: Option<&Path>) -> Vec<OsString> {
         args.push(arg);
     }
     args
+}
+
+/// Parse `--json` output from `nfua-filedialog` so paths containing newlines are never truncated.
+fn parse_filedialog_json_choice(stdout: &[u8]) -> Option<PathBuf> {
+    let v: serde_json::Value = serde_json::from_slice(stdout).ok()?;
+    let first = v.get("paths")?.as_array()?.first()?.as_str()?;
+    (!first.is_empty()).then(|| PathBuf::from(first))
+}
+
+fn dialog_choice_json(cmd: &mut Command) -> Option<Option<PathBuf>> {
+    let out = cmd
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    match out.status.code() {
+        Some(0) => Some(parse_filedialog_json_choice(&out.stdout)),
+        Some(1) => Some(None),
+        _ => None,
+    }
 }
 
 /// `None`: the dialog did not work. `Some(None)`: cancelled.
@@ -656,7 +677,8 @@ fn run_print(path: &Path) -> String {
         return i18n::tr("No default printer is set").to_string();
     }
     let mut cmd = Command::new("lp");
-    cmd.arg(path)
+    cmd.arg("--")
+        .arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -699,5 +721,14 @@ mod tests {
         let plain = zenity_args(None);
         assert!(plain.iter().all(|a| !a.to_string_lossy().starts_with("--filename")));
         assert_eq!(zenity_args(Some(Path::new("relative"))), plain, "only absolute folders");
+    }
+
+    #[test]
+    fn test_filedialog_json_choice_preserves_newlines() {
+        let raw = br#"{"code":0,"paths":["/tmp/dir/file\nwith\nnewline.pdf"],"uris":["file:///tmp/dir/file%0Awith%0Anewline.pdf"]}"#;
+        assert_eq!(
+            parse_filedialog_json_choice(raw),
+            Some(PathBuf::from("/tmp/dir/file\nwith\nnewline.pdf"))
+        );
     }
 }

@@ -9,7 +9,6 @@ use std::ffi::{CStr, CString};
 use std::fs;
 use std::io::IoSlice;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::errors::ParseError;
@@ -605,9 +604,7 @@ pub fn query_names(display: Option<&str>) -> Spec {
         }
     }
     let setxkbmap_out = disp.as_deref().and_then(|d| {
-        Command::new("setxkbmap")
-            .args(["-display", d, "-query"])
-            .output()
+        crate::xkbapply::run_cmd("setxkbmap", &["-display".into(), d.into(), "-query".into()], None)
             .ok()
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())

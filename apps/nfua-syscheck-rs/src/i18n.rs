@@ -1,4 +1,5 @@
-//! Localization helpers (`uk` + `en` + NFUA OS 12-language catalog delegation) for `nfua-syscheck-rs`.
+//! Localization helpers (all NFUA OS languages via `nfua_common_rs::i18n` catalog + local `uk` fallback)
+//! for `nfua-syscheck-rs`.
 //!
 //! Only rendered GUI / desktop-notification display strings are localized here; backend scan structs,
 //! `--json` schemas, CLI flags, and unit-tested backend strings stay canonical English.
@@ -23,6 +24,10 @@ pub fn locale() -> &'static str {
     nfua_common_rs::i18n::current_locale()
 }
 
+pub fn is_en() -> bool {
+    locale() == "en"
+}
+
 pub fn is_uk() -> bool {
     locale() == "uk"
 }
@@ -41,7 +46,7 @@ pub fn tr(key: &'static str) -> &'static str {
 }
 
 pub fn tr_dyn_or(text: &str) -> Cow<'_, str> {
-    if locale() == "en" {
+    if is_en() {
         return Cow::Borrowed(text);
     }
     let cat = nfua_common_rs::i18n::tr_dyn(text);
@@ -54,6 +59,30 @@ pub fn tr_dyn_or(text: &str) -> Cow<'_, str> {
         }
     }
     Cow::Borrowed(text)
+}
+
+fn fmt_tpl(tpl: &str, args: &[&str]) -> String {
+    let mut out = String::with_capacity(tpl.len() + args.iter().map(|s| s.len()).sum::<usize>());
+    let bytes = tpl.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_digit()
+            && bytes[i + 2] == b'}'
+        {
+            let idx = (bytes[i + 1] - b'0') as usize;
+            if let Some(val) = args.get(idx) {
+                out.push_str(val);
+                i += 3;
+                continue;
+            }
+        }
+        let ch = tpl[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 pub fn uk_plural(n: i64, one: &'static str, few: &'static str, many: &'static str) -> &'static str {
@@ -84,6 +113,9 @@ fn uk_fallback(key: &str) -> Option<&'static str> {
         "Stress & Stability" => "Стрес-тест і стабільність",
         "Full PC Checkup" => "Повна перевірка ПК",
         "Shell Integrity & Support Export" => "Цілісність оболонки та експорт звіту",
+        "Shell Health (nfua-shell --doctor) & Failed Units" => {
+            "Стан оболонки (nfua-shell --doctor) і несправні юніти"
+        }
         "Stress & Stability Lab" => "Лабораторія навантаження та стабільності",
         "1-Click Full PC Checkup" => "Повна перевірка ПК в 1 клік",
 
@@ -154,6 +186,7 @@ fn uk_fallback(key: &str) -> Option<&'static str> {
             "Дворівнева діагностика та тест VRAM ГП"
         }
         "VRAM Test" => "Тест VRAM",
+        "Display Link & Cable Health" => "Канал дисплея та стан кабелю",
         "Live Display Link, DSC & Cable Telemetry" => {
             "Телеметрія каналу дисплея, DSC і кабелю"
         }
@@ -177,14 +210,22 @@ fn uk_fallback(key: &str) -> Option<&'static str> {
             "Діагностика мережі (Канал → Роутер → DNS → Інтернет)"
         }
         "Flush DNS" => "Очистити DNS",
+        "Storage, Drives & Packages" => "Сховище, диски та пакунки",
         "Storage, TRIM, NTFS & Packages" => "Сховище, TRIM, NTFS і пакунки",
         "Check SMART" => "Перевірити SMART",
         "Repair Packages" => "Відновити пакунки",
+        "System Memory Health & Live Test" => "Стан оперативної пам'яті та живий тест",
         "3-Tier RAM Diagnostics (EDAC, MCE & Live Test)" => {
             "Трирівнева діагностика ОЗП (EDAC, MCE і живий тест)"
         }
         "3-Tier RAM Diagnostics" => "Трирівнева діагностика ОЗП",
         "Quick RAM Test" => "Швидкий тест ОЗП",
+        "Shell Health & Background Services" => "Стан оболонки та фонові служби",
+        "Running quick VRAM pattern test…" => "Виконується швидкий тест шаблонів VRAM…",
+        "Running VRAM Test…" => "Тест VRAM…",
+        "Clear the local DNS resolver cache now? Active lookups will re-resolve fresh addresses." => {
+            "Очистити локальний кеш DNS зараз? Активні запити отримають свіжі адреси."
+        }
         "Shell Integrity & Failed Systemd Units" => {
             "Цілісність оболонки та проблемні юніти systemd"
         }
@@ -357,21 +398,24 @@ fn uk_fallback(key: &str) -> Option<&'static str> {
         "On-demand NFUA OS health diagnostics, hardware latency audit, and opt-in background watchdog." => {
             "Діагностика справності NFUA OS на вимогу, аудит апаратних затримок і фоновий нагляд за бажанням."
         }
-        "Processes, GPU & Gaming latency audit ($NFUA_SYSROOT safe)" => {
-            "Аудит процесів, ГП та ігрових затримок (безпечно з $NFUA_SYSROOT)"
+        "Processes, GPU & Gaming latency audit" => {
+            "Аудит процесів, ГП та ігрових затримок"
         }
-        "2-tier GPU VRAM health & Live Display Link / DSC telemetry" => {
-            "Дворівнева діагностика VRAM і телеметрія каналу дисплея / DSC наживо"
+        "GPU VRAM health & Display Link cable telemetry" => {
+            "Діагностика VRAM ГП і телеметрія каналу дисплея та кабелю"
         }
         "Audio, Bluetooth & 4-step Network troubleshooter" => {
             "Усунення несправностей аудіо, Bluetooth та 4-крокова діагностика мережі"
         }
-        "3-tier RAM diagnostics, storage & privacy-scrubbed Support Export" => {
-            "Трирівнева діагностика ОЗП, диски й експорт знеособленого звіту"
+        "System memory diagnostics, storage & privacy-scrubbed Support Export" => {
+            "Діагностика пам'яті, диски й експорт знеособленого звіту"
         }
         "Stress & Stability Lab: CPU, RAM, GPU and combined power burn with thermal cutoffs" => {
             "Лабораторія стабільності: навантаження ЦП, ОЗП, ГП та сумісний тест із термолімітами"
         }
+        "1 – 7" => "1 – 7",
+        "← / → / Ctrl+Tab" => "← / → / Ctrl+Tab",
+        "↑ / ↓ / PgUp / PgDn" => "↑ / ↓ / PgUp / PgDn",
         "1 – 6" => "1 – 6",
         "Switch diagnostic tab" => "Перемкнути вкладку діагностики",
         "Esc" => "Esc",
@@ -576,8 +620,859 @@ fn uk_fallback(key: &str) -> Option<&'static str> {
         "CPU Governor & Timer Readiness" => "Регулятор ЦП і готовність таймерів",
         "High-Rate Mouse & Input Readiness" => "Готовність швидкої миші та введення",
 
-        // Common static errors/messages
+        // Common static errors/messages & Units
         "System Check advisory" => "Попередження Перевірки системи",
+        "GiB" => "ГіБ",
+        "GB/s" => "ГБ/с",
+        "MB" => "МБ",
+        "Fix" => "Виправлення",
+        "{0}m / {1}%" => "{0}хв / {1}%",
+        "min" => "хв",
+        "s" => "с",
+        "max" => "макс.",
+
+        // Hero, Filter & Safety Templates
+        "{0} Passed" => "{0} пройдено",
+        "{0} Warning" => "{0} попередження",
+        "{0} Warnings" => "{0} попереджень",
+        "{0} Error" => "{0} помилка",
+        "{0} Errors" => "{0} помилок",
+        "Esports Latency Grade: {0} ({1}/100)" => "Кіберспортивний клас: {0} ({1}/100)",
+        "Running diagnostics ({0} active)…" => "Виконується діагностика ({0} активних)…",
+        "Last scan: {0} · {1} checks verified" => "Останнє сканування: {0} · {1} пунктів перевірено",
+        "{0} diagnostic checks ready" => "{0} перевірок діагностики готово",
+        "Tab: {0}" => "Вкладка: {0}",
+        "Started from an agent session ({0}): system fixes, restarts, timer toggles, and boot-test triggers are disabled." => {
+            "Запущено із сеансу агента ({0}): системні виправлення, перезапуски, перемикач таймера та тест завантаження вимкнено."
+        }
+        "Read-only mode ($NFUA_SYSCHECK_READONLY): nothing is changed." => {
+            "Режим лише читання ($NFUA_SYSCHECK_READONLY): зміни заборонено."
+        }
+        "Test harness mode: system mutations are disabled." => {
+            "Тестовий режим: зміни в системі вимкнено."
+        }
+        "Could not verify process ancestor chain (/proc): refusing privileged action (fail closed)." => {
+            "Не вдалося перевірити ланцюжок батьківських процесів (/proc): привілейовану дію відхилено."
+        }
+        "Ancestor process {0} runs inside an agent session: refusing privileged action." => {
+            "Батьківський процес {0} працює в сеансі агента: привілейовану дію відхилено."
+        }
+        "Send a clean shutdown signal (SIGTERM) to {0} (PID {1})?" => {
+            "Надіслати сигнал коректного завершення (SIGTERM) процесу {0} (PID {1})?"
+        }
+        "Restart failed user unit '{0}'?" => "Перезапустити проблемний юніт користувача «{0}»?",
+        "Restart stopped shell service '{0}'?" => "Перезапустити зупинену службу оболонки «{0}»?",
+        "Copied to clipboard. Close this message, paste the command into a terminal, then restart the PC:\n\n{0}" => {
+            "Скопійовано до буфера обміну. Закрийте це вікно, вставте команду в термінал і перезавантажте ПК:\n\n{0}"
+        }
+        "The clipboard is not available. Run this in a terminal, then restart the PC:\n\n{0}" => {
+            "Буфер обміну недоступний. Виконайте цю команду в терміналі й перезавантажте ПК:\n\n{0}"
+        }
+        "Saved Support Report to {0}" => "Звіт підтримки збережено до {0}",
+        "Could not save Support Report: {0}" => "Не вдалося зберегти звіт підтримки: {0}",
+
+        // Action Messages
+        "Refused in agent/test session." => "Відхилено в сеансі агента або режимі лише читання.",
+        "Refused in read-only session." => "Відхилено в сеансі агента або режимі лише читання.",
+        "PID {0} failed safety gates (mapped window, tray, active CPU, protected, or ignored)." => {
+            "PID {0} не пройшов перевірку безпеки (видиме вікно, трей, активне ЦП, захищений або ігнорований)."
+        }
+        "Failed to send SIGTERM: {0}" => "Не вдалося надіслати SIGTERM: {0}",
+        "Sent clean SIGTERM to {0}" => "Надіслано коректний SIGTERM до {0}",
+        "Audio stack restarted (pipewire, pipewire-pulse, wireplumber)." => {
+            "Аудіостек перезапущено (pipewire, pipewire-pulse, wireplumber)."
+        }
+        "System DNS cache flushed." => "Системний кеш DNS очищено.",
+        "systemctl not found." => "Не знайдено systemctl.",
+        "resolvectl is not installed." => "resolvectl не встановлено.",
+        "No service selected." => "Службу не вибрано.",
+        "Restart failed." => "Не вдалося перезапустити.",
+        "Restart failed: {0}" => "Не вдалося перезапустити: {0}",
+        "Restarted user unit {0}" => "Перезапущено юніт користувача {0}",
+        "Restarted {0}" => "Перезапущено {0}",
+        "Failed to flush DNS." => "Не вдалося очистити DNS.",
+        "Failed to flush DNS: {0}" => "Не вдалося очистити DNS: {0}",
+        "Background System Check timer enabled." => "Фоновий таймер перевірки системи увімкнено.",
+        "Background System Check timer disabled." => "Фоновий таймер перевірки системи вимкнено.",
+        "Failed to update timer." => "Не вдалося оновити таймер.",
+        "Failed to update timer: {0}" => "Не вдалося оновити таймер: {0}",
+        "Direct pkexec elevation is disabled. Run in Terminal: {0}" => {
+            "Пряме підвищення прав pkexec вимкнено. Виконайте в терміналі: {0}"
+        }
+        "No memtest86+ boot entry found in /boot/grub/grub.cfg (install package memtest86+)." => {
+            "Пункт memtest86+ не знайдено у /boot/grub/grub.cfg (встановіть пакунок memtest86+)."
+        }
+        "Direct pkexec elevation is disabled. To boot '{0}' once, run in Terminal: {1}" => {
+            "Пряме підвищення прав pkexec вимкнено. Щоб завантажити «{0}» один раз, виконайте в терміналі: {1}"
+        }
+        "{0} idle hidden GPU/game process(es) detected: {1}" => {
+            "Виявлено {0} прихованих неактивних GPU/ігрових процесів у простої: {1}"
+        }
+
+        // Esports Metrics & Advice
+        "{0}/100 · {1} · {2}-frame compositor queue" => {
+            "{0}/100 · {1} · черга композитора: {2} кадрів"
+        }
+        "0-frame queue · {0}" => "Черга 0 кадрів · {0}",
+        "Unverified (no X11)" => "Не перевірено (немає X11)",
+        "Compositor ON · >=1-frame queue ({0})" => "Композитор УВІМК. · черга >=1 кадр ({0})",
+        "{0} @ {1} pinned" => "{0} @ {1} закріплено",
+        "Mixed-Hz unpinned" => "Змішана частота без прив'язки",
+        "{0} native sync" => "{0} нативна синхр.",
+        "{0} sync" => "{0} синхронізація",
+        "Headless / unverified" => "Без дисплея / не перевірено",
+        "low refresh" => "низька частота",
+        "Meminfo unavailable" => "Meminfo недоступний",
+        "shell RSS" => "RSS оболонки",
+        "free" => "вільно",
+        "used" => "зайнято",
+        "Timers unverified" => "Таймери не перевірено",
+        "0 telemetry" => "0 телеметрії",
+        "background timers" => "фонових таймерів",
+        "timers (heavy)" => "таймерів (навантаження)",
+        "timers" => "таймерів",
+        "{0} telemetry timer(s): {1}" => "{0} таймерів телеметрії: {1}",
+        "clock: unknown" => "годинник: невідомо",
+        "clock:" => "таймер:",
+        "fixed / no cpufreq" => "фіксована / без cpufreq",
+        "unavailable" => "недоступно",
+        "WM unknown" => "WM невідомий",
+        "nfua-scroll off" => "nfua-scroll вимк.",
+        "nfua-scroll n/a" => "nfua-scroll н/д",
+        "pointer unqueried" => "вказівник не опитано",
+        "Flat 1:1" => "Прямий 1:1",
+        "Flat (non-zero speed)" => "Прямий (ненульова швидк.)",
+        "Adaptive accel ON" => "Адапт. прискорення УВІМК.",
+        "Run inside your desktop session to confirm 0-frame uncomposited scanout." => {
+            "Запустіть у стільничній сесії для підтвердження прямого виведення (0 кадрів)."
+        }
+        "Disable desktop compositing (F12) or switch to nfua-wm for 0-frame scanout." => {
+            "Вимкніть композитор стільниці (F12) або перейдіть на nfua-wm для 0-кадрової затримки."
+        }
+        "Upgrade primary output to 120+ Hz for optimal frame intervals." => {
+            "Виберіть дисплей із частотою 120+ Гц для мінімального інтервалу кадрів."
+        }
+        "120+ Hz display cuts scanout frame latency in half." => {
+            "Дисплей 120+ Гц зменшує затримку виведення кадру вдвічі."
+        }
+        "Select the highest supported refresh mode in Display Settings." => {
+            "Установіть найвищу підтримувану частоту оновлення в Параметрах дисплея."
+        }
+        "Check Display Settings in an active X11 session." => {
+            "Перевірте Параметри дисплея в активному сеансі X11."
+        }
+        "Close background apps or heavy services before competitive play." => {
+            "Закрийте фонові програми чи важкі служби перед змагальною грою."
+        }
+        "Free memory headroom to avoid page-reclaim stalls." => {
+            "Звільніть запас пам'яті, щоб уникнути пауз підкачки сторінок."
+        }
+        "Close memory-heavy background apps immediately." => {
+            "Негайно закрийте фонові програми, що споживають багато ОЗП."
+        }
+        "Verify /proc is mounted." => "Перевірте, чи змонтовано /proc.",
+        "Disable non-essential periodic timers to minimize background wakeups." => {
+            "Вимкніть зайві періодичні таймери, щоб зменшити фонові пробудження."
+        }
+        "Audit active systemd timers and disable unused scheduled tasks." => {
+            "Перевірте активні таймери systemd та вимкніть непотрібні завдання."
+        }
+        "Run in a systemd session to audit active background timers." => {
+            "Запустіть у сеансі systemd для аудиту активних фонових таймерів."
+        }
+        "Switch scaling_governor to performance for tournament consistency." => {
+            "Перемкніть scaling_governor у режим performance для стабільного часу кадру."
+        }
+        "Set scaling_governor=performance or EPP=performance for lowest latency." => {
+            "Установіть scaling_governor=performance або EPP=performance для мінімальної затримки."
+        }
+        "Switch /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor to performance." => {
+            "Перемкніть /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor у режим performance."
+        }
+        "Verify cpufreq kernel driver or fixed BIOS frequency." => {
+            "Перевірте драйвер cpufreq або фіксовану частоту ЦП у BIOS."
+        }
+        "Use performance governor for predictable frame times." => {
+            "Використовуйте регулятор performance для стабільного часу кадрів."
+        }
+        "Disable background phone-home timers ({0})." => "Вимкніть фонові таймери телеметрії ({0}).",
+        "Raise primary monitor refresh rate to {0} Hz in Display Settings." => {
+            "Підніміть частоту оновлення головного монітора до {0} Гц у Параметрах дисплея."
+        }
+        "Enable Display Sync Pinning in Settings to generate ~/.config/environment.d/60-nfua-display-sync.conf." => {
+            "Увімкніть фіксацію синхронізації дисплея в Параметрах, щоб створити ~/.config/environment.d/60-nfua-display-sync.conf."
+        }
+        "Run nfua-wm for 0-frame hardware cursor sprite latency." => {
+            "Використовуйте nfua-wm для 0-кадрової затримки апаратного курсора."
+        }
+        "Start nfua-scroll-watch for deterministic wheel notches." => {
+            "Запустіть nfua-scroll-watch для точних кроків коліщатка."
+        }
+        "Connect an X11 mouse to verify 1:1 flat acceleration." => {
+            "Підключіть X11-мишу для перевірки лінійного профілю 1:1."
+        }
+        "Set mouse pointer speed to 0.00 for true 1:1 raw tracking." => {
+            "Встановіть швидкість вказівника 0.00 для точного руху 1:1."
+        }
+        "Switch libinput pointer profile to Flat (0, 1) and speed 0.00." => {
+            "Перемкніть профіль libinput у Flat (0, 1) і швидкість 0.00."
+        }
+        "Clocksource is {0} (prefer tsc for lowest syscall/timer overhead)." => {
+            "Джерело часу: {0} (бажано tsc для найменших накладних витрат)."
+        }
+
+        // EAC Details & Warnings
+        "{0}/{1} ready" => "{0}/{1} готово",
+        "{0}/{1} — {2} item(s) need attention" => "{0}/{1} — {2} пунктів потребують уваги",
+        "Secure Boot is enabled." => "Secure Boot увімкнено.",
+        "Secure Boot is turned off." => "Secure Boot вимкнено.",
+        "Secure Boot is turned off: the firmware is in Setup Mode (no platform key enrolled). Restore the factory keys in the firmware setup." => {
+            "Secure Boot вимкнено: прошивка перебуває в Setup Mode (відсутній ключ платформи). Відновіть заводські ключі в налаштуваннях UEFI."
+        }
+        "The system was started in legacy BIOS mode, not UEFI." => {
+            "Систему завантажено в застарілому режимі BIOS замість UEFI."
+        }
+        "Secure Boot is enabled (reported by mokutil)." => {
+            "Secure Boot увімкнено (за даними mokutil)."
+        }
+        "Secure Boot is turned off (reported by mokutil)." => {
+            "Secure Boot вимкнено (за даними mokutil)."
+        }
+        "The Secure Boot state could not be read." => "Не вдалося зчитати стан Secure Boot.",
+        "No TPM device found." => "Пристрій TPM не знайдено.",
+        "The SHA-256 PCR 0 value is empty." => "Значення SHA-256 PCR 0 порожнє.",
+        "SHA-256 PCR 0 is all zeros: the firmware measured nothing." => {
+            "SHA-256 PCR 0 містить лише нулі: прошивка не виконала вимірювань."
+        }
+        "SHA-256 PCR measurements are present." => "Вимірювання SHA-256 PCR присутні.",
+        "Lockdown mode: integrity." => "Режим блокування ядра: integrity.",
+        "Lockdown mode: confidentiality." => "Режим блокування ядра: confidentiality.",
+        "Kernel lockdown is off." => "Блокування ядра (lockdown) вимкнено.",
+        "The BPF LSM is active and kernel BTF type data is present." => {
+            "BPF LSM активний, дані типів BTF ядра наявні."
+        }
+        "The BPF LSM is active, but /sys/kernel/btf/vmlinux is missing, so BPF security programs may not load." => {
+            "BPF LSM активний, але /sys/kernel/btf/vmlinux відсутній — програми безпеки BPF можуть не завантажуватись."
+        }
+        "The BPF LSM is not in the active LSM list." => {
+            "BPF LSM відсутній у списку активних модулів LSM."
+        }
+        "No active IOMMU found." => "Активний контролер IOMMU не знайдено.",
+        "Loading another kernel with kexec is disabled." => {
+            "Завантаження іншого ядра через kexec вимкнено."
+        }
+        "kexec is still enabled." => "kexec досі увімкнено.",
+        "TPM 2.0 is active ({0})." => "TPM 2.0 активний ({0}).",
+        "TPM version {0} found; version 2 is required." => {
+            "Виявлено TPM версії {0}; потрібна версія 2."
+        }
+        "Boot parameter found: {0}." => "Виявлено параметр завантаження: {0}.",
+        "{0} IOMMU unit(s) active, no passthrough parameter." => {
+            "{0} модулів IOMMU активно, параметр passthrough відсутній."
+        }
+        "All {0} present: {1}" => "Усі {0} наявні: {1}",
+        "{0} of {1} missing: {2}" => "Бракує {0} із {1}: {2}",
+        "{0} is not available." => "{0} недоступний.",
+        "{0} could not be read ({1}" => "{0} не вдалося прочитати ({1}",
+        "The TPM version" => "Версія TPM",
+        "The SHA-256 PCR bank" => "Банк SHA-256 PCR",
+        "The kernel lockdown state" => "Стан блокування ядра",
+        "The active LSM list" => "Список активних LSM",
+        "The kernel command line" => "Командний рядок ядра",
+        "The kexec_load_disabled setting" => "Параметр kexec_load_disabled",
+        "To undo the fix: {0}" => "Щоб скасувати зміну: {0}",
+        "{0} — then reboot." => "{0} — потім перезавантажтесь.",
+        "WARNING: out-of-tree graphics driver loaded ({0}). lockdown=integrity only permits signed modules: unless the driver is signed with a key enrolled in Secure Boot (MOK), the next boot may drop to a black screen or basic video. {1}" => {
+            "ПОПЕРЕДЖЕННЯ: завантажено сторонній драйвер графіки ({0}). lockdown=integrity дозволяє лише підписані модулі: якщо драйвер не підписано ключем, зареєстрованим у Secure Boot (MOK), наступне завантаження може завершитись чорним екраном або базовим відеорежимом. {1}"
+        }
+        "kernel taint flags 4096 / 8192" => "прапорці taint ядра 4096 / 8192",
+        "WARNING: out-of-tree or unsigned kernel modules are loaded ({0}). lockdown=integrity rejects modules without an enrolled signature, so they may fail to load. {1}" => {
+            "ПОПЕРЕДЖЕННЯ: завантажено сторонні або непідписані модулі ядра ({0}). lockdown=integrity відхиляє модулі без зареєстрованого підпису, тож вони можуть не завантажитись. {1}"
+        }
+        "To undo: {0}" => "Щоб скасувати: {0}",
+
+        // Diagnostic Card Summary Templates
+        "Detected: {0} stuck hidden GPU process(es) and {1} orphaned Wine/Proton helper(s)." => {
+            "Виявлено: {0} завислих прихованих GPU-процесів і {1} осиротілих помічників Wine/Proton."
+        }
+        "No stuck GPU processes; {0} high-wakeup background process(es) noted." => {
+            "Завислих GPU-процесів немає; помічено {0} фонових процесів із частими пробудженнями."
+        }
+        "0 stuck hidden GPU processes and 0 orphaned game helpers." => {
+            "0 завислих прихованих GPU-процесів і 0 осиротілих ігрових модулів."
+        }
+        "{0} USB latency warning(s), {1} PCIe link warning(s) across {2} devices." => {
+            "{0} попереджень затримки USB, {1} попереджень каналу PCIe серед {2} пристроїв."
+        }
+        "{0} USB device(s) · {1} PCIe device(s) checked (informational topology notes)." => {
+            "Перевірено USB-пристроїв: {0} · PCIe-пристроїв: {1} (інформаційні нотатки топології)."
+        }
+        "{0} USB device(s) · {1} PCIe device(s) — all on direct healthy links." => {
+            "USB-пристроїв: {0} · PCIe-пристроїв: {1} — усі на прямих справних лініях."
+        }
+        "No hardware GPU driver detected (software rendering risk)." => {
+            "Апаратного драйвера ГП не виявлено (ризик програмного рендерингу)."
+        }
+        "Driver family: {0} · No Vulkan ICD JSON files found." => {
+            "Сімейство драйверів: {0} · JSON-файлів Vulkan ICD не знайдено."
+        }
+        "Driver: {0} · Vulkan ICDs: {1} · VA-API: {2} · NVDEC: {3}" => {
+            "Драйвер: {0} · Vulkan ICD: {1} · VA-API: {2} · NVDEC: {3}"
+        }
+        "{0} GPU adapter(s) checked · No Xid, RAS, or GPU hang errors detected." => {
+            "Перевірено адаптерів ГП: {0} · помилок Xid, RAS чи зависань ГП не виявлено."
+        }
+        "{0} connected display(s) · HDMI CED or DisplayPort symbol errors detected." => {
+            "Підключених виходів: {0} · Виявлено помилки HDMI CED або символьні помилки DisplayPort."
+        }
+        "{0} connected display(s) · DSC active · Cable health OK." => {
+            "Підключених виходів: {0} · Стиснення DSC активне · Стан кабелю ОК."
+        }
+        "{0} connected display(s) · Clean uncompressed link, 0 errors." => {
+            "Підключених виходів: {0} · Чистий канал без стиснення, 0 помилок."
+        }
+        "Default output is Dummy Output (auto_null): no real sound device is active." => {
+            "Типовий пристрій виведення — фіктивний (auto_null): реальний звуковий пристрій не активний."
+        }
+        "Default sink: {0} · PipeWire and WirePlumber healthy." => {
+            "Типовий вихід: {0} · PipeWire і WirePlumber справні."
+        }
+        "Bluetooth firmware download lockup (-19) detected — full power-off required." => {
+            "Виявлено блокування завантаження прошивки Bluetooth (-19) — потрібне повне вимкнення живлення."
+        }
+        "No Bluetooth firmware or USB radio lockups detected." => {
+            "Блокувань прошивки або USB-радіомодуля Bluetooth не виявлено."
+        }
+        "Link up · Gateway {0} · {1} DNS server(s) · {2}" => {
+            "Канал активний · Шлюз {0} · DNS-серверів: {1} · {2}"
+        }
+        "{0} GB free ({1}% used)" => "{0} ГБ вільно ({1}% зайнято)",
+        "root OK" => "корінь ОК",
+        "Root: {0} · TRIM: {1} · Packages OK." => "Корінь: {0} · TRIM: {1} · Пакунки ОК.",
+        "{0} MB total ({1} available) · EDAC UE=0 · OOM=0 · MCE=0." => {
+            "{0} МБ усього ({1} вільно) · EDAC UE=0 · OOM=0 · MCE=0."
+        }
+        "{0} · Failed units: {1} user / {2} system · Recent crashes: {3}." => {
+            "{0} · Проблемні юніти: {1} користувача / {2} системні · Недавніх збоїв: {3}."
+        }
+
+        // Watchdog, Processes, Hardware, Graphics, VRAM, Display, Audio, BT, Net, Storage, RAM, Shell UI
+        "notify" => "сповіщення",
+        "dry_run" => "пробний запуск",
+        "close_cleanly" => "коректне закриття",
+        "{0} stuck hidden GPU process(es)" => "{0} завислих прихованих GPU-процесів",
+        "{0} orphaned Wine/Proton helper(s)" => "{0} осиротілих помічників Wine/Proton",
+        "{0} high-wakeup process(es)" => "{0} процесів із частими пробудженнями",
+        "ignored: {0}" => "ігноровано: {0}",
+        "0 mapped windows" => "0 видимих вікон",
+        "not in tray" => "немає в треї",
+        "holds GPU/VRAM device handle" => "утримує дескриптор GPU/VRAM",
+        "Orphaned Wine/Proton helper (no active game in prefix)" => {
+            "Осиротілий модуль Wine/Proton (у префіксі немає активної гри)"
+        }
+        "idle {0} min (<=2% CPU)" => "простій {0} хв (<=2% ЦП)",
+        "Clean" => "Чисто",
+        "Healthy link" => "Справний канал",
+        "none" => "немає",
+        "ON" => "УВІМК.",
+        "OFF" => "ВИМК.",
+        "Unknown" => "Невідомо",
+        "Yes" => "Так",
+        "No" => "Ні",
+        "Ready" => "Готово",
+        "Present" => "Є",
+        "Missing" => "Відсутні",
+        "Cards: {0} | Driver family: {1} | Hybrid dual-GPU: {2}" => {
+            "Адаптери: {0} | Сімейство драйверів: {1} | Гібридна пара ГП: {2}"
+        }
+        "VA-API: {0} | NVDEC: {1} | {2}" => "VA-API: {0} | NVDEC: {1} | {2}",
+        "Vulkan ICDs: {0} | 32-bit multiarch libs: {1} | Controller udev rules: {2} | Compositor: {3} | Scale: {4}x" => {
+            "Vulkan ICD: {0} | 32-бітні бібліотеки multiarch: {1} | Правила udev геймпадів: {2} | Композитор: {3} | Масштаб: {4}x"
+        }
+        "Issues: {0}" => "Проблеми: {0}",
+        "AV1 hardware decode supported (VA-API)" => {
+            "Апаратне декодування AV1 підтримується (VA-API)"
+        }
+        "VA-API active (no AV1 profile reported)" => {
+            "VA-API активний (профіль AV1 не знайдено)"
+        }
+        "Check via vainfo/NVDEC" => "Перевірте через vainfo/NVDEC",
+        "n/a" => "н/д",
+        "{0}: VRAM {1} used / {2} total (RAS UE={3} CE={4})" => {
+            "{0}: VRAM зайнято {1} / {2} усього (RAS UE={3} CE={4})"
+        }
+        "Kernel/VRAM Errors: {0}" => "Помилки ядра/VRAM: {0}",
+        "Tier 1 kernel/DRM VRAM scan: No Xid, RAS, or GPU hang errors detected." => {
+            "Рівень 1 (ядро/DRM VRAM): помилок Xid, RAS або зависань ГП не виявлено."
+        }
+        "PASSED ({0}): tested {1} MB VRAM buffer patterns with 0 errors." => {
+            "ПРОЙДЕНО ({0}): перевірено {1} МБ шаблонів буфера VRAM, 0 помилок."
+        }
+        "FAILED ({0}): {1} mismatch(es) detected during VRAM pattern test!" => {
+            "ЗБІЙ ({0}): виявлено розбіжностей під час тесту VRAM: {1}!"
+        }
+        "lanes" => "ліній",
+        "Active link" => "Активний канал",
+        "Legacy HDMI" => "Старий HDMI",
+        "EDID max" => "макс. EDID",
+        "none checked" => "не перевірялись",
+        "Default sink: {0} | Dummy Output: {1}" => "Типовий вихід: {0} | Фіктивний вихід: {1}",
+        "YES (Problem)" => "ТАК (Проблема)",
+        "Services: {0}" => "Служби: {0}",
+        "Bluetooth controller: OK (no firmware download lockup detected)" => {
+            "Контролер Bluetooth: ОК (блокувань завантаження прошивки не виявлено)"
+        }
+        "Bluetooth controller: Firmware download lockup (-19) detected" => {
+            "Контролер Bluetooth: виявлено блокування завантаження прошивки (-19)"
+        }
+        "Recovery tip: {0}" => "Порада відновлення: {0}",
+        "1. Link: {0} ({1} interface(s))" => "1. Канал: {0} (інтерфейсів: {1})",
+        "DOWN" => "ВИМК.",
+        "2. Router/Gateway: {0} ({1})" => "2. Роутер/Шлюз: {0} ({1})",
+        "3. DNS: {0} ({1} server(s)){2}" => "3. DNS: {0} (серверів: {1}){2}",
+        "[Stuck VPN DNS detected!]" => "[Виявлено завислий DNS VPN!]",
+        "4. Internet: {0}" => "4. Інтернет: {0}",
+        "Root (/): {0} GB free ({1}% used)" => "Корінь (/): {0} ГБ вільно ({1}% зайнято)",
+        "EFI (/boot/efi): {0} MB free ({1}% used)" => {
+            "EFI (/boot/efi): {0} МБ вільно ({1}% зайнято)"
+        }
+        "SSD TRIM timer: {0} | NVMe devices: {1} | Read-only NTFS mounts: {2}" => {
+            "Таймер SSD TRIM: {0} | NVMe-пристроїв: {1} | NTFS лише для читання: {2}"
+        }
+        "{0} ({1}, wear {2})" => "{0} ({1}, знос {2})",
+        "SMART: {0}" => "SMART: {0}",
+        "Packages (dpkg --audit / apt check): {0}" => "Пакунки (dpkg --audit / apt check): {0}",
+        "Needs Repair" => "Потребують ремонту",
+        "Notes: {0}" => "Примітки: {0}",
+        "{0} MB" => "{0} МБ",
+        "Single-channel" => "Одноканальний",
+        "Dual/Multi-channel" => "Дво-/Багатоканальний",
+        "Total RAM: {0} MB | Available: {1} | Channel mode: {2}" => {
+            "Усього ОЗП: {0} МБ | Доступно: {1} | Режим каналів: {2}"
+        }
+        "Tier 1 Health: EDAC CE={0} UE={1} | OOM kills={2} | MCE logs={3} | Boot memtest86+: {4}" => {
+            "Стан (рівень 1): EDAC CE={0} UE={1} | Події OOM={2} | Журнал MCE={3} | Завантажувальний memtest86+: {4}"
+        }
+        "Not installed" => "Не встановлено",
+        "Warnings: {0}" => "Попередження: {0}",
+        "Skipped: available RAM is unknown or 0 MB." => {
+            "Пропущено: обсяг вільної ОЗП невідомий або дорівнює 0 МБ."
+        }
+        "Skipped: available RAM ({0} MB) is below safe headroom." => {
+            "Пропущено: обсяг вільної ОЗП ({0} МБ) нижчий за безпечний резерв."
+        }
+        "Skipped: mmap allocation failed." => "Пропущено: не вдалося виділити буфер mmap.",
+        "Quick RAM test cancelled." => "Швидкий тест ОЗП скасовано.",
+        "Passed ({0} MB tested, 0 bit errors)." => {
+            "Пройдено (перевірено {0} МБ, 0 бітових помилок)."
+        }
+        "FAILED: {0} bit mismatch(es) in {1} MB live test!" => {
+            "ЗБІЙ: виявлено {0} бітових розбіжностей у {1} МБ живого тесту!"
+        }
+        "nfua-shell --doctor: {0}" => "nfua-shell --doctor: {0}",
+        "Failed systemd units: user={0} | system={1}" => {
+            "Проблемні юніти systemd: користувача={0} | системні={1}"
+        }
+        "Stopped shell residents: {0}" => "Зупинені служби оболонки: {0}",
+        "Recent crash logs (~/.cache/nfua/*/crash.log): {0} app(s)" => {
+            "Недавні журнали збоїв (~/.cache/nfua/*/crash.log): {0} програм(и)"
+        }
+
+        // Checkup & Stress Templates
+        "About {0} s in total · CPU, RAM and GPU burns stop at their thermal limits" => {
+            "Близько {0} с загалом · навантаження ЦП, ОЗП і ГП зупиняються за термолімітом"
+        }
+        "Step {0}/{1}: {2}..." => "Крок {0}/{1}: {2}...",
+        "Reading drive health..." => "Читання стану накопичувачів...",
+        "Checking network link and router jitter..." => {
+            "Перевірка мережевого каналу та джитеру роутера..."
+        }
+        "Anti-Cheat readiness..." => "Перевірка готовності до античитів...",
+        "Finished" => "Завершено",
+        "Stopped by user" => "Зупинено користувачем",
+        "pass(es)" => "проход.",
+        "error(s)" => "помил.",
+        "Elapsed {0}" => "Минуло {0}",
+        "Safe sandbox: started from an agent session, test harness, or read-only mode — burns are capped at {0} s and the GPU stress step is skipped." => {
+            "Безпечна пісочниця: запущено із сеансу агента, тестів або режиму лише читання — навантаження обмежено {0} с, крок ГП пропущено."
+        }
+        "{0} CRITICAL ISSUE(S) FOUND — FIX RECOMMENDED" => {
+            "ВИЯВЛЕНО {0} КРИТИЧНИХ ПРОБЛЕМ — РЕКОМЕНДОВАНО ВИПРАВИТИ"
+        }
+        "{0} ITEM(S) NEED ATTENTION — SEE HINTS BELOW" => {
+            "{0} ПУНКТІВ ПОТРЕБУЮТЬ УВАГИ — ДИВ. ПІДКАЗКИ НИЖЧЕ"
+        }
+        "CHECKUP STOPPED — {0}/{1} STEPS COMPLETED" => {
+            "ПЕРЕВІРКУ ЗУПИНЕНО — ВИКОНАНО {0}/{1} КРОКІВ"
+        }
+        "ALL CLEAR — PC IS ESPORTS READY ({0}/{1} passed · {2} skipped)" => {
+            "УСЕ ГАРАЗД — ПК ГОТОВИЙ ДО КІБЕРСПОРТУ ({0}/{1} пройдено · {2} пропущено)"
+        }
+        "ALL CLEAR — PC IS ESPORTS READY ({0}/{1} passed)" => {
+            "УСЕ ГАРАЗД — ПК ГОТОВИЙ ДО КІБЕРСПОРТУ ({0}/{1} пройдено)"
+        }
+        "CHECKING — {0}/{1} STEPS DONE" => "ПЕРЕВІРКА — ВИКОНАНО {0}/{1} КРОКІВ",
+        "{0} warning" => "{0} попередження",
+        "{0} warnings" => "{0} попереджень",
+        "{0} issue" => "{0} проблема",
+        "{0} issues" => "{0} проблем",
+        "quick mode" => "швидкий режим",
+        "{0} passed · {1} · {2} · {3} skipped · finished in {4} s" => {
+            "{0} пройдено · {1} · {2} · {3} пропущено · завершено за {4} с"
+        }
+        "Where to look: {0}" => "Куди дивитись: {0}",
+        "Not run — checkup stopped" => "Не виконано — перевірку зупинено",
+        "No hardware GPU driver · software rendering" => {
+            "Немає апаратного драйвера ГП · програмний рендеринг"
+        }
+        "No connected display link found" => "Підключений дисплей не знайдено",
+        "No USB mouse or receiver found" => "USB-мишу або приймач не знайдено",
+        "No libinput pointer found" => "Вказівник libinput не знайдено",
+        "No X display to query" => "Немає X11-дисплея для запиту",
+        "xinput is not available" => "xinput недоступний",
+        "Skipped in sandbox" => "Пропущено в пісочниці",
+        "Uncompressed" => "Без стиснення",
+        "DSC Active" => "DSC активне",
+        "Hz unknown" => "Гц невідомо",
+        "Hz" => "Гц",
+        "Gbps" => "Гбіт/с",
+        "Mbps" => "Мбіт/с",
+        "Hz capable" => "Гц макс.",
+        "Always Awake" => "Завжди активний",
+        "Autosuspend On" => "Автопризупинення УВІМК.",
+        "via hub" => "через концентратор",
+        "CPU-Direct" => "Напряму до ЦП",
+        "Chipset" => "Чипсет",
+        "Integrated" => "Інтегр.",
+        "Adaptive" => "Адаптивне",
+        "Flat" => "Пряме",
+        "speed" => "швидк.",
+        "threads" => "поток.",
+        "checksum error(s)" => "помил. контр. сум",
+        "peak" => "пік",
+        "pattern pass(es)" => "проход. шаблонів",
+        "bit flip(s)" => "бітов. збоїв",
+        "sandbox caps" => "ліміти пісочниці",
+        "renderer unknown" => "рендерер невідомий",
+        "drive(s) healthy" => "диск(и) справні",
+        "drive(s) FAILING" => "диск(и) НЕСПРАВНІ",
+        "Network down" => "Мережа вимкнена",
+        "Link up" => "Канал є",
+        "DNS ok" => "DNS ок",
+        "Router" => "Роутер",
+        "jitter" => "джитер",
+        "Desktop and games render on the CPU: install / repair the GPU driver." => {
+            "Стільниця та ігри рендеряться на ЦП: встановіть або оновіть драйвер ГП."
+        }
+        "No monitor reported over DRM / RandR." => "DRM / RandR не повідомляє про жоден монітор.",
+        "Plug in a USB mouse / receiver to grade its port." => {
+            "Підключіть USB-мишу або приймач, щоб перевірити порт."
+        }
+        "No relative pointer reported by the X server." => {
+            "Сервер X11 не повідомляє про жоден відносний вказівник."
+        }
+        "Run the checkup inside the desktop session." => {
+            "Запустіть перевірку всередині стільничного сеансу."
+        }
+        "Install the xinput tool to read pointer settings." => {
+            "Встановіть утиліту xinput для читання параметрів миші."
+        }
+        "Wrong results under load: back off the CPU overclock / undervolt and retest" => {
+            "Помилки обчислень під навантаженням: зменште розгін / андервольт ЦП і повторіть тест"
+        }
+        "Thermal cutoff hit: check the cooler mount, paste and fan curve" => {
+            "Спрацював термоліміт: перевірте кріплення кулера, термопасту й криву обертів"
+        }
+        "Stopped before the end" => "Зупинено до завершення",
+        "Bit flips found: relax memory timings / the memory overclock profile, then run a long RAM Test" => {
+            "Знайдено бітові збої: послабте таймінги / профіль розгону ОЗП та запустіть тривалий тест ОЗП"
+        }
+        "Stopped at the CPU thermal cutoff: check cooling" => {
+            "Зупинено за термолімітом ЦП: перевірте охолодження"
+        }
+        "GPU load is off in agent / test sessions" => {
+            "Навантаження ГП вимкнене в сеансі агента чи тестах"
+        }
+        "Software renderer: games run on the CPU — install / repair the GPU driver" => {
+            "Програмний рендерер: ігри працюють на ЦП — встановіть або оновіть драйвер ГП"
+        }
+        "GPU thermal cutoff hit: clean the fans / check the card's cooling" => {
+            "Спрацював термоліміт ГП: очистіть вентилятори / перевірте охолодження карти"
+        }
+        "No active network link" => "Немає активного мережевого підключення",
+        "Link up but no default router" => "Канал є, але відсутній типовий роутер",
+        "No DNS servers configured" => "DNS-сервери не налаштовані",
+        "{0} runs at {1} Hz but supports {2} Hz: raise the refresh rate" => {
+            "{0} працює на {1} Гц, але підтримує {2} Гц: підвищте частоту оновлення"
+        }
+        "{0} logged {1} link errors: reseat or replace the cable" => {
+            "{0} зафіксував {1} помилок каналу: перепідключіть або замініть кабель"
+        }
+        "{0} sits behind a hub: plug it straight into a rear root port" => {
+            "{0} підключено через хаб: вставте напряму в задній порт плати"
+        }
+        "{0} is capped at {1} (1000 Hz max)" => "{0} обмежено швидкістю {1} (макс. 1000 Гц)",
+        "{0} has USB autosuspend on: set it Always Awake" => {
+            "{0} має увімкнене автопризупинення USB: увімкніть «Завжди активний»"
+        }
+        "{0} has no raw HID (hidraw) access for its config tools" => {
+            "{0} не має доступу до hidraw для утиліт налаштування"
+        }
+        "{0} shares its controller with audio / webcam / hub traffic: move it to Bus {1}" => {
+            "{0} ділить контролер із трафіком аудіо / камери / хабу: перемістіть на шину {1}"
+        }
+        "{0} uses adaptive acceleration: switch to Flat" => {
+            "{0} використовує адаптивне прискорення: перемкніть на Пряме (Flat)"
+        }
+        "{0} speed is {1}: set it to 0.00 for true 1:1" => {
+            "{0} має швидкість {1}: встановіть 0.00 для точного 1:1"
+        }
+        "CPU reached {0}: improve cooling" => "ЦП досяг {0}: покращте охолодження",
+        "GPU reached {0}: improve case airflow" => "ГП досяг {0}: покращте вентиляцію корпусу",
+        "GPU burn could not run: {0}" => "Навантаження ГП не запустилось: {0}",
+        "SMART reports failing drive(s): {0} — back up now" => {
+            "SMART повідомляє про несправні накопичувачі: {0} — негайно створіть резервну копію"
+        }
+        "Router jitter {0}: prefer a wired link or a less busy Wi-Fi channel" => {
+            "Джитер роутера {0}: надайте перевагу дротовому з'єднанню або менш завантаженому каналу Wi-Fi"
+        }
+        "Anti-Cheat readiness {0}: open the checklist for the missing items" => {
+            "Готовність до античитів {0}: відкрийте список для перегляду відсутніх пунктів"
+        }
+        "Could not start the checkup: {0}" => "Не вдалося запустити перевірку: {0}",
+        "Could not open Settings ({0}" => "Не вдалося відкрити Параметри ({0}",
+
+        // Stress Helpers
+        "CPU cutoff {0} °C" => "Термоліміт ЦП {0} °C",
+        "GPU cutoff {0} °C" => "Термоліміт ГП {0} °C",
+        "CPU cutoff {0} °C · GPU cutoff {1} °C" => "Термоліміт ЦП {0} °C · ГП {1} °C",
+        "Safe sandbox: started from an agent session, test harness, or read-only mode — runs are capped at {0} s, {1} CPU threads and {2} MiB RAM, and the GPU is not loaded." => {
+            "Безпечна пісочниця: запущено із сеансу агента, тестів або режиму лише читання — запуски обмежено {0} с, {1} потоками ЦП та {2} МіБ ОЗП, без навантаження на ГП."
+        }
+        "cutoff {0} °C" => "ліміт {0} °C",
+        "peak {0} · cutoff {1}" => "пік {0} · ліміт {1}",
+        "{0} pinned to their core" => "{0} закріплено за ядром",
+        "{0} threads" => "{0} потоків",
+        "power cap" => "ліміт живлення",
+        "hardware slowdown" => "апаратне зниження",
+        "thermal (software)" => "термічний (прогр.)",
+        "thermal (hardware)" => "термічний (апар.)",
+        "power brake" => "гальмування живлення",
+        "display clock" => "частота дисплея",
+        "{0} ERROR DETECTED" => "ВИЯВЛЕНО {0} ПОМИЛКУ",
+        "{0} ERRORS DETECTED" => "ВИЯВЛЕНО {0} ПОМИЛОК",
+        "The kernel logged {0} new machine-check / ECC event(s) during the run." => {
+            "Ядро зафіксувало нових подій machine-check / ECC під час тесту: {0}."
+        }
+        "{0} running — every result matches its reference so far." => {
+            "{0} триває — поки що кожен результат збігається з еталоном."
+        }
+        "Stopped by user (Esc)" => "Зупинено користувачем (Esc)",
+        "Stopped: window closed" => "Зупинено: вікно закрито",
+        "Stopped: left the Stress & Stability tab" => "Зупинено: перехід з вкладки Стрес-тесту",
+        "Stopped: all workers ended" => "Зупинено: усі потоки завершились",
+        "Stopped: could not reserve the RAM slice" => {
+            "Зупинено: не вдалося зарезервувати частку ОЗП"
+        }
+        "Stopped safely: CPU hit {0} °C thermal limit" => {
+            "Безпечно зупинено: ЦП досяг термоліміту {0} °C"
+        }
+        "Stopped safely: GPU hit {0} °C thermal limit" => {
+            "Безпечно зупинено: ГП досяг термоліміту {0} °C"
+        }
+        "Completed: {0} duration reached" => "Завершено: досягнуто тривалості {0}",
+        "Core #{0}" => "Ядро #{0}",
+        "checksum mismatch in batch" => "розбіжність контрольної суми в партії",
+        "expected" => "очікувалось",
+        "got" => "отримано",
+        "RAM bit flip — {0}" => "Бітовий збій ОЗП — {0}",
+        "GPU half of the power burn skipped in this session." => {
+            "Частину навантаження ГП у цьому сеансі пропущено."
+        }
+        "RUNNING · {0}" => "ВИКОНУЄТЬСЯ · {0}",
+        "FINISHED · {0}" => "ЗАВЕРШЕНО · {0}",
+        "Remaining {0}" => "Залишилось {0}",
+        "{0} threads, {1} pinned · every core matches its golden checksum" => {
+            "{0} потоків, {1} закріплено · усі ядра збігаються з еталонною контрольною сумою"
+        }
+        "{0} threads, {1} pinned · {2} core(s) returned a wrong checksum" => {
+            "{0} потоків, {1} закріплено · {2} ядер повернули хибну контрольну суму"
+        }
+        "Software renderer ({0}): no hardware GPU context is available, so this load runs on the CPU and says nothing about the graphics card." => {
+            "Програмний рендерер ({0}): апаратний контекст ГП недоступний, тому це навантаження виконується на ЦП і не перевіряє відеокарту."
+        }
+
+        // Backend Findings Translation Dictionaries
+        "enabled" => "увімкнено",
+        "disabled" => "вимкнено",
+        "static" => "статичний",
+        "active" => "активна",
+        "inactive" => "неактивна",
+        "unknown" => "невідомо",
+        "suspended" => "призупинено (енергозбереження)",
+        "asleep (power saving)" => "призупинено (енергозбереження)",
+        "powered down" => "вимкнено живлення",
+        "awake" => "активний",
+        "Requires admin tool (unprivileged sysfs)" => "потрібна утиліта адміна (обмежений sysfs)",
+        "CPU-direct xHCI" => "Прямий до ЦП xHCI",
+        "Chipset / add-in PCIe xHCI" => "Чипсет / плата розширення PCIe xHCI",
+        "Chipset PCIe switch xHCI" => "Комутатор чипсета PCIe xHCI",
+        "Chipset PCIe switch" => "Комутатор чипсета PCIe",
+        "Unknown USB controller" => "Невідомий USB-контролер",
+        "PCIe hops" => "переходів PCIe",
+        "Through USB hub" => "Через USB-концентратор",
+        "USB autosuspend is 'auto' (may add wake stutter)" => {
+            "Автопризупинення USB у стані 'auto' (можливі мікрофризи)"
+        }
+        "On chipset PCIe switch" => "На комутаторі PCIe чипсета",
+        "Shares xHCI controller with" => "Ділить контролер xHCI з:",
+        "Plug directly into a rear motherboard USB port instead of a monitor or external hub." => {
+            "Підключіть напряму в задній порт материнської плати замість монітора чи зовнішнього хабу."
+        }
+        "Move to a CPU-direct rear USB port (usually upper rear I/O) away from audio/webcam/USB storage." => {
+            "Перенесіть у прямий до ЦП задній порт USB (зазвичай верхня панель), подалі від аудіо/камери/дисків."
+        }
+        "Move high-bandwidth audio/webcam/USB drive to a different USB controller bank." => {
+            "Перепідключіть аудіо/вебкамеру/USB-накопичувач на інший контролер USB."
+        }
+        "Set USB power control to 'on' (disable autosuspend) if pointer wakes sluggishly." => {
+            "Встановіть керування живленням USB у 'on' (вимкніть автопризупинення), якщо миша прокидається із затримкою."
+        }
+        "Direct clean path." => "Прямий чистий шлях.",
+        "Integrated / no PCIe slot link" => "Інтегрований / без слоту PCIe",
+        "Full link" => "Повний канал",
+        "Link width downgraded: {0} active (device supports {1})" => {
+            "Ширина каналу знижена: {0} активно (пристрій підтримує {1})"
+        }
+        "Idle power-saving speed ({0}, full {1} width; max {2})" => {
+            "Енергоощадна швидкість у простої ({0}, повна ширина {1}; макс. {2})"
+        }
+        "Link speed {0} (device max {1})" => "Швидкість каналу {0} (макс. пристрою {1})",
+        "Ensure the GPU is in the primary top x16 CPU slot and check BIOS/riser seating." => {
+            "Переконайтесь, що ГП вставлено у верхній слот x16 ЦП, і перевірте контакт або райзер."
+        }
+        "Check M.2 slot lane sharing in motherboard manual (chipset/SATA sharing)." => {
+            "Перевірте розподіл ліній M.2 у посібнику материнської плати."
+        }
+        "Verify M.2/PCIe slot generation (CPU-direct Gen4/Gen5 vs chipset Gen3 slot)." => {
+            "Перевірте покоління слоту M.2/PCIe (прямий Gen4/Gen5 ЦП або чипсетний Gen3)."
+        }
+        "NVIDIA graphics" => "Графіка NVIDIA",
+        "AMD Radeon graphics" => "Графіка AMD Radeon",
+        "Intel graphics" => "Графіка Intel",
+        "No hardware GPU driver detected (llvmpipe/software fallback risk)" => {
+            "Не виявлено апаратного драйвера ГП (ризик програмного рендерингу llvmpipe)"
+        }
+        "No Vulkan ICD JSON files found in /usr/share/vulkan/icd.d" => {
+            "Не знайдено JSON-файлів Vulkan ICD у /usr/share/vulkan/icd.d"
+        }
+        "Display link / HDMI CED or DP symbol errors detected (try a shorter certified cable)" => {
+            "Виявлено помилки каналу дисплея HDMI CED або DP (спробуйте коротший сертифікований кабель)"
+        }
+        "uncorrectable RAS VRAM error(s)" => "невиправних помилок RAS VRAM",
+        "uncorrectable remapped VRAM rows" => "невиправних переназначених рядків VRAM",
+        "Skipped on offscreen platform (no hardware VRAM context)." => {
+            "Пропущено на позаекранній платформі (немає апаратного контексту VRAM)."
+        }
+        "No active X11 display for OpenGL VRAM context." => {
+            "Немає активного X11-дисплея для контексту OpenGL VRAM."
+        }
+        "Skipped (unverified: OpenGL/GLX libraries unavailable)." => {
+            "Пропущено (не перевірено: бібліотеки OpenGL/GLX недоступні)."
+        }
+        "Skipped (unverified: GLX symbols unavailable in active runtime)." => {
+            "Пропущено (не перевірено: символи GLX недоступні)."
+        }
+        "Skipped: could not open X11 display for GLX context." => {
+            "Пропущено: не вдалося відкрити X11-дисплей для контексту GLX."
+        }
+        "Skipped: no GLX Pbuffer FBConfig available." => {
+            "Пропущено: немає доступної конфігурації GLX Pbuffer FBConfig."
+        }
+        "Skipped: offscreen OpenGL pbuffer unavailable." => {
+            "Пропущено: позаекранний буфер OpenGL pbuffer недоступний."
+        }
+        "Skipped: OpenGL context unavailable." => "Пропущено: контекст OpenGL недоступний.",
+        "Skipped (unverified: OpenGL buffer readback API unavailable in active context)." => {
+            "Пропущено (не перевірено: API зворотної перевірки буфера OpenGL недоступне)."
+        }
+        "Skipped (unverified: could not allocate test GPU buffer)." => {
+            "Пропущено (не перевірено: не вдалося виділити тестовий буфер ГП)."
+        }
+        "Software renderer ({0}) active — physical VRAM check skipped." => {
+            "Активний програмний рендерер ({0}) — фізичну перевірку VRAM пропущено."
+        }
+        "Warning: {0} link errors detected" => "Увага: виявлено {0} помилок каналу",
+        "Default audio output is Dummy Output (auto_null) — no real sound device active." => {
+            "Типовий аудіовихід — фіктивний (auto_null): реальний звуковий пристрій не активний."
+        }
+        "Audio service {0} is {1}." => "Аудіослужба {0}: стан — {1}.",
+        "Bluetooth headset in low-quality HFP/HSP call profile ({0})." => {
+            "Гарнітура Bluetooth у низькоякісному профілі дзвінків HFP/HSP ({0})."
+        }
+        "Bluetooth firmware download recovery failed (-19) on USB controller (btusb)." => {
+            "Помилка відновлення завантаження прошивки Bluetooth (-19) на USB-контролері (btusb)."
+        }
+        "Intel AX200/AX201 Bluetooth controllers can enter a USB radio lockup after a warm reboot from another OS. Perform a full power-off for 10 seconds (cold boot) to reset the USB Bluetooth controller." => {
+            "Контролери Bluetooth Intel AX200/AX201 можуть блокуватись після теплого перезавантаження з іншої ОС. Повністю вимкніть живлення на 10 секунд (холодний старт), щоб скинути USB-модуль Bluetooth."
+        }
+        "Reachable (DNS resolved)" => "Доступний (DNS працює)",
+        "Skipped (offline/fast scan)" => "Пропущено (офлайн/швидке сканування)",
+        "Unreachable (DNS lookup timed out after {0})" => {
+            "Недоступний (тайм-аут запиту DNS після {0})"
+        }
+        "Unreachable ({0})" => "Недоступний ({0})",
+        "No active network link (Ethernet unplugged or Wi-Fi disconnected)." => {
+            "Немає активного мережевого каналу (кабель Ethernet витягнуто або Wi-Fi вимкнено)."
+        }
+        "Link is up, but no default router/gateway route was found." => {
+            "Канал активний, але не знайдено маршрут типового шлюзу/роутера."
+        }
+        "No DNS nameservers configured in /etc/resolv.conf." => {
+            "DNS-сервери не налаштовані у /etc/resolv.conf."
+        }
+        "Possible stuck VPN DNS routing (~.) with VPN interface down." => {
+            "Ймовірно зависла маршрутизація VPN DNS (~.) за вимкненого VPN-інтерфейсу."
+        }
+        "dpkg --audit reported unconfigured/broken packages." => {
+            "dpkg --audit виявив ненастроєні або пошкоджені пакунки."
+        }
+        "apt-get check reported broken dependencies." => {
+            "apt-get check виявив порушені залежності."
+        }
+        "Root filesystem (/) is low on space ({0}% used, {1} MB free)." => {
+            "На кореневому розділі (/) мало місця ({0}% зайнято, {1} МБ вільно)."
+        }
+        "/boot/efi is critically low on space ({0} MB free)." => {
+            "На /boot/efi критично мало місця ({0} МБ вільно)."
+        }
+        "SSD TRIM timer (fstrim.timer) is {0}." => "Таймер SSD TRIM (fstrim.timer): {0}.",
+        "Read-only NTFS drive(s) detected ({0}): dual-boot OS Fast Startup / hibernation leaves NTFS partitions locked read-only. Shut down the other OS fully (disable Fast Startup) to write safely." => {
+            "Виявлено томи NTFS лише для читання ({0}): швидкий запуск або гібернація іншої ОС блокує розділи NTFS. Повністю вимкніть іншу ОС для безпечного запису."
+        }
+        "Machine Check Exception (MCE) memory hardware errors logged." => {
+            "Зафіксовано апаратні помилки пам'яті Machine Check Exception (MCE)."
+        }
+        "RAM appears to be running in Single-channel mode (reduced memory bandwidth)." => {
+            "Схоже, ОЗП працює в одноканальному режимі (знижена пропускна здатність)."
+        }
+        "EDAC reported {0} uncorrectable hardware memory error(s)!" => {
+            "EDAC зафіксував невиправних апаратних помилок пам'яті: {0}!"
+        }
+        "EDAC reported {0} correctable memory ECC error(s)." => {
+            "EDAC зафіксував виправних помилок ECC пам'яті: {0}."
+        }
+        "Kernel recorded {0} out-of-memory (OOM) process kill(s) this boot." => {
+            "Ядро зафіксувало аварійних завершень процесів (OOM) за це завантаження: {0}."
+        }
+        "{0} running at {1} below rated {2} (check XMP/EXPO in BIOS)." => {
+            "{0} працює на {1} замість номінальних {2} (перевірте XMP/EXPO в BIOS)."
+        }
+        "All shell checks OK" => "Усі перевірки оболонки ОК",
+        "Skipped in test environment." => "Пропущено в тестовому середовищі.",
+        "nfua-shell not found." => "nfua-shell не знайдено.",
+        "nfua-shell --doctor failed." => "nfua-shell --doctor завершився з помилкою.",
+        "{0} issue(s) reported" => "Виявлено {0} проблем",
         _ => return None,
     })
 }
@@ -586,12 +1481,15 @@ pub fn severity_badge(key: &'static str) -> &'static str {
     tr(key)
 }
 
+pub fn format_idle_cpu(idle_min: i64, cpu_pct: f64) -> String {
+    fmt_tpl(
+        tr("{0}m / {1}%"),
+        &[&idle_min.to_string(), &format!("{cpu_pct:.1}")],
+    )
+}
+
 pub fn hero_passed_pill(n: usize) -> String {
-    if is_uk() {
-        format!("{n} пройдено")
-    } else {
-        format!("{n} {}", tr("Passed"))
-    }
+    tr("{0} Passed").replace("{0}", &n.to_string())
 }
 
 pub fn hero_warnings_pill(n: usize) -> String {
@@ -601,9 +1499,9 @@ pub fn hero_warnings_pill(n: usize) -> String {
             uk_plural(n as i64, "попередження", "попередження", "попереджень")
         )
     } else if n == 1 {
-        format!("{n} Warning")
+        tr("{0} Warning").replace("{0}", &n.to_string())
     } else {
-        format!("{n} {}", tr("Warnings"))
+        tr("{0} Warnings").replace("{0}", &n.to_string())
     }
 }
 
@@ -614,9 +1512,9 @@ pub fn hero_errors_pill(n: usize) -> String {
             uk_plural(n as i64, "помилка", "помилки", "помилок")
         )
     } else if n == 1 {
-        format!("{n} Error")
+        tr("{0} Error").replace("{0}", &n.to_string())
     } else {
-        format!("{n} Errors")
+        tr("{0} Errors").replace("{0}", &n.to_string())
     }
 }
 
@@ -628,15 +1526,13 @@ pub fn hero_scan_meta(
 ) -> String {
     let esports_tail = esports
         .map(|eg| {
-            if is_uk() {
-                format!(
-                    " · Кіберспортивний клас: {} ({}/100)",
-                    eg.grade.as_str(),
-                    eg.score
+            format!(
+                " · {}",
+                fmt_tpl(
+                    tr("Esports Latency Grade: {0} ({1}/100)"),
+                    &[eg.grade.as_str(), &eg.score.to_string()],
                 )
-            } else {
-                format!(" · {}: {} ({}/100)", tr("Esports Latency Grade"), eg.grade.as_str(), eg.score)
-            }
+            )
         })
         .unwrap_or_default();
     if is_uk() {
@@ -657,11 +1553,20 @@ pub fn hero_scan_meta(
             )
         }
     } else if scans_inflight > 0 {
-        format!("Running diagnostics ({scans_inflight} active)…")
+        tr("Running diagnostics ({0} active)…").replace("{0}", &scans_inflight.to_string())
     } else if let Some(ts) = last_scan_time {
-        format!("Last scan: {ts} · {total} checks verified{esports_tail}")
+        format!(
+            "{}{esports_tail}",
+            fmt_tpl(
+                tr("Last scan: {0} · {1} checks verified"),
+                &[ts, &total.to_string()],
+            )
+        )
     } else {
-        format!("{total} diagnostic checks ready{esports_tail}")
+        format!(
+            "{}{esports_tail}",
+            tr("{0} diagnostic checks ready").replace("{0}", &total.to_string())
+        )
     }
 }
 
@@ -670,11 +1575,7 @@ pub fn filter_chip_label(key: &'static str, count: usize) -> String {
 }
 
 pub fn filter_tab_hint(tab_name: &'static str) -> String {
-    if is_uk() {
-        format!("Вкладка: {}", tr(tab_name))
-    } else {
-        format!("Tab: {}", tr(tab_name))
-    }
+    tr("Tab: {0}").replace("{0}", tr(tab_name))
 }
 
 // ---------------------------------------------------------------------------
@@ -682,167 +1583,117 @@ pub fn filter_tab_hint(tab_name: &'static str) -> String {
 // ---------------------------------------------------------------------------
 
 pub fn safety_tr(why: &str) -> Cow<'_, str> {
-    if !is_uk() {
+    if is_en() {
         return Cow::Borrowed(why);
     }
+    let exact = tr_dyn_or(why);
+    if exact.as_ref() != why {
+        return exact;
+    }
     if let Some(rest) = why.strip_prefix("Started from an agent session (") {
-        if let Some(keys) = rest.strip_suffix("): system fixes, restarts, timer toggles, and boot-test triggers are disabled.") {
-            return Cow::Owned(format!(
-                "Запущено із сеансу агента ({keys}): системні виправлення, перезапуски, перемикач таймера та тест завантаження вимкнено."
-            ));
+        if let Some(keys) = rest.strip_suffix(
+            "): system fixes, restarts, timer toggles, and boot-test triggers are disabled.",
+        ) {
+            return Cow::Owned(
+                tr("Started from an agent session ({0}): system fixes, restarts, timer toggles, and boot-test triggers are disabled.")
+                    .replace("{0}", keys),
+            );
         }
-    }
-    if why == "Read-only mode ($NFUA_SYSCHECK_READONLY): nothing is changed." {
-        return Cow::Borrowed("Режим лише читання ($NFUA_SYSCHECK_READONLY): зміни заборонено.");
-    }
-    if why == "Test harness mode: system mutations are disabled." {
-        return Cow::Borrowed("Тестовий режим: зміни в системі вимкнено.");
-    }
-    if why == "Could not verify process ancestor chain (/proc): refusing privileged action (fail closed)." {
-        return Cow::Borrowed("Не вдалося перевірити ланцюжок батьківських процесів (/proc): привілейовану дію відхилено.");
     }
     if let Some(rest) = why.strip_prefix("Ancestor process ") {
         if let Some(hit) = rest.strip_suffix(" runs inside an agent session: refusing privileged action.") {
-            return Cow::Owned(format!(
-                "Батьківський процес {hit} працює в сеансі агента: привілейовану дію відхилено."
-            ));
+            return Cow::Owned(
+                tr("Ancestor process {0} runs inside an agent session: refusing privileged action.")
+                    .replace("{0}", hit),
+            );
         }
     }
     Cow::Borrowed(why)
 }
 
 pub fn confirm_close_proc(name: &str, pid: i32) -> String {
-    if is_uk() {
-        format!("Надіслати сигнал коректного завершення (SIGTERM) процесу {name} (PID {pid})?")
-    } else {
-        format!("Send a clean shutdown signal (SIGTERM) to {name} (PID {pid})?")
-    }
+    fmt_tpl(
+        tr("Send a clean shutdown signal (SIGTERM) to {0} (PID {1})?"),
+        &[name, &pid.to_string()],
+    )
 }
 
 pub fn confirm_restart_unit(unit: &str, is_systemd_unit: bool) -> String {
-    if is_uk() {
-        if is_systemd_unit {
-            format!("Перезапустити проблемний юніт користувача «{unit}»?")
-        } else {
-            format!("Перезапустити зупинену службу оболонки «{unit}»?")
-        }
-    } else if is_systemd_unit {
-        format!("Restart failed user unit '{unit}'?")
+    if is_systemd_unit {
+        tr("Restart failed user unit '{0}'?").replace("{0}", unit)
     } else {
-        format!("Restart stopped shell service '{unit}'?")
+        tr("Restart stopped shell service '{0}'?").replace("{0}", unit)
     }
 }
 
 pub fn clipboard_eac_msg(copied: bool, cmd: &str, footer_en: &str) -> String {
-    let body = if is_uk() {
-        if copied {
-            format!("Скопійовано до буфера обміну. Закрийте це вікно, вставте команду в термінал і перезавантажте ПК:\n\n{cmd}")
-        } else {
-            format!("Буфер обміну недоступний. Виконайте цю команду в терміналі й перезавантажте ПК:\n\n{cmd}")
-        }
-    } else if copied {
-        format!("Copied to clipboard. Close this message, paste the command into a terminal, then restart the PC:\n\n{cmd}")
+    let body = if copied {
+        tr("Copied to clipboard. Close this message, paste the command into a terminal, then restart the PC:\n\n{0}")
+            .replace("{0}", cmd)
     } else {
-        format!("The clipboard is not available. Run this in a terminal, then restart the PC:\n\n{cmd}")
+        tr("The clipboard is not available. Run this in a terminal, then restart the PC:\n\n{0}")
+            .replace("{0}", cmd)
     };
     let footer = eac_copy_footer_tr(footer_en);
     format!("{body}{footer}")
 }
 
 pub fn saved_report_msg(ok: bool, detail: &str) -> String {
-    if is_uk() {
-        if ok {
-            format!("Звіт підтримки збережено до {detail}")
-        } else {
-            format!("Не вдалося зберегти звіт підтримки: {detail}")
-        }
-    } else if ok {
-        format!("Saved Support Report to {detail}")
+    if ok {
+        tr("Saved Support Report to {0}").replace("{0}", detail)
     } else {
-        format!("Could not save Support Report: {detail}")
+        tr("Could not save Support Report: {0}").replace("{0}", detail)
     }
 }
 
 pub fn action_msg_tr(msg: &str) -> Cow<'_, str> {
-    if !is_uk() {
+    if is_en() {
         return Cow::Borrowed(msg);
     }
-    if msg == "Refused in agent/test session." || msg == "Refused in read-only session." {
-        return Cow::Borrowed("Відхилено в сеансі агента або режимі лише читання.");
+    let exact = tr_dyn_or(msg);
+    if exact.as_ref() != msg {
+        return exact;
     }
     if let Some(rest) = msg.strip_prefix("PID ") {
         if rest.ends_with(" failed safety gates (mapped window, tray, active CPU, protected, or ignored).") {
             let pid = rest.split_whitespace().next().unwrap_or("");
-            return Cow::Owned(format!(
-                "PID {pid} не пройшов перевірку безпеки (видиме вікно, трей, активне ЦП, захищений або ігнорований)."
-            ));
+            return Cow::Owned(
+                tr("PID {0} failed safety gates (mapped window, tray, active CPU, protected, or ignored).")
+                    .replace("{0}", pid),
+            );
         }
     }
     if let Some(err) = msg.strip_prefix("Failed to send SIGTERM: ") {
-        return Cow::Owned(format!("Не вдалося надіслати SIGTERM: {err}"));
+        return Cow::Owned(tr("Failed to send SIGTERM: {0}").replace("{0}", err));
     }
     if let Some(rest) = msg.strip_prefix("Sent clean SIGTERM to ") {
-        return Cow::Owned(format!("Надіслано коректний SIGTERM до {rest}"));
-    }
-    if msg == "Audio stack restarted (pipewire, pipewire-pulse, wireplumber)." {
-        return Cow::Borrowed("Аудіостек перезапущено (pipewire, pipewire-pulse, wireplumber).");
-    }
-    if msg == "System DNS cache flushed." {
-        return Cow::Borrowed("Системний кеш DNS очищено.");
-    }
-    if msg == "systemctl not found." {
-        return Cow::Borrowed("Не знайдено systemctl.");
-    }
-    if msg == "resolvectl is not installed." {
-        return Cow::Borrowed("resolvectl не встановлено.");
-    }
-    if msg == "No service selected." {
-        return Cow::Borrowed("Службу не вибрано.");
-    }
-    if msg == "Restart failed." {
-        return Cow::Borrowed("Не вдалося перезапустити.");
+        return Cow::Owned(tr("Sent clean SIGTERM to {0}").replace("{0}", rest));
     }
     if let Some(e) = msg.strip_prefix("Restart failed: ") {
-        return Cow::Owned(format!("Не вдалося перезапустити: {e}"));
+        return Cow::Owned(tr("Restart failed: {0}").replace("{0}", e));
     }
     if let Some(t) = msg.strip_prefix("Restarted user unit ") {
-        return Cow::Owned(format!("Перезапущено юніт користувача {t}"));
+        return Cow::Owned(tr("Restarted user unit {0}").replace("{0}", t));
     }
     if let Some(t) = msg.strip_prefix("Restarted ") {
-        return Cow::Owned(format!("Перезапущено {t}"));
-    }
-    if msg == "Failed to flush DNS." {
-        return Cow::Borrowed("Не вдалося очистити DNS.");
+        return Cow::Owned(tr("Restarted {0}").replace("{0}", t));
     }
     if let Some(e) = msg.strip_prefix("Failed to flush DNS: ") {
-        return Cow::Owned(format!("Не вдалося очистити DNS: {e}"));
-    }
-    if let Some(rest) = msg.strip_prefix("Background System Check timer ") {
-        if rest == "enabled." {
-            return Cow::Borrowed("Фоновий таймер перевірки системи увімкнено.");
-        }
-        if rest == "disabled." {
-            return Cow::Borrowed("Фоновий таймер перевірки системи вимкнено.");
-        }
-    }
-    if msg == "Failed to update timer." {
-        return Cow::Borrowed("Не вдалося оновити таймер.");
+        return Cow::Owned(tr("Failed to flush DNS: {0}").replace("{0}", e));
     }
     if let Some(e) = msg.strip_prefix("Failed to update timer: ") {
-        return Cow::Owned(format!("Не вдалося оновити таймер: {e}"));
+        return Cow::Owned(tr("Failed to update timer: {0}").replace("{0}", e));
     }
     if let Some(cmd) = msg.strip_prefix("Direct pkexec elevation is disabled. Run in Terminal: ") {
-        return Cow::Owned(format!(
-            "Пряме підвищення прав pkexec вимкнено. Виконайте в терміналі: {cmd}"
-        ));
-    }
-    if msg == "No memtest86+ boot entry found in /boot/grub/grub.cfg (install package memtest86+)." {
-        return Cow::Borrowed("Пункт memtest86+ не знайдено у /boot/grub/grub.cfg (встановіть пакунок memtest86+).");
+        return Cow::Owned(
+            tr("Direct pkexec elevation is disabled. Run in Terminal: {0}").replace("{0}", cmd),
+        );
     }
     if let Some(rest) = msg.strip_prefix("Direct pkexec elevation is disabled. To boot '") {
         if let Some((entry, cmd)) = rest.split_once("' once, run in Terminal: ") {
-            return Cow::Owned(format!(
-                "Пряме підвищення прав pkexec вимкнено. Щоб завантажити «{entry}» один раз, виконайте в терміналі: {cmd}"
+            return Cow::Owned(fmt_tpl(
+                tr("Direct pkexec elevation is disabled. To boot '{0}' once, run in Terminal: {1}"),
+                &[entry, cmd],
             ));
         }
     }
@@ -864,13 +1715,18 @@ pub fn watchdog_advisory_tr(count: usize, names: &[&str]) -> String {
     if is_uk() {
         format!(
             "Виявлено {count} {} GPU/ігрових процесів у простої: {}",
-            uk_plural(count as i64, "прихований неактивний", "приховані неактивні", "прихованих неактивних"),
+            uk_plural(
+                count as i64,
+                "прихований неактивний",
+                "приховані неактивні",
+                "прихованих неактивних"
+            ),
             names.join(", ")
         )
     } else {
-        format!(
-            "{count} idle hidden GPU/game process(es) detected: {}",
-            names.join(", ")
+        fmt_tpl(
+            tr("{0} idle hidden GPU/game process(es) detected: {1}"),
+            &[&count.to_string(), &names.join(", ")],
         )
     }
 }
@@ -889,107 +1745,114 @@ pub fn esports_sub_tr(r: &EsportsGradeReport) -> String {
             uk_plural(r.compositor_queue_frames as i64, "кадр", "кадри", "кадрів")
         )
     } else {
-        format!(
-            "{}/100 · {} · {}-frame compositor queue",
-            r.score,
-            r.grade.title(),
-            r.compositor_queue_frames
+        fmt_tpl(
+            tr("{0}/100 · {1} · {2}-frame compositor queue"),
+            &[
+                &r.score.to_string(),
+                tr(r.grade.title()),
+                &r.compositor_queue_frames.to_string(),
+            ],
         )
     }
 }
 
 pub fn esports_check_metric_tr(chk: &LatencyCheck) -> Cow<'_, str> {
-    if !is_uk() {
+    if is_en() {
         return Cow::Borrowed(&chk.metric);
     }
     let m = chk.metric.as_str();
     match chk.id {
         "direct_scanout" => {
             if let Some(wm) = m.strip_prefix("0-frame queue · ") {
-                return Cow::Owned(format!("Черга 0 кадрів · {wm}"));
+                return Cow::Owned(tr("0-frame queue · {0}").replace("{0}", wm));
             }
             if m == "Unverified (no X11)" {
-                return Cow::Borrowed("Не перевірено (немає X11)");
+                return Cow::Borrowed(tr("Unverified (no X11)"));
             }
             if let Some(rest) = m.strip_prefix("Compositor ON · >=1-frame queue (") {
                 if let Some(wm) = rest.strip_suffix(')') {
-                    return Cow::Owned(format!("Композитор УВІМК. · черга >=1 кадр ({wm})"));
+                    return Cow::Owned(
+                        tr("Compositor ON · >=1-frame queue ({0})").replace("{0}", wm),
+                    );
                 }
             }
         }
         "display_sync" => {
             if let Some(dev_hz) = m.strip_suffix(" pinned") {
                 if let Some((dev, hz)) = dev_hz.split_once(" @ ") {
-                    return Cow::Owned(format!("{dev} @ {hz} закріплено"));
+                    return Cow::Owned(fmt_tpl(tr("{0} @ {1} pinned"), &[dev, hz]));
                 }
             }
             if m == "Mixed-Hz unpinned" {
-                return Cow::Borrowed("Змішана частота без прив'язки");
+                return Cow::Borrowed(tr("Mixed-Hz unpinned"));
             }
             if let Some(rest) = m.strip_suffix(" native sync") {
-                return Cow::Owned(format!("{rest} нативна синхр."));
+                return Cow::Owned(tr("{0} native sync").replace("{0}", rest));
             }
             if let Some(hz) = m.strip_suffix(" sync") {
-                return Cow::Owned(format!("{hz} синхронізація"));
+                return Cow::Owned(tr("{0} sync").replace("{0}", hz));
             }
             if m == "Headless / unverified" {
-                return Cow::Borrowed("Без дисплея / не перевірено");
+                return Cow::Borrowed(tr("Headless / unverified"));
             }
             if m.contains("low refresh") {
-                return Cow::Owned(m.replace("low refresh", "низька частота"));
+                return Cow::Owned(m.replace("low refresh", tr("low refresh")));
             }
             if m.contains(" (max ") {
-                return Cow::Owned(m.replace(" (max ", " (макс. "));
+                return Cow::Owned(m.replace(" (max ", &format!(" ({} ", tr("max"))));
             }
         }
         "idle_ram" => {
-            let s = m
-                .replace("shell RSS", "RSS оболонки")
-                .replace("free", "вільно")
-                .replace("used", "зайнято");
             if m == "Meminfo unavailable" {
-                return Cow::Borrowed("Meminfo недоступний");
+                return Cow::Borrowed(tr("Meminfo unavailable"));
             }
+            let s = m
+                .replace("shell RSS", tr("shell RSS"))
+                .replace("free", tr("free"))
+                .replace("used", tr("used"));
             return Cow::Owned(s);
         }
         "zero_telemetry" => {
             if m == "Timers unverified" {
-                return Cow::Borrowed("Таймери не перевірено");
+                return Cow::Borrowed(tr("Timers unverified"));
             }
             if m.starts_with("0 telemetry · ") {
                 return Cow::Owned(
-                    m.replace("0 telemetry · ", "0 телеметрії · ")
-                        .replace("background timers", "фонових таймерів")
-                        .replace("timers (heavy)", "таймерів (навантаження)")
-                        .replace("timers", "таймерів"),
+                    m.replace("0 telemetry", tr("0 telemetry"))
+                        .replace("background timers", tr("background timers"))
+                        .replace("timers (heavy)", tr("timers (heavy)"))
+                        .replace("timers", tr("timers")),
                 );
             }
             if let Some((num, tail)) = m.split_once(" telemetry timer(s): ") {
                 if let Ok(n) = num.parse::<i64>() {
-                    return Cow::Owned(format!(
-                        "{n} {} телеметрії: {tail}",
-                        uk_plural(n, "таймер", "таймери", "таймерів")
-                    ));
+                    if is_uk() {
+                        return Cow::Owned(format!(
+                            "{n} {} телеметрії: {tail}",
+                            uk_plural(n, "таймер", "таймери", "таймерів")
+                        ));
+                    }
+                    return Cow::Owned(fmt_tpl(tr("{0} telemetry timer(s): {1}"), &[num, tail]));
                 }
             }
         }
         "cpu_governor" => {
             let s = m
-                .replace("clock: unknown", "годинник: невідомо")
-                .replace("clock:", "таймер:")
-                .replace("fixed / no cpufreq", "фіксована / без cpufreq")
-                .replace("unavailable", "недоступно");
+                .replace("clock: unknown", tr("clock: unknown"))
+                .replace("clock:", tr("clock:"))
+                .replace("fixed / no cpufreq", tr("fixed / no cpufreq"))
+                .replace("unavailable", tr("unavailable"));
             return Cow::Owned(s);
         }
         "input_readiness" => {
             let s = m
-                .replace("WM unknown", "WM невідомий")
-                .replace("nfua-scroll off", "nfua-scroll вимк.")
-                .replace("nfua-scroll n/a", "nfua-scroll н/д")
-                .replace("pointer unqueried", "вказівник не опитано")
-                .replace("Flat 1:1", "Прямий 1:1")
-                .replace("Flat (non-zero speed)", "Прямий (ненульова швидк.)")
-                .replace("Adaptive accel ON", "Адапт. прискорення УВІМК.");
+                .replace("WM unknown", tr("WM unknown"))
+                .replace("nfua-scroll off", tr("nfua-scroll off"))
+                .replace("nfua-scroll n/a", tr("nfua-scroll n/a"))
+                .replace("pointer unqueried", tr("pointer unqueried"))
+                .replace("Flat 1:1", tr("Flat 1:1"))
+                .replace("Flat (non-zero speed)", tr("Flat (non-zero speed)"))
+                .replace("Adaptive accel ON", tr("Adaptive accel ON"));
             return Cow::Owned(s);
         }
         _ => {}
@@ -998,247 +1861,164 @@ pub fn esports_check_metric_tr(chk: &LatencyCheck) -> Cow<'_, str> {
 }
 
 pub fn esports_check_advice_tr(chk: &LatencyCheck) -> Cow<'_, str> {
-    if !is_uk() || chk.advice.is_empty() {
+    if is_en() || chk.advice.is_empty() {
         return Cow::Borrowed(&chk.advice);
     }
     let a = chk.advice.as_str();
-    match a {
-        "Run inside your desktop session to confirm 0-frame uncomposited scanout." => {
-            Cow::Borrowed("Запустіть у стільничній сесії для підтвердження прямого виведення (0 кадрів).")
-        }
-        "Disable desktop compositing (F12) or switch to nfua-wm for 0-frame scanout." => {
-            Cow::Borrowed("Вимкніть композитор стільниці (F12) або перейдіть на nfua-wm для 0-кадрової затримки.")
-        }
-        "Upgrade primary output to 120+ Hz for optimal frame intervals." => {
-            Cow::Borrowed("Виберіть дисплей із частотою 120+ Гц для мінімального інтервалу кадрів.")
-        }
-        "120+ Hz display cuts scanout frame latency in half." => {
-            Cow::Borrowed("Дисплей 120+ Гц зменшує затримку виведення кадру вдвічі.")
-        }
-        "Select the highest supported refresh mode in Display Settings." => {
-            Cow::Borrowed("Установіть найвищу підтримувану частоту оновлення в Параметрах дисплея.")
-        }
-        "Check Display Settings in an active X11 session." => {
-            Cow::Borrowed("Перевірте Параметри дисплея в активному сеансі X11.")
-        }
-        "Close background apps or heavy services before competitive play." => {
-            Cow::Borrowed("Закрийте фонові програми чи важкі служби перед змагальною грою.")
-        }
-        "Free memory headroom to avoid page-reclaim stalls." => {
-            Cow::Borrowed("Звільніть запас пам'яті, щоб уникнути пауз підкачки сторінок.")
-        }
-        "Close memory-heavy background apps immediately." => {
-            Cow::Borrowed("Негайно закрийте фонові програми, що споживають багато ОЗП.")
-        }
-        "Verify /proc is mounted." => Cow::Borrowed("Перевірте, чи змонтовано /proc."),
-        "Disable non-essential periodic timers to minimize background wakeups." => {
-            Cow::Borrowed("Вимкніть зайві періодичні таймери, щоб зменшити фонові пробудження.")
-        }
-        "Audit active systemd timers and disable unused scheduled tasks." => {
-            Cow::Borrowed("Перевірте активні таймери systemd та вимкніть непотрібні завдання.")
-        }
-        "Run in a systemd session to audit active background timers." => {
-            Cow::Borrowed("Запустіть у сеансі systemd для аудиту активних фонових таймерів.")
-        }
-        "Switch scaling_governor to performance for tournament consistency." => {
-            Cow::Borrowed("Перемкніть scaling_governor у режим performance для стабільного часу кадру.")
-        }
-        "Set scaling_governor=performance or EPP=performance for lowest latency." => {
-            Cow::Borrowed("Установіть scaling_governor=performance або EPP=performance для мінімальної затримки.")
-        }
-        "Switch /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor to performance." => {
-            Cow::Borrowed("Перемкніть /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor у режим performance.")
-        }
-        "Verify cpufreq kernel driver or fixed BIOS frequency." => {
-            Cow::Borrowed("Перевірте драйвер cpufreq або фіксовану частоту ЦП у BIOS.")
-        }
-        "Use performance governor for predictable frame times." => {
-            Cow::Borrowed("Використовуйте регулятор performance для стабільного часу кадрів.")
-        }
-        _ => {
-            if let Some(list) = a.strip_prefix("Disable background phone-home timers (") {
-                if let Some(inner) = list.strip_suffix(").") {
-                    return Cow::Owned(format!("Вимкніть фонові таймери телеметрії ({inner})."));
-                }
-            }
-            if let Some(rest) = a.strip_prefix("Raise primary monitor refresh rate to ") {
-                if let Some(hz) = rest.strip_suffix(" Hz in Display Settings.") {
-                    return Cow::Owned(format!(
-                        "Підніміть частоту оновлення головного монітора до {hz} Гц у Параметрах дисплея."
-                    ));
-                }
-            }
-            if a.contains("60-nfua-display-sync.conf") {
-                return Cow::Borrowed("Увімкніть фіксацію синхронізації дисплея в Параметрах, щоб створити ~/.config/environment.d/60-nfua-display-sync.conf.");
-            }
-            let s = a
-                .replace(
-                    "Run nfua-wm for 0-frame hardware cursor sprite latency.",
-                    "Використовуйте nfua-wm для 0-кадрової затримки апаратного курсора.",
-                )
-                .replace(
-                    "Start nfua-scroll-watch for deterministic wheel notches.",
-                    "Запустіть nfua-scroll-watch для точних кроків коліщатка.",
-                )
-                .replace(
-                    "Connect an X11 mouse to verify 1:1 flat acceleration.",
-                    "Підключіть X11-мишу для перевірки лінійного профілю 1:1.",
-                )
-                .replace(
-                    "Set mouse pointer speed to 0.00 for true 1:1 raw tracking.",
-                    "Встановіть швидкість вказівника 0.00 для точного руху 1:1.",
-                )
-                .replace(
-                    "Switch libinput pointer profile to Flat (0, 1) and speed 0.00.",
-                    "Перемкніть профіль libinput у Flat (0, 1) і швидкість 0.00.",
-                )
-                .replace(
-                    "Clocksource is ",
-                    "Джерело часу: ",
-                )
-                .replace(
-                    " (prefer tsc for lowest syscall/timer overhead).",
-                    " (бажано tsc для найменших накладних витрат).",
-                );
-            Cow::Owned(s)
+    let exact = tr_dyn_or(a);
+    if exact.as_ref() != a {
+        return exact;
+    }
+    if let Some(list) = a.strip_prefix("Disable background phone-home timers (") {
+        if let Some(inner) = list.strip_suffix(").") {
+            return Cow::Owned(
+                tr("Disable background phone-home timers ({0}).").replace("{0}", inner),
+            );
         }
     }
+    if let Some(rest) = a.strip_prefix("Raise primary monitor refresh rate to ") {
+        if let Some(hz) = rest.strip_suffix(" Hz in Display Settings.") {
+            return Cow::Owned(
+                tr("Raise primary monitor refresh rate to {0} Hz in Display Settings.")
+                    .replace("{0}", hz),
+            );
+        }
+    }
+    if a.contains("60-nfua-display-sync.conf") {
+        return Cow::Borrowed(tr(
+            "Enable Display Sync Pinning in Settings to generate ~/.config/environment.d/60-nfua-display-sync.conf.",
+        ));
+    }
+    if let Some(rest) = a.strip_prefix("Clocksource is ") {
+        if let Some(src) = rest.strip_suffix(" (prefer tsc for lowest syscall/timer overhead).") {
+            return Cow::Owned(
+                tr("Clocksource is {0} (prefer tsc for lowest syscall/timer overhead).")
+                    .replace("{0}", src),
+            );
+        }
+    }
+    let s = a
+        .replace(
+            "Run nfua-wm for 0-frame hardware cursor sprite latency.",
+            tr("Run nfua-wm for 0-frame hardware cursor sprite latency."),
+        )
+        .replace(
+            "Start nfua-scroll-watch for deterministic wheel notches.",
+            tr("Start nfua-scroll-watch for deterministic wheel notches."),
+        )
+        .replace(
+            "Connect an X11 mouse to verify 1:1 flat acceleration.",
+            tr("Connect an X11 mouse to verify 1:1 flat acceleration."),
+        )
+        .replace(
+            "Set mouse pointer speed to 0.00 for true 1:1 raw tracking.",
+            tr("Set mouse pointer speed to 0.00 for true 1:1 raw tracking."),
+        )
+        .replace(
+            "Switch libinput pointer profile to Flat (0, 1) and speed 0.00.",
+            tr("Switch libinput pointer profile to Flat (0, 1) and speed 0.00."),
+        );
+    Cow::Owned(s)
 }
 
 pub fn eac_summary_tr(e: &EacScan) -> String {
-    if !is_uk() {
+    if is_en() {
         return e.summary.clone();
     }
     if e.ready {
-        format!("{}/{} готово", e.passed, e.total)
+        fmt_tpl(
+            tr("{0}/{1} ready"),
+            &[&e.passed.to_string(), &e.total.to_string()],
+        )
     } else {
         let missing = e.total.saturating_sub(e.passed);
-        format!(
-            "{}/{} — {missing} {}",
-            e.passed,
-            e.total,
-            uk_plural(missing as i64, "пункт потребує уваги", "пункти потребують уваги", "пунктів потребують уваги")
-        )
+        if is_uk() {
+            format!(
+                "{}/{} — {missing} {}",
+                e.passed,
+                e.total,
+                uk_plural(
+                    missing as i64,
+                    "пункт потребує уваги",
+                    "пункти потребують уваги",
+                    "пунктів потребують уваги"
+                )
+            )
+        } else {
+            fmt_tpl(
+                tr("{0}/{1} — {2} item(s) need attention"),
+                &[&e.passed.to_string(), &e.total.to_string(), &missing.to_string()],
+            )
+        }
     }
 }
 
 pub fn eac_gate_detail_tr(g: &EacGate) -> Cow<'_, str> {
-    if !is_uk() {
+    if is_en() {
         return Cow::Borrowed(&g.detail);
     }
     let d = g.detail.as_str();
-    match d {
-        "Secure Boot is enabled." => Cow::Borrowed("Secure Boot увімкнено."),
-        "Secure Boot is turned off." => Cow::Borrowed("Secure Boot вимкнено."),
-        "Secure Boot is turned off: the firmware is in Setup Mode (no platform key enrolled). Restore the factory keys in the firmware setup." => {
-            Cow::Borrowed("Secure Boot вимкнено: прошивка перебуває в Setup Mode (відсутній ключ платформи). Відновіть заводські ключі в налаштуваннях UEFI.")
-        }
-        "The system was started in legacy BIOS mode, not UEFI." => {
-            Cow::Borrowed("Систему завантажено в застарілому режимі BIOS замість UEFI.")
-        }
-        "Secure Boot is enabled (reported by mokutil)." => {
-            Cow::Borrowed("Secure Boot увімкнено (за даними mokutil).")
-        }
-        "Secure Boot is turned off (reported by mokutil)." => {
-            Cow::Borrowed("Secure Boot вимкнено (за даними mokutil).")
-        }
-        "The Secure Boot state could not be read." => {
-            Cow::Borrowed("Не вдалося зчитати стан Secure Boot.")
-        }
-        "No TPM device found." => Cow::Borrowed("Пристрій TPM не знайдено."),
-        "The SHA-256 PCR 0 value is empty." => Cow::Borrowed("Значення SHA-256 PCR 0 порожнє."),
-        "SHA-256 PCR 0 is all zeros: the firmware measured nothing." => {
-            Cow::Borrowed("SHA-256 PCR 0 містить лише нулі: прошивка не виконала вимірювань.")
-        }
-        "SHA-256 PCR measurements are present." => {
-            Cow::Borrowed("Вимірювання SHA-256 PCR присутні.")
-        }
-        "Lockdown mode: integrity." => Cow::Borrowed("Режим блокування ядра: integrity."),
-        "Lockdown mode: confidentiality." => Cow::Borrowed("Режим блокування ядра: confidentiality."),
-        "Kernel lockdown is off." => Cow::Borrowed("Блокування ядра (lockdown) вимкнено."),
-        "The BPF LSM is active and kernel BTF type data is present." => {
-            Cow::Borrowed("BPF LSM активний, дані типів BTF ядра наявні.")
-        }
-        "The BPF LSM is active, but /sys/kernel/btf/vmlinux is missing, so BPF security programs may not load." => {
-            Cow::Borrowed("BPF LSM активний, але /sys/kernel/btf/vmlinux відсутній — програми безпеки BPF можуть не завантажуватись.")
-        }
-        "The BPF LSM is not in the active LSM list." => {
-            Cow::Borrowed("BPF LSM відсутній у списку активних модулів LSM.")
-        }
-        "No active IOMMU found." => Cow::Borrowed("Активний контролер IOMMU не знайдено."),
-        "Loading another kernel with kexec is disabled." => {
-            Cow::Borrowed("Завантаження іншого ядра через kexec вимкнено.")
-        }
-        "kexec is still enabled." => Cow::Borrowed("kexec досі увімкнено."),
-        _ => {
-            if let Some(rest) = d.strip_prefix("TPM 2.0 is active (") {
-                if let Some(node) = rest.strip_suffix(").") {
-                    return Cow::Owned(format!("TPM 2.0 активний ({node})."));
-                }
-            }
-            if let Some(rest) = d.strip_prefix("TPM version ") {
-                if let Some((v, _)) = rest.split_once(" found; version 2 is required.") {
-                    return Cow::Owned(format!("Виявлено TPM версії {v}; потрібна версія 2."));
-                }
-            }
-            if let Some(rest) = d.strip_prefix("Boot parameter found: ") {
-                if let Some(b) = rest.strip_suffix('.') {
-                    return Cow::Owned(format!("Виявлено параметр завантаження: {b}."));
-                }
-            }
-            if let Some((n_s, _)) = d.split_once(" IOMMU unit(s) active, no passthrough parameter.") {
-                if let Ok(n) = n_s.parse::<i64>() {
-                    return Cow::Owned(format!(
-                        "{n} {} IOMMU активно, параметр passthrough відсутній.",
-                        uk_plural(n, "модуль", "модулі", "модулів")
-                    ));
-                }
-            }
-            if let Some(rest) = d.strip_prefix("All ") {
-                if let Some((n, list)) = rest.split_once(" present: ") {
-                    return Cow::Owned(format!("Усі {n} наявні: {list}"));
-                }
-            }
-            if let Some((m, rest)) = d.split_once(" of ") {
-                if let Some((req, list)) = rest.split_once(" missing: ") {
-                    return Cow::Owned(format!("Бракує {m} із {req}: {list}"));
-                }
-            }
-            if let Some(what) = d.strip_suffix(" is not available.") {
-                let what_uk = eac_what_uk(what);
-                return Cow::Owned(format!("{what_uk} недоступний."));
-            }
-            if let Some((what, rest)) = d.split_once(" could not be read (") {
-                let what_uk = eac_what_uk(what);
-                return Cow::Owned(format!("{what_uk} не вдалося прочитати ({rest}"));
-            }
-            Cow::Borrowed(d)
+    let exact = tr_dyn_or(d);
+    if exact.as_ref() != d {
+        return exact;
+    }
+    if let Some(rest) = d.strip_prefix("TPM 2.0 is active (") {
+        if let Some(node) = rest.strip_suffix(").") {
+            return Cow::Owned(tr("TPM 2.0 is active ({0}).").replace("{0}", node));
         }
     }
+    if let Some(rest) = d.strip_prefix("TPM version ") {
+        if let Some((v, _)) = rest.split_once(" found; version 2 is required.") {
+            return Cow::Owned(
+                tr("TPM version {0} found; version 2 is required.").replace("{0}", v),
+            );
+        }
+    }
+    if let Some(rest) = d.strip_prefix("Boot parameter found: ") {
+        if let Some(b) = rest.strip_suffix('.') {
+            return Cow::Owned(tr("Boot parameter found: {0}.").replace("{0}", b));
+        }
+    }
+    if let Some((n_s, _)) = d.split_once(" IOMMU unit(s) active, no passthrough parameter.") {
+        if let Ok(n) = n_s.parse::<i64>() {
+            if is_uk() {
+                return Cow::Owned(format!(
+                    "{n} {} IOMMU активно, параметр passthrough відсутній.",
+                    uk_plural(n, "модуль", "модулі", "модулів")
+                ));
+            }
+            return Cow::Owned(
+                tr("{0} IOMMU unit(s) active, no passthrough parameter.").replace("{0}", n_s),
+            );
+        }
+    }
+    if let Some(rest) = d.strip_prefix("All ") {
+        if let Some((n, list)) = rest.split_once(" present: ") {
+            return Cow::Owned(fmt_tpl(tr("All {0} present: {1}"), &[n, list]));
+        }
+    }
+    if let Some((m, rest)) = d.split_once(" of ") {
+        if let Some((req, list)) = rest.split_once(" missing: ") {
+            return Cow::Owned(fmt_tpl(tr("{0} of {1} missing: {2}"), &[m, req, list]));
+        }
+    }
+    if let Some(what) = d.strip_suffix(" is not available.") {
+        let what_tr = tr_dyn_or(what);
+        return Cow::Owned(tr("{0} is not available.").replace("{0}", &what_tr));
+    }
+    if let Some((what, rest)) = d.split_once(" could not be read (") {
+        let what_tr = tr_dyn_or(what);
+        return Cow::Owned(fmt_tpl(tr("{0} could not be read ({1}"), &[&what_tr, rest]));
+    }
+    Cow::Borrowed(d)
 }
 
-fn eac_what_uk(what: &str) -> &str {
-    match what {
-        "The TPM version" => "Версія TPM",
-        "The SHA-256 PCR bank" => "Банк SHA-256 PCR",
-        "The kernel lockdown state" => "Стан блокування ядра",
-        "The active LSM list" => "Список активних LSM",
-        "The kernel command line" => "Командний рядок ядра",
-        "The kexec_load_disabled setting" => "Параметр kexec_load_disabled",
-        _ => what,
-    }
-}
-
-pub fn eac_fix_prefix() -> &'static str {
-    if is_uk() {
-        "\nВиправлення: "
-    } else {
-        "\nFix: "
-    }
+pub fn eac_fix_prefix() -> String {
+    format!("\n{}: ", tr("Fix"))
 }
 
 pub fn eac_warning_tr(warn: &str) -> Cow<'_, str> {
-    if !is_uk() {
+    if is_en() {
         return Cow::Borrowed(warn);
     }
     if let Some(rest) = warn.strip_prefix("WARNING: out-of-tree graphics driver loaded (") {
@@ -1246,23 +2026,42 @@ pub fn eac_warning_tr(warn: &str) -> Cow<'_, str> {
             let undo = tail
                 .split("To undo the fix: ")
                 .nth(1)
-                .map(|u| format!("Щоб скасувати зміну: {}", u.replace(" — then reboot.", " — потім перезавантажтесь.")))
+                .map(|u| {
+                    let u_tr = if let Some(prefix) = u.strip_suffix(" — then reboot.") {
+                        tr("{0} — then reboot.").replace("{0}", prefix)
+                    } else {
+                        u.to_string()
+                    };
+                    tr("To undo the fix: {0}").replace("{0}", &u_tr)
+                })
                 .unwrap_or_default();
-            return Cow::Owned(format!(
-                "ПОПЕРЕДЖЕННЯ: завантажено сторонній драйвер графіки ({gpus}). lockdown=integrity дозволяє лише підписані модулі: якщо драйвер не підписано ключем, зареєстрованим у Secure Boot (MOK), наступне завантаження може завершитись чорним екраном або базовим відеорежимом. {undo}"
+            return Cow::Owned(fmt_tpl(
+                tr("WARNING: out-of-tree graphics driver loaded ({0}). lockdown=integrity only permits signed modules: unless the driver is signed with a key enrolled in Secure Boot (MOK), the next boot may drop to a black screen or basic video. {1}"),
+                &[gpus, &undo],
             ));
         }
     }
     if let Some(rest) = warn.strip_prefix("WARNING: out-of-tree or unsigned kernel modules are loaded (") {
         if let Some((which, tail)) = rest.split_once("). ") {
-            let which_uk = which.replace("kernel taint flags 4096 / 8192", "прапорці taint ядра 4096 / 8192");
+            let which_tr = which.replace(
+                "kernel taint flags 4096 / 8192",
+                tr("kernel taint flags 4096 / 8192"),
+            );
             let undo = tail
                 .split("To undo the fix: ")
                 .nth(1)
-                .map(|u| format!("Щоб скасувати зміну: {}", u.replace(" — then reboot.", " — потім перезавантажтесь.")))
+                .map(|u| {
+                    let u_tr = if let Some(prefix) = u.strip_suffix(" — then reboot.") {
+                        tr("{0} — then reboot.").replace("{0}", prefix)
+                    } else {
+                        u.to_string()
+                    };
+                    tr("To undo the fix: {0}").replace("{0}", &u_tr)
+                })
                 .unwrap_or_default();
-            return Cow::Owned(format!(
-                "ПОПЕРЕДЖЕННЯ: завантажено сторонні або непідписані модулі ядра ({which_uk}). lockdown=integrity відхиляє модулі без зареєстрованого підпису, тож вони можуть не завантажитись. {undo}"
+            return Cow::Owned(fmt_tpl(
+                tr("WARNING: out-of-tree or unsigned kernel modules are loaded ({0}). lockdown=integrity rejects modules without an enrolled signature, so they may fail to load. {1}"),
+                &[&which_tr, &undo],
             ));
         }
     }
@@ -1270,11 +2069,11 @@ pub fn eac_warning_tr(warn: &str) -> Cow<'_, str> {
 }
 
 pub fn eac_copy_footer_tr(footer: &str) -> Cow<'_, str> {
-    if !is_uk() {
+    if is_en() {
         return Cow::Borrowed(footer);
     }
     if let Some(cmd) = footer.strip_prefix("\n\nTo undo: ") {
-        return Cow::Owned(format!("\n\nЩоб скасувати: {cmd}"));
+        return Cow::Owned(format!("\n\n{}", tr("To undo: {0}").replace("{0}", cmd)));
     }
     if let Some(w) = footer.strip_prefix("\n\n") {
         return Cow::Owned(format!("\n\n{}", eac_warning_tr(w)));
@@ -1292,29 +2091,47 @@ pub fn diag_detail_tr(
     data: &crate::shell_report::FullReportData,
     canonical_detail: &str,
 ) -> Cow<'static, str> {
-    if !is_uk() {
+    if is_en() {
         return Cow::Owned(canonical_detail.to_string());
     }
     let s = match (tab_idx, category) {
         (0, "Processes") => match &data.processes {
-            None => tr("Scanning running processes, hidden GPU handles, and Wine/Proton helpers…").to_string(),
+            None => tr("Scanning running processes, hidden GPU handles, and Wine/Proton helpers…")
+                .to_string(),
             Some(p) => {
                 let n_stuck = p.stuck_gpu.len();
                 let n_orph = p.orphans.len();
                 let n_wake = if p.is_laptop { p.high_wakeup.len() } else { 0 };
                 if n_stuck > 0 || n_orph > 0 {
-                    format!(
-                        "Виявлено: {n_stuck} {} прихованих GPU-процесів і {n_orph} {} Wine/Proton.",
-                        uk_plural(n_stuck as i64, "завислий", "завислі", "завислих"),
-                        uk_plural(n_orph as i64, "осиротілий помічник", "осиротілі помічники", "осиротілих помічників")
-                    )
+                    if is_uk() {
+                        format!(
+                            "Виявлено: {n_stuck} {} прихованих GPU-процесів і {n_orph} {} Wine/Proton.",
+                            uk_plural(n_stuck as i64, "завислий", "завислі", "завислих"),
+                            uk_plural(
+                                n_orph as i64,
+                                "осиротілий помічник",
+                                "осиротілі помічники",
+                                "осиротілих помічників"
+                            )
+                        )
+                    } else {
+                        fmt_tpl(
+                            tr("Detected: {0} stuck hidden GPU process(es) and {1} orphaned Wine/Proton helper(s)."),
+                            &[&n_stuck.to_string(), &n_orph.to_string()],
+                        )
+                    }
                 } else if n_wake > 0 {
-                    format!(
-                        "Завислих GPU-процесів немає; помічено {n_wake} фонових {} із частими пробудженнями.",
-                        uk_plural(n_wake as i64, "процес", "процеси", "процесів")
-                    )
+                    if is_uk() {
+                        format!(
+                            "Завислих GPU-процесів немає; помічено {n_wake} фонових {} із частими пробудженнями.",
+                            uk_plural(n_wake as i64, "процес", "процеси", "процесів")
+                        )
+                    } else {
+                        tr("No stuck GPU processes; {0} high-wakeup background process(es) noted.")
+                            .replace("{0}", &n_wake.to_string())
+                    }
                 } else {
-                    "0 завислих прихованих GPU-процесів і 0 осиротілих ігрових модулів.".into()
+                    tr("0 stuck hidden GPU processes and 0 orphaned game helpers.").to_string()
                 }
             }
         },
@@ -1327,42 +2144,52 @@ pub fn diag_detail_tr(
                     || hw.pcie_devices.iter().any(|p| p.status == "info");
                 let total_dev = hw.usb_peripherals.len() + hw.pcie_devices.len();
                 if hw.has_warnings {
-                    format!(
-                        "{usb_warn} попереджень затримки USB, {pcie_warn} попереджень каналу PCIe серед {total_dev} пристроїв."
+                    fmt_tpl(
+                        tr("{0} USB latency warning(s), {1} PCIe link warning(s) across {2} devices."),
+                        &[
+                            &usb_warn.to_string(),
+                            &pcie_warn.to_string(),
+                            &total_dev.to_string(),
+                        ],
                     )
                 } else if any_info {
-                    format!(
-                        "Перевірено USB-пристроїв: {} · PCIe-пристроїв: {} (інформаційні нотатки топології).",
-                        hw.usb_peripherals.len(),
-                        hw.pcie_devices.len()
+                    fmt_tpl(
+                        tr("{0} USB device(s) · {1} PCIe device(s) checked (informational topology notes)."),
+                        &[
+                            &hw.usb_peripherals.len().to_string(),
+                            &hw.pcie_devices.len().to_string(),
+                        ],
                     )
                 } else {
-                    format!(
-                        "USB-пристроїв: {} · PCIe-пристроїв: {} — усі на прямих справних лініях.",
-                        hw.usb_peripherals.len(),
-                        hw.pcie_devices.len()
+                    fmt_tpl(
+                        tr("{0} USB device(s) · {1} PCIe device(s) — all on direct healthy links."),
+                        &[
+                            &hw.usb_peripherals.len().to_string(),
+                            &hw.pcie_devices.len().to_string(),
+                        ],
                     )
                 }
             }
         },
         (1, "Graphics") => match &data.gpu_display {
-            None => tr("Inspecting DRM adapters, Vulkan ICDs, and hardware video decode…").to_string(),
+            None => tr("Inspecting DRM adapters, Vulkan ICDs, and hardware video decode…")
+                .to_string(),
             Some(gd) => {
                 let real_count = gd.cards.iter().filter(|c| c.real_gpu).count();
                 if real_count == 0 {
-                    "Апаратного драйвера ГП не виявлено (ризик програмного рендерингу).".into()
+                    tr("No hardware GPU driver detected (software rendering risk).").to_string()
                 } else if gd.vulkan_icds.is_empty() {
-                    format!(
-                        "Сімейство драйверів: {} · JSON-файлів Vulkan ICD не знайдено.",
-                        gd.driver_family
-                    )
+                    tr("Driver family: {0} · No Vulkan ICD JSON files found.")
+                        .replace("{0}", &gd.driver_family)
                 } else {
-                    format!(
-                        "Драйвер: {} · Vulkan ICD: {} · VA-API: {} · NVDEC: {}",
-                        gd.driver_family,
-                        gd.vulkan_icds.len(),
-                        if gd.vaapi_ready { "Готово" } else { "Ні" },
-                        if gd.nvdec_ready { "Готово" } else { "Ні" }
+                    fmt_tpl(
+                        tr("Driver: {0} · Vulkan ICDs: {1} · VA-API: {2} · NVDEC: {3}"),
+                        &[
+                            &gd.driver_family,
+                            &gd.vulkan_icds.len().to_string(),
+                            if gd.vaapi_ready { tr("Ready") } else { tr("No") },
+                            if gd.nvdec_ready { tr("Ready") } else { tr("No") },
+                        ],
                     )
                 }
             }
@@ -1375,14 +2202,12 @@ pub fn diag_detail_tr(
                         .errors
                         .iter()
                         .take(2)
-                        .map(|e| translate_vram_error_uk(e))
+                        .map(|e| translate_vram_error(e))
                         .collect::<Vec<_>>()
                         .join(" · ")
                 } else {
-                    format!(
-                        "Перевірено адаптерів ГП: {} · помилок Xid, RAS чи зависань ГП не виявлено.",
-                        gd.vram.cards.len()
-                    )
+                    tr("{0} GPU adapter(s) checked · No Xid, RAS, or GPU hang errors detected.")
+                        .replace("{0}", &gd.vram.cards.len().to_string())
                 }
             }
         },
@@ -1391,13 +2216,14 @@ pub fn diag_detail_tr(
             Some(gd) => {
                 let n_conn = gd.display_links.connectors.len();
                 if gd.display_links.any_cable_errors {
-                    format!(
-                        "Підключених виходів: {n_conn} · Виявлено помилки HDMI CED або символьні помилки DisplayPort."
-                    )
+                    tr("{0} connected display(s) · HDMI CED or DisplayPort symbol errors detected.")
+                        .replace("{0}", &n_conn.to_string())
                 } else if gd.display_links.any_dsc {
-                    format!("Підключених виходів: {n_conn} · Стиснення DSC активне · Стан кабелю ОК.")
+                    tr("{0} connected display(s) · DSC active · Cable health OK.")
+                        .replace("{0}", &n_conn.to_string())
                 } else {
-                    format!("Підключених виходів: {n_conn} · Чистий канал без стиснення, 0 помилок.")
+                    tr("{0} connected display(s) · Clean uncompressed link, 0 errors.")
+                        .replace("{0}", &n_conn.to_string())
                 }
             }
         },
@@ -1405,11 +2231,13 @@ pub fn diag_detail_tr(
             None => tr("Checking PipeWire, WirePlumber, and default audio sink…").to_string(),
             Some(an) => {
                 if an.audio.dummy_output {
-                    "Типовий пристрій виведення — фіктивний (auto_null): реальний звуковий пристрій не активний.".into()
+                    tr("Default output is Dummy Output (auto_null): no real sound device is active.")
+                        .to_string()
                 } else if !an.audio.ok {
-                    translate_audio_issues_uk(&an.audio.issues)
+                    translate_audio_issues(&an.audio.issues)
                 } else {
-                    format!("Типовий вихід: {} · PipeWire і WirePlumber справні.", an.audio.default_sink)
+                    tr("Default sink: {0} · PipeWire and WirePlumber healthy.")
+                        .replace("{0}", &an.audio.default_sink)
                 }
             }
         },
@@ -1417,82 +2245,99 @@ pub fn diag_detail_tr(
             None => tr("Inspecting kernel journal for USB Bluetooth firmware lockups…").to_string(),
             Some(an) => {
                 if an.bluetooth.lockup_detected {
-                    "Виявлено блокування завантаження прошивки Bluetooth (-19) — потрібне повне вимкнення живлення.".into()
+                    tr("Bluetooth firmware download lockup (-19) detected — full power-off required.")
+                        .to_string()
                 } else if !an.bluetooth.ok {
-                    translate_bt_issues_uk(&an.bluetooth.issues)
+                    translate_bt_issues(&an.bluetooth.issues)
                 } else {
-                    "Блокувань прошивки або USB-радіомодуля Bluetooth не виявлено.".into()
+                    tr("No Bluetooth firmware or USB radio lockups detected.").to_string()
                 }
             }
         },
         (2, "Network") => match &data.audio_net {
             None => tr("Checking network interfaces, gateway route, and DNS resolvers…").to_string(),
             Some(an) => {
-                if !an.network.link_ok || !an.network.router_ok || !an.network.dns_ok
-                    || an.network.stuck_vpn_dns || !an.network.ok
+                if !an.network.link_ok
+                    || !an.network.router_ok
+                    || !an.network.dns_ok
+                    || an.network.stuck_vpn_dns
+                    || !an.network.ok
                 {
-                    translate_net_issues_uk(&an.network.issues)
+                    translate_net_issues(&an.network.issues)
                 } else {
-                    format!(
-                        "Канал активний · Шлюз {} · DNS-серверів: {} · {}",
-                        an.network.gateway_iface.as_deref().unwrap_or("активний"),
-                        an.network.nameservers.len(),
-                        translate_net_status_uk(&an.network.internet_status)
+                    fmt_tpl(
+                        tr("Link up · Gateway {0} · {1} DNS server(s) · {2}"),
+                        &[
+                            an.network.gateway_iface.as_deref().unwrap_or(tr("active")),
+                            &an.network.nameservers.len().to_string(),
+                            &translate_net_status(&an.network.internet_status),
+                        ],
                     )
                 }
             }
         },
         (3, "Storage") => match &data.storage_mem {
-            None => tr("Checking filesystem capacity, TRIM timer, NTFS mounts, and dpkg/apt…").to_string(),
+            None => tr("Checking filesystem capacity, TRIM timer, NTFS mounts, and dpkg/apt…")
+                .to_string(),
             Some(sm) => {
                 let mut notes = sm.storage.issues.clone();
                 notes.extend(sm.packages.issues.clone());
                 if !notes.is_empty() {
-                    translate_storage_notes_uk(&notes)
+                    translate_storage_notes(&notes)
                 } else {
                     let root_s = sm
                         .storage
                         .root
                         .as_ref()
-                        .map(|r| format!("{:.1} ГБ вільно ({:.1}% зайнято)", r.free_gb, r.used_pct))
-                        .unwrap_or_else(|| "корінь ОК".into());
-                    format!(
-                        "Корінь: {root_s} · TRIM: {} · Пакунки ОК.",
-                        translate_status_word_uk(&sm.storage.trim_timer)
+                        .map(|r| {
+                            fmt_tpl(
+                                tr("{0} GB free ({1}% used)"),
+                                &[&format!("{:.1}", r.free_gb), &format!("{:.1}", r.used_pct)],
+                            )
+                        })
+                        .unwrap_or_else(|| tr("root OK").to_string());
+                    fmt_tpl(
+                        tr("Root: {0} · TRIM: {1} · Packages OK."),
+                        &[&root_s, &translate_status_word(&sm.storage.trim_timer)],
                     )
                 }
             }
         },
         (3, "Memory") => match &data.storage_mem {
-            None => tr("Checking EDAC hardware ECC counters, MCE logs, OOM kills, and DMI…").to_string(),
+            None => tr("Checking EDAC hardware ECC counters, MCE logs, OOM kills, and DMI…")
+                .to_string(),
             Some(sm) => {
                 if !sm.ram.ok || !sm.ram.issues.is_empty() {
-                    translate_ram_issues_uk(&sm.ram.issues)
+                    translate_ram_issues(&sm.ram.issues)
                 } else {
                     let avail = sm
                         .ram
                         .available_mb
-                        .map(|v| format!("{v} МБ"))
-                        .unwrap_or_else(|| "Невідомо".into());
-                    format!(
-                        "{} МБ усього ({avail} вільно) · EDAC UE=0 · OOM=0 · MCE=0.",
-                        sm.ram.total_mb
+                        .map(|v| tr("{0} MB").replace("{0}", &v.to_string()))
+                        .unwrap_or_else(|| tr("Unknown").to_string());
+                    fmt_tpl(
+                        tr("{0} MB total ({1} available) · EDAC UE=0 · OOM=0 · MCE=0."),
+                        &[&sm.ram.total_mb.to_string(), &avail],
                     )
                 }
             }
         },
         (4, "Shell") => match &data.shell {
-            None => tr("Running nfua-shell --doctor and checking failed systemd units…").to_string(),
-            Some(sh) => format!(
-                "{} · Проблемні юніти: {} користувача / {} системні · Недавніх збоїв: {}.",
-                translate_doctor_summary_uk(&sh.doctor.summary),
-                sh.failed_units.user.len(),
-                sh.failed_units.system.len(),
-                sh.crashes.len()
+            None => tr("Running nfua-shell --doctor and checking failed systemd units…")
+                .to_string(),
+            Some(sh) => fmt_tpl(
+                tr("{0} · Failed units: {1} user / {2} system · Recent crashes: {3}."),
+                &[
+                    &translate_doctor_summary(&sh.doctor.summary),
+                    &sh.failed_units.user.len().to_string(),
+                    &sh.failed_units.system.len().to_string(),
+                    &sh.crashes.len().to_string(),
+                ],
             ),
         },
         (0, "Anti-Cheat") => match &data.eac {
-            None => tr("Checking Secure Boot, TPM, kernel lockdown, IOMMU, kexec, and boot parameters…").to_string(),
+            None => tr("Checking Secure Boot, TPM, kernel lockdown, IOMMU, kexec, and boot parameters…")
+                .to_string(),
             Some(e) if e.ready => eac_summary_tr(e),
             Some(e) => {
                 let names: Vec<&str> = e
@@ -1521,15 +2366,11 @@ pub fn format_history_ui(hist: &[serde_json::Value]) -> String {
     for h in hist.iter().rev() {
         let tm = h.get("time").and_then(serde_json::Value::as_str).unwrap_or("?");
         let act_raw = h.get("action").and_then(serde_json::Value::as_str).unwrap_or("?");
-        let act = if is_uk() {
-            match act_raw {
-                "notify" => "сповіщення",
-                "dry_run" => "пробний запуск",
-                "close_cleanly" => "коректне закриття",
-                other => other,
-            }
-        } else {
-            act_raw
+        let act = match act_raw {
+            "notify" => tr("notify"),
+            "dry_run" => tr("dry_run"),
+            "close_cleanly" => tr("close_cleanly"),
+            other => other,
         };
         let detail = h
             .get("app")
@@ -1543,115 +2384,106 @@ pub fn format_history_ui(hist: &[serde_json::Value]) -> String {
 }
 
 pub fn format_proc_summary_ui(proc: &ProcessScan) -> String {
-    if !is_uk() {
+    if is_uk() {
         let mut parts = vec![
-            format!("{} stuck hidden GPU process(es)", proc.stuck_gpu.len()),
-            format!("{} orphaned Wine/Proton helper(s)", proc.orphans.len()),
+            format!(
+                "{} {} прихованих GPU-процесів",
+                proc.stuck_gpu.len(),
+                uk_plural(proc.stuck_gpu.len() as i64, "завислий", "завислі", "завислих")
+            ),
+            format!(
+                "{} {} Wine/Proton",
+                proc.orphans.len(),
+                uk_plural(
+                    proc.orphans.len() as i64,
+                    "осиротілий помічник",
+                    "осиротілі помічники",
+                    "осиротілих помічників"
+                )
+            ),
         ];
         if proc.is_laptop {
-            parts.push(format!("{} high-wakeup process(es)", proc.high_wakeup.len()));
+            parts.push(format!(
+                "{} {} із частими пробудженнями",
+                proc.high_wakeup.len(),
+                uk_plural(proc.high_wakeup.len() as i64, "процес", "процеси", "процесів")
+            ));
         }
         if !proc.ignore_list.is_empty() {
-            parts.push(format!("ignored: {}", proc.ignore_list.join(", ")));
+            parts.push(tr("ignored: {0}").replace("{0}", &proc.ignore_list.join(", ")));
         }
         return parts.join(" · ");
     }
+
     let mut parts = vec![
-        format!(
-            "{} {} прихованих GPU-процесів",
-            proc.stuck_gpu.len(),
-            uk_plural(proc.stuck_gpu.len() as i64, "завислий", "завислі", "завислих")
-        ),
-        format!(
-            "{} {} Wine/Proton",
-            proc.orphans.len(),
-            uk_plural(proc.orphans.len() as i64, "осиротілий помічник", "осиротілі помічники", "осиротілих помічників")
-        ),
+        tr("{0} stuck hidden GPU process(es)").replace("{0}", &proc.stuck_gpu.len().to_string()),
+        tr("{0} orphaned Wine/Proton helper(s)").replace("{0}", &proc.orphans.len().to_string()),
     ];
     if proc.is_laptop {
-        parts.push(format!(
-            "{} {} із частими пробудженнями",
-            proc.high_wakeup.len(),
-            uk_plural(proc.high_wakeup.len() as i64, "процес", "процеси", "процесів")
-        ));
+        parts.push(
+            tr("{0} high-wakeup process(es)").replace("{0}", &proc.high_wakeup.len().to_string()),
+        );
     }
     if !proc.ignore_list.is_empty() {
-        parts.push(format!("ігноровано: {}", proc.ignore_list.join(", ")));
+        parts.push(tr("ignored: {0}").replace("{0}", &proc.ignore_list.join(", ")));
     }
     parts.join(" · ")
 }
 
 pub fn translate_proc_reason(r: &str) -> Cow<'_, str> {
-    if !is_uk() {
+    if is_en() {
         return Cow::Borrowed(r);
     }
-    match r {
-        "0 mapped windows" => Cow::Borrowed("0 видимих вікон"),
-        "not in tray" => Cow::Borrowed("немає в треї"),
-        "holds GPU/VRAM device handle" => Cow::Borrowed("утримує дескриптор GPU/VRAM"),
-        "Orphaned Wine/Proton helper (no active game in prefix)" => {
-            Cow::Borrowed("Осиротілий модуль Wine/Proton (у префіксі немає активної гри)")
-        }
-        _ => {
-            if let Some(rest) = r.strip_prefix("idle ") {
-                if let Some((min, _)) = rest.split_once(" min (<=2% CPU)") {
-                    return Cow::Owned(format!("простій {min} хв (<=2% ЦП)"));
-                }
-            }
-            Cow::Borrowed(r)
+    let exact = tr_dyn_or(r);
+    if exact.as_ref() != r {
+        return exact;
+    }
+    if let Some(rest) = r.strip_prefix("idle ") {
+        if let Some((min, _)) = rest.split_once(" min (<=2% CPU)") {
+            return Cow::Owned(tr("idle {0} min (<=2% CPU)").replace("{0}", min));
         }
     }
+    Cow::Borrowed(r)
 }
 
 pub fn format_hw_rows_ui(hw_aud: &HwAuditScan) -> Vec<[String; 4]> {
     let mut rows = Vec::new();
     for u in &hw_aud.usb_peripherals {
         let status = if u.issues.is_empty() {
-            if is_uk() {
-                "Чисто".to_string()
-            } else {
-                "Clean".to_string()
-            }
-        } else if is_uk() {
+            tr("Clean").to_string()
+        } else if is_en() {
+            u.issues.join(", ")
+        } else {
             u.issues
                 .iter()
-                .map(|i| translate_usb_issue_uk(i))
+                .map(|i| translate_usb_issue(i))
                 .collect::<Vec<_>>()
                 .join(", ")
-        } else {
-            u.issues.join(", ")
         };
-        let advice = if is_uk() {
-            translate_usb_advice_uk(&u.advice)
-        } else {
+        let advice = if is_en() {
             u.advice.clone()
-        };
-        let ctrl = if is_uk() {
-            translate_ctrl_label_uk(&u.controller_label)
         } else {
+            translate_usb_advice(&u.advice)
+        };
+        let ctrl = if is_en() {
             u.controller_label.clone()
+        } else {
+            translate_ctrl_label(&u.controller_label)
         };
         rows.push([u.name.clone(), ctrl, status, advice]);
     }
     for p in &hw_aud.pcie_devices {
-        let (note, adv) = if is_uk() {
-            (
-                translate_pcie_note_uk(&p.note),
-                if p.advice.is_empty() {
-                    "Справний канал".into()
-                } else {
-                    translate_pcie_advice_uk(&p.advice)
-                },
-            )
+        let note = if is_en() {
+            p.note.clone()
         } else {
-            (
-                p.note.clone(),
-                if p.advice.is_empty() {
-                    "Healthy link".into()
-                } else {
-                    p.advice.clone()
-                },
-            )
+            translate_pcie_note(&p.note)
+        };
+        let adv = if p.advice.is_empty() {
+            tr("Healthy link").to_string()
+        } else if is_en() {
+            p.advice.clone()
+        } else {
+            translate_pcie_advice(&p.advice)
         };
         rows.push([format!("{} ({})", p.dev_type, p.driver), p.bdf.clone(), note, adv]);
     }
@@ -1659,98 +2491,81 @@ pub fn format_hw_rows_ui(hw_aud: &HwAuditScan) -> Vec<[String; 4]> {
 }
 
 pub fn format_gpu_info_ui(gd: &GpuDisplayScan) -> String {
-    if !is_uk() {
-        let card_names = if gd.cards.is_empty() {
-            "None".to_string()
-        } else {
-            gd.cards
-                .iter()
-                .map(|c| format!("{} ({})", c.name, if c.driver.is_empty() { "none" } else { &c.driver }))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let comp = match gd.compositor_on {
-            Some(true) => "ON",
-            Some(false) => "OFF",
-            None => "Unknown",
-        };
-        let mut lines = vec![
-            format!(
-                "Cards: {} | Driver family: {} | Hybrid dual-GPU: {}",
-                card_names,
-                gd.driver_family,
-                if gd.hybrid_dual_gpu { "Yes" } else { "No" }
-            ),
-            format!(
-                "VA-API: {} | NVDEC: {} | {}",
-                if gd.vaapi_ready { "Ready" } else { "No" },
-                if gd.nvdec_ready { "Ready" } else { "No" },
-                gd.av1_status
-            ),
-            format!(
-                "Vulkan ICDs: {} | 32-bit multiarch libs: {} | Controller udev rules: {} | Compositor: {} | Scale: {:.1}x",
-                gd.vulkan_icds.len(),
-                if gd.has_32bit_libs { "Present" } else { "Missing" },
-                if gd.controller_udev_rules { "Present" } else { "Missing" },
-                comp,
-                gd.shell_scale
-            ),
-        ];
-        if !gd.issues.is_empty() {
-            lines.push(format!("Issues: {}", gd.issues.join("; ")));
-        }
-        return lines.join("\n");
-    }
-
     let card_names = if gd.cards.is_empty() {
-        "Немає".to_string()
+        tr("None").to_string()
     } else {
         gd.cards
             .iter()
             .map(|c| {
-                format!(
-                    "{} ({})",
-                    translate_gpu_card_name_uk(&c.name),
-                    if c.driver.is_empty() { "немає" } else { &c.driver }
-                )
+                let cname = if is_en() {
+                    Cow::Borrowed(c.name.as_str())
+                } else {
+                    tr_dyn_or(&c.name)
+                };
+                let drv = if c.driver.is_empty() {
+                    tr("none")
+                } else {
+                    c.driver.as_str()
+                };
+                format!("{cname} ({drv})")
             })
             .collect::<Vec<_>>()
             .join(", ")
     };
     let comp = match gd.compositor_on {
-        Some(true) => "УВІМК.",
-        Some(false) => "ВИМК.",
-        None => "Невідомо",
+        Some(true) => tr("ON"),
+        Some(false) => tr("OFF"),
+        None => tr("Unknown"),
     };
-    let av1_uk = gd
-        .av1_status
-        .replace("AV1 hardware decode supported (VA-API)", "Апаратне декодування AV1 підтримується (VA-API)")
-        .replace("VA-API active (no AV1 profile reported)", "VA-API активний (профіль AV1 не знайдено)")
-        .replace("Check via vainfo/NVDEC", "Перевірте через vainfo/NVDEC");
+    let av1 = if is_en() {
+        gd.av1_status.clone()
+    } else {
+        gd.av1_status
+            .replace(
+                "AV1 hardware decode supported (VA-API)",
+                tr("AV1 hardware decode supported (VA-API)"),
+            )
+            .replace(
+                "VA-API active (no AV1 profile reported)",
+                tr("VA-API active (no AV1 profile reported)"),
+            )
+            .replace("Check via vainfo/NVDEC", tr("Check via vainfo/NVDEC"))
+    };
     let mut lines = vec![
-        format!(
-            "Адаптери: {} | Сімейство драйверів: {} | Гібридна пара ГП: {}",
-            card_names,
-            gd.driver_family,
-            if gd.hybrid_dual_gpu { "Так" } else { "Ні" }
+        fmt_tpl(
+            tr("Cards: {0} | Driver family: {1} | Hybrid dual-GPU: {2}"),
+            &[
+                &card_names,
+                &gd.driver_family,
+                if gd.hybrid_dual_gpu { tr("Yes") } else { tr("No") },
+            ],
         ),
-        format!(
-            "VA-API: {} | NVDEC: {} | {av1_uk}",
-            if gd.vaapi_ready { "Готово" } else { "Ні" },
-            if gd.nvdec_ready { "Готово" } else { "Ні" }
+        fmt_tpl(
+            tr("VA-API: {0} | NVDEC: {1} | {2}"),
+            &[
+                if gd.vaapi_ready { tr("Ready") } else { tr("No") },
+                if gd.nvdec_ready { tr("Ready") } else { tr("No") },
+                &av1,
+            ],
         ),
-        format!(
-            "Vulkan ICD: {} | 32-бітні бібліотеки multiarch: {} | Правила udev геймпадів: {} | Композитор: {} | Масштаб: {:.1}x",
-            gd.vulkan_icds.len(),
-            if gd.has_32bit_libs { "Є" } else { "Відсутні" },
-            if gd.controller_udev_rules { "Є" } else { "Відсутні" },
-            comp,
-            gd.shell_scale
+        fmt_tpl(
+            tr("Vulkan ICDs: {0} | 32-bit multiarch libs: {1} | Controller udev rules: {2} | Compositor: {3} | Scale: {4}x"),
+            &[
+                &gd.vulkan_icds.len().to_string(),
+                if gd.has_32bit_libs { tr("Present") } else { tr("Missing") },
+                if gd.controller_udev_rules { tr("Present") } else { tr("Missing") },
+                comp,
+                &format!("{:.1}", gd.shell_scale),
+            ],
         ),
     ];
     if !gd.issues.is_empty() {
-        let iss: Vec<String> = gd.issues.iter().map(|i| translate_gpu_issue_uk(i)).collect();
-        lines.push(format!("Проблеми: {}", iss.join("; ")));
+        let iss: Vec<String> = if is_en() {
+            gd.issues.clone()
+        } else {
+            gd.issues.iter().map(|i| translate_gpu_issue(i)).collect()
+        };
+        lines.push(tr("Issues: {0}").replace("{0}", &iss.join("; ")));
     }
     lines.join("\n")
 }
@@ -1759,86 +2574,68 @@ pub fn format_vram_ui(gd: &GpuDisplayScan) -> String {
     let mut vlines = Vec::new();
     for vc in &gd.vram.cards {
         if !vc.state.is_empty() && vc.state != "awake" {
-            let st = if is_uk() {
-                translate_status_word_uk(&vc.state)
-            } else {
+            let st = if is_en() {
                 vc.state.clone()
+            } else {
+                translate_status_word(&vc.state)
             };
             vlines.push(format!("{}: {st}", vc.name));
         } else {
             let tot = vc
                 .vram_total_mb
-                .map(|v| format!("{v} {}", if is_uk() { "МБ" } else { "MB" }))
-                .unwrap_or_else(|| if is_uk() { "Невідомо".into() } else { "Unknown".into() });
+                .map(|v| tr("{0} MB").replace("{0}", &v.to_string()))
+                .unwrap_or_else(|| tr("Unknown").to_string());
             let usd = vc
                 .vram_used_mb
-                .map(|v| format!("{v} {}", if is_uk() { "МБ" } else { "MB" }))
+                .map(|v| tr("{0} MB").replace("{0}", &v.to_string()))
                 .unwrap_or_else(|| "?".into());
             let ue = vc
                 .ras_ue
                 .map(|v| v.to_string())
-                .unwrap_or_else(|| if is_uk() { "н/д".into() } else { "n/a".into() });
+                .unwrap_or_else(|| tr("n/a").to_string());
             let ce = vc
                 .ras_ce
                 .map(|v| v.to_string())
-                .unwrap_or_else(|| if is_uk() { "н/д".into() } else { "n/a".into() });
-            if is_uk() {
-                vlines.push(format!(
-                    "{}: VRAM зайнято {usd} / {tot} усього (RAS UE={ue} CE={ce})",
-                    vc.name
-                ));
-            } else {
-                vlines.push(format!(
-                    "{}: VRAM {usd} used / {tot} total (RAS UE={ue} CE={ce})",
-                    vc.name
-                ));
-            }
+                .unwrap_or_else(|| tr("n/a").to_string());
+            vlines.push(fmt_tpl(
+                tr("{0}: VRAM {1} used / {2} total (RAS UE={3} CE={4})"),
+                &[&vc.name, &usd, &tot, &ue, &ce],
+            ));
         }
     }
     if !gd.vram.errors.is_empty() {
-        if is_uk() {
-            let errs: Vec<String> = gd.vram.errors.iter().map(|e| translate_vram_error_uk(e)).collect();
-            vlines.push(format!("Помилки ядра/VRAM: {}", errs.join(" | ")));
+        let errs: Vec<String> = if is_en() {
+            gd.vram.errors.clone()
         } else {
-            vlines.push(format!("Kernel/VRAM Errors: {}", gd.vram.errors.join(" | ")));
-        }
-    } else if is_uk() {
-        vlines.push("Рівень 1 (ядро/DRM VRAM): помилок Xid, RAS або зависань ГП не виявлено.".into());
+            gd.vram.errors.iter().map(|e| translate_vram_error(e)).collect()
+        };
+        vlines.push(tr("Kernel/VRAM Errors: {0}").replace("{0}", &errs.join(" | ")));
     } else {
-        vlines.push("Tier 1 kernel/DRM VRAM scan: No Xid, RAS, or GPU hang errors detected.".into());
+        vlines.push(
+            tr("Tier 1 kernel/DRM VRAM scan: No Xid, RAS, or GPU hang errors detected.")
+                .to_string(),
+        );
     }
     vlines.join("\n")
 }
 
 pub fn format_vram_test_result_ui(res: &QuickVramTestResult) -> String {
     if !res.ran {
-        if is_uk() {
-            return translate_vram_skip_uk(&res.skipped_reason);
+        if is_en() {
+            return res.skipped_reason.clone();
         }
-        return res.skipped_reason.clone();
+        return translate_vram_skip(&res.skipped_reason);
     }
-    let ren = res.renderer.as_deref().unwrap_or(if is_uk() { "ГП" } else { "GPU" });
+    let ren = res.renderer.as_deref().unwrap_or(tr("GPU"));
     if res.ok {
-        if is_uk() {
-            format!(
-                "ПРОЙДЕНО ({ren}): перевірено {} МБ шаблонів буфера VRAM, 0 помилок.",
-                res.tested_mb.unwrap_or(0)
-            )
-        } else {
-            format!(
-                "PASSED ({ren}): tested {} MB VRAM buffer patterns with 0 errors.",
-                res.tested_mb.unwrap_or(0)
-            )
-        }
-    } else if is_uk() {
-        format!(
-            "ЗБІЙ ({ren}): виявлено розбіжностей під час тесту VRAM: {}!",
-            res.mismatches.unwrap_or(0)
+        fmt_tpl(
+            tr("PASSED ({0}): tested {1} MB VRAM buffer patterns with 0 errors."),
+            &[ren, &res.tested_mb.unwrap_or(0).to_string()],
         )
     } else {
-        format!(
-            "FAILED ({ren}): {} mismatch(es) detected during VRAM pattern test!",
-            res.mismatches.unwrap_or(0)
+        fmt_tpl(
+            tr("FAILED ({0}): {1} mismatch(es) detected during VRAM pattern test!"),
+            &[ren, &res.mismatches.unwrap_or(0).to_string()],
         )
     }
 }
@@ -1848,24 +2645,24 @@ pub fn format_disp_rows_ui(gd: &GpuDisplayScan) -> Vec<[String; 5]> {
         .connectors
         .iter()
         .map(|c| {
-            let (mode, link, dsc, cable) = if is_uk() {
-                (
-                    translate_status_word_uk(&c.mode),
-                    c.link
-                        .replace("lanes", "ліній")
-                        .replace("Active link", "Активний канал")
-                        .replace("Unknown", "Невідомо")
-                        .replace("Legacy HDMI", "Старий HDMI")
-                        .replace("EDID max", "макс. EDID"),
-                    translate_dsc_uk(&c.dsc_state),
-                    translate_cable_uk(&c.cable_health),
-                )
-            } else {
+            let (mode, link, dsc, cable) = if is_en() {
                 (
                     c.mode.clone(),
                     c.link.clone(),
                     c.dsc_state.clone(),
                     c.cable_health.clone(),
+                )
+            } else {
+                (
+                    translate_status_word(&c.mode),
+                    c.link
+                        .replace("lanes", tr("lanes"))
+                        .replace("Active link", tr("Active link"))
+                        .replace("Unknown", tr("Unknown"))
+                        .replace("Legacy HDMI", tr("Legacy HDMI"))
+                        .replace("EDID max", tr("EDID max")),
+                    tr_dyn_or(&c.dsc_state).into_owned(),
+                    translate_cable(&c.cable_health),
                 )
             };
             [
@@ -1881,320 +2678,256 @@ pub fn format_disp_rows_ui(gd: &GpuDisplayScan) -> Vec<[String; 5]> {
 
 pub fn format_audio_ui(an: &AudioNetScan) -> String {
     let svcs = if an.audio.services.is_empty() {
-        if is_uk() {
-            "не перевірялись".to_string()
-        } else {
-            "none checked".to_string()
-        }
+        tr("none checked").to_string()
     } else {
         an.audio
             .services
             .iter()
             .map(|(k, v)| {
-                let sv = if is_uk() { translate_status_word_uk(v) } else { v.clone() };
+                let sv = if is_en() {
+                    v.clone()
+                } else {
+                    translate_status_word(v)
+                };
                 format!("{k}={sv}")
             })
             .collect::<Vec<_>>()
             .join(", ")
     };
-    if is_uk() {
-        let mut alines = vec![
-            format!(
-                "Типовий вихід: {} | Фіктивний вихід: {}",
-                an.audio.default_sink,
-                if an.audio.dummy_output { "ТАК (Проблема)" } else { "Ні" }
-            ),
-            format!("Служби: {svcs}"),
-        ];
-        if !an.audio.issues.is_empty() {
-            alines.push(format!("Проблеми: {}", translate_audio_issues_uk(&an.audio.issues)));
-        }
-        alines.join("\n")
-    } else {
-        let mut alines = vec![
-            format!(
-                "Default sink: {} | Dummy Output: {}",
-                an.audio.default_sink,
-                if an.audio.dummy_output { "YES (Problem)" } else { "No" }
-            ),
-            format!("Services: {svcs}"),
-        ];
-        if !an.audio.issues.is_empty() {
-            alines.push(format!("Issues: {}", an.audio.issues.join(" ")));
-        }
-        alines.join("\n")
+    let mut alines = vec![
+        fmt_tpl(
+            tr("Default sink: {0} | Dummy Output: {1}"),
+            &[
+                &an.audio.default_sink,
+                if an.audio.dummy_output {
+                    tr("YES (Problem)")
+                } else {
+                    tr("No")
+                },
+            ],
+        ),
+        tr("Services: {0}").replace("{0}", &svcs),
+    ];
+    if !an.audio.issues.is_empty() {
+        let iss = if is_en() {
+            an.audio.issues.join(" ")
+        } else {
+            translate_audio_issues(&an.audio.issues)
+        };
+        alines.push(tr("Issues: {0}").replace("{0}", &iss));
     }
+    alines.join("\n")
 }
 
 pub fn format_bt_ui(an: &AudioNetScan) -> String {
-    if is_uk() {
-        let mut blines = if an.bluetooth.ok {
-            vec!["Контролер Bluetooth: ОК (блокувань завантаження прошивки не виявлено)".into()]
-        } else {
-            vec!["Контролер Bluetooth: виявлено блокування завантаження прошивки (-19)".into()]
-        };
-        if !an.bluetooth.issues.is_empty() {
-            blines.push(format!("Проблеми: {}", translate_bt_issues_uk(&an.bluetooth.issues)));
-        }
-        if !an.bluetooth.tip.is_empty() {
-            blines.push(format!("Порада відновлення: {}", translate_bt_tip_uk(&an.bluetooth.tip)));
-        }
-        blines.join("\n")
+    let mut blines = if an.bluetooth.ok {
+        vec![tr("Bluetooth controller: OK (no firmware download lockup detected)").to_string()]
     } else {
-        let mut blines = if an.bluetooth.ok {
-            vec!["Bluetooth controller: OK (no firmware download lockup detected)".into()]
+        vec![tr("Bluetooth controller: Firmware download lockup (-19) detected").to_string()]
+    };
+    if !an.bluetooth.issues.is_empty() {
+        let iss = if is_en() {
+            an.bluetooth.issues.join(" ")
         } else {
-            vec!["Bluetooth controller: Firmware download lockup (-19) detected".into()]
+            translate_bt_issues(&an.bluetooth.issues)
         };
-        if !an.bluetooth.issues.is_empty() {
-            blines.push(format!("Issues: {}", an.bluetooth.issues.join(" ")));
-        }
-        if !an.bluetooth.tip.is_empty() {
-            blines.push(format!("Recovery tip: {}", an.bluetooth.tip));
-        }
-        blines.join("\n")
+        blines.push(tr("Issues: {0}").replace("{0}", &iss));
     }
+    if !an.bluetooth.tip.is_empty() {
+        let tip = if is_en() {
+            an.bluetooth.tip.clone()
+        } else {
+            translate_bt_tip(&an.bluetooth.tip)
+        };
+        blines.push(tr("Recovery tip: {0}").replace("{0}", &tip));
+    }
+    blines.join("\n")
 }
 
 pub fn format_net_ui(an: &AudioNetScan) -> String {
-    if is_uk() {
-        let mut nlines = vec![
-            format!(
-                "1. Канал: {} (інтерфейсів: {})",
-                if an.network.link_ok { "ОК" } else { "ВИМК." },
-                an.network.interfaces.len()
-            ),
-            format!(
-                "2. Роутер/Шлюз: {} ({})",
-                if an.network.router_ok { "ОК" } else { "Відсутній" },
-                an.network.gateway_iface.as_deref().unwrap_or("немає")
-            ),
-            format!(
-                "3. DNS: {} (серверів: {}){}",
-                if an.network.dns_ok { "ОК" } else { "Відсутній" },
-                an.network.nameservers.len(),
-                if an.network.stuck_vpn_dns {
-                    " [Виявлено завислий DNS VPN!]"
-                } else {
-                    ""
-                }
-            ),
-            format!("4. Інтернет: {}", translate_net_status_uk(&an.network.internet_status)),
-        ];
-        if !an.network.issues.is_empty() {
-            nlines.push(format!("Проблеми: {}", translate_net_issues_uk(&an.network.issues)));
-        }
-        nlines.join("\n")
+    let vpn_tag = if an.network.stuck_vpn_dns {
+        format!(" {}", tr("[Stuck VPN DNS detected!]"))
     } else {
-        let mut nlines = vec![
-            format!(
-                "1. Link: {} ({} interface(s))",
-                if an.network.link_ok { "OK" } else { "DOWN" },
-                an.network.interfaces.len()
-            ),
-            format!(
-                "2. Router/Gateway: {} ({})",
-                if an.network.router_ok { "OK" } else { "Missing" },
-                an.network.gateway_iface.as_deref().unwrap_or("none")
-            ),
-            format!(
-                "3. DNS: {} ({} server(s)){}",
-                if an.network.dns_ok { "OK" } else { "Missing" },
-                an.network.nameservers.len(),
-                if an.network.stuck_vpn_dns {
-                    " [Stuck VPN DNS detected!]"
-                } else {
-                    ""
-                }
-            ),
-            format!("4. Internet: {}", an.network.internet_status),
-        ];
-        if !an.network.issues.is_empty() {
-            nlines.push(format!("Issues: {}", an.network.issues.join(" ")));
-        }
-        nlines.join("\n")
+        String::new()
+    };
+    let net_status = if is_en() {
+        an.network.internet_status.clone()
+    } else {
+        translate_net_status(&an.network.internet_status)
+    };
+    let mut nlines = vec![
+        fmt_tpl(
+            tr("1. Link: {0} ({1} interface(s))"),
+            &[
+                if an.network.link_ok { tr("OK") } else { tr("DOWN") },
+                &an.network.interfaces.len().to_string(),
+            ],
+        ),
+        fmt_tpl(
+            tr("2. Router/Gateway: {0} ({1})"),
+            &[
+                if an.network.router_ok { tr("OK") } else { tr("Missing") },
+                an.network.gateway_iface.as_deref().unwrap_or(tr("none")),
+            ],
+        ),
+        fmt_tpl(
+            tr("3. DNS: {0} ({1} server(s)){2}"),
+            &[
+                if an.network.dns_ok { tr("OK") } else { tr("Missing") },
+                &an.network.nameservers.len().to_string(),
+                &vpn_tag,
+            ],
+        ),
+        tr("4. Internet: {0}").replace("{0}", &net_status),
+    ];
+    if !an.network.issues.is_empty() {
+        let iss = if is_en() {
+            an.network.issues.join(" ")
+        } else {
+            translate_net_issues(&an.network.issues)
+        };
+        nlines.push(tr("Issues: {0}").replace("{0}", &iss));
     }
+    nlines.join("\n")
 }
 
 pub fn format_storage_ui(sm: &StorageMemScan) -> String {
     let mut slines = Vec::new();
-    if is_uk() {
-        if let Some(ref rf) = sm.storage.root {
-            slines.push(format!(
-                "Корінь (/): {:.2} ГБ вільно ({:.1}% зайнято)",
-                rf.free_gb, rf.used_pct
-            ));
-        }
-        if let Some(ref ef) = sm.storage.efi {
-            slines.push(format!(
-                "EFI (/boot/efi): {} МБ вільно ({:.1}% зайнято)",
-                ef.free_mb, ef.used_pct
-            ));
-        }
-        slines.push(format!(
-            "Таймер SSD TRIM: {} | NVMe-пристроїв: {} | NTFS лише для читання: {}",
-            translate_status_word_uk(&sm.storage.trim_timer),
-            sm.storage.nvme.len(),
-            sm.storage.ntfs_ro.len()
-        ));
-        if !sm.storage.smart.is_empty() {
-            let s = sm
-                .storage
-                .smart
-                .iter()
-                .map(|x| {
-                    format!(
-                        "{} ({}, знос {})",
-                        x.device,
-                        if x.healthy { "ОК" } else { "УВАГА" },
-                        translate_wear_uk(&x.wear)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            slines.push(format!("SMART: {s}"));
-        }
-        slines.push(format!(
-            "Пакунки (dpkg --audit / apt check): {}",
-            if sm.packages.ok { "ОК" } else { "Потребують ремонту" }
-        ));
-        let mut all_notes = sm.storage.issues.clone();
-        all_notes.extend(sm.packages.issues.clone());
-        if !all_notes.is_empty() {
-            slines.push(format!("Примітки: {}", translate_storage_notes_uk(&all_notes)));
-        }
-        return slines.join("\n");
-    }
-
     if let Some(ref rf) = sm.storage.root {
-        slines.push(format!(
-            "Root (/): {:.2} GB free ({:.1}% used)",
-            rf.free_gb, rf.used_pct
+        slines.push(fmt_tpl(
+            tr("Root (/): {0} GB free ({1}% used)"),
+            &[&format!("{:.2}", rf.free_gb), &format!("{:.1}", rf.used_pct)],
         ));
     }
     if let Some(ref ef) = sm.storage.efi {
-        slines.push(format!(
-            "EFI (/boot/efi): {} MB free ({:.1}% used)",
-            ef.free_mb, ef.used_pct
+        slines.push(fmt_tpl(
+            tr("EFI (/boot/efi): {0} MB free ({1}% used)"),
+            &[&ef.free_mb.to_string(), &format!("{:.1}", ef.used_pct)],
         ));
     }
-    slines.push(format!(
-        "SSD TRIM timer: {} | NVMe devices: {} | Read-only NTFS mounts: {}",
-        sm.storage.trim_timer,
-        sm.storage.nvme.len(),
-        sm.storage.ntfs_ro.len()
+    let trim_st = if is_en() {
+        sm.storage.trim_timer.clone()
+    } else {
+        translate_status_word(&sm.storage.trim_timer)
+    };
+    slines.push(fmt_tpl(
+        tr("SSD TRIM timer: {0} | NVMe devices: {1} | Read-only NTFS mounts: {2}"),
+        &[
+            &trim_st,
+            &sm.storage.nvme.len().to_string(),
+            &sm.storage.ntfs_ro.len().to_string(),
+        ],
     ));
     if !sm.storage.smart.is_empty() {
         let s = sm
             .storage
             .smart
             .iter()
-            .map(|x| format!("{} ({}, wear {})", x.device, if x.healthy { "OK" } else { "WARN" }, x.wear))
+            .map(|x| {
+                let wear = if is_en() {
+                    x.wear.clone()
+                } else {
+                    tr_dyn_or(&x.wear).into_owned()
+                };
+                fmt_tpl(
+                    tr("{0} ({1}, wear {2})"),
+                    &[
+                        &x.device,
+                        if x.healthy { tr("OK") } else { tr("WARN") },
+                        &wear,
+                    ],
+                )
+            })
             .collect::<Vec<_>>()
             .join(", ");
-        slines.push(format!("SMART: {s}"));
+        slines.push(tr("SMART: {0}").replace("{0}", &s));
     }
-    slines.push(format!(
-        "Packages (dpkg --audit / apt check): {}",
-        if sm.packages.ok { "OK" } else { "Needs Repair" }
-    ));
+    slines.push(
+        tr("Packages (dpkg --audit / apt check): {0}").replace(
+            "{0}",
+            if sm.packages.ok {
+                tr("OK")
+            } else {
+                tr("Needs Repair")
+            },
+        ),
+    );
     let mut all_notes = sm.storage.issues.clone();
     all_notes.extend(sm.packages.issues.clone());
     if !all_notes.is_empty() {
-        slines.push(format!("Notes: {}", all_notes.join(" ")));
+        let notes = if is_en() {
+            all_notes.join(" ")
+        } else {
+            translate_storage_notes(&all_notes)
+        };
+        slines.push(tr("Notes: {0}").replace("{0}", &notes));
     }
     slines.join("\n")
 }
 
 pub fn format_ram_ui(sm: &StorageMemScan) -> String {
-    if is_uk() {
-        let avail = sm
-            .ram
-            .available_mb
-            .map(|v| format!("{v} МБ"))
-            .unwrap_or_else(|| "Невідомо".into());
-        let ch = match sm.ram.dmi.channel_mode.as_str() {
-            "Single-channel" => "Одноканальний",
-            "Dual/Multi-channel" => "Дво-/Багатоканальний",
-            "Unknown" => "Невідомо",
-            other => other,
-        };
-        let mut rlines = vec![
-            format!(
-                "Усього ОЗП: {} МБ | Доступно: {avail} | Режим каналів: {ch}",
-                sm.ram.total_mb
-            ),
-            format!(
-                "Стан (рівень 1): EDAC CE={} UE={} | Події OOM={} | Журнал MCE={} | Завантажувальний memtest86+: {}",
-                sm.ram.edac_ce,
-                sm.ram.edac_ue,
-                sm.ram.oom_kills,
-                sm.ram.mce_errors.len(),
-                sm.ram.memtest_entry.as_deref().unwrap_or("Не встановлено")
-            ),
-        ];
-        if !sm.ram.issues.is_empty() {
-            rlines.push(format!("Попередження: {}", translate_ram_issues_uk(&sm.ram.issues)));
-        }
-        return rlines.join("\n");
-    }
-
     let avail = sm
         .ram
         .available_mb
-        .map(|v| format!("{v} MB"))
-        .unwrap_or_else(|| "Unknown".into());
+        .map(|v| tr("{0} MB").replace("{0}", &v.to_string()))
+        .unwrap_or_else(|| tr("Unknown").to_string());
+    let ch = tr_dyn_or(&sm.ram.dmi.channel_mode);
     let mut rlines = vec![
-        format!(
-            "Total RAM: {} MB | Available: {avail} | Channel mode: {}",
-            sm.ram.total_mb, sm.ram.dmi.channel_mode
+        fmt_tpl(
+            tr("Total RAM: {0} MB | Available: {1} | Channel mode: {2}"),
+            &[&sm.ram.total_mb.to_string(), &avail, &ch],
         ),
-        format!(
-            "Tier 1 Health: EDAC CE={} UE={} | OOM kills={} | MCE logs={} | Boot memtest86+: {}",
-            sm.ram.edac_ce,
-            sm.ram.edac_ue,
-            sm.ram.oom_kills,
-            sm.ram.mce_errors.len(),
-            sm.ram.memtest_entry.as_deref().unwrap_or("Not installed")
+        fmt_tpl(
+            tr("Tier 1 Health: EDAC CE={0} UE={1} | OOM kills={2} | MCE logs={3} | Boot memtest86+: {4}"),
+            &[
+                &sm.ram.edac_ce.to_string(),
+                &sm.ram.edac_ue.to_string(),
+                &sm.ram.oom_kills.to_string(),
+                &sm.ram.mce_errors.len().to_string(),
+                sm.ram.memtest_entry.as_deref().unwrap_or(tr("Not installed")),
+            ],
         ),
     ];
     if !sm.ram.issues.is_empty() {
-        rlines.push(format!("Warnings: {}", sm.ram.issues.join(" ")));
+        let iss = if is_en() {
+            sm.ram.issues.join(" ")
+        } else {
+            translate_ram_issues(&sm.ram.issues)
+        };
+        rlines.push(tr("Warnings: {0}").replace("{0}", &iss));
     }
     rlines.join("\n")
 }
 
 pub fn format_ram_test_result_ui(res: &QuickRamTestResult) -> String {
-    if !is_uk() {
+    if is_en() {
         return res.message.clone();
     }
     let m = res.message.as_str();
-    if m == "Skipped: available RAM is unknown or 0 MB (None)." {
-        return "Пропущено: обсяг вільної ОЗП невідомий або дорівнює 0 МБ.".into();
+    let exact = tr_dyn_or(m);
+    if exact.as_ref() != m {
+        return exact.into_owned();
     }
     if m.starts_with("Skipped: available RAM is unknown or 0 MB (") {
-        return "Пропущено: обсяг вільної ОЗП невідомий або дорівнює 0 МБ.".into();
+        return tr("Skipped: available RAM is unknown or 0 MB.").to_string();
     }
     if let Some(rest) = m.strip_prefix("Skipped: available RAM (") {
         if let Some((mb, _)) = rest.split_once(" MB) is below safe headroom.") {
-            return format!("Пропущено: обсяг вільної ОЗП ({mb} МБ) нижчий за безпечний резерв.");
+            return tr("Skipped: available RAM ({0} MB) is below safe headroom.").replace("{0}", mb);
         }
-    }
-    if m == "Skipped: mmap allocation failed." {
-        return "Пропущено: не вдалося виділити буфер mmap.".into();
-    }
-    if m == "Quick RAM test cancelled." {
-        return "Швидкий тест ОЗП скасовано.".into();
     }
     if let Some(rest) = m.strip_prefix("Passed (") {
         if let Some((mb, _)) = rest.split_once(" MB tested, 0 bit errors).") {
-            return format!("Пройдено (перевірено {mb} МБ, 0 бітових помилок).");
+            return tr("Passed ({0} MB tested, 0 bit errors).").replace("{0}", mb);
         }
     }
     if let Some(rest) = m.strip_prefix("FAILED: ") {
         if let Some((errs, tail)) = rest.split_once(" bit mismatch(es) in ") {
             if let Some(mb) = tail.strip_suffix(" MB live test!") {
-                return format!("ЗБІЙ: виявлено {errs} бітових розбіжностей у {mb} МБ живого тесту!");
+                return fmt_tpl(
+                    tr("FAILED: {0} bit mismatch(es) in {1} MB live test!"),
+                    &[errs, mb],
+                );
             }
         }
     }
@@ -2202,45 +2935,34 @@ pub fn format_ram_test_result_ui(res: &QuickRamTestResult) -> String {
 }
 
 pub fn format_shell_ui(sh: &ShellScan) -> String {
-    let none = if is_uk() { "немає" } else { "none" };
+    let none = tr("none");
     let fmt_list = |v: &[String]| -> String {
         if v.is_empty() {
-            none.into()
+            none.to_string()
         } else {
             v.join(", ")
         }
     };
-    if is_uk() {
-        [
-            format!("nfua-shell --doctor: {}", translate_doctor_summary_uk(&sh.doctor.summary)),
-            format!(
-                "Проблемні юніти systemd: користувача={} | системні={}",
-                fmt_list(&sh.failed_units.user),
-                fmt_list(&sh.failed_units.system)
-            ),
-            format!("Зупинені служби оболонки: {}", fmt_list(&sh.doctor.stopped_residents)),
-            format!(
-                "Недавні журнали збоїв (~/.cache/nfua/*/crash.log): {} програм(и)",
-                sh.crashes.len()
-            ),
-        ]
-        .join("\n")
+    let doc_summary = if is_en() {
+        sh.doctor.summary.clone()
     } else {
-        [
-            format!("nfua-shell --doctor: {}", sh.doctor.summary),
-            format!(
-                "Failed systemd units: user={} | system={}",
-                fmt_list(&sh.failed_units.user),
-                fmt_list(&sh.failed_units.system)
-            ),
-            format!("Stopped shell residents: {}", fmt_list(&sh.doctor.stopped_residents)),
-            format!(
-                "Recent crash logs (~/.cache/nfua/*/crash.log): {} app(s)",
-                sh.crashes.len()
-            ),
-        ]
-        .join("\n")
-    }
+        translate_doctor_summary(&sh.doctor.summary)
+    };
+    [
+        tr("nfua-shell --doctor: {0}").replace("{0}", &doc_summary),
+        fmt_tpl(
+            tr("Failed systemd units: user={0} | system={1}"),
+            &[
+                &fmt_list(&sh.failed_units.user),
+                &fmt_list(&sh.failed_units.system),
+            ],
+        ),
+        tr("Stopped shell residents: {0}")
+            .replace("{0}", &fmt_list(&sh.doctor.stopped_residents)),
+        tr("Recent crash logs (~/.cache/nfua/*/crash.log): {0} app(s)")
+            .replace("{0}", &sh.crashes.len().to_string()),
+    ]
+    .join("\n")
 }
 
 // ---------------------------------------------------------------------------
@@ -2248,65 +2970,42 @@ pub fn format_shell_ui(sh: &ShellScan) -> String {
 // ---------------------------------------------------------------------------
 
 pub fn checkup_about_total(secs: u64) -> String {
-    if is_uk() {
-        format!("Близько {secs} с загалом · навантаження ЦП, ОЗП і ГП зупиняються за термолімітом")
-    } else {
-        format!("About {secs} s in total · CPU, RAM and GPU burns stop at their thermal limits")
-    }
+    tr("About {0} s in total · CPU, RAM and GPU burns stop at their thermal limits")
+        .replace("{0}", &secs.to_string())
 }
 
 pub fn checkup_step_label_tr(index: usize) -> String {
     let title = checkup::STEPS.get(index).map_or("", |s| tr(s.title));
-    if is_uk() {
-        format!("Крок {}/{}: {title}...", index + 1, STEP_COUNT)
-    } else {
-        format!("Step {}/{}: {title}...", index + 1, STEP_COUNT)
-    }
+    fmt_tpl(
+        tr("Step {0}/{1}: {2}..."),
+        &[&(index + 1).to_string(), &STEP_COUNT.to_string(), title],
+    )
 }
 
 pub fn checkup_live_tr(live: &str) -> Cow<'_, str> {
-    if !is_uk() {
+    if is_en() {
         return Cow::Borrowed(live);
     }
-    match live {
-        "Working..." => Cow::Borrowed("Виконання..."),
-        "Reading drive health..." => Cow::Borrowed("Читання стану накопичувачів..."),
-        "Checking network link and router jitter..." => {
-            Cow::Borrowed("Перевірка мережевого каналу та джитеру роутера...")
-        }
-        "Anti-Cheat readiness..." => Cow::Borrowed("Перевірка готовності до античитів..."),
-        "Finished" => Cow::Borrowed("Завершено"),
-        "Stopped by user" => Cow::Borrowed("Зупинено користувачем"),
-        _ => {
-            let s = live
-                .replace(" · CPU ", " · ЦП ")
-                .replace(" · GPU ", " · ГП ")
-                .replace(" pass(es)", " проход.")
-                .replace(" error(s)", " помил.")
-                .replace(" GiB", " ГіБ");
-            Cow::Owned(s)
-        }
+    let exact = tr_dyn_or(live);
+    if exact.as_ref() != live {
+        return exact;
     }
+    let s = live
+        .replace(" · CPU ", &format!(" · {} ", tr("CPU")))
+        .replace(" · GPU ", &format!(" · {} ", tr("GPU")))
+        .replace(" pass(es)", &format!(" {}", tr("pass(es)")))
+        .replace(" error(s)", &format!(" {}", tr("error(s)")))
+        .replace(" GiB", &format!(" {}", tr("GiB")));
+    Cow::Owned(s)
 }
 
 pub fn checkup_elapsed_tr(mmss: &str) -> String {
-    if is_uk() {
-        format!("Минуло {mmss}")
-    } else {
-        format!("Elapsed {mmss}")
-    }
+    tr("Elapsed {0}").replace("{0}", mmss)
 }
 
 pub fn checkup_sandbox_note(secs: u64) -> String {
-    if is_uk() {
-        format!(
-            "Безпечна пісочниця: запущено із сеансу агента, тестів або режиму лише читання — навантаження обмежено {secs} с, крок ГП пропущено."
-        )
-    } else {
-        format!(
-            "Safe sandbox: started from an agent session, test harness, or read-only mode — burns are capped at {secs} s and the GPU stress step is skipped."
-        )
-    }
+    tr("Safe sandbox: started from an agent session, test harness, or read-only mode — burns are capped at {0} s and the GPU stress step is skipped.")
+        .replace("{0}", &secs.to_string())
 }
 
 pub fn checkup_chip_status_tr(s: Status) -> &'static str {
@@ -2327,34 +3026,65 @@ pub fn checkup_short_chip_tr(id: &str) -> &'static str {
 }
 
 pub fn checkup_verdict_tr(r: &Report) -> String {
-    if !is_uk() {
+    if is_en() {
         return r.headline.clone();
     }
     match r.overall {
-        Overall::Critical => format!(
-            "ВИЯВЛЕНО {} {} — РЕКОМЕНДОВАНО ВИПРАВИТИ",
-            r.issues,
-            uk_plural(r.issues as i64, "КРИТИЧНУ ПРОБЛЕМУ", "КРИТИЧНІ ПРОБЛЕМИ", "КРИТИЧНИХ ПРОБЛЕМ")
-        ),
-        Overall::Attention => format!(
-            "{} {} УВАГИ — ДИВ. ПІДКАЗКИ НИЖЧЕ",
-            r.warnings,
-            uk_plural(r.warnings as i64, "ПУНКТ ПОТРЕБУЄ", "ПУНКТИ ПОТРЕБУЮТЬ", "ПУНКТІВ ПОТРЕБУЮТЬ")
-        ),
+        Overall::Critical => {
+            if is_uk() {
+                format!(
+                    "ВИЯВЛЕНО {} {} — РЕКОМЕНДОВАНО ВИПРАВИТИ",
+                    r.issues,
+                    uk_plural(
+                        r.issues as i64,
+                        "КРИТИЧНУ ПРОБЛЕМУ",
+                        "КРИТИЧНІ ПРОБЛЕМИ",
+                        "КРИТИЧНИХ ПРОБЛЕМ"
+                    )
+                )
+            } else {
+                tr("{0} CRITICAL ISSUE(S) FOUND — FIX RECOMMENDED")
+                    .replace("{0}", &r.issues.to_string())
+            }
+        }
+        Overall::Attention => {
+            if is_uk() {
+                format!(
+                    "{} {} УВАГИ — ДИВ. ПІДКАЗКИ НИЖЧЕ",
+                    r.warnings,
+                    uk_plural(
+                        r.warnings as i64,
+                        "ПУНКТ ПОТРЕБУЄ",
+                        "ПУНКТИ ПОТРЕБУЮТЬ",
+                        "ПУНКТІВ ПОТРЕБУЮТЬ"
+                    )
+                )
+            } else {
+                tr("{0} ITEM(S) NEED ATTENTION — SEE HINTS BELOW")
+                    .replace("{0}", &r.warnings.to_string())
+            }
+        }
         Overall::Stopped => {
             let ran = r.results.len().saturating_sub(r.skipped);
-            format!("ПЕРЕВІРКУ ЗУПИНЕНО — ВИКОНАНО {ran}/{STEP_COUNT} КРОКІВ")
+            fmt_tpl(
+                tr("CHECKUP STOPPED — {0}/{1} STEPS COMPLETED"),
+                &[&ran.to_string(), &STEP_COUNT.to_string()],
+            )
         }
         Overall::AllClear => {
             if r.skipped > 0 {
-                format!(
-                    "УСЕ ГАРАЗД — ПК ГОТОВИЙ ДО КІБЕРСПОРТУ ({}/{STEP_COUNT} пройдено · {} пропущено)",
-                    r.passed, r.skipped
+                fmt_tpl(
+                    tr("ALL CLEAR — PC IS ESPORTS READY ({0}/{1} passed · {2} skipped)"),
+                    &[
+                        &r.passed.to_string(),
+                        &STEP_COUNT.to_string(),
+                        &r.skipped.to_string(),
+                    ],
                 )
             } else {
-                format!(
-                    "УСЕ ГАРАЗД — ПК ГОТОВИЙ ДО КІБЕРСПОРТУ ({}/{STEP_COUNT} пройдено)",
-                    r.passed
+                fmt_tpl(
+                    tr("ALL CLEAR — PC IS ESPORTS READY ({0}/{1} passed)"),
+                    &[&r.passed.to_string(), &STEP_COUNT.to_string()],
                 )
             }
         }
@@ -2362,18 +3092,21 @@ pub fn checkup_verdict_tr(r: &Report) -> String {
 }
 
 pub fn checkup_checking_head(done: usize) -> String {
-    if is_uk() {
-        format!("ПЕРЕВІРКА — ВИКОНАНО {done}/{STEP_COUNT} КРОКІВ")
-    } else {
-        format!("CHECKING — {done}/{STEP_COUNT} STEPS DONE")
-    }
+    fmt_tpl(
+        tr("CHECKING — {0}/{1} STEPS DONE"),
+        &[&done.to_string(), &STEP_COUNT.to_string()],
+    )
 }
 
 pub fn checkup_summary_sub(r: &Report) -> String {
+    let quick_tail = if r.quick {
+        format!(" · {}", tr("quick mode"))
+    } else {
+        String::new()
+    };
     if is_uk() {
-        let q = if r.quick { " · швидкий режим" } else { "" };
         format!(
-            "{} пройдено · {} {} · {} {} · {} пропущено · завершено за {:.1} с{q}",
+            "{} пройдено · {} {} · {} {} · {} пропущено · завершено за {:.1} с{quick_tail}",
             r.passed,
             r.warnings,
             uk_plural(r.warnings as i64, "попередження", "попередження", "попереджень"),
@@ -2383,16 +3116,28 @@ pub fn checkup_summary_sub(r: &Report) -> String {
             r.elapsed_s
         )
     } else {
+        let w_str = if r.warnings == 1 {
+            tr("{0} warning").replace("{0}", &r.warnings.to_string())
+        } else {
+            tr("{0} warnings").replace("{0}", &r.warnings.to_string())
+        };
+        let i_str = if r.issues == 1 {
+            tr("{0} issue").replace("{0}", &r.issues.to_string())
+        } else {
+            tr("{0} issues").replace("{0}", &r.issues.to_string())
+        };
         format!(
-            "{} passed · {} warning{} · {} issue{} · {} skipped · finished in {:.1} s{}",
-            r.passed,
-            r.warnings,
-            if r.warnings == 1 { "" } else { "s" },
-            r.issues,
-            if r.issues == 1 { "" } else { "s" },
-            r.skipped,
-            r.elapsed_s,
-            if r.quick { " · quick mode" } else { "" }
+            "{}{quick_tail}",
+            fmt_tpl(
+                tr("{0} passed · {1} · {2} · {3} skipped · finished in {4} s"),
+                &[
+                    &r.passed.to_string(),
+                    &w_str,
+                    &i_str,
+                    &r.skipped.to_string(),
+                    &format!("{:.1}", r.elapsed_s),
+                ],
+            )
         )
     }
 }
@@ -2401,161 +3146,168 @@ pub fn checkup_where_to_look(advice: &str) -> String {
     if advice.is_empty() {
         return String::new();
     }
-    if is_uk() {
-        format!("Куди дивитись: {}", checkup_advice_tr(advice))
-    } else {
-        format!("Where to look: {advice}")
-    }
+    tr("Where to look: {0}").replace("{0}", &checkup_advice_tr(advice))
 }
 
 pub fn checkup_metrics_tr(metrics: &str) -> Cow<'_, str> {
-    if !is_uk() {
+    if is_en() {
         return Cow::Borrowed(metrics);
     }
-    match metrics {
-        "Not run — checkup stopped" => Cow::Borrowed("Не виконано — перевірку зупинено"),
-        "No hardware GPU driver · software rendering" => {
-            Cow::Borrowed("Немає апаратного драйвера ГП · програмний рендеринг")
-        }
-        "No connected display link found" => Cow::Borrowed("Підключений дисплей не знайдено"),
-        "No USB mouse or receiver found" => Cow::Borrowed("USB-мишу або приймач не знайдено"),
-        "No libinput pointer found" => Cow::Borrowed("Вказівник libinput не знайдено"),
-        "No X display to query" => Cow::Borrowed("Немає X11-дисплея для запиту"),
-        "xinput is not available" => Cow::Borrowed("xinput недоступний"),
-        "Skipped in sandbox" => Cow::Borrowed("Пропущено в пісочниці"),
-        _ => {
-            let s = metrics
-                .replace("Active link", "Активний канал")
-                .replace("Unknown", "Невідомо")
-                .replace("Uncompressed", "Без стиснення")
-                .replace("DSC Active", "DSC активний")
-                .replace("Hz unknown", "Гц невідомо")
-                .replace(" (max ", " (макс. ")
-                .replace(" Hz", " Гц")
-                .replace("Gbps", "Гбіт/с")
-                .replace("Mbps", "Мбіт/с")
-                .replace("Hz capable", "Гц макс.")
-                .replace("Always Awake", "Завжди активний")
-                .replace("Autosuspend On", "Автопризупинення УВІМК.")
-                .replace("via hub", "через концентратор")
-                .replace("CPU-Direct", "Напряму до ЦП")
-                .replace("Chipset", "Чипсет")
-                .replace("Integrated", "Інтегр.")
-                .replace("Adaptive", "Адаптивне")
-                .replace("Flat", "Пряме")
-                .replace(" · speed ", " · швидк. ")
-                .replace(" threads", " поток.")
-                .replace(" checksum error(s)", " помил. контр. сум")
-                .replace(" MCE · peak ", " MCE · пік ")
-                .replace(" pattern pass(es)", " проход. шаблонів")
-                .replace(" GB/s", " ГБ/с")
-                .replace(" GiB", " ГіБ")
-                .replace(" bit flip(s)", " бітов. збоїв")
-                .replace("sandbox caps", "ліміти пісочниці")
-                .replace("renderer unknown", "рендерер невідомий")
-                .replace(" peak ", " пік ")
-                .replace("drive(s) healthy", "диск(и) справні")
-                .replace("drive(s) FAILING", "диск(и) НЕСПРАВНІ")
-                .replace("Network down", "Мережа вимкнена")
-                .replace("Link up", "Канал є")
-                .replace(" · DNS ok", " · DNS ок")
-                .replace("Router ", "Роутер ")
-                .replace(" · jitter ", " · джитер ")
-                .replace(" · Anti-Cheat ", " · Античит ")
-                .replace(" мс", " ms");
-            Cow::Owned(s)
-        }
+    let exact = tr_dyn_or(metrics);
+    if exact.as_ref() != metrics {
+        return exact;
     }
+    let s = metrics
+        .replace("Active link", tr("Active link"))
+        .replace("Unknown", tr("Unknown"))
+        .replace("Uncompressed", tr("Uncompressed"))
+        .replace("DSC Active", tr("DSC Active"))
+        .replace("Hz unknown", tr("Hz unknown"))
+        .replace(" (max ", &format!(" ({} ", tr("max")))
+        .replace(" Hz", &format!(" {}", tr("Hz")))
+        .replace("Gbps", tr("Gbps"))
+        .replace("Mbps", tr("Mbps"))
+        .replace("Hz capable", tr("Hz capable"))
+        .replace("Always Awake", tr("Always Awake"))
+        .replace("Autosuspend On", tr("Autosuspend On"))
+        .replace("via hub", tr("via hub"))
+        .replace("CPU-Direct", tr("CPU-Direct"))
+        .replace("Chipset", tr("Chipset"))
+        .replace("Integrated", tr("Integrated"))
+        .replace("Adaptive", tr("Adaptive"))
+        .replace("Flat", tr("Flat"))
+        .replace(" · speed ", &format!(" · {} ", tr("speed")))
+        .replace(" threads", &format!(" {}", tr("threads")))
+        .replace(" checksum error(s)", &format!(" {}", tr("checksum error(s)")))
+        .replace(" MCE · peak ", &format!(" MCE · {} ", tr("peak")))
+        .replace(" pattern pass(es)", &format!(" {}", tr("pattern pass(es)")))
+        .replace(" GB/s", &format!(" {}", tr("GB/s")))
+        .replace(" GiB", &format!(" {}", tr("GiB")))
+        .replace(" bit flip(s)", &format!(" {}", tr("bit flip(s)")))
+        .replace("sandbox caps", tr("sandbox caps"))
+        .replace("renderer unknown", tr("renderer unknown"))
+        .replace(" peak ", &format!(" {} ", tr("peak")))
+        .replace("drive(s) healthy", tr("drive(s) healthy"))
+        .replace("drive(s) FAILING", tr("drive(s) FAILING"))
+        .replace("Network down", tr("Network down"))
+        .replace("Link up", tr("Link up"))
+        .replace(" · DNS ok", &format!(" · {}", tr("DNS ok")))
+        .replace("Router ", &format!("{} ", tr("Router")))
+        .replace(" · jitter ", &format!(" · {} ", tr("jitter")))
+        .replace(" · Anti-Cheat ", &format!(" · {} ", tr("Anti-Cheat")));
+    Cow::Owned(s)
 }
 
 pub fn checkup_advice_tr(advice: &str) -> Cow<'_, str> {
-    if !is_uk() || advice.is_empty() {
+    if is_en() || advice.is_empty() {
         return Cow::Borrowed(advice);
     }
-    match advice {
-        "Desktop and games render on the CPU: install / repair the GPU driver." => {
-            Cow::Borrowed("Стільниця та ігри рендеряться на ЦП: встановіть або оновіть драйвер ГП.")
-        }
-        "No monitor reported over DRM / RandR." => {
-            Cow::Borrowed("DRM / RandR не повідомляє про жоден монітор.")
-        }
-        "Plug in a USB mouse / receiver to grade its port." => {
-            Cow::Borrowed("Підключіть USB-мишу або приймач, щоб перевірити порт.")
-        }
-        "No relative pointer reported by the X server." => {
-            Cow::Borrowed("Сервер X11 не повідомляє про жоден відносний вказівник.")
-        }
-        "Run the checkup inside the desktop session." => {
-            Cow::Borrowed("Запустіть перевірку всередині стільничного сеансу.")
-        }
-        "Install the xinput tool to read pointer settings." => {
-            Cow::Borrowed("Встановіть утиліту xinput для читання параметрів миші.")
-        }
-        "Wrong results under load: back off the CPU overclock / undervolt and retest" => {
-            Cow::Borrowed("Помилки обчислень під навантаженням: зменште розгін / андервольт ЦП і повторіть тест")
-        }
-        "Thermal cutoff hit: check the cooler mount, paste and fan curve" => {
-            Cow::Borrowed("Спрацював термоліміт: перевірте кріплення кулера, термопасту й криву обертів")
-        }
-        "Stopped before the end" => Cow::Borrowed("Зупинено до завершення"),
-        "Bit flips found: relax memory timings / the memory overclock profile, then run a long RAM Test" => {
-            Cow::Borrowed("Знайдено бітові збої: послабте таймінги / профіль розгону ОЗП та запустіть тривалий тест ОЗП")
-        }
-        "Stopped at the CPU thermal cutoff: check cooling" => {
-            Cow::Borrowed("Зупинено за термолімітом ЦП: перевірте охолодження")
-        }
-        "GPU load is off in agent / test sessions" => {
-            Cow::Borrowed("Навантаження ГП вимкнене в сеансі агента чи тестах")
-        }
-        "Software renderer: games run on the CPU — install / repair the GPU driver" => {
-            Cow::Borrowed("Програмний рендерер: ігри працюють на ЦП — встановіть або оновіть драйвер ГП")
-        }
-        "GPU thermal cutoff hit: clean the fans / check the card's cooling" => {
-            Cow::Borrowed("Спрацював термоліміт ГП: очистіть вентилятори / перевірте охолодження карти")
-        }
-        "No active network link" => Cow::Borrowed("Немає активного мережевого підключення"),
-        "Link up but no default router" => Cow::Borrowed("Канал є, але відсутній типовий роутер"),
-        "No DNS servers configured" => Cow::Borrowed("DNS-сервери не налаштовані"),
-        _ => {
-            let s = advice
-                .replace(" runs at ", " працює на ")
-                .replace(" but supports ", ", але підтримує ")
-                .replace(": raise the refresh rate", ": підвищте частоту оновлення")
-                .replace(" logged ", " зафіксував ")
-                .replace(" link errors: reseat or replace the cable", " помилок каналу: перепідключіть або замініть кабель")
-                .replace(" sits behind a hub: plug it straight into a rear root port", " підключено через хаб: вставте напряму в задній порт плати")
-                .replace(" is capped at ", " обмежено швидкістю ")
-                .replace(" (1000 Hz max)", " (макс. 1000 Гц)")
-                .replace(" has USB autosuspend on: set it Always Awake", " має увімкнене автопризупинення USB: увімкніть «Завжди активний»")
-                .replace(" has no raw HID (hidraw) access for its config tools", " не має доступу до hidraw для утиліт налаштування")
-                .replace(" shares its controller with audio / webcam / hub traffic: move it to Bus ", " ділить контролер із трафіком аудіо / камери / хабу: перемістіть на шину ")
-                .replace(" uses adaptive acceleration: switch to Flat", " використовує адаптивне прискорення: перемкніть на Пряме (Flat)")
-                .replace(" speed is ", " має швидкість ")
-                .replace(": set it to 0.00 for true 1:1", ": встановіть 0.00 для точного 1:1")
-                .replace("CPU reached ", "ЦП досяг ")
-                .replace("): improve cooling", "): покращте охолодження")
-                .replace("GPU reached ", "ГП досяг ")
-                .replace("): improve case airflow", "): покращте вентиляцію корпусу")
-                .replace("GPU burn could not run: ", "Тест ГП не запустився: ")
-                .replace("SMART reports failing drive(s): ", "SMART повідомляє про несправні накопичувачі: ")
-                .replace(" — back up now", " — негайно створіть резервну копію")
-                .replace("Router jitter ", "Джитер роутера ")
-                .replace(": prefer a wired link or a less busy Wi-Fi channel", ": надайте перевагу дротовому з'єднанню або менш завантаженому каналу Wi-Fi")
-                .replace("Anti-Cheat readiness ", "Готовність до античитів ")
-                .replace(": open the checklist for the missing items", ": відкрийте список для перегляду відсутніх пунктів");
-            Cow::Owned(s)
+    if advice.contains("; ") {
+        let translated = advice
+            .split("; ")
+            .map(translate_checkup_advice_clause)
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Cow::Owned(translated);
+    }
+    Cow::Owned(translate_checkup_advice_clause(advice))
+}
+
+fn translate_checkup_advice_clause(clause: &str) -> String {
+    let exact = tr_dyn_or(clause);
+    if exact.as_ref() != clause {
+        return exact.into_owned();
+    }
+    if let Some(e) = clause.strip_prefix("GPU burn could not run: ") {
+        return tr("GPU burn could not run: {0}").replace("{0}", e);
+    }
+    if let Some((dev, rest)) = clause.split_once(" runs at ") {
+        if let Some((cur, rest2)) = rest.split_once(" Hz but supports ") {
+            if let Some(max_hz) = rest2.strip_suffix(" Hz: raise the refresh rate") {
+                return fmt_tpl(
+                    tr("{0} runs at {1} Hz but supports {2} Hz: raise the refresh rate"),
+                    &[dev, cur, max_hz],
+                );
+            }
         }
     }
+    if let Some((dev, rest)) = clause.split_once(" logged ") {
+        if let Some(n) = rest.strip_suffix(" link errors: reseat or replace the cable") {
+            return fmt_tpl(
+                tr("{0} logged {1} link errors: reseat or replace the cable"),
+                &[dev, n],
+            );
+        }
+    }
+    if let Some(dev) = clause.strip_suffix(" sits behind a hub: plug it straight into a rear root port") {
+        return tr("{0} sits behind a hub: plug it straight into a rear root port")
+            .replace("{0}", dev);
+    }
+    if let Some((dev, rest)) = clause.split_once(" is capped at ") {
+        if let Some(spd) = rest.strip_suffix(" (1000 Hz max)") {
+            return fmt_tpl(tr("{0} is capped at {1} (1000 Hz max)"), &[dev, spd]);
+        }
+    }
+    if let Some(dev) = clause.strip_suffix(" has USB autosuspend on: set it Always Awake") {
+        return tr("{0} has USB autosuspend on: set it Always Awake").replace("{0}", dev);
+    }
+    if let Some(dev) = clause.strip_suffix(" has no raw HID (hidraw) access for its config tools") {
+        return tr("{0} has no raw HID (hidraw) access for its config tools").replace("{0}", dev);
+    }
+    if let Some((dev, bus)) =
+        clause.split_once(" shares its controller with audio / webcam / hub traffic: move it to Bus ")
+    {
+        return fmt_tpl(
+            tr("{0} shares its controller with audio / webcam / hub traffic: move it to Bus {1}"),
+            &[dev, bus],
+        );
+    }
+    if let Some(dev) = clause.strip_suffix(" uses adaptive acceleration: switch to Flat") {
+        return tr("{0} uses adaptive acceleration: switch to Flat").replace("{0}", dev);
+    }
+    if let Some((dev, rest)) = clause.split_once(" speed is ") {
+        if let Some(spd) = rest.strip_suffix(": set it to 0.00 for true 1:1") {
+            return fmt_tpl(tr("{0} speed is {1}: set it to 0.00 for true 1:1"), &[dev, spd]);
+        }
+    }
+    if let Some(rest) = clause.strip_prefix("CPU reached ") {
+        if let Some(val) = rest.strip_suffix(": improve cooling") {
+            return tr("CPU reached {0}: improve cooling").replace("{0}", val);
+        }
+    }
+    if let Some(rest) = clause.strip_prefix("GPU reached ") {
+        if let Some(val) = rest.strip_suffix(": improve case airflow") {
+            return tr("GPU reached {0}: improve case airflow").replace("{0}", val);
+        }
+    }
+    if let Some(rest) = clause.strip_prefix("SMART reports failing drive(s): ") {
+        if let Some(devs) = rest.strip_suffix(" — back up now") {
+            return tr("SMART reports failing drive(s): {0} — back up now").replace("{0}", devs);
+        }
+    }
+    if let Some(rest) = clause.strip_prefix("Router jitter ") {
+        if let Some(val) = rest.strip_suffix(": prefer a wired link or a less busy Wi-Fi channel") {
+            return tr("Router jitter {0}: prefer a wired link or a less busy Wi-Fi channel")
+                .replace("{0}", val);
+        }
+    }
+    if let Some(rest) = clause.strip_prefix("Anti-Cheat readiness ") {
+        if let Some(val) = rest.strip_suffix(": open the checklist for the missing items") {
+            return tr("Anti-Cheat readiness {0}: open the checklist for the missing items")
+                .replace("{0}", val);
+        }
+    }
+    clause.to_string()
 }
 
 pub fn checkup_start_err_tr(err: &str) -> String {
-    if !is_uk() {
+    if is_en() {
         return err.to_string();
     }
     if let Some(e) = err.strip_prefix("Could not start the checkup: ") {
-        format!("Не вдалося запустити перевірку: {e}")
+        tr("Could not start the checkup: {0}").replace("{0}", e)
     } else if let Some(e) = err.strip_prefix("Could not open Settings (") {
-        format!("Не вдалося відкрити Параметри ({e}")
+        tr("Could not open Settings ({0}").replace("{0}", e)
     } else {
         err.to_string()
     }
@@ -2576,55 +3328,38 @@ pub fn stress_mode_subtitle(idx: usize) -> &'static str {
 }
 
 pub fn stress_cutoff_hint(kind: StressKind, cpu_c: f32, gpu_c: f32) -> String {
-    if is_uk() {
-        match kind {
-            StressKind::Cpu | StressKind::Ram => format!("Термоліміт ЦП {cpu_c:.0} °C"),
-            StressKind::Gpu => format!("Термоліміт ГП {gpu_c:.0} °C"),
-            StressKind::Power => format!("Термоліміт ЦП {cpu_c:.0} °C · ГП {gpu_c:.0} °C"),
+    match kind {
+        StressKind::Cpu | StressKind::Ram => {
+            tr("CPU cutoff {0} °C").replace("{0}", &format!("{cpu_c:.0}"))
         }
-    } else {
-        match kind {
-            StressKind::Cpu | StressKind::Ram => format!("CPU cutoff {cpu_c:.0} °C"),
-            StressKind::Gpu => format!("GPU cutoff {gpu_c:.0} °C"),
-            StressKind::Power => format!("CPU cutoff {cpu_c:.0} °C · GPU cutoff {gpu_c:.0} °C"),
-        }
+        StressKind::Gpu => tr("GPU cutoff {0} °C").replace("{0}", &format!("{gpu_c:.0}")),
+        StressKind::Power => fmt_tpl(
+            tr("CPU cutoff {0} °C · GPU cutoff {1} °C"),
+            &[&format!("{cpu_c:.0}"), &format!("{gpu_c:.0}")],
+        ),
     }
 }
 
 pub fn stress_sandbox_note(secs: u64, threads: usize, ram_mib: u64) -> String {
-    if is_uk() {
-        format!(
-            "Безпечна пісочниця: запущено із сеансу агента, тестів або режиму лише читання — запуски обмежено {secs} с, {threads} потоками ЦП та {ram_mib} МіБ ОЗП, без навантаження на ГП."
-        )
-    } else {
-        format!(
-            "Safe sandbox: started from an agent session, test harness, or read-only mode — runs are capped at {secs} s, {threads} CPU threads and {ram_mib} MiB RAM, and the GPU is not loaded."
-        )
-    }
+    fmt_tpl(
+        tr("Safe sandbox: started from an agent session, test harness, or read-only mode — runs are capped at {0} s, {1} CPU threads and {2} MiB RAM, and the GPU is not loaded."),
+        &[&secs.to_string(), &threads.to_string(), &ram_mib.to_string()],
+    )
 }
 
 pub fn stress_tile_cutoff(cutoff: f32) -> String {
-    if is_uk() {
-        format!("ліміт {cutoff:.0} °C")
-    } else {
-        format!("cutoff {cutoff:.0} °C")
-    }
+    tr("cutoff {0} °C").replace("{0}", &format!("{cutoff:.0}"))
 }
 
 pub fn stress_tile_peak_cutoff(peak: &str, cutoff: f32) -> String {
-    if is_uk() {
-        format!("пік {peak} · ліміт {cutoff:.0}")
-    } else {
-        format!("peak {peak} · cutoff {cutoff:.0}")
-    }
+    fmt_tpl(
+        tr("peak {0} · cutoff {1}"),
+        &[peak, &format!("{cutoff:.0}")],
+    )
 }
 
 pub fn stress_tile_pinned(pinned: usize) -> String {
-    if is_uk() {
-        format!("{pinned} закріплено за ядром")
-    } else {
-        format!("{pinned} pinned to their core")
-    }
+    tr("{0} pinned to their core").replace("{0}", &pinned.to_string())
 }
 
 pub fn stress_tile_threads(threads: usize) -> String {
@@ -2634,7 +3369,7 @@ pub fn stress_tile_threads(threads: usize) -> String {
             uk_plural(threads as i64, "потік", "потоки", "потоків")
         )
     } else {
-        format!("{threads} threads")
+        tr("{0} threads").replace("{0}", &threads.to_string())
     }
 }
 
@@ -2644,21 +3379,21 @@ pub fn stress_renderer_kind_tr(software: bool) -> &'static str {
     } else if is_uk() {
         "Апаратний"
     } else {
-        "Hardware"
+        tr("Hardware")
     }
 }
 
 pub fn stress_throttle_val_tr(r: &str) -> Cow<'_, str> {
-    if !is_uk() {
+    if is_en() {
         return Cow::Borrowed(r);
     }
     let s = r
-        .replace("power cap", "ліміт живлення")
-        .replace("hardware slowdown", "апаратне зниження")
-        .replace("thermal (software)", "термічний (прогр.)")
-        .replace("thermal (hardware)", "термічний (апар.)")
-        .replace("power brake", "гальмування живлення")
-        .replace("display clock", "частота дисплея");
+        .replace("power cap", tr("power cap"))
+        .replace("hardware slowdown", tr("hardware slowdown"))
+        .replace("thermal (software)", tr("thermal (software)"))
+        .replace("thermal (hardware)", tr("thermal (hardware)"))
+        .replace("power brake", tr("power brake"))
+        .replace("display clock", tr("display clock"));
     Cow::Owned(s)
 }
 
@@ -2668,96 +3403,76 @@ pub fn stress_error_banner_head(n: u64) -> String {
             "ВИЯВЛЕНО {n} {}",
             uk_plural(n as i64, "ПОМИЛКУ", "ПОМИЛКИ", "ПОМИЛОК")
         )
+    } else if n == 1 {
+        tr("{0} ERROR DETECTED").replace("{0}", &n.to_string())
     } else {
-        format!("{n} ERROR{} DETECTED", if n == 1 { "" } else { "S" })
+        tr("{0} ERRORS DETECTED").replace("{0}", &n.to_string())
     }
 }
 
 pub fn stress_mce_detail(n: u64) -> String {
-    if is_uk() {
-        format!(
-            "Ядро зафіксувало нових подій machine-check / ECC під час тесту: {n}."
-        )
-    } else {
-        format!("The kernel logged {n} new machine-check / ECC event(s) during the run.")
-    }
+    tr("The kernel logged {0} new machine-check / ECC event(s) during the run.")
+        .replace("{0}", &n.to_string())
 }
 
 pub fn stress_running_detail(kind: StressKind) -> String {
-    if is_uk() {
-        format!(
-            "{} триває — поки що кожен результат збігається з еталоном.",
-            tr(kind.label())
-        )
-    } else {
-        format!(
-            "{} running — every result matches its reference so far.",
-            kind.label()
-        )
-    }
+    tr("{0} running — every result matches its reference so far.").replace("{0}", tr(kind.label()))
 }
 
 pub fn stress_reason_tr(reason: &str) -> Cow<'_, str> {
-    if !is_uk() {
+    if is_en() {
         return Cow::Borrowed(reason);
     }
-    match reason {
-        "Stopped by user" => Cow::Borrowed("Зупинено користувачем"),
-        "Stopped by user (Esc)" => Cow::Borrowed("Зупинено користувачем (Esc)"),
-        "Stopped: window closed" => Cow::Borrowed("Зупинено: вікно закрито"),
-        "Stopped: left the Stress & Stability tab" => {
-            Cow::Borrowed("Зупинено: перехід з вкладки Стрес-тесту")
-        }
-        "Stopped: all workers ended" => Cow::Borrowed("Зупинено: усі потоки завершились"),
-        "Stopped: could not reserve the RAM slice" => {
-            Cow::Borrowed("Зупинено: не вдалося зарезервувати частку ОЗП")
-        }
-        _ => {
-            if let Some(rest) = reason.strip_prefix("Stopped safely: CPU hit ") {
-                if let Some(t) = rest.strip_suffix(" °C thermal limit") {
-                    return Cow::Owned(format!(
-                        "Безпечно зупинено: ЦП досяг термоліміту {t} °C"
-                    ));
-                }
-            }
-            if let Some(rest) = reason.strip_prefix("Stopped safely: GPU hit ") {
-                if let Some(t) = rest.strip_suffix(" °C thermal limit") {
-                    return Cow::Owned(format!(
-                        "Безпечно зупинено: ГП досяг термоліміту {t} °C"
-                    ));
-                }
-            }
-            if let Some(dur) = reason.strip_prefix("Completed: ") {
-                if let Some(d) = dur.strip_suffix(" duration reached") {
-                    let d_uk = d.replace(" min", " хв").replace(" s", " с");
-                    return Cow::Owned(format!("Завершено: досягнуто тривалості {d_uk}"));
-                }
-            }
-            if let Some(e) = reason.strip_prefix("GPU burn could not run: ") {
-                return Cow::Owned(format!("Навантаження ГП не запустилось: {e}"));
-            }
-            if let Some(rest) = reason.strip_prefix("Core #") {
-                return Cow::Owned(
-                    format!("Ядро #{rest}")
-                        .replace("checksum mismatch in batch", "розбіжність контрольної суми в партії")
-                        .replace("expected", "очікувалось")
-                        .replace("got", "отримано"),
-                );
-            }
-            if let Some(rest) = reason.strip_prefix("RAM bit flip — ") {
-                return Cow::Owned(format!("Бітовий збій ОЗП — {rest}"));
-            }
-            Cow::Borrowed(reason)
+    let exact = tr_dyn_or(reason);
+    if exact.as_ref() != reason {
+        return exact;
+    }
+    if let Some(rest) = reason.strip_prefix("Stopped safely: CPU hit ") {
+        if let Some(t) = rest.strip_suffix(" °C thermal limit") {
+            return Cow::Owned(
+                tr("Stopped safely: CPU hit {0} °C thermal limit").replace("{0}", t),
+            );
         }
     }
+    if let Some(rest) = reason.strip_prefix("Stopped safely: GPU hit ") {
+        if let Some(t) = rest.strip_suffix(" °C thermal limit") {
+            return Cow::Owned(
+                tr("Stopped safely: GPU hit {0} °C thermal limit").replace("{0}", t),
+            );
+        }
+    }
+    if let Some(dur) = reason.strip_prefix("Completed: ") {
+        if let Some(d) = dur.strip_suffix(" duration reached") {
+            let d_tr = d
+                .replace(" min", &format!(" {}", tr("min")))
+                .replace(" s", &format!(" {}", tr("s")));
+            return Cow::Owned(tr("Completed: {0} duration reached").replace("{0}", &d_tr));
+        }
+    }
+    if let Some(e) = reason.strip_prefix("GPU burn could not run: ") {
+        return Cow::Owned(tr("GPU burn could not run: {0}").replace("{0}", e));
+    }
+    if let Some(rest) = reason.strip_prefix("Core #") {
+        return Cow::Owned(
+            tr("Core #{0}")
+                .replace("{0}", rest)
+                .replace("checksum mismatch in batch", tr("checksum mismatch in batch"))
+                .replace("expected", tr("expected"))
+                .replace("got", tr("got")),
+        );
+    }
+    if let Some(rest) = reason.strip_prefix("RAM bit flip — ") {
+        return Cow::Owned(tr("RAM bit flip — {0}").replace("{0}", rest));
+    }
+    Cow::Borrowed(reason)
 }
 
 pub fn stress_note_tr(note: &str) -> Cow<'_, str> {
-    if !is_uk() {
+    if is_en() {
         return Cow::Borrowed(note);
     }
     if note == "GPU half of the power burn skipped in this session." {
-        return Cow::Borrowed("Частину навантаження ГП у цьому сеансі пропущено.");
+        return Cow::Borrowed(tr("GPU half of the power burn skipped in this session."));
     }
     if note.starts_with("Sandbox caps: ") {
         return Cow::Owned(stress_sandbox_note(
@@ -2770,25 +3485,15 @@ pub fn stress_note_tr(note: &str) -> Cow<'_, str> {
 }
 
 pub fn stress_banner_state_tr(running: bool, mmss: &str) -> String {
-    if is_uk() {
-        if running {
-            format!("ВИКОНУЄТЬСЯ · {mmss}")
-        } else {
-            format!("ЗАВЕРШЕНО · {mmss}")
-        }
-    } else if running {
-        format!("RUNNING · {mmss}")
+    if running {
+        tr("RUNNING · {0}").replace("{0}", mmss)
     } else {
-        format!("FINISHED · {mmss}")
+        tr("FINISHED · {0}").replace("{0}", mmss)
     }
 }
 
 pub fn stress_remaining_tr(mmss: &str) -> String {
-    if is_uk() {
-        format!("Залишилось {mmss}")
-    } else {
-        format!("Remaining {mmss}")
-    }
+    tr("Remaining {0}").replace("{0}", mmss)
 }
 
 pub fn stress_cores_sub_tr(total: usize, pinned: usize, bad: usize) -> String {
@@ -2806,331 +3511,244 @@ pub fn stress_cores_sub_tr(total: usize, pinned: usize, bad: usize) -> String {
             uk_plural(total as i64, "потік", "потоки", "потоків")
         )
     } else if bad == 0 {
-        format!("{total} threads, {pinned} pinned · every core matches its golden checksum")
+        fmt_tpl(
+            tr("{0} threads, {1} pinned · every core matches its golden checksum"),
+            &[&total.to_string(), &pinned.to_string()],
+        )
     } else {
-        format!("{total} threads, {pinned} pinned · {bad} core(s) returned a wrong checksum")
+        fmt_tpl(
+            tr("{0} threads, {1} pinned · {2} core(s) returned a wrong checksum"),
+            &[&total.to_string(), &pinned.to_string(), &bad.to_string()],
+        )
     }
 }
 
 pub fn stress_sw_renderer_warn(renderer: &str) -> String {
-    if is_uk() {
-        format!(
-            "Програмний рендерер ({renderer}): апаратний контекст ГП недоступний, тому це навантаження виконується на ЦП і не перевіряє відеокарту."
-        )
-    } else {
-        format!(
-            "Software renderer ({renderer}): no hardware GPU context is available, so this load runs on the CPU and says nothing about the graphics card."
-        )
-    }
+    tr("Software renderer ({0}): no hardware GPU context is available, so this load runs on the CPU and says nothing about the graphics card.")
+        .replace("{0}", renderer)
 }
 
 pub fn stress_sparkline_cutoff(cutoff: f32) -> String {
-    if is_uk() {
-        format!("ліміт {cutoff:.0} °C")
-    } else {
-        format!("cutoff {cutoff:.0} °C")
-    }
+    tr("cutoff {0} °C").replace("{0}", &format!("{cutoff:.0}"))
 }
 
 // ---------------------------------------------------------------------------
-// Internal Ukrainian Pattern Translators for Dynamic Backend Findings
+// Internal Multi-Locale Pattern Translators for Dynamic Backend Findings
 // ---------------------------------------------------------------------------
 
-fn translate_status_word_uk(s: &str) -> String {
-    match s {
-        "enabled" => "увімкнено".into(),
-        "disabled" => "вимкнено".into(),
-        "static" => "статичний".into(),
-        "active" => "активна".into(),
-        "inactive" => "неактивна".into(),
-        "unknown" | "Unknown" => "невідомо".into(),
-        "suspended" | "asleep (power saving)" => "призупинено (енергозбереження)".into(),
-        "powered down" => "вимкнено живлення".into(),
-        "unavailable" => "недоступно".into(),
-        "awake" => "активний".into(),
-        other => other.to_string(),
+fn translate_status_word(s: &str) -> String {
+    tr_dyn_or(s).into_owned()
+}
+
+fn translate_ctrl_label(s: &str) -> String {
+    s.replace("CPU-direct xHCI", tr("CPU-direct xHCI"))
+        .replace(
+            "Chipset / add-in PCIe xHCI",
+            tr("Chipset / add-in PCIe xHCI"),
+        )
+        .replace("Chipset PCIe switch xHCI", tr("Chipset PCIe switch xHCI"))
+        .replace("Chipset PCIe switch", tr("Chipset PCIe switch"))
+        .replace("Unknown USB controller", tr("Unknown USB controller"))
+        .replace("PCIe hops", tr("PCIe hops"))
+}
+
+fn translate_usb_issue(s: &str) -> String {
+    s.replace("Through USB hub", tr("Through USB hub"))
+        .replace(
+            "USB autosuspend is 'auto' (may add wake stutter)",
+            tr("USB autosuspend is 'auto' (may add wake stutter)"),
+        )
+        .replace("On chipset PCIe switch", tr("On chipset PCIe switch"))
+        .replace("Shares xHCI controller with", tr("Shares xHCI controller with"))
+}
+
+fn translate_usb_advice(s: &str) -> String {
+    tr_dyn_or(s).into_owned()
+}
+
+fn translate_pcie_note(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix("Link width downgraded: ") {
+        if let Some((cur, rest2)) = rest.split_once(" active (device supports ") {
+            if let Some(max_w) = rest2.strip_suffix(')') {
+                return fmt_tpl(
+                    tr("Link width downgraded: {0} active (device supports {1})"),
+                    &[cur, max_w],
+                );
+            }
+        }
     }
-}
-
-fn translate_wear_uk(s: &str) -> String {
-    if s == "Requires admin tool (unprivileged sysfs)" {
-        "потрібна утиліта адміна (обмежений sysfs)".into()
-    } else {
-        s.to_string()
-    }
-}
-
-fn translate_ctrl_label_uk(s: &str) -> String {
-    s.replace("CPU-direct xHCI", "Прямий до ЦП xHCI")
-        .replace("Chipset / add-in PCIe xHCI", "Чипсет / плата розширення PCIe xHCI")
-        .replace("Chipset PCIe switch xHCI", "Комутатор чипсета PCIe xHCI")
-        .replace("Chipset PCIe switch", "Комутатор чипсета PCIe")
-        .replace("Unknown USB controller", "Невідомий USB-контролер")
-        .replace("PCIe hops", "переходів PCIe")
-}
-
-fn translate_usb_issue_uk(s: &str) -> String {
-    s.replace("Through USB hub", "Через USB-концентратор")
-        .replace("USB autosuspend is 'auto' (may add wake stutter)", "Автопризупинення USB у стані 'auto' (можливі мікрофризи)")
-        .replace("On chipset PCIe switch", "На комутаторі PCIe чипсета")
-        .replace("Shares xHCI controller with", "Ділить контролер xHCI з:")
-}
-
-fn translate_usb_advice_uk(s: &str) -> String {
-    match s {
-        "Plug directly into a rear motherboard USB port instead of a monitor or external hub." => {
-            "Підключіть напряму в задній порт материнської плати замість монітора чи зовнішнього хабу."
-        }
-        "Move to a CPU-direct rear USB port (usually upper rear I/O) away from audio/webcam/USB storage." => {
-            "Перенесіть у прямий до ЦП задній порт USB (зазвичай верхня панель), подалі від аудіо/камери/дисків."
-        }
-        "Move high-bandwidth audio/webcam/USB drive to a different USB controller bank." => {
-            "Перепідключіть аудіо/вебкамеру/USB-накопичувач на інший контролер USB."
-        }
-        "Set USB power control to 'on' (disable autosuspend) if pointer wakes sluggishly." => {
-            "Встановіть керування живленням USB у 'on' (вимкніть автопризупинення), якщо миша прокидається із затримкою."
-        }
-        "Direct clean path." => "Прямий чистий шлях.",
-        other => other,
-    }
-    .to_string()
-}
-
-fn translate_pcie_note_uk(s: &str) -> String {
-    s.replace("Integrated / no PCIe slot link", "Інтегрований / без слоту PCIe")
-        .replace("Full link", "Повний канал")
-        .replace("Link width downgraded:", "Ширина каналу знижена:")
-        .replace("active (device supports", "активно (пристрій підтримує")
-        .replace("Idle power-saving speed (", "Енергоощадна швидкість у простої (")
-        .replace(", full ", ", повна ширина ")
-        .replace(" width; max ", "; макс. ")
-        .replace("Link speed ", "Швидкість каналу ")
-        .replace("(device max ", "(макс. пристрою ")
-}
-
-fn translate_pcie_advice_uk(s: &str) -> String {
-    match s {
-        "Ensure the GPU is in the primary top x16 CPU slot and check BIOS/riser seating." => {
-            "Переконайтесь, що ГП вставлено у верхній слот x16 ЦП, і перевірте контакт або райзер."
-        }
-        "Check M.2 slot lane sharing in motherboard manual (chipset/SATA sharing)." => {
-            "Перевірте розподіл ліній M.2 у посібнику материнської плати."
-        }
-        "Verify M.2/PCIe slot generation (CPU-direct Gen4/Gen5 vs chipset Gen3 slot)." => {
-            "Перевірте покоління слоту M.2/PCIe (прямий Gen4/Gen5 ЦП або чипсетний Gen3)."
-        }
-        other => other,
-    }
-    .to_string()
-}
-
-fn translate_gpu_card_name_uk(s: &str) -> String {
-    match s {
-        "NVIDIA graphics" => "Графіка NVIDIA".into(),
-        "AMD Radeon graphics" => "Графіка AMD Radeon".into(),
-        "Intel graphics" => "Графіка Intel".into(),
-        _ => s.to_string(),
-    }
-}
-
-fn translate_gpu_issue_uk(s: &str) -> String {
-    match s {
-        "No hardware GPU driver detected (llvmpipe/software fallback risk)" => {
-            "Не виявлено апаратного драйвера ГП (ризик програмного рендерингу llvmpipe)".into()
-        }
-        "No Vulkan ICD JSON files found in /usr/share/vulkan/icd.d" => {
-            "Не знайдено JSON-файлів Vulkan ICD у /usr/share/vulkan/icd.d".into()
-        }
-        "Display link / HDMI CED or DP symbol errors detected (try a shorter certified cable)" => {
-            "Виявлено помилки каналу дисплея HDMI CED або DP (спробуйте коротший сертифікований кабель)".into()
-        }
-        other => other.to_string(),
-    }
-}
-
-fn translate_vram_error_uk(s: &str) -> String {
-    s.replace("uncorrectable RAS VRAM error(s)", "невиправних помилок RAS VRAM")
-        .replace("uncorrectable remapped VRAM rows", "невиправних переназначених рядків VRAM")
-}
-
-fn translate_vram_skip_uk(s: &str) -> String {
-    match s {
-        "Skipped on offscreen platform (no hardware VRAM context)." => {
-            "Пропущено на позаекранній платформі (немає апаратного контексту VRAM).".into()
-        }
-        "No active X11 display for OpenGL VRAM context." => {
-            "Немає активного X11-дисплея для контексту OpenGL VRAM.".into()
-        }
-        "Skipped (unverified: OpenGL/GLX libraries unavailable)." => {
-            "Пропущено (не перевірено: бібліотеки OpenGL/GLX недоступні).".into()
-        }
-        "Skipped (unverified: GLX symbols unavailable in active runtime)." => {
-            "Пропущено (не перевірено: символи GLX недоступні).".into()
-        }
-        "Skipped: could not open X11 display for GLX context." => {
-            "Пропущено: не вдалося відкрити X11-дисплей для контексту GLX.".into()
-        }
-        "Skipped: no GLX Pbuffer FBConfig available." => {
-            "Пропущено: немає доступної конфігурації GLX Pbuffer FBConfig.".into()
-        }
-        "Skipped: offscreen OpenGL pbuffer unavailable." => {
-            "Пропущено: позаекранний буфер OpenGL pbuffer недоступний.".into()
-        }
-        "Skipped: OpenGL context unavailable." => {
-            "Пропущено: контекст OpenGL недоступний.".into()
-        }
-        "Skipped (unverified: OpenGL buffer readback API unavailable in active context)." => {
-            "Пропущено (не перевірено: API зворотної перевірки буфера OpenGL недоступне).".into()
-        }
-        "Skipped (unverified: could not allocate test GPU buffer)." => {
-            "Пропущено (не перевірено: не вдалося виділити тестовий буфер ГП).".into()
-        }
-        _ => {
-            if let Some(rest) = s.strip_prefix("Software renderer (") {
-                if let Some((ren, _)) = rest.split_once(") active") {
-                    return format!(
-                        "Активний програмний рендерер ({ren}) — фізичну перевірку VRAM пропущено."
+    if let Some(rest) = s.strip_prefix("Idle power-saving speed (") {
+        if let Some((spd, rest2)) = rest.split_once(", full ") {
+            if let Some((width, rest3)) = rest2.split_once(" width; max ") {
+                if let Some(max_spd) = rest3.strip_suffix(')') {
+                    return fmt_tpl(
+                        tr("Idle power-saving speed ({0}, full {1} width; max {2})"),
+                        &[spd, width, max_spd],
                     );
                 }
             }
-            s.to_string()
         }
     }
-}
-
-fn translate_dsc_uk(s: &str) -> String {
-    match s {
-        "DSC Active" => "DSC активне".into(),
-        "Uncompressed" => "Без стиснення".into(),
-        "Unknown" => "Невідомо".into(),
-        other => other.to_string(),
+    if let Some(rest) = s.strip_prefix("Link speed ") {
+        if let Some((cur, rest2)) = rest.split_once(" (device max ") {
+            if let Some(max_v) = rest2.strip_suffix(')') {
+                return fmt_tpl(tr("Link speed {0} (device max {1})"), &[cur, max_v]);
+            }
+        }
     }
+    s.replace(
+        "Integrated / no PCIe slot link",
+        tr("Integrated / no PCIe slot link"),
+    )
+    .replace("Full link", tr("Full link"))
 }
 
-fn translate_cable_uk(s: &str) -> String {
+fn translate_pcie_advice(s: &str) -> String {
+    tr_dyn_or(s).into_owned()
+}
+
+fn translate_gpu_issue(s: &str) -> String {
+    tr_dyn_or(s).into_owned()
+}
+
+fn translate_vram_error(s: &str) -> String {
+    s.replace(
+        "uncorrectable RAS VRAM error(s)",
+        tr("uncorrectable RAS VRAM error(s)"),
+    )
+    .replace(
+        "uncorrectable remapped VRAM rows",
+        tr("uncorrectable remapped VRAM rows"),
+    )
+}
+
+fn translate_vram_skip(s: &str) -> String {
+    let exact = tr_dyn_or(s);
+    if exact.as_ref() != s {
+        return exact.into_owned();
+    }
+    if let Some(rest) = s.strip_prefix("Software renderer (") {
+        if let Some((ren, _)) = rest.split_once(") active") {
+            return tr("Software renderer ({0}) active — physical VRAM check skipped.")
+                .replace("{0}", ren);
+        }
+    }
+    s.to_string()
+}
+
+fn translate_cable(s: &str) -> String {
     if s == "OK" {
-        return "ОК".into();
+        return tr("OK").to_string();
     }
     if let Some(rest) = s.strip_prefix("Warning: ") {
         if let Some((n, _)) = rest.split_once(" link errors detected") {
-            return format!("Увага: виявлено {n} помилок каналу");
+            return tr("Warning: {0} link errors detected").replace("{0}", n);
         }
     }
     s.to_string()
 }
 
-fn translate_audio_issues_uk(issues: &[String]) -> String {
+fn translate_audio_issues(issues: &[String]) -> String {
     issues
         .iter()
         .map(|s| {
-            if s == "Default audio output is Dummy Output (auto_null) — no real sound device active." {
-                "Типовий аудіовихід — фіктивний (auto_null): реальний звуковий пристрій не активний.".into()
-            } else if let Some(rest) = s.strip_prefix("Audio service ") {
-                rest.replace(" is ", ": стан — ").replace("Audio service ", "Аудіослужба ")
-            } else if let Some(rest) = s.strip_prefix("Bluetooth headset in low-quality HFP/HSP call profile (") {
+            let exact = tr_dyn_or(s);
+            if exact.as_ref() != s {
+                return exact.into_owned();
+            }
+            if let Some(rest) = s.strip_prefix("Audio service ") {
+                if let Some((svc, state)) = rest.split_once(" is ") {
+                    let st = translate_status_word(state.trim_end_matches('.'));
+                    return fmt_tpl(tr("Audio service {0} is {1}."), &[svc, &st]);
+                }
+            }
+            if let Some(rest) = s.strip_prefix("Bluetooth headset in low-quality HFP/HSP call profile (") {
                 let name = rest.strip_suffix(").").unwrap_or(rest);
-                format!("Гарнітура Bluetooth у низькоякісному профілі дзвінків HFP/HSP ({name}).")
-            } else {
-                s.clone()
+                return tr("Bluetooth headset in low-quality HFP/HSP call profile ({0}).")
+                    .replace("{0}", name);
             }
+            s.clone()
         })
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-fn translate_bt_issues_uk(issues: &[String]) -> String {
+fn translate_bt_issues(issues: &[String]) -> String {
     issues
         .iter()
-        .map(|s| {
-            if s == "Bluetooth firmware download recovery failed (-19) on USB controller (btusb)." {
-                "Помилка відновлення завантаження прошивки Bluetooth (-19) на USB-контролері (btusb).".into()
-            } else {
-                s.clone()
-            }
-        })
+        .map(|s| tr_dyn_or(s).into_owned())
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-fn translate_bt_tip_uk(tip: &str) -> String {
-    if tip.starts_with("Intel AX200/AX201 Bluetooth controllers") {
-        "Контролери Bluetooth Intel AX200/AX201 можуть блокуватись після теплого перезавантаження з іншої ОС. Повністю вимкніть живлення на 10 секунд (холодний старт), щоб скинути USB-модуль Bluetooth.".into()
-    } else {
-        tip.to_string()
+fn translate_bt_tip(tip: &str) -> String {
+    let exact = tr_dyn_or(tip);
+    if exact.as_ref() != tip {
+        return exact.into_owned();
     }
+    if tip.starts_with("Intel AX200/AX201 Bluetooth controllers") {
+        return tr("Intel AX200/AX201 Bluetooth controllers can enter a USB radio lockup after a warm reboot from another OS. Perform a full power-off for 10 seconds (cold boot) to reset the USB Bluetooth controller.").to_string();
+    }
+    tip.to_string()
 }
 
-fn translate_net_status_uk(s: &str) -> String {
-    if s == "Reachable (DNS resolved)" {
-        return "Доступний (DNS працює)".into();
-    }
-    if s == "Skipped (offline/fast scan)" {
-        return "Пропущено (офлайн/швидке сканування)".into();
+fn translate_net_status(s: &str) -> String {
+    let exact = tr_dyn_or(s);
+    if exact.as_ref() != s {
+        return exact.into_owned();
     }
     if let Some(rest) = s.strip_prefix("Unreachable (DNS lookup timed out after ") {
         let secs = rest.strip_suffix(')').unwrap_or(rest);
-        return format!("Недоступний (тайм-аут запиту DNS після {secs})");
+        return tr("Unreachable (DNS lookup timed out after {0})").replace("{0}", secs);
     }
     if let Some(e) = s.strip_prefix("Unreachable (") {
         let inner = e.strip_suffix(')').unwrap_or(e);
-        return format!("Недоступний ({inner})");
+        return tr("Unreachable ({0})").replace("{0}", inner);
     }
     s.to_string()
 }
 
-fn translate_net_issues_uk(issues: &[String]) -> String {
+fn translate_net_issues(issues: &[String]) -> String {
     issues
         .iter()
-        .map(|s| match s.as_str() {
-            "No active network link (Ethernet unplugged or Wi-Fi disconnected)." => {
-                "Немає активного мережевого каналу (кабель Ethernet витягнуто або Wi-Fi вимкнено).".into()
-            }
-            "Link is up, but no default router/gateway route was found." => {
-                "Канал активний, але не знайдено маршрут типового шлюзу/роутера.".into()
-            }
-            "No DNS nameservers configured in /etc/resolv.conf." => {
-                "DNS-сервери не налаштовані у /etc/resolv.conf.".into()
-            }
-            "Possible stuck VPN DNS routing (~.) with VPN interface down." => {
-                "Ймовірно зависла маршрутизація VPN DNS (~.) за вимкненого VPN-інтерфейсу.".into()
-            }
-            other => other.to_string(),
-        })
+        .map(|s| tr_dyn_or(s).into_owned())
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-fn translate_storage_notes_uk(notes: &[String]) -> String {
+fn translate_storage_notes(notes: &[String]) -> String {
     notes
         .iter()
         .map(|s| {
-            if s == "dpkg --audit reported unconfigured/broken packages." {
-                return "dpkg --audit виявив ненастроєні або пошкоджені пакунки.".into();
-            }
-            if s == "apt-get check reported broken dependencies." {
-                return "apt-get check виявив порушені залежності.".into();
+            let exact = tr_dyn_or(s);
+            if exact.as_ref() != s {
+                return exact.into_owned();
             }
             if let Some(rest) = s.strip_prefix("Root filesystem (/) is low on space (") {
-                return format!("На кореневому розділі (/) мало місця ({rest}")
-                    .replace(" used, ", " зайнято, ")
-                    .replace(" MB free).", " МБ вільно).");
+                if let Some((pct, mb_rest)) = rest.split_once("% used, ") {
+                    if let Some(mb) = mb_rest.strip_suffix(" MB free).") {
+                        return fmt_tpl(
+                            tr("Root filesystem (/) is low on space ({0}% used, {1} MB free)."),
+                            &[pct, mb],
+                        );
+                    }
+                }
             }
             if let Some(rest) = s.strip_prefix("/boot/efi is critically low on space (") {
-                return format!("На /boot/efi критично мало місця ({rest}")
-                    .replace(" MB free).", " МБ вільно).");
+                if let Some(mb) = rest.strip_suffix(" MB free).") {
+                    return tr("/boot/efi is critically low on space ({0} MB free).")
+                        .replace("{0}", mb);
+                }
             }
             if let Some(st) = s.strip_prefix("SSD TRIM timer (fstrim.timer) is ") {
                 let st = st.trim_end_matches('.');
-                return format!(
-                    "Таймер SSD TRIM (fstrim.timer): {}.",
-                    translate_status_word_uk(st)
-                );
+                return tr("SSD TRIM timer (fstrim.timer) is {0}.")
+                    .replace("{0}", &translate_status_word(st));
             }
             if let Some(rest) = s.strip_prefix("Read-only NTFS drive(s) detected (") {
                 let devs = rest.split("):").next().unwrap_or("");
-                return format!(
-                    "Виявлено томи NTFS лише для читання ({devs}): швидкий запуск або гібернація іншої ОС блокує розділи NTFS. Повністю вимкніть іншу ОС для безпечного запису."
-                );
+                return tr("Read-only NTFS drive(s) detected ({0}): dual-boot OS Fast Startup / hibernation leaves NTFS partitions locked read-only. Shut down the other OS fully (disable Fast Startup) to write safely.")
+                    .replace("{0}", devs);
             }
             s.clone()
         })
@@ -3138,34 +3756,41 @@ fn translate_storage_notes_uk(notes: &[String]) -> String {
         .join(" ")
 }
 
-fn translate_ram_issues_uk(issues: &[String]) -> String {
+fn translate_ram_issues(issues: &[String]) -> String {
     issues
         .iter()
         .map(|s| {
-            if s == "Machine Check Exception (MCE) memory hardware errors logged." {
-                return "Зафіксовано апаратні помилки пам'яті Machine Check Exception (MCE).".into();
-            }
-            if s == "RAM appears to be running in Single-channel mode (reduced memory bandwidth)." {
-                return "Схоже, ОЗП працює в одноканальному режимі (знижена пропускна здатність).".into();
+            let exact = tr_dyn_or(s);
+            if exact.as_ref() != s {
+                return exact.into_owned();
             }
             if let Some(rest) = s.strip_prefix("EDAC reported ") {
                 if let Some((n, _)) = rest.split_once(" uncorrectable hardware memory error(s)!") {
-                    return format!("EDAC зафіксував невиправних апаратних помилок пам'яті: {n}!");
+                    return tr("EDAC reported {0} uncorrectable hardware memory error(s)!")
+                        .replace("{0}", n);
                 }
                 if let Some((n, _)) = rest.split_once(" correctable memory ECC error(s).") {
-                    return format!("EDAC зафіксував виправних помилок ECC пам'яті: {n}.");
+                    return tr("EDAC reported {0} correctable memory ECC error(s).")
+                        .replace("{0}", n);
                 }
             }
             if let Some(rest) = s.strip_prefix("Kernel recorded ") {
-                if let Some((n, _)) = rest.split_once(" out-of-memory (OOM) process kill(s) this boot.") {
-                    return format!("Ядро зафіксувало аварійних завершень процесів (OOM) за це завантаження: {n}.");
+                if let Some((n, _)) =
+                    rest.split_once(" out-of-memory (OOM) process kill(s) this boot.")
+                {
+                    return tr("Kernel recorded {0} out-of-memory (OOM) process kill(s) this boot.")
+                        .replace("{0}", n);
                 }
             }
-            if s.contains(" running at ") && s.contains(" below rated ") {
-                return s
-                    .replace(" running at ", " працює на ")
-                    .replace(" below rated ", " замість номінальних ")
-                    .replace(" (check XMP/EXPO in BIOS).", " (перевірте XMP/EXPO в BIOS).");
+            if let Some((loc, rest)) = s.split_once(" running at ") {
+                if let Some((conf, rest2)) = rest.split_once(" below rated ") {
+                    if let Some(rated) = rest2.strip_suffix(" (check XMP/EXPO in BIOS).") {
+                        return fmt_tpl(
+                            tr("{0} running at {1} below rated {2} (check XMP/EXPO in BIOS)."),
+                            &[loc, conf, rated],
+                        );
+                    }
+                }
             }
             s.clone()
         })
@@ -3173,26 +3798,22 @@ fn translate_ram_issues_uk(issues: &[String]) -> String {
         .join(" ")
 }
 
-fn translate_doctor_summary_uk(s: &str) -> String {
-    if s == "All shell checks OK" {
-        return "Усі перевірки оболонки ОК".into();
-    }
-    if s == "Skipped in test environment." {
-        return "Пропущено в тестовому середовищі.".into();
-    }
-    if s == "nfua-shell not found." {
-        return "nfua-shell не знайдено.".into();
-    }
-    if s == "nfua-shell --doctor failed." {
-        return "nfua-shell --doctor завершився з помилкою.".into();
+fn translate_doctor_summary(s: &str) -> String {
+    let exact = tr_dyn_or(s);
+    if exact.as_ref() != s {
+        return exact.into_owned();
     }
     if let Some((n, _)) = s.split_once(" issue(s) reported") {
-        if let Ok(cnt) = n.trim().parse::<i64>() {
-            return format!(
-                "Виявлено {} {}",
-                cnt,
-                uk_plural(cnt, "проблему", "проблеми", "проблем")
-            );
+        let trimmed = n.trim();
+        if let Ok(cnt) = trimmed.parse::<i64>() {
+            if is_uk() {
+                return format!(
+                    "Виявлено {} {}",
+                    cnt,
+                    uk_plural(cnt, "проблему", "проблеми", "проблем")
+                );
+            }
+            return tr("{0} issue(s) reported").replace("{0}", trimmed);
         }
     }
     s.to_string()

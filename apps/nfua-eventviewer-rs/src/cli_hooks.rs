@@ -5,7 +5,7 @@
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use nfua_common_rs::{config, ipc, paths, theme};
 use serde_json::{json, Map, Value};
@@ -91,6 +91,14 @@ struct KeyMeta {
 }
 
 const WATCHER_KEYS: &[KeyMeta] = &[
+    KeyMeta {
+        name: "enabled",
+        kind: "bool",
+        takes: "on/off",
+        help: "enable the resident Event Viewer tray watcher (opt-in)",
+        read_only: false,
+        why: "",
+    },
     KeyMeta {
         name: "badge_levels",
         kind: "custom",
@@ -223,6 +231,7 @@ const WATCHER_KEYS: &[KeyMeta] = &[
 
 pub fn watcher_defaults() -> Map<String, Value> {
     let mut m = Map::new();
+    m.insert("enabled".into(), json!(false));
     m.insert("badge_levels".into(), json!(["critical", "error"]));
     m.insert("inbox_levels".into(), json!([]));
     m.insert("show_icon".into(), json!("critical"));
@@ -250,6 +259,22 @@ pub fn load_watcher_settings() -> Map<String, Value> {
         }
     }
     eff
+}
+
+/// Returns true only when `watcher.json` explicitly enables the tray watcher (`"enabled": true`).
+/// Fresh installs with missing or empty config default to `false` (opt-in).
+pub fn is_watcher_enabled_at(path: &Path) -> bool {
+    if !path.exists() {
+        return false;
+    }
+    config::read(path)
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+pub fn is_watcher_enabled() -> bool {
+    is_watcher_enabled_at(&watcher_config_path())
 }
 
 pub fn add_tray_ignore_rule(source: &str, event_id: Option<u16>) -> Result<Value, String> {
@@ -280,6 +305,7 @@ fn find_watcher_pid() -> Option<u32> {
     let cmdline = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     if cmdline.windows(10).any(|w| w == b"watcher.py")
         || cmdline.windows(11).any(|w| w == b"evt-watcher")
+        || cmdline.windows(13).any(|w| w == b"nfua-evtwatch")
     {
         Some(pid)
     } else {
@@ -407,7 +433,9 @@ fn parse_setting_value(key: &str, raw: &str) -> Result<Value, String> {
                 Err("must be one of: critical, errors, always".into())
             }
         }
-        "notify_critical" | "ignore_selftest" | "ignore_automation_sessions" => parse_bool(raw),
+        "enabled" | "notify_critical" | "ignore_selftest" | "ignore_automation_sessions" => {
+            parse_bool(raw)
+        }
         "dedup_minutes" => parse_num(raw, 0.0, 1440.0),
         "inbox_per_hour" | "notify_per_hour" | "context_lines" => parse_int(raw, 0, 1000),
         "context_delay_seconds" => parse_num(raw, 0.0, 300.0),
@@ -436,6 +464,7 @@ pub fn build_status_json() -> Value {
         .collect();
     json!({
         "app": "nfua-eventviewer-watcher",
+        "enabled": is_watcher_enabled(),
         "running": pid.is_some(),
         "pid": pid.unwrap_or(0),
         "config": cfg_path.display().to_string(),
@@ -734,6 +763,9 @@ mod tests {
             json!(["critical", "warning"])
         );
         assert!(parse_setting_value("badge_levels", "bogus").is_err());
+        assert_eq!(parse_setting_value("enabled", "on").unwrap(), json!(true));
+        assert_eq!(parse_setting_value("enabled", "off").unwrap(), json!(false));
+        assert!(parse_setting_value("enabled", "maybe").is_err());
         assert_eq!(
             parse_setting_value("notify_critical", "off").unwrap(),
             json!(false)
@@ -769,5 +801,39 @@ mod tests {
         assert_eq!(o.embed_into, Some(0x1234));
         assert_eq!(o.since_usec, Some(1_700_000_000_000_000));
         assert_eq!(o.theme_override.as_deref(), Some("light"));
+    }
+
+    #[test]
+    fn test_watcher_opt_in_default_off_and_explicit_enable() {
+        assert_eq!(watcher_defaults().get("enabled"), Some(&json!(false)));
+
+        let dir = PathBuf::from(format!(
+            "/tmp/nfua-eventviewer-optin-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("watcher.json");
+
+        // Missing file -> default off
+        assert!(!is_watcher_enabled_at(&cfg));
+
+        // Empty JSON object -> default off
+        fs::write(&cfg, "{}").unwrap();
+        assert!(!is_watcher_enabled_at(&cfg));
+
+        // Explicitly false -> off
+        fs::write(&cfg, r#"{"enabled": false}"#).unwrap();
+        assert!(!is_watcher_enabled_at(&cfg));
+
+        // Wrong type -> fail-safe off
+        fs::write(&cfg, r#"{"enabled": "true"}"#).unwrap();
+        assert!(!is_watcher_enabled_at(&cfg));
+
+        // Explicitly enabled -> on
+        fs::write(&cfg, r#"{"enabled": true}"#).unwrap();
+        assert!(is_watcher_enabled_at(&cfg));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -13,6 +13,10 @@ pub fn is_uk() -> bool {
     matches!(nfua_common_rs::i18n::current_locale(), "uk" | "uk_UA" | "uk-UA")
 }
 
+pub fn is_en() -> bool {
+    matches!(nfua_common_rs::i18n::current_locale(), "en" | "en_US" | "en-US" | "en_GB" | "en-GB")
+}
+
 pub fn uk_plural(n: usize, one: &'static str, few: &'static str, many: &'static str) -> &'static str {
     let mod100 = n % 100;
     if (11..=14).contains(&mod100) {
@@ -254,6 +258,218 @@ pub fn tr(key: &'static str) -> &'static str {
         "Delete selected key or value" => "Видалити вибраний розділ або параметр",
         "Refresh tree and values" => "Оновити дерево та параметри",
 
+        // Multi-language dynamic templates, change actions, tooltips, and error fallbacks
+        "+{0} more" => "+ще {0}",
+        "To go on, type {0} below:" => "Щоб продовжити, введіть {0} нижче:",
+        "Changing {0} can break this PC's setup. Are you sure you want to change it?" => {
+            "Зміна «{0}» може порушити налаштування цього ПК. Ви впевнені, що хочете продовжити?"
+        }
+        "{0} is protected: the Registry Editor does not change it." => {
+            "«{0}» захищено: Редактор реєстру не змінює цей параметр."
+        }
+        "{0}: are you sure you want to change it?" => {
+            "«{0}»: ви впевнені, що хочете змінити це?"
+        }
+        "The change was not made: {0}" => "Зміну не внесено: {0}",
+        "The value {0} no longer exists (View > Refresh)." => {
+            "Параметр {0} більше не існує (Вигляд > Оновити)."
+        }
+        "{0} cannot be edited here: {1}" => "{0} не можна редагувати тут: {1}",
+        "Saved through {0}'s own --set, which checks the value." => {
+            "Зберігається через власний параметр --set програми {0}, яка перевіряє значення."
+        }
+        "Adding a value in {0} can break this PC's setup. Are you sure?" => {
+            "Додавання параметра в «{0}» може порушити налаштування цього ПК. Ви впевнені?"
+        }
+        "Cannot undo an earlier change because change #{0} ({1}) did not finish cleanly." => {
+            "Не вдається скасувати ранішу зміну, оскільки зміна #{0} ({1}) не завершилася чисто."
+        }
+        "Undo \"{0}\" of {1} ({2})?" => "Скасувати «{0}» для {1} ({2})?",
+        "{0} It changes a protected setting." => "{0} Це змінює захищене налаштування.",
+        "Cannot export to {0}: {1}" => "Не вдається експортувати до {0}: {1}",
+        "Cannot import {0}: {1}" => "Не вдається імпортувати {0}: {1}",
+        "Cannot import {0}: the file has errors." => {
+            "Не вдається імпортувати {0}: файл містить помилки."
+        }
+        "{0} holds nothing that differs from the registry: nothing to import." => {
+            "{0} не містить змін щодо реєстру: нічого імпортувати."
+        }
+        "Cannot import {0}: every key it changes is read-only here. Nothing was written." => {
+            "Не вдається імпортувати {0}: усі змінювані ним розділи доступні лише для читання. Нічого не записано."
+        }
+        "Cannot import {0}: nothing was written to the registry." => {
+            "Не вдається імпортувати {0}: до реєстру нічого не записано."
+        }
+        "Keys and values contained in {0} have been successfully added to the registry." => {
+            "Розділи та параметри з {0} успішно додано до реєстру."
+        }
+        "Use instead: {0}" => "Використовуйте замість цього: {0}",
+        "careful: {0}" => "обережно: {0}",
+        "Modify" => "Зміна",
+        "New value" => "Новий параметр",
+        "Rename value" => "Перейменування параметра",
+        "Rename key" => "Перейменування розділу",
+        "Delete value" => "Видалення параметра",
+        "Delete key" => "Видалення розділу",
+        "Import {0}" => "Імпорт {0}",
+        "protected setting" => "захищене налаштування",
+        "protected settings" => "захищених налаштувань",
+        "{0} changes {1} value. Nothing has been written yet; the old values go to the undo journal first." => {
+            "{0} змінює {1} параметр. Нічого ще не записано; старі значення спочатку потраплять у журнал скасування."
+        }
+        "{0} changes {1} values. Nothing has been written yet; the old values go to the undo journal first." => {
+            "{0} змінює {1} параметрів. Нічого ще не записано; старі значення спочатку потраплять у журнал скасування."
+        }
+        "{0} value goes back to what it was before." => {
+            "{0} параметр повернеться до попереднього стану."
+        }
+        "{0} values go back to what they were before." => {
+            "{0} параметрів повернуться до попереднього стану."
+        }
+        "{0} of them changed again since (by another program or later edit): undo puts the old value back anyway." => {
+            "{0} з них знову змінилися після того (іншою програмою або пізнішим редагуванням): скасування все одно поверне попереднє значення."
+        }
+        "Deleting certain registry values could cause system instability. Are you sure you want to permanently delete this value?" => {
+            "Видалення деяких параметрів реєстру може спричинити нестабільність системи. Ви впевнені, що хочете остаточно видалити цей параметр?"
+        }
+        "Deleting certain registry values could cause system instability. Are you sure you want to permanently delete these values?" => {
+            "Видалення деяких параметрів реєстру може спричинити нестабільність системи. Ви впевнені, що хочете остаточно видалити ці параметри?"
+        }
+        "{0} changes {1} protected setting of this PC. Are you sure you want to import it?" => {
+            "{0} змінює {1} захищене налаштування цього ПК. Ви впевнені, що хочете імпортувати файл?"
+        }
+        "{0} changes {1} protected settings of this PC. Are you sure you want to import it?" => {
+            "{0} змінює {1} захищених налаштувань цього ПК. Ви впевнені, що хочете імпортувати файл?"
+        }
+
+        // Value tooltips & array element names
+        "strings" => "рядків",
+        "32-bit integers" => "32-розрядних цілих",
+        "unsigned 32-bit integers" => "беззнакових 32-розрядних цілих",
+        "booleans" => "логічних значень",
+        "doubles" => "дійсних чисел",
+        "64-bit integers" => "64-розрядних цілих",
+        "unsigned 64-bit integers" => "беззнакових 64-розрядних цілих",
+        "16-bit integers" => "16-розрядних цілих",
+        "unsigned 16-bit integers" => "беззнакових 16-розрядних цілих",
+        "bytes" => "байтів",
+        "A boolean (true / false), shown as a DWORD: 1 = true, 0 = false." => {
+            "Логічне значення (true / false), показано як DWORD: 1 = true, 0 = false."
+        }
+        "A floating point number (double), shown as a string." => {
+            "Дійсне число з плаваючою комою (double), показано як рядок."
+        }
+        "A signed 32-bit integer." => "Ціле 32-розрядне число зі знаком.",
+        "An unsigned 32-bit integer." => "Беззнакове 32-розрядне ціле число.",
+        "A signed 16-bit integer." => "Ціле 16-розрядне число зі знаком.",
+        "An unsigned 16-bit integer." => "Беззнакове 16-розрядне ціле число.",
+        "A byte (0 to 255)." => "Байт (від 0 до 255).",
+        "A signed 64-bit integer." => "Ціле 64-розрядне число зі знаком.",
+        "An unsigned 64-bit integer." => "Беззнакове 64-розрядне ціле число.",
+        "An app setting that is a JSON object or a mixed list: read-only here." => {
+            "Параметр програми, що є JSON-об'єктом або змішаним списком: тут лише для читання."
+        }
+        "An array of mixed types ({0}): shown as REG_MULTI_SZ, read-only here." => {
+            "Масив змішаних типів ({0}): показано як REG_MULTI_SZ, тут лише для читання."
+        }
+        "An array of {0}, one item per line." => "Масив ({0}), по одному елементу на рядок.",
+        "A GVariant of type {0}, edited as GVariant text." => {
+            "GVariant типу {0}, редагується як текст GVariant."
+        }
+
+        // Dynamic store & validation templates
+        "Value data is empty." => "Дані параметра порожні.",
+        "A boolean takes 1 (true) or 0 (false)." => {
+            "Логічний параметр приймає 1 (true) або 0 (false)."
+        }
+        "Not a finite number." => "Число не є скінченним.",
+        "Not an integer type: {0}" => "Не цілочисловий тип: {0}",
+        "{0} is not a hexadecimal number." => "{0} не є шістнадцятковим числом.",
+        "{0} is not a decimal number." => "{0} не є десятковим числом.",
+        "{0} is not a {1} number." => "{0} не є {1} числом.",
+        "The number must be between {0} and {1} for this type." => {
+            "Число для цього типу має бути від {0} до {1}."
+        }
+        "{0} is not a number (use a point for decimals)." => {
+            "{0} не є числом (використовуйте крапку для десяткових дробів)."
+        }
+        "Items of type {0} cannot be typed here." => {
+            "Елементи типу {0} тут не можна вводити вручну."
+        }
+        "Not a GVariant of type {0}" => "Не є GVariant типу {0}",
+        "HKEY_LOCAL_MACHINE\\SOFTWARE\\NFUA shows the system-wide NFUA OS defaults from {0}: they belong to the installed packages and would need root, which the Registry Editor never uses." => {
+            "HKEY_LOCAL_MACHINE\\SOFTWARE\\NFUA показує загальносистемні типові налаштування NFUA OS із {0}: вони належать встановленим пакункам і потребували б прав root, яких Редактор реєстру ніколи не використовує."
+        }
+        "The dconf database {0} cannot be read: {1}" => {
+            "Не вдається прочитати базу dconf {0}: {1}"
+        }
+        "A name cannot be empty or contain \"/\" or \"\\\"." => {
+            "Ім'я не може бути порожнім або містити «/» чи «\\»."
+        }
+        "A dconf value name cannot be empty or contain \"/\"." => {
+            "Ім'я параметра dconf не може бути порожнім або містити «/»."
+        }
+        "dconf cannot store a JSON value." => "dconf не може зберігати JSON-значення.",
+        "dconf encoding failed: {0}" => "Помилка кодування dconf: {0}",
+        "dconf did not take the change: {0}" => "dconf не прийняв зміну: {0}",
+        "The session bus cannot be reached: {0}" => {
+            "Не вдається підключитися до шини сесії: {0}"
+        }
+        "No NFUA OS settings folder is set." => "Теку налаштувань NFUA OS не задано.",
+        "This key is a settings folder: values live inside a settings file's key (for example NFUA\\wm\\config)." => {
+            "Цей розділ є текою налаштувань: параметри містяться всередині розділу файлу налаштувань (наприклад, NFUA\\wm\\config)."
+        }
+        "A value name cannot be empty." => "Ім'я параметра не може бути порожнім.",
+        "{0} looks like a secret: such values are hidden here on purpose and are changed only in their own app." => {
+            "{0} виглядає як секрет: такі значення приховані тут навмисно і змінюються лише у власній програмі."
+        }
+        "Values live inside a settings file's key." => {
+            "Параметри містяться всередині розділу файлу налаштувань."
+        }
+        "Settings files left out: {0}" => "Пропущені файли налаштувань: {0}",
+        "{0} is a symbolic link: not written." => "{0} є символічним посиланням: не записано.",
+        "{0} is not a regular file." => "{0} не є звичайним файлом.",
+        "{0} is too large to edit here." => "{0} завеликий для редагування тут.",
+        "Not changed, the settings file is damaged: {0}" => {
+            "Не змінено, файл налаштувань пошкоджено: {0}"
+        }
+        "\"{0}\" is a value in the settings file, not a key." => {
+            "«{0}» є параметром у файлі налаштувань, а не розділом."
+        }
+        "\"{0}\" is a key in the settings file: a value cannot replace it." => {
+            "«{0}» є розділом у файлі налаштувань: параметр не може замінити його."
+        }
+        "Unknown registry store." => "Невідоме сховище реєстру.",
+        "The shell apps' keys are their own: new keys cannot be made here." => {
+            "Розділи програм оболонки є їхніми власними: створювати тут нові розділи не можна."
+        }
+        "The Registry Editor cannot create the key: the key name already exists." => {
+            "Редактор реєстру не може створити розділ: розділ із таким іменем уже існує."
+        }
+        "The shell apps' keys are their own: they cannot be deleted here." => {
+            "Розділи програм оболонки є їхніми власними: видаляти їх тут не можна."
+        }
+        "The shell apps' keys are their own: they cannot be renamed here." => {
+            "Розділи програм оболонки є їхніми власними: перейменовувати їх тут не можна."
+        }
+        "This key is a whole settings file of an app: it cannot be deleted here (change or delete its values instead)." => {
+            "Цей розділ є цілим файлом налаштувань програми: його не можна видалити тут (натомість змінюйте або видаляйте його параметри)."
+        }
+        "This key is a whole settings file of an app: it cannot be renamed here (change or delete its values instead)." => {
+            "Цей розділ є цілим файлом налаштувань програми: його не можна перейменувати тут (натомість змінюйте або видаляйте його параметри)."
+        }
+        "The Registry Editor cannot rename {0}. Specify a value name that is not empty." => {
+            "Редактор реєстру не може перейменувати {0}. Укажіть непорожнє ім'я параметра."
+        }
+        "The Registry Editor cannot rename {0}. The specified value name already exists. Type another name and try again." => {
+            "Редактор реєстру не може перейменувати {0}. Указане ім'я параметра вже існує. Введіть інше ім'я та повторіть спробу."
+        }
+        "The Registry Editor cannot rename {0}. The specified key name already exists. Type another name and try again." => {
+            "Редактор реєстру не може перейменувати {0}. Указане ім'я розділу вже існує. Введіть інше ім'я та повторіть спробу."
+        }
+        "Exported to {0}" => "Експортовано до {0}",
+        "Cannot find {0}" => "Не вдається знайти {0}",
+
         _ => key,
     }
 }
@@ -267,170 +483,105 @@ pub fn tr_col_new() -> &'static str {
 }
 
 pub fn plural_more(n: usize) -> String {
-    if is_uk() {
-        format!("+ще {n}")
-    } else {
-        format!("+{n} more")
-    }
+    tr("+{0} more").replace("{0}", &n.to_string())
 }
 
-pub fn format_confirm_prompt(word: &str) -> (&'static str, &'static str) {
-    if is_uk() {
-        ("Щоб продовжити, введіть ", " нижче:")
-    } else {
-        let _ = word;
-        ("To go on, type ", " below:")
-    }
+pub fn format_confirm_prompt(_word: &str) -> (&'static str, &'static str) {
+    tr("To go on, type {0} below:")
+        .split_once("{0}")
+        .unwrap_or((tr("To go on, type "), tr(" below:")))
 }
 
 pub fn format_change_break_pc(what: &str) -> String {
-    if is_uk() {
-        format!("Зміна «{what}» може порушити налаштування цього ПК. Ви впевнені, що хочете продовжити?")
-    } else {
-        format!("Changing {what} can break this PC's setup. Are you sure you want to change it?")
-    }
+    tr("Changing {0} can break this PC's setup. Are you sure you want to change it?")
+        .replace("{0}", what)
 }
 
 pub fn format_protected_refuse(what: &str) -> String {
-    if is_uk() {
-        format!("«{what}» захищено: Редактор реєстру не змінює цей параметр.")
-    } else {
-        format!("{what} is protected: the Registry Editor does not change it.")
-    }
+    tr("{0} is protected: the Registry Editor does not change it.").replace("{0}", what)
 }
 
 pub fn format_warn_sure(what: &str) -> String {
-    if is_uk() {
-        format!("«{what}»: ви впевнені, що хочете змінити це?")
-    } else {
-        format!("{what}: are you sure you want to change it?")
-    }
+    tr("{0}: are you sure you want to change it?").replace("{0}", what)
 }
 
 pub fn format_change_not_made(err: &str) -> String {
     let e = tr_dyn_or(err);
-    if is_uk() {
-        format!("Зміну не внесено: {e}")
-    } else {
-        format!("The change was not made: {e}")
-    }
+    tr("The change was not made: {0}").replace("{0}", &e)
 }
 
 pub fn format_value_missing(name: &str) -> String {
-    if is_uk() {
-        format!("Параметр {name} більше не існує (Вигляд > Оновити).")
-    } else {
-        format!("The value {name} no longer exists (View > Refresh).")
-    }
+    tr("The value {0} no longer exists (View > Refresh).").replace("{0}", name)
 }
 
 pub fn format_cannot_edit_here(name: &str, tooltip: &str) -> String {
     let tip = tr_dyn_or(tooltip);
-    if is_uk() {
-        format!("{name} не можна редагувати тут: {tip}")
-    } else {
-        format!("{name} cannot be edited here: {tip}")
-    }
+    tr("{0} cannot be edited here: {1}")
+        .replace("{0}", name)
+        .replace("{1}", &tip)
 }
 
 pub fn format_saved_via_app_set(app: &str) -> String {
-    if is_uk() {
-        format!("Зберігається через власний параметр --set програми {app}, яка перевіряє значення.")
-    } else {
-        format!("Saved through {app}'s own --set, which checks the value.")
-    }
+    tr("Saved through {0}'s own --set, which checks the value.").replace("{0}", app)
 }
 
 pub fn format_adding_value_break(key_name: &str) -> String {
-    if is_uk() {
-        format!("Додавання параметра в «{key_name}» може порушити налаштування цього ПК. Ви впевнені?")
-    } else {
-        format!("Adding a value in {key_name} can break this PC's setup. Are you sure?")
-    }
+    tr("Adding a value in {0} can break this PC's setup. Are you sure?").replace("{0}", key_name)
 }
 
 pub fn format_incomplete_undo(id: u64, what: &str) -> String {
     let w = change_what_tr(what);
-    if is_uk() {
-        format!("Не вдається скасувати ранішу зміну, оскільки зміна #{id} ({w}) не завершилася чисто.")
-    } else {
-        format!("Cannot undo an earlier change because change #{id} ({w}) did not finish cleanly.")
-    }
+    tr("Cannot undo an earlier change because change #{0} ({1}) did not finish cleanly.")
+        .replace("{0}", &id.to_string())
+        .replace("{1}", &w)
 }
 
 pub fn format_undo_question(what: &str, target: &str, time: &str) -> String {
     let w = change_what_tr(what);
-    if is_uk() {
-        format!("Скасувати «{w}» для {target} ({time})?")
-    } else {
-        format!("Undo \"{w}\" of {target} ({time})?")
-    }
+    tr("Undo \"{0}\" of {1} ({2})?")
+        .replace("{0}", &w)
+        .replace("{1}", target)
+        .replace("{2}", time)
 }
 
 pub fn format_undo_protected_suffix(text: &str) -> String {
-    if is_uk() {
-        format!("{text} Це змінює захищене налаштування.")
-    } else {
-        format!("{text} It changes a protected setting.")
-    }
+    tr("{0} It changes a protected setting.").replace("{0}", text)
 }
 
 pub fn format_cannot_export(dest: &str, err: &str) -> String {
     let e = tr_dyn_or(err);
-    if is_uk() {
-        format!("Не вдається експортувати до {dest}: {e}")
-    } else {
-        format!("Cannot export to {dest}: {e}")
-    }
+    tr("Cannot export to {0}: {1}")
+        .replace("{0}", dest)
+        .replace("{1}", &e)
 }
 
 pub fn format_cannot_import_err(src: &str, err: &str) -> String {
     let e = tr_dyn_or(err);
-    if is_uk() {
-        format!("Не вдається імпортувати {src}: {e}")
-    } else {
-        format!("Cannot import {src}: {e}")
-    }
+    tr("Cannot import {0}: {1}")
+        .replace("{0}", src)
+        .replace("{1}", &e)
 }
 
 pub fn format_import_has_errors(src: &str) -> String {
-    if is_uk() {
-        format!("Не вдається імпортувати {src}: файл містить помилки.")
-    } else {
-        format!("Cannot import {src}: the file has errors.")
-    }
+    tr("Cannot import {0}: the file has errors.").replace("{0}", src)
 }
 
 pub fn format_import_nothing_new(src: &str) -> String {
-    if is_uk() {
-        format!("{src} не містить змін щодо реєстру: нічого імпортувати.")
-    } else {
-        format!("{src} holds nothing that differs from the registry: nothing to import.")
-    }
+    tr("{0} holds nothing that differs from the registry: nothing to import.").replace("{0}", src)
 }
 
 pub fn format_import_all_readonly(src: &str) -> String {
-    if is_uk() {
-        format!("Не вдається імпортувати {src}: усі змінювані ним розділи доступні лише для читання. Нічого не записано.")
-    } else {
-        format!("Cannot import {src}: every key it changes is read-only here. Nothing was written.")
-    }
+    tr("Cannot import {0}: every key it changes is read-only here. Nothing was written.")
+        .replace("{0}", src)
 }
 
 pub fn format_import_nothing_written(src: &str) -> String {
-    if is_uk() {
-        format!("Не вдається імпортувати {src}: до реєстру нічого не записано.")
-    } else {
-        format!("Cannot import {src}: nothing was written to the registry.")
-    }
+    tr("Cannot import {0}: nothing was written to the registry.").replace("{0}", src)
 }
 
 pub fn format_import_success(src: &str) -> String {
-    if is_uk() {
-        format!("Розділи та параметри з {src} успішно додано до реєстру.")
-    } else {
-        format!("Keys and values contained in {src} have been successfully added to the registry.")
-    }
+    tr("Keys and values contained in {0} have been successfully added to the registry.")
+        .replace("{0}", src)
 }
 
 fn tr_static_probe(s: &str) -> &'static str {
@@ -484,10 +635,10 @@ pub fn tr_dyn_or(s: &str) -> Cow<'_, str> {
     if !probed.is_empty() {
         return Cow::Borrowed(probed);
     }
-    if !is_uk() {
+    if is_en() {
         return Cow::Borrowed(s);
     }
-    if let Some(t) = translate_dynamic_uk(s) {
+    if let Some(t) = translate_dynamic(s) {
         return Cow::Owned(t);
     }
     Cow::Borrowed(s)
@@ -603,56 +754,73 @@ fn guard_tool_uk(s: &str) -> &'static str {
     }
 }
 
+pub fn guard_reason_tr<'a>(s: &'a str) -> Cow<'a, str> {
+    let cat = nfua_common_rs::i18n::tr_dyn(s);
+    if cat.as_ref() != s {
+        return cat;
+    }
+    if is_uk() {
+        let uk = guard_reason_uk(s);
+        if !uk.is_empty() {
+            return Cow::Borrowed(uk);
+        }
+    }
+    Cow::Borrowed(s)
+}
+
+fn guard_tool_tr<'a>(s: &'a str) -> Cow<'a, str> {
+    let cat = nfua_common_rs::i18n::tr_dyn(s);
+    if cat.as_ref() != s {
+        return cat;
+    }
+    if is_uk() {
+        let uk = guard_tool_uk(s);
+        if !uk.is_empty() {
+            return Cow::Borrowed(uk);
+        }
+    }
+    Cow::Borrowed(s)
+}
+
 pub fn rule_text_tr(rule: &crate::guards::Rule) -> String {
-    if !is_uk() {
+    if is_en() {
         return rule.text();
     }
-    let r = guard_reason_uk(rule.reason);
-    let reason = if r.is_empty() { rule.reason } else { r };
+    let reason = guard_reason_tr(rule.reason);
     if rule.tool.is_empty() {
-        reason.to_string()
+        reason.into_owned()
     } else {
-        let t = guard_tool_uk(rule.tool);
-        let tool = if t.is_empty() { rule.tool } else { t };
-        format!("{reason}\n\nВикористовуйте замість цього: {tool}")
+        let tool = guard_tool_tr(rule.tool);
+        let use_instead = tr("Use instead: {0}").replace("{0}", &tool);
+        format!("{reason}\n\n{use_instead}")
     }
 }
 
 pub fn guard_reason_short_uk(reason: &str, max_chars: usize) -> String {
-    let text = if is_uk() {
-        let uk = guard_reason_uk(reason);
-        if uk.is_empty() { reason } else { uk }
-    } else {
-        reason
-    };
-    text.chars().take(max_chars).collect()
+    guard_reason_tr(reason).chars().take(max_chars).collect()
 }
 
 pub fn format_import_preview_note_careful(reason: &str) -> String {
     let short = guard_reason_short_uk(reason, 60);
-    if is_uk() {
-        format!("обережно: {short}")
-    } else {
-        format!("careful: {short}")
-    }
+    tr("careful: {0}").replace("{0}", &short)
 }
 
 pub fn change_what_tr(what: &str) -> Cow<'_, str> {
-    if !is_uk() {
+    if is_en() {
         return Cow::Borrowed(what);
     }
     match what {
-        "Modify" => Cow::Borrowed("Зміна"),
-        "New value" | "New Value" => Cow::Borrowed("Новий параметр"),
-        "Rename value" => Cow::Borrowed("Перейменування параметра"),
-        "Rename key" => Cow::Borrowed("Перейменування розділу"),
-        "Delete value" => Cow::Borrowed("Видалення параметра"),
-        "Delete key" => Cow::Borrowed("Видалення розділу"),
+        "Modify" => Cow::Borrowed(tr("Modify")),
+        "New value" | "New Value" => Cow::Borrowed(tr("New value")),
+        "Rename value" => Cow::Borrowed(tr("Rename value")),
+        "Rename key" => Cow::Borrowed(tr("Rename key")),
+        "Delete value" => Cow::Borrowed(tr("Delete value")),
+        "Delete key" => Cow::Borrowed(tr("Delete key")),
         _ => {
             if let Some(rest) = what.strip_prefix("Import ") {
-                Cow::Owned(format!("Імпорт {rest}"))
+                Cow::Owned(tr("Import {0}").replace("{0}", rest))
             } else {
-                Cow::Borrowed(what)
+                tr_dyn_or(what)
             }
         }
     }
@@ -673,7 +841,7 @@ pub fn address_display_text(raw: &str) -> Cow<'_, str> {
 }
 
 pub fn status_display(raw: &str) -> Cow<'_, str> {
-    if !is_uk() && tr("Computer") == "Computer" {
+    if is_en() {
         return Cow::Borrowed(raw);
     }
     if let Some((base, rhs)) = raw.split_once("   \u{2014}  ") {
@@ -697,9 +865,9 @@ pub fn plural_protected_settings(n: usize) -> &'static str {
             "захищених налаштувань",
         )
     } else if n == 1 {
-        "protected setting"
+        tr("protected setting")
     } else {
-        "protected settings"
+        tr("protected settings")
     }
 }
 
@@ -710,10 +878,13 @@ pub fn format_import_intro(filename: &str, count: usize) -> String {
             "{filename} змінює {count} {word}. Нічого ще не записано; старі значення спочатку потраплять у журнал скасування."
         )
     } else {
-        format!(
-            "{filename} changes {count} value{}. Nothing has been written yet; the old values go to the undo journal first.",
-            if count == 1 { "" } else { "s" }
-        )
+        let tmpl = if count == 1 {
+            tr("{0} changes {1} value. Nothing has been written yet; the old values go to the undo journal first.")
+        } else {
+            tr("{0} changes {1} values. Nothing has been written yet; the old values go to the undo journal first.")
+        };
+        tmpl.replace("{0}", filename)
+            .replace("{1}", &count.to_string())
     }
 }
 
@@ -730,36 +901,28 @@ pub fn format_undo_detail(n: usize, changed_count: usize) -> String {
         }
         s
     } else {
-        let mut s = format!(
-            "{n} value{} go{} back to what {} before.",
-            if n == 1 { "" } else { "s" },
-            if n == 1 { "es" } else { "" },
-            if n == 1 { "it was" } else { "they were" }
-        );
+        let mut s = if n == 1 {
+            tr("{0} value goes back to what it was before.")
+        } else {
+            tr("{0} values go back to what they were before.")
+        }
+        .replace("{0}", &n.to_string());
         if changed_count > 0 {
-            s.push_str(&format!(
-                "\n\n{changed_count} of them changed again since (by another program or later edit): undo puts the old value back anyway."
-            ));
+            s.push_str("\n\n");
+            s.push_str(
+                &tr("{0} of them changed again since (by another program or later edit): undo puts the old value back anyway.")
+                    .replace("{0}", &changed_count.to_string()),
+            );
         }
         s
     }
 }
 
 pub fn format_delete_values_confirm(count: usize) -> String {
-    if is_uk() {
-        let target = if count == 1 {
-            "цей параметр"
-        } else {
-            "ці параметри"
-        };
-        format!(
-            "Видалення деяких параметрів реєстру може спричинити нестабільність системи. Ви впевнені, що хочете остаточно видалити {target}?"
-        )
+    if count == 1 {
+        tr("Deleting certain registry values could cause system instability. Are you sure you want to permanently delete this value?").to_string()
     } else {
-        format!(
-            "Deleting certain registry values could cause system instability. Are you sure you want to permanently delete {}?",
-            if count == 1 { "this value" } else { "these values" }
-        )
+        tr("Deleting certain registry values could cause system instability. Are you sure you want to permanently delete these values?").to_string()
     }
 }
 
@@ -768,47 +931,50 @@ pub fn format_import_protected_prompt(base: &str, count: usize) -> String {
         let what = plural_protected_settings(count);
         format!("{base} змінює {count} {what} цього ПК. Ви впевнені, що хочете імпортувати файл?")
     } else {
-        format!(
-            "{base} changes {count} protected setting{} of this PC. Are you sure you want to import it?",
-            if count == 1 { "" } else { "s" }
-        )
+        let tmpl = if count == 1 {
+            tr("{0} changes {1} protected setting of this PC. Are you sure you want to import it?")
+        } else {
+            tr("{0} changes {1} protected settings of this PC. Are you sure you want to import it?")
+        };
+        tmpl.replace("{0}", base)
+            .replace("{1}", &count.to_string())
     }
 }
 
-fn array_elem_name_uk(en: &str) -> &'static str {
+fn array_elem_name_tr(en: &str) -> &str {
     match en {
-        "strings" => "рядків",
-        "32-bit integers" => "32-розрядних цілих",
-        "unsigned 32-bit integers" => "беззнакових 32-розрядних цілих",
-        "booleans" => "логічних значень",
-        "doubles" => "дійсних чисел",
-        "64-bit integers" => "64-розрядних цілих",
-        "unsigned 64-bit integers" => "беззнакових 64-розрядних цілих",
-        "16-bit integers" => "16-розрядних цілих",
-        "unsigned 16-bit integers" => "беззнакових 16-розрядних цілих",
-        "bytes" => "байтів",
-        _ => "",
+        "strings" => tr("strings"),
+        "32-bit integers" => tr("32-bit integers"),
+        "unsigned 32-bit integers" => tr("unsigned 32-bit integers"),
+        "booleans" => tr("booleans"),
+        "doubles" => tr("doubles"),
+        "64-bit integers" => tr("64-bit integers"),
+        "unsigned 64-bit integers" => tr("unsigned 64-bit integers"),
+        "16-bit integers" => tr("16-bit integers"),
+        "unsigned 16-bit integers" => tr("unsigned 16-bit integers"),
+        "bytes" => tr("bytes"),
+        other => other,
     }
 }
 
-fn translate_dynamic_uk(s: &str) -> Option<String> {
+fn translate_dynamic(s: &str) -> Option<String> {
     // 1. Value tooltips
     match s {
         "A boolean (true / false), shown as a DWORD: 1 = true, 0 = false." => {
-            return Some("Логічне значення (true / false), показано як DWORD: 1 = true, 0 = false.".into());
+            return Some(tr("A boolean (true / false), shown as a DWORD: 1 = true, 0 = false.").into());
         }
         "A floating point number (double), shown as a string." => {
-            return Some("Дійсне число з плаваючою комою (double), показано як рядок.".into());
+            return Some(tr("A floating point number (double), shown as a string.").into());
         }
-        "A signed 32-bit integer." => return Some("Ціле 32-розрядне число зі знаком.".into()),
-        "An unsigned 32-bit integer." => return Some("Беззнакове 32-розрядне ціле число.".into()),
-        "A signed 16-bit integer." => return Some("Ціле 16-розрядне число зі знаком.".into()),
-        "An unsigned 16-bit integer." => return Some("Беззнакове 16-розрядне ціле число.".into()),
-        "A byte (0 to 255)." => return Some("Байт (від 0 до 255).".into()),
-        "A signed 64-bit integer." => return Some("Ціле 64-розрядне число зі знаком.".into()),
-        "An unsigned 64-bit integer." => return Some("Беззнакове 64-розрядне ціле число.".into()),
+        "A signed 32-bit integer." => return Some(tr("A signed 32-bit integer.").into()),
+        "An unsigned 32-bit integer." => return Some(tr("An unsigned 32-bit integer.").into()),
+        "A signed 16-bit integer." => return Some(tr("A signed 16-bit integer.").into()),
+        "An unsigned 16-bit integer." => return Some(tr("An unsigned 16-bit integer.").into()),
+        "A byte (0 to 255)." => return Some(tr("A byte (0 to 255).").into()),
+        "A signed 64-bit integer." => return Some(tr("A signed 64-bit integer.").into()),
+        "An unsigned 64-bit integer." => return Some(tr("An unsigned 64-bit integer.").into()),
         "An app setting that is a JSON object or a mixed list: read-only here." => {
-            return Some("Параметр програми, що є JSON-об'єктом або змішаним списком: тут лише для читання.".into());
+            return Some(tr("An app setting that is a JSON object or a mixed list: read-only here.").into());
         }
         _ => {}
     }
@@ -816,68 +982,73 @@ fn translate_dynamic_uk(s: &str) -> Option<String> {
         .strip_prefix("An array of mixed types (")
         .and_then(|r| r.strip_suffix("): shown as REG_MULTI_SZ, read-only here."))
     {
-        return Some(format!(
-            "Масив змішаних типів ({rest}): показано як REG_MULTI_SZ, тут лише для читання."
-        ));
+        return Some(
+            tr("An array of mixed types ({0}): shown as REG_MULTI_SZ, read-only here.")
+                .replace("{0}", rest),
+        );
     }
     if let Some(rest) = s
         .strip_prefix("An array of ")
         .and_then(|r| r.strip_suffix(", one item per line."))
     {
-        let uk = array_elem_name_uk(rest);
-        let name = if uk.is_empty() { rest } else { uk };
-        return Some(format!("Масив ({name}), по одному елементу на рядок."));
+        let name = array_elem_name_tr(rest);
+        return Some(tr("An array of {0}, one item per line.").replace("{0}", name));
     }
     if let Some(rest) = s
         .strip_prefix("A GVariant of type ")
         .and_then(|r| r.strip_suffix(", edited as GVariant text."))
     {
-        return Some(format!("GVariant типу {rest}, редагується як текст GVariant."));
+        return Some(tr("A GVariant of type {0}, edited as GVariant text.").replace("{0}", rest));
     }
 
     // 2. BadValue & parse errors from values.rs
     if s == "Value data is empty." {
-        return Some("Дані параметра порожні.".into());
+        return Some(tr("Value data is empty.").into());
     }
     if s == "A boolean takes 1 (true) or 0 (false)." {
-        return Some("Логічний параметр приймає 1 (true) або 0 (false).".into());
+        return Some(tr("A boolean takes 1 (true) or 0 (false).").into());
     }
     if s == "Not a finite number." {
-        return Some("Число не є скінченним.".into());
+        return Some(tr("Not a finite number.").into());
     }
     if let Some(rest) = s.strip_prefix("Not an integer type: ") {
-        return Some(format!("Не цілочисловий тип: {rest}"));
+        return Some(tr("Not an integer type: {0}").replace("{0}", rest));
     }
     if let Some((tok, base_word)) = s
         .strip_suffix(" number.")
         .and_then(|p| p.rsplit_once(" is not a "))
     {
-        let b = match base_word {
-            "hexadecimal" => "шістнадцятковим",
-            "decimal" => "десятковим",
-            other => other,
-        };
-        return Some(format!("{tok} не є {b} числом."));
+        return Some(match base_word {
+            "hexadecimal" => tr("{0} is not a hexadecimal number.").replace("{0}", tok),
+            "decimal" => tr("{0} is not a decimal number.").replace("{0}", tok),
+            other => tr("{0} is not a {1} number.")
+                .replace("{0}", tok)
+                .replace("{1}", other),
+        });
     }
     if let Some(mid) = s
         .strip_prefix("The number must be between ")
         .and_then(|r| r.strip_suffix(" for this type."))
     {
         if let Some((lo, hi)) = mid.split_once(" and ") {
-            return Some(format!("Число для цього типу має бути від {lo} до {hi}."));
+            return Some(
+                tr("The number must be between {0} and {1} for this type.")
+                    .replace("{0}", lo)
+                    .replace("{1}", hi),
+            );
         }
     }
     if let Some(tok) = s.strip_suffix(" is not a number (use a point for decimals).") {
-        return Some(format!("{tok} не є числом (використовуйте крапку для десяткових дробів)."));
+        return Some(tr("{0} is not a number (use a point for decimals).").replace("{0}", tok));
     }
     if let Some(other) = s
         .strip_prefix("Items of type ")
         .and_then(|r| r.strip_suffix(" cannot be typed here."))
     {
-        return Some(format!("Елементи типу {other} тут не можна вводити вручну."));
+        return Some(tr("Items of type {0} cannot be typed here.").replace("{0}", other));
     }
     if let Some(rest) = s.strip_prefix("Not a GVariant of type ") {
-        return Some(format!("Не є GVariant типу {rest}"));
+        return Some(tr("Not a GVariant of type {0}").replace("{0}", rest));
     }
 
     // 3. Read-only / store messages / nfua_config / stores
@@ -885,145 +1056,160 @@ fn translate_dynamic_uk(s: &str) -> Option<String> {
         .strip_prefix("HKEY_LOCAL_MACHINE\\SOFTWARE\\NFUA shows the system-wide NFUA OS defaults from ")
         .and_then(|r| r.strip_suffix(": they belong to the installed packages and would need root, which the Registry Editor never uses."))
     {
-        return Some(format!(
-            "HKEY_LOCAL_MACHINE\\SOFTWARE\\NFUA показує загальносистемні типові налаштування NFUA OS із {roots}: вони належать встановленим пакункам і потребували б прав root, яких Редактор реєстру ніколи не використовує."
-        ));
+        return Some(
+            tr("HKEY_LOCAL_MACHINE\\SOFTWARE\\NFUA shows the system-wide NFUA OS defaults from {0}: they belong to the installed packages and would need root, which the Registry Editor never uses.")
+                .replace("{0}", roots),
+        );
     }
     if let Some(rest) = s.strip_prefix("The dconf database ") {
         if let Some((db, err)) = rest.split_once(" cannot be read: ") {
-            return Some(format!("Не вдається прочитати базу dconf {db}: {err}"));
+            return Some(
+                tr("The dconf database {0} cannot be read: {1}")
+                    .replace("{0}", db)
+                    .replace("{1}", err),
+            );
         }
     }
     if s == "A name cannot be empty or contain \"/\" or \"\\\"." {
-        return Some("Ім'я не може бути порожнім або містити «/» чи «\\».".into());
+        return Some(tr("A name cannot be empty or contain \"/\" or \"\\\".").into());
     }
     if s == "A dconf value name cannot be empty or contain \"/\"." {
-        return Some("Ім'я параметра dconf не може бути порожнім або містити «/».".into());
+        return Some(tr("A dconf value name cannot be empty or contain \"/\".").into());
     }
     if s == "dconf cannot store a JSON value." {
-        return Some("dconf не може зберігати JSON-значення.".into());
+        return Some(tr("dconf cannot store a JSON value.").into());
     }
     if let Some(e) = s.strip_prefix("dconf encoding failed: ") {
-        return Some(format!("Помилка кодування dconf: {e}"));
+        return Some(tr("dconf encoding failed: {0}").replace("{0}", e));
     }
     if let Some(e) = s.strip_prefix("dconf did not take the change: ") {
-        return Some(format!("dconf не прийняв зміну: {e}"));
+        return Some(tr("dconf did not take the change: {0}").replace("{0}", e));
     }
     if let Some(e) = s.strip_prefix("The session bus cannot be reached: ") {
-        return Some(format!("Не вдається підключитися до шини сесії: {e}"));
+        return Some(tr("The session bus cannot be reached: {0}").replace("{0}", e));
     }
     if s == "No NFUA OS settings folder is set." {
-        return Some("Теку налаштувань NFUA OS не задано.".into());
+        return Some(tr("No NFUA OS settings folder is set.").into());
     }
     if s == "This key is a settings folder: values live inside a settings file's key (for example NFUA\\wm\\config)." {
-        return Some("Цей розділ є текою налаштувань: параметри містяться всередині розділу файлу налаштувань (наприклад, NFUA\\wm\\config).".into());
+        return Some(tr("This key is a settings folder: values live inside a settings file's key (for example NFUA\\wm\\config).").into());
     }
     if s == "A value name cannot be empty." {
-        return Some("Ім'я параметра не може бути порожнім.".into());
+        return Some(tr("A value name cannot be empty.").into());
     }
     if let Some(name) = s.strip_suffix(" looks like a secret: such values are hidden here on purpose and are changed only in their own app.") {
-        return Some(format!(
-            "{name} виглядає як секрет: такі значення приховані тут навмисно і змінюються лише у власній програмі."
-        ));
+        return Some(
+            tr("{0} looks like a secret: such values are hidden here on purpose and are changed only in their own app.")
+                .replace("{0}", name),
+        );
     }
     if s == "Values live inside a settings file's key." {
-        return Some("Параметри містяться всередині розділу файлу налаштувань.".into());
+        return Some(tr("Values live inside a settings file's key.").into());
     }
     if let Some(rest) = s.strip_prefix("Settings files left out: ") {
-        return Some(format!("Пропущені файли налаштувань: {rest}"));
+        return Some(tr("Settings files left out: {0}").replace("{0}", rest));
     }
     if let Some(shown) = s.strip_suffix(" is a symbolic link: not written.") {
-        return Some(format!("{shown} є символічним посиланням: не записано."));
+        return Some(tr("{0} is a symbolic link: not written.").replace("{0}", shown));
     }
     if let Some(shown) = s.strip_suffix(" is not a regular file.") {
-        return Some(format!("{shown} не є звичайним файлом."));
+        return Some(tr("{0} is not a regular file.").replace("{0}", shown));
     }
     if let Some(shown) = s.strip_suffix(" is too large to edit here.") {
-        return Some(format!("{shown} завеликий для редагування тут."));
+        return Some(tr("{0} is too large to edit here.").replace("{0}", shown));
     }
     if let Some(e) = s.strip_prefix("Not changed, the settings file is damaged: ") {
-        return Some(format!("Не змінено, файл налаштувань пошкоджено: {e}"));
+        return Some(tr("Not changed, the settings file is damaged: {0}").replace("{0}", e));
     }
     if let Some(part) = s
         .strip_prefix('"')
         .and_then(|r| r.strip_suffix("\" is a value in the settings file, not a key."))
     {
-        return Some(format!("«{part}» є параметром у файлі налаштувань, а не розділом."));
+        return Some(
+            tr("\"{0}\" is a value in the settings file, not a key.").replace("{0}", part),
+        );
     }
     if let Some(name) = s
         .strip_prefix('"')
         .and_then(|r| r.strip_suffix("\" is a key in the settings file: a value cannot replace it."))
     {
-        return Some(format!("«{name}» є розділом у файлі налаштувань: параметр не може замінити його."));
+        return Some(
+            tr("\"{0}\" is a key in the settings file: a value cannot replace it.")
+                .replace("{0}", name),
+        );
     }
     if s == "Unknown registry store." {
-        return Some("Невідоме сховище реєстру.".into());
+        return Some(tr("Unknown registry store.").into());
     }
     if s == "The shell apps' keys are their own: new keys cannot be made here." {
-        return Some("Розділи програм оболонки є їхніми власними: створювати тут нові розділи не можна.".into());
+        return Some(tr("The shell apps' keys are their own: new keys cannot be made here.").into());
     }
     if s == "The Registry Editor cannot create the key: the key name already exists." {
-        return Some("Редактор реєстру не може створити розділ: розділ із таким іменем уже існує.".into());
+        return Some(
+            tr("The Registry Editor cannot create the key: the key name already exists.").into(),
+        );
     }
     if s == "The shell apps' keys are their own: they cannot be deleted here." {
-        return Some("Розділи програм оболонки є їхніми власними: видаляти їх тут не можна.".into());
+        return Some(
+            tr("The shell apps' keys are their own: they cannot be deleted here.").into(),
+        );
     }
     if s == "The shell apps' keys are their own: they cannot be renamed here." {
-        return Some("Розділи програм оболонки є їхніми власними: перейменовувати їх тут не можна.".into());
+        return Some(
+            tr("The shell apps' keys are their own: they cannot be renamed here.").into(),
+        );
     }
-    if let Some(rest) = s.strip_prefix("This key is a whole settings file of an app: it cannot be ") {
-        if let Some((verb, _)) = rest.split_once(" here (change or delete its values instead).") {
-            let uk_verb = match verb {
-                "deleted" => "видалений",
-                "renamed" => "перейменований",
-                other => other,
-            };
-            return Some(format!(
-                "Цей розділ є цілим файлом налаштувань програми: його не можна {uk_verb} тут (натомість змінюйте або видаляйте його параметри)."
-            ));
-        }
+    if s == "This key is a whole settings file of an app: it cannot be deleted here (change or delete its values instead)." {
+        return Some(
+            tr("This key is a whole settings file of an app: it cannot be deleted here (change or delete its values instead).").into(),
+        );
+    }
+    if s == "This key is a whole settings file of an app: it cannot be renamed here (change or delete its values instead)." {
+        return Some(
+            tr("This key is a whole settings file of an app: it cannot be renamed here (change or delete its values instead).").into(),
+        );
     }
     if let Some(rest) = s.strip_prefix("The Registry Editor cannot rename ") {
         if let Some((old, _)) = rest.split_once(". Specify a value name that is not empty.") {
-            return Some(format!(
-                "Редактор реєстру не може перейменувати {old}. Укажіть непорожнє ім'я параметра."
-            ));
+            return Some(
+                tr("The Registry Editor cannot rename {0}. Specify a value name that is not empty.")
+                    .replace("{0}", old),
+            );
         }
         if let Some((old, _)) = rest.split_once(". The specified value name already exists. Type another name and try again.") {
-            return Some(format!(
-                "Редактор реєстру не може перейменувати {old}. Указане ім'я параметра вже існує. Введіть інше ім'я та повторіть спробу."
-            ));
+            return Some(
+                tr("The Registry Editor cannot rename {0}. The specified value name already exists. Type another name and try again.")
+                    .replace("{0}", old),
+            );
         }
         if let Some((old, _)) = rest.split_once(". The specified key name already exists. Type another name and try again.") {
-            return Some(format!(
-                "Редактор реєстру не може перейменувати {old}. Указане ім'я розділу вже існує. Введіть інше ім'я та повторіть спробу."
-            ));
+            return Some(
+                tr("The Registry Editor cannot rename {0}. The specified key name already exists. Type another name and try again.")
+                    .replace("{0}", old),
+            );
         }
     }
     if let Some(name) = s
         .strip_prefix("The value ")
         .and_then(|r| r.strip_suffix(" no longer exists (View > Refresh)."))
     {
-        return Some(format!("Параметр {name} більше не існує (Вигляд > Оновити)."));
+        return Some(tr("The value {0} no longer exists (View > Refresh).").replace("{0}", name));
     }
     if let Some(dest) = s.strip_prefix("Exported to ") {
-        return Some(format!("Експортовано до {dest}"));
+        return Some(tr("Exported to {0}").replace("{0}", dest));
     }
     if let Some(miss) = s.strip_prefix("Cannot find ") {
-        return Some(format!("Не вдається знайти {miss}"));
+        return Some(tr("Cannot find {0}").replace("{0}", miss));
     }
     if let Some((reason, tool)) = s.split_once("\n\nUse instead: ") {
-        let r_uk = guard_reason_uk(reason);
-        let t_uk = guard_tool_uk(tool);
-        if !r_uk.is_empty() || !t_uk.is_empty() {
-            let rr = if r_uk.is_empty() { reason } else { r_uk };
-            let tt = if t_uk.is_empty() { tool } else { t_uk };
-            return Some(format!("{rr}\n\nВикористовуйте замість цього: {tt}"));
-        }
+        let rr = guard_reason_tr(reason);
+        let tt = guard_tool_tr(tool);
+        let use_instead = tr("Use instead: {0}").replace("{0}", &tt);
+        return Some(format!("{rr}\n\n{use_instead}"));
     } else {
-        let r_uk = guard_reason_uk(s);
-        if !r_uk.is_empty() {
-            return Some(r_uk.to_string());
+        let rr = guard_reason_tr(s);
+        if rr.as_ref() != s {
+            return Some(rr.into_owned());
         }
     }
 

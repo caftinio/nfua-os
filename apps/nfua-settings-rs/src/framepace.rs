@@ -40,6 +40,12 @@ impl State {
     pub fn status_line(&self) -> String {
         let limit = self.config.fps_limit;
         match (self.hz, self.cap()) {
+            (None, _) if limit <= 0.0 => {
+                "Unavailable — no active monitor refresh rate detected (needed for Hz − 3 FPS cap)".to_string()
+            }
+            (None, _) => format!(
+                "Unavailable — no active monitor refresh rate detected (custom {limit} FPS cap in config)"
+            ),
             (Some(hz), Some(cap)) if self.on() => {
                 format!("Active: {hz} Hz display → {cap} FPS cap + Smooth VSync (live hot-reload)")
             }

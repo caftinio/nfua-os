@@ -830,11 +830,7 @@ pub fn show_red_warning_dialog(
         }
         if let Some(want) = typed {
             cy += spx(12, s);
-            let type_prompt = if i18n::is_uk() {
-                format!("Введіть {want} для підтвердження:")
-            } else {
-                format!("Type {want} to confirm:")
-            };
+            let type_prompt = i18n::tr("Type {0} to confirm:").replace("{0}", want);
             cy += draw_wrapped_text(
                 &mut dlg.surf,
                 ctx.text,
@@ -1007,21 +1003,13 @@ fn show_edit_var_dialog(
     name_readonly: bool,
     on_host_expose: &mut dyn FnMut(&RustConnection),
 ) -> Option<(String, String)> {
-    let title = if i18n::is_uk() {
-        match (is_new, scope == "user") {
-            (true, true) => "Нова змінна користувача".to_string(),
-            (true, false) => "Нова системна змінна".to_string(),
-            (false, true) => "Зміна змінної користувача".to_string(),
-            (false, false) => "Зміна системної змінної".to_string(),
-        }
-    } else {
-        format!(
-            "{} {} Variable",
-            if is_new { "New" } else { "Edit" },
-            if scope == "user" { "User" } else { "System" }
-        )
+    let title = match (is_new, scope == "user") {
+        (true, true) => i18n::tr("New User Variable"),
+        (true, false) => i18n::tr("New System Variable"),
+        (false, true) => i18n::tr("Edit User Variable"),
+        (false, false) => i18n::tr("Edit System Variable"),
     };
-    let Ok(mut dlg) = ModalWin::create(ctx, parent, &title, 480, 214, false, None) else {
+    let Ok(mut dlg) = ModalWin::create(ctx, parent, title, 480, 214, false, None) else {
         return None;
     };
     let mut name_in = TextInputState::new(init_name, 255);
@@ -1058,11 +1046,7 @@ fn show_edit_var_dialog(
         if taken.iter().any(|t| t == n) {
             return (
                 false,
-                if i18n::is_uk() {
-                    format!("{n} уже існує: скористайтеся «Змінити».")
-                } else {
-                    format!("{n} already exists: use Edit.")
-                },
+                i18n::tr("{0} already exists: use Edit.").replace("{0}", n),
             );
         }
         if scope == "system" {
@@ -1092,7 +1076,7 @@ fn show_edit_var_dialog(
         dlg.surf.clear(pal.dialog);
 
         let card_r = Rect::new(pad, pad, w - pad * 2, (h - strip_h - pad * 2).max(spx(80, s)));
-        let inner = draw_section_card(&mut dlg.surf, ctx.text, card_r, &title, None, s, pal, true);
+        let inner = draw_section_card(&mut dlg.surf, ctx.text, card_r, title, None, s, pal, true);
 
         let n_lbl = i18n::tr("Variable name:");
         let v_lbl = i18n::tr("Variable value:");
@@ -1375,9 +1359,12 @@ fn show_list_edit_dialog(
                     let cell = if i18n::is_uk() {
                         let noun = i18n::uk_plural(n, "тека", "теки", "тек");
                         format!("{marker}   (система + вхід: {n} {noun})")
+                    } else if n == 1 {
+                        i18n::tr("{0}   (system + sign-in: 1 folder)").replace("{0}", &marker)
                     } else {
-                        let noun = if n == 1 { "folder" } else { "folders" };
-                        format!("{marker}   (system + sign-in: {n} {noun})")
+                        i18n::tr("{0}   (system + sign-in: {1} folders)")
+                            .replace("{0}", &marker)
+                            .replace("{1}", &n.to_string())
                     };
                     TableRowData {
                         cells: vec![cell],
@@ -1428,17 +1415,8 @@ fn show_list_edit_dialog(
                 .filter(|e| !entries.iter().any(|x| x.trim_end_matches('/') == *e))
                 .collect();
             if !missing.is_empty() {
-                if i18n::is_uk() {
-                    format!(
-                        "Бракує: {}. Без них не працюватимуть вхід, sudo та більшість команд.",
-                        missing.join(", ")
-                    )
-                } else {
-                    format!(
-                        "Missing: {}. Without them the sign-in, sudo and most commands are not found.",
-                        missing.join(", ")
-                    )
-                }
+                i18n::tr("Missing: {0}. Without them the sign-in, sudo and most commands are not found.")
+                    .replace("{0}", &missing.join(", "))
             } else {
                 String::new()
             }
@@ -1921,17 +1899,8 @@ pub fn show_env_vars_dialog(
         s
     };
     let extra_note = if !others.is_empty() && import_all {
-        if i18n::is_uk() {
-            format!(
-                "Під час наступного входу ваші файли ({}) також діятимуть для програм робочого столу, а не лише для служб.",
-                others.join(", ")
-            )
-        } else {
-            format!(
-                "At the next sign-in your own files ({}) also reach programs started from the desktop, not only services.",
-                others.join(", ")
-            )
-        }
+        i18n::tr("At the next sign-in your own files ({0}) also reach programs started from the desktop, not only services.")
+            .replace("{0}", &others.join(", "))
     } else {
         String::new()
     };
@@ -2009,11 +1978,7 @@ pub fn show_env_vars_dialog(
 
         // User variables card
         let ug_r = Rect::new(pad, cy, w - pad * 2, grp_h);
-        let u_title = if i18n::is_uk() {
-            format!("Змінні користувача для {uname}")
-        } else {
-            format!("User variables for {uname}")
-        };
+        let u_title = i18n::tr("User variables for {0}").replace("{0}", &uname);
         let u_in = draw_section_card(&mut dlg.surf, ctx.text, ug_r, &u_title, None, s, pal, true);
         *u_table_r = Rect::new(u_in.x, u_in.y, u_in.w, (u_in.h - bh - spx(10, s)).max(spx(64, s)));
         let u_trows: Vec<TableRowData> = u_list
@@ -2412,16 +2377,9 @@ pub fn show_env_vars_dialog(
                         } else {
                             "/usr/bin/sudo /usr/bin/cp /var/lib/nfua-sysprop/backups/environment/<newest>/environment /etc/environment   (or: sudo nano /etc/environment)".into()
                         };
-                        let heading = if i18n::is_uk() {
-                            format!("Зміна {name} може зламати наступний вхід")
-                        } else {
-                            format!("Changing {name} can break the next sign-in")
-                        };
-                        let p1 = if i18n::is_uk() {
-                            format!("Де: {where_str}")
-                        } else {
-                            format!("Where: {where_str}")
-                        };
+                        let heading = i18n::tr("Changing {0} can break the next sign-in")
+                            .replace("{0}", &name);
+                        let p1 = i18n::tr("Where: {0}").replace("{0}", where_str);
                         let ok = show_red_warning_dialog(
                             ctx,
                             Some(dlg.win),
@@ -2450,11 +2408,7 @@ pub fn show_env_vars_dialog(
                         if confirmed.is_empty() {
                             let mut names: Vec<String> = plan.sys_set.keys().cloned().chain(plan.sys_remove.iter().cloned()).collect();
                             names.sort();
-                            let vlist = if i18n::is_uk() {
-                                format!("Змінні: {}", names.join(", "))
-                            } else {
-                                format!("Variables: {}", names.join(", "))
-                            };
+                            let vlist = i18n::tr("Variables: {0}").replace("{0}", &names.join(", "));
                             let ok = show_red_warning_dialog(
                                 ctx,
                                 Some(dlg.win),
@@ -2480,11 +2434,8 @@ pub fn show_env_vars_dialog(
                             if e.kind == "Dismissed" {
                                 note_text = i18n::tr("Nothing was changed: the password window was closed.").into();
                             } else {
-                                let body = if i18n::is_uk() {
-                                    format!("Системні змінні не змінено.\n\n{}", e.message)
-                                } else {
-                                    format!("The system variables were not changed.\n\n{}", e.message)
-                                };
+                                let body = i18n::tr("The system variables were not changed.\n\n{0}")
+                                    .replace("{0}", &e.message);
                                 show_message_dialog(
                                     ctx,
                                     Some(dlg.win),
@@ -2504,11 +2455,8 @@ pub fn show_env_vars_dialog(
                     let uch = plan.user_changes();
                     if !uch.is_empty() {
                         if let Err(e) = envd::write_user(&uch) {
-                            let body = if i18n::is_uk() {
-                                format!("Ваші змінні користувача не збережено:\n\n{e}")
-                            } else {
-                                format!("Your user variables were not saved:\n\n{e}")
-                            };
+                            let body = i18n::tr("Your user variables were not saved:\n\n{0}")
+                                .replace("{0}", &e.to_string());
                             show_message_dialog(
                                 ctx,
                                 Some(dlg.win),
@@ -2616,11 +2564,7 @@ pub fn show_startup_dialog(
                 .and_then(|v| v.get("GRUB_DEFAULT"))
                 .and_then(Value::as_str)
                 .unwrap_or("0");
-            let cur_lbl = if i18n::is_uk() {
-                format!("(поточна: {gd})")
-            } else {
-                format!("(current: {gd})")
-            };
+            let cur_lbl = i18n::tr("(current: {0})").replace("{0}", gd);
             entries.push((cur_lbl, gd.to_string()));
         }
         let v = &st["values"];
@@ -2646,11 +2590,7 @@ pub fn show_startup_dialog(
             .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
             .unwrap_or_default();
         osp_found_text = if !in_menu.is_empty() {
-            if i18n::is_uk() {
-                format!("Зараз у меню завантаження: {}.", in_menu.join("; "))
-            } else {
-                format!("In the boot menu now: {}.", in_menu.join("; "))
-            }
+            i18n::tr("In the boot menu now: {0}.").replace("{0}", &in_menu.join("; "))
         } else if osp_on {
             i18n::tr("os-prober found no other system the last time the boot menu was made.").into()
         } else {
@@ -2694,12 +2634,8 @@ pub fn show_startup_dialog(
     let init_local_rtc = local_rtc;
     let clock_ok = clock_res.is_ok();
     let clock_reason = if !clock_ok {
-        let err = clock_res.as_ref().err().map(|e| e.message.as_str()).unwrap_or(if i18n::is_uk() { "недоступний" } else { "unavailable" });
-        Some(if i18n::is_uk() {
-            format!("Не вдалося прочитати режим годинника (timedated): {err}")
-        } else {
-            format!("The clock mode could not be read (timedated): {err}")
-        })
+        let err = clock_res.as_ref().err().map(|e| e.message.as_str()).unwrap_or(i18n::tr("unavailable"));
+        Some(i18n::tr("The clock mode could not be read (timedated): {0}").replace("{0}", err))
     } else {
         gate.clone()
     };
@@ -2707,28 +2643,18 @@ pub fn show_startup_dialog(
         Ok(c) => {
             let mut t = if c.local_rtc {
                 let tz = if c.timezone.is_empty() { "?" } else { &c.timezone };
-                if i18n::is_uk() {
-                    format!("Зараз: місцевий час ({tz}).")
-                } else {
-                    format!("Now: local time ({tz}).")
-                }
+                i18n::tr("Now: local time ({0}).").replace("{0}", tz)
             } else {
                 i18n::tr("Now: UTC, as Linux keeps it; dual-boot OS needs RealTimeIsUniversal=1 to agree.").into()
             };
             if !c.ntp {
-                t.push_str(if i18n::is_uk() {
-                    " Мережевий час вимкнено, тому жодна система не коригує годинник самостійно."
-                } else {
-                    " Network time is off, so neither system corrects the clock on its own."
-                });
+                t.push(' ');
+                t.push_str(i18n::tr("Network time is off, so neither system corrects the clock on its own."));
             }
             t
         }
-        Err(e) => if i18n::is_uk() {
-            format!("Не вдалося прочитати режим годинника (timedated): {}", e.message)
-        } else {
-            format!("The clock mode could not be read (timedated): {}", e.message)
-        },
+        Err(e) => i18n::tr("The clock mode could not be read (timedated): {0}")
+            .replace("{0}", &e.message),
     };
 
     let mut status_text = boot_reason.as_deref().map(|s| i18n::tr_dyn(s).into_owned()).unwrap_or_default();
@@ -2798,11 +2724,8 @@ pub fn show_startup_dialog(
 
         // ---- Card 1: System startup (pre-measure dynamic notes so card draws cleanly first) ----
         let forced_note = if menu_forced && (!list_on || list_time == 0) {
-            if i18n::is_uk() {
-                format!("На цьому ПК список усе одно показується {forced_timeout} с: завантажувач завжди відкриває меню, коли час 0 і знайдено іншу систему.")
-            } else {
-                format!("On this PC the list still shows for {forced_timeout} seconds: the boot loader always shows it when the time is 0 and another system is found.")
-            }
+            i18n::tr("On this PC the list still shows for {0} seconds: the boot loader always shows it when the time is 0 and another system is found.")
+                .replace("{0}", &forced_timeout.to_string())
         } else if !list_on {
             i18n::tr("The list then shows only while you hold Esc as the PC starts.").into()
         } else {
@@ -3119,11 +3042,8 @@ pub fn show_startup_dialog(
                     let dest = paths::home_dir().join(rules::REG_NAME);
                     match fs::write(&dest, rules::reg_bytes()) {
                         Ok(()) => {
-                            let body = if i18n::is_uk() {
-                                format!("Збережено {}.\n\nВ іншій ОС: відкрийте файл (подвійний клік, «Так»), а потім перезавантажтеся. Відтоді вона триматиме апаратний годинник у UTC, як Linux.", dest.display())
-                            } else {
-                                format!("Saved {}.\n\nIn the other OS: open it (double-click, Yes), then restart. From then on it keeps the hardware clock in UTC, as Linux does.", dest.display())
-                            };
+                            let body = i18n::tr("Saved {0}.\n\nIn the other OS: open it (double-click, Yes), then restart. From then on it keeps the hardware clock in UTC, as Linux does.")
+                                .replace("{0}", &dest.display().to_string());
                             show_message_dialog(
                                 ctx,
                                 Some(dlg.win),
@@ -3209,18 +3129,10 @@ pub fn show_startup_dialog(
                                     .map(|f| {
                                         let nm = f.get("name").and_then(Value::as_str).unwrap_or("");
                                         let dev = f.get("device").and_then(Value::as_str).unwrap_or("");
-                                        if i18n::is_uk() {
-                                            format!("{nm} на {dev}")
-                                        } else {
-                                            format!("{nm} on {dev}")
-                                        }
+                                        i18n::tr("{0} on {1}").replace("{0}", nm).replace("{1}", dev)
                                     })
                                     .collect();
-                                if i18n::is_uk() {
-                                    format!("os-prober знайшов:\n\n{}", lines.join("\n"))
-                                } else {
-                                    format!("os-prober found:\n\n{}", lines.join("\n"))
-                                }
+                                i18n::tr("os-prober found:\n\n{0}").replace("{0}", &lines.join("\n"))
                             };
                             show_message_dialog(ctx, Some(dlg.win), i18n::tr("Startup and Recovery"), &msg, None, MsgIcon::Info, &[("ok", i18n::tr("OK"))], "ok", &mut |_| {});
                         }
@@ -3332,10 +3244,9 @@ pub fn show_startup_dialog(
                             Err(e) => {
                                 status_text = if e.kind == "Dismissed" {
                                     i18n::tr("Nothing was changed: the password window was closed.").into()
-                                } else if i18n::is_uk() {
-                                    format!("Режим годинника не змінено: {}", e.message)
                                 } else {
-                                    format!("The clock mode was not changed: {}", e.message)
+                                    i18n::tr("The clock mode was not changed: {0}")
+                                        .replace("{0}", &e.message)
                                 };
                                 paint(&mut dlg, ctx, &entries, selected_idx, list_on, list_time, rec_on, rec_time, osp_on, local_rtc, &rtc_now_text, &status_text, scroll_y, hover_tag, &mut hits);
                                 continue;
@@ -3371,10 +3282,9 @@ pub fn show_startup_dialog(
                             Err(e) => {
                                 status_text = if e.kind == "Dismissed" {
                                     i18n::tr("Nothing was changed: the password window was closed.").into()
-                                } else if i18n::is_uk() {
-                                    format!("Меню завантаження не змінено: {}", e.message)
                                 } else {
-                                    format!("The boot menu was not changed: {}", e.message)
+                                    i18n::tr("The boot menu was not changed: {0}")
+                                        .replace("{0}", &e.message)
                                 };
                                 paint(&mut dlg, ctx, &entries, selected_idx, list_on, list_time, rec_on, rec_time, osp_on, local_rtc, &rtc_now_text, &status_text, scroll_y, hover_tag, &mut hits);
                                 continue;
@@ -3457,11 +3367,7 @@ fn show_virtual_memory_dialog(
         draw_table(&mut dlg.surf, ctx.text, Rect::new(in1.x, y1, in1.w, spx(92, s)), &[i18n::tr("Drive [Volume Label]"), i18n::tr("Paging File Size (MB)")], &[240, 150], &rows, &tbl, s, pal);
         y1 += spx(98, s);
         let sel_lbl_raw = swap.areas.first().map(|a| i18n::tr_dyn(&a.label)).unwrap_or_else(|| std::borrow::Cow::Borrowed("-"));
-        let sel_txt = if i18n::is_uk() {
-            format!("Вибраний диск:   {sel_lbl_raw}")
-        } else {
-            format!("Selected drive:   {sel_lbl_raw}")
-        };
+        let sel_txt = i18n::tr("Selected drive:   {0}").replace("{0}", &sel_lbl_raw);
         y1 += draw_wrapped_text(&mut dlg.surf, ctx.text, in1.x, y1, in1.w, &sel_txt, UI_FONT_LPX, s, FontRole::UiBold, pal.text);
         y1 += spx(6, s);
         draw_radio(&mut dlg.surf, ctx.text, in1.x, y1, in1.w, i18n::tr("Custom size:"), false, false, false, s, pal);
@@ -3604,10 +3510,8 @@ pub fn show_performance_dialog(
     let mut tab_rects: Vec<Rect> = Vec::new();
     let mut radio_rects: Vec<Rect> = Vec::new();
     let mut eff_rects: Vec<(usize, Rect)> = Vec::new();
-    let mut eff_scroll = 0usize;
+    let mut eff_sb = EffScrollState::default();
     let mut eff_hover: Option<usize> = None;
-    let mut eff_list = Rect::default();
-    let mut eff_max_scroll = 0usize;
     let mut vm_btn = Rect::default();
     let mut mit_on_r = Rect::default();
     let mut mit_off_r = Rect::default();
@@ -3646,10 +3550,8 @@ pub fn show_performance_dialog(
                  tab_rects: &mut Vec<Rect>,
                  radio_rects: &mut Vec<Rect>,
                  eff_rects: &mut Vec<(usize, Rect)>,
-                 eff_scroll: usize,
+                 eff_sb: &mut EffScrollState,
                  eff_hover: Option<usize>,
-                 eff_list: &mut Rect,
-                 eff_max_scroll: &mut usize,
                  vm_btn: &mut Rect,
                  mit_on_r: &mut Rect,
                  mit_off_r: &mut Rect,
@@ -3679,6 +3581,7 @@ pub fn show_performance_dialog(
 
         radio_rects.clear();
         eff_rects.clear();
+        eff_sb.sb = None;
         let x = pane.x;
         let pw = pane.w;
         let mut cy = pane.y;
@@ -3718,15 +3621,17 @@ pub fn show_performance_dialog(
                 let total = sysinfo::EFFECTS.len();
                 let room = inner.y + inner.h - hint_h - spx(8, s) - iy - inner_pad * 2;
                 let vis = ((room / row_h).max(3) as usize).min(total);
-                *eff_max_scroll = total - vis;
-                let first = eff_scroll.min(*eff_max_scroll);
+                eff_sb.max_scroll = total - vis;
+                eff_sb.scroll = eff_sb.scroll.min(eff_sb.max_scroll);
+                let first = eff_sb.scroll;
                 let lr = Rect::new(inner.x, iy, inner.w, row_h * vis as i32 + inner_pad * 2);
-                *eff_list = lr;
+                eff_sb.list = lr;
                 let lrad = spx(8, s).min((lr.w.min(lr.h) / 2).max(0));
                 fill_rounded_rect(&mut dlg.surf, lr.x, lr.y, lr.w, lr.h, lrad, pal.table);
 
                 let sb_w = spx(12, s);
-                let sb = VScrollbar::from_counts(lr.x + lr.w - b - sb_w - spx(3, s), lr.y + spx(3, s), sb_w, (lr.h - spx(6, s)).max(1), vis as i32, total as i32, first as i32, spx(20, s), sb_w);
+                let sb = VScrollbar::from_counts(lr.x + lr.w - b - sb_w - spx(3, s), lr.y + spx(3, s), sb_w, (lr.h - spx(6, s)).max(1), vis as i32, total as i32, first as i32, spx(20, s), sb_w.max(spx(14, s)));
+                eff_sb.sb = sb;
                 let row_w = lr.w - b * 2 - if sb.is_some() { sb_w + spx(6, s) } else { spx(4, s) };
                 let avail = gate.is_none();
                 let mut ey = lr.y + inner_pad;
@@ -3742,7 +3647,7 @@ pub fn show_performance_dialog(
                     ey += row_h;
                 }
                 if let Some(sb) = sb {
-                    draw_pill_scrollbar(&mut dlg.surf, &sb, false, false, s, pal);
+                    draw_pill_scrollbar(&mut dlg.surf, &sb, eff_sb.hover, eff_sb.drag.is_some(), s, pal);
                 }
                 stroke_rounded_rect(&mut dlg.surf, lr.x, lr.y, lr.w, lr.h, lrad, b, pal.field_border);
                 iy += lr.h + spx(8, s);
@@ -3767,11 +3672,8 @@ pub fn show_performance_dialog(
                 y2 += draw_wrapped_text(&mut dlg.surf, ctx.text, in2.x, y2, in2.w, i18n::tr("A paging file is an area on the hard disk that NFUA OS uses as if it were RAM."), UI_FONT_LPX, s, FontRole::UiRegular, pal.text);
                 y2 += spx(12, s);
                 let sz_str = i18n::format_size(swap.total);
-                let tot_line = if i18n::is_uk() {
-                    format!("Загальний обсяг файлу довантаження:   {sz_str}")
-                } else {
-                    format!("Total paging file size for all drives:   {sz_str}")
-                };
+                let tot_line = i18n::tr("Total paging file size for all drives:   {0}")
+                    .replace("{0}", &sz_str);
                 draw_wrapped_text(&mut dlg.surf, ctx.text, in2.x, y2, in2.w, &tot_line, UI_FONT_LPX, s, FontRole::UiBold, pal.text);
                 let vm_lbl = i18n::tr("Change...");
                 let bw = (ctx.text.measure_width(vm_lbl, UI_FONT_LPX, s, FontRole::UiRegular) + spx(26, s))
@@ -3810,28 +3712,16 @@ pub fn show_performance_dialog(
                 let in1 = draw_section_card(&mut dlg.surf, ctx.text, Rect::new(x, cy, pw, g1_h), i18n::tr("CPU security mitigations status"), None, s, pal, true);
                 let mut y1 = in1.y;
                 let cur_lbl = i18n::tr_dyn(&mit_state.current_label);
-                let cur_line = if i18n::is_uk() {
-                    format!("Поточне завантаження:   {cur_lbl}")
-                } else {
-                    format!("Current boot:   {cur_lbl}")
-                };
+                let cur_line = i18n::tr("Current boot:   {0}").replace("{0}", &cur_lbl);
                 draw_wrapped_text(&mut dlg.surf, ctx.text, in1.x, y1, in1.w, &cur_line, UI_FONT_LPX, s, FontRole::UiRegular, pal.text);
                 y1 += spx(22, s);
                 let nxt_val = i18n::tr_dyn(&mit_state.next_label);
                 let nxt = if mit_state.pending_reboot {
-                    if i18n::is_uk() {
-                        format!("{nxt_val} (потрібне перезавантаження)")
-                    } else {
-                        format!("{nxt_val} (pending reboot)")
-                    }
+                    i18n::tr("{0} (pending reboot)").replace("{0}", &nxt_val)
                 } else {
                     nxt_val.into_owned()
                 };
-                let nxt_line = if i18n::is_uk() {
-                    format!("Наступне завантаження: {nxt}")
-                } else {
-                    format!("Next boot:      {nxt}")
-                };
+                let nxt_line = i18n::tr("Next boot:      {0}").replace("{0}", &nxt);
                 draw_wrapped_text(&mut dlg.surf, ctx.text, in1.x, y1, in1.w, &nxt_line, UI_FONT_LPX, s, FontRole::UiBold, pal.text);
 
                 cy += g1_h + spx(10, s);
@@ -3868,7 +3758,11 @@ pub fn show_performance_dialog(
                         s_sum.not_affected
                     )
                 } else {
-                    format!("{} entries ({} mitigated, {} vulnerable, {} not affected)", s_sum.total, s_sum.mitigated, s_sum.vulnerable, s_sum.not_affected)
+                    i18n::tr("{0} entries ({1} mitigated, {2} vulnerable, {3} not affected)")
+                        .replace("{0}", &s_sum.total.to_string())
+                        .replace("{1}", &s_sum.mitigated.to_string())
+                        .replace("{2}", &s_sum.vulnerable.to_string())
+                        .replace("{3}", &s_sum.not_affected.to_string())
                 };
                 let rem_card_h = (pane.y + pane.h - cy).max(spx(110, s));
                 let in3 = draw_section_card(&mut dlg.surf, ctx.text, Rect::new(x, cy, pw, rem_card_h), i18n::tr("Kernel CPU Vulnerability Status"), Some(&sum_line), s, pal, true);
@@ -3909,13 +3803,13 @@ pub fn show_performance_dialog(
         dlg.present(ctx.depth);
     };
 
-    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
     if let Some(sp) = shot_path {
         let _ = dlg.surf.save_png(sp);
         return;
     }
     dlg.map();
-    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
 
     let mut enter_click: Option<Event> = None;
     loop {
@@ -3933,19 +3827,26 @@ pub fn show_performance_dialog(
         match ev {
             Event::Expose(ex) => {
                 if ex.window == dlg.win {
-                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                 } else if parent == Some(ex.window) {
                     on_host_expose(ctx.conn);
                 }
             }
             Event::MotionNotify(m) if m.event == dlg.win => {
                 let (x, y) = (m.event_x as i32, m.event_y as i32);
-                if active_tab == 3 && vtbl.sb_drag.is_some() {
-                    if vtbl.sb_motion(vuln_r, true, mit_state.vulnerabilities.len(), ctx.scale, x, y) {
-                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                if active_tab == 0 && eff_sb.drag.is_some() {
+                    if eff_sb.on_motion(x, y) {
+                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                     }
                     continue;
                 }
+                if active_tab == 3 && vtbl.sb_drag.is_some() {
+                    if vtbl.sb_motion(vuln_r, true, mit_state.vulnerabilities.len(), ctx.scale, x, y) {
+                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                    }
+                    continue;
+                }
+                let eff_sb_changed = active_tab == 0 && eff_sb.on_motion(x, y);
                 let sb_changed = active_tab == 3
                     && vtbl.sb_motion(vuln_r, true, mit_state.vulnerabilities.len(), ctx.scale, x, y);
                 let nt = tab_rects.iter().position(|r| r.contains(x, y));
@@ -3954,49 +3855,57 @@ pub fn show_performance_dialog(
                 } else {
                     None
                 };
-                if nt != hover_tab || sb_changed || ne != eff_hover {
+                if nt != hover_tab || eff_sb_changed || sb_changed || ne != eff_hover {
                     hover_tab = nt;
                     eff_hover = ne;
-                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                 }
             }
             Event::ButtonRelease(br) if br.event == dlg.win && br.detail == 1 => {
-                if vtbl.sb_release(br.event_x as i32, br.event_y as i32) {
-                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                let (x, y) = (br.event_x as i32, br.event_y as i32);
+                let c1 = eff_sb.on_release(x, y);
+                let c2 = vtbl.sb_release(x, y);
+                if c1 || c2 {
+                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                 }
             }
             Event::ButtonPress(bp) if bp.event == dlg.win => {
                 let (x, y) = (bp.event_x as i32, bp.event_y as i32);
                 if let Some(dir) = WheelCoalescer::dir_from_button(bp.detail) {
-                    if active_tab == 0 && eff_list.contains(x, y) {
-                        let next = if dir > 0 { eff_scroll.saturating_sub(1) } else { (eff_scroll + 1).min(eff_max_scroll) };
-                        if next != eff_scroll {
-                            eff_scroll = next;
-                            paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                    if active_tab == 0 && eff_sb.list.contains(x, y) {
+                        let next = if dir > 0 { eff_sb.scroll.saturating_sub(1) } else { (eff_sb.scroll + 1).min(eff_sb.max_scroll) };
+                        if next != eff_sb.scroll {
+                            eff_sb.scroll = next;
+                            paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                             // The row under the pointer changed: highlight the new one.
                             let ne = if gate.is_none() { eff_rects.iter().find(|(_, r)| r.contains(x, y)).map(|(i, _)| *i) } else { None };
                             if ne != eff_hover {
                                 eff_hover = ne;
-                                paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                                paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                             }
                         }
                     } else if active_tab == 3 && vuln_r.contains(x, y) {
                         let vis = vtbl.visible_count(vuln_r, true, ctx.scale);
                         vtbl.scroll_by(if dir > 0 { -1 } else { 1 }, mit_state.vulnerabilities.len(), vis);
-                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                     }
                     continue;
                 }
                 if bp.detail != 1 {
                     continue;
                 }
+                if active_tab == 0 && eff_sb.on_press(x, y) {
+                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                    continue;
+                }
                 if active_tab == 3 && vtbl.sb_press(vuln_r, true, mit_state.vulnerabilities.len(), ctx.scale, x, y) {
-                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                     continue;
                 }
                 if let Some(t) = tab_rects.iter().position(|r| r.contains(x, y)) {
                     active_tab = t;
-                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                    eff_sb.drag = None;
+                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                     continue;
                 }
                 if cancel_r.contains(x, y) {
@@ -4008,7 +3917,7 @@ pub fn show_performance_dialog(
                         if let Some(vals) = sysinfo::effects_preset(ri) {
                             eff_vals = vals;
                         }
-                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                         continue;
                     }
                     if let Some(&(i, _)) = eff_rects.iter().find(|(_, r)| r.contains(x, y)) {
@@ -4016,21 +3925,21 @@ pub fn show_performance_dialog(
                         let cur = *eff_vals.get(k).unwrap_or(&false);
                         eff_vals.insert(k.to_string(), !cur);
                         preset_idx = 3;
-                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                         continue;
                     }
                 } else if active_tab == 1 && vm_btn.contains(x, y) {
                     show_virtual_memory_dialog(ctx, Some(dlg.win), &swap, &mut |_| {});
-                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                     continue;
                 } else if active_tab == 3 && gate.is_none() && mit_state.helper_installed {
                     if mit_on_r.contains(x, y) {
                         mit_want_on = true;
-                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                         continue;
                     } else if mit_off_r.contains(x, y) {
                         mit_want_on = false;
-                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                         continue;
                     }
                 }
@@ -4082,7 +3991,7 @@ pub fn show_performance_dialog(
                     if close {
                         break;
                     }
-                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                 }
             }
             Event::KeyPress(kp) if kp.event == dlg.win => {
@@ -4094,10 +4003,10 @@ pub fn show_performance_dialog(
                     enter_click = Some(click_at_center(dlg.win, ok_r, kp.time));
                 }
                 if active_tab == 0 && (sym == XK_UP || sym == XK_DOWN) {
-                    let next = if sym == XK_UP { eff_scroll.saturating_sub(1) } else { (eff_scroll + 1).min(eff_max_scroll) };
-                    if next != eff_scroll {
-                        eff_scroll = next;
-                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                    let next = if sym == XK_UP { eff_sb.scroll.saturating_sub(1) } else { (eff_sb.scroll + 1).min(eff_sb.max_scroll) };
+                    if next != eff_sb.scroll {
+                        eff_sb.scroll = next;
+                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                     }
                 }
             }
@@ -4440,11 +4349,7 @@ pub fn show_name_changes_dialog(
         draw_text_input(&mut dlg.surf, ctx.text, *name_r, name_in, true, hover == Some(4), s, pal);
         y1 += spx(34, s);
         let trim_n = name_in.text.trim();
-        let full_raw = if i18n::is_uk() {
-            format!("Повне ім'я комп'ютера:  {trim_n}")
-        } else {
-            format!("Full computer name:  {trim_n}")
-        };
+        let full_raw = i18n::tr("Full computer name:  {0}").replace("{0}", trim_n);
         let full_lbl = ellipsize(ctx.text, &full_raw, (in1.w - more_w - spx(10, s)).max(40), UI_FONT_LPX, s, FontRole::UiRegular);
         draw_wrapped_text(&mut dlg.surf, ctx.text, in1.x, y1 + spx(5, s), (in1.w - more_w - spx(10, s)).max(40), &full_lbl, UI_FONT_LPX, s, FontRole::UiRegular, pal.text);
         *more_r = Rect::new(in1.x + in1.w - more_w, y1, more_w, bh);
@@ -4524,11 +4429,7 @@ pub fn show_name_changes_dialog(
                 }
                 if more_r.contains(x, y) {
                     let nb: String = name_in.text.trim().to_ascii_uppercase().chars().take(15).collect();
-                    let nb_body = if i18n::is_uk() {
-                        format!("NetBIOS-ім'я комп'ютера: {nb}")
-                    } else {
-                        format!("NetBIOS computer name: {nb}")
-                    };
+                    let nb_body = i18n::tr("NetBIOS computer name: {0}").replace("{0}", &nb);
                     show_message_dialog(
                         ctx,
                         Some(dlg.win),
@@ -4581,11 +4482,8 @@ pub fn show_name_changes_dialog(
             }
             if n.len() > 15 {
                 let nb: String = n.to_ascii_uppercase().chars().take(15).collect();
-                let len_msg = if i18n::is_uk() {
-                    format!("Ім'я комп'ютера довше за 15 символів. Старіші системи та спільні теки (NetBIOS-ім'я Samba) бачитимуть його скороченим до «{nb}». Продовжити?")
-                } else {
-                    format!("The computer name is longer than 15 characters. Older computers and folder sharing (Samba's NetBIOS name) will see it shortened to \"{nb}\". Do you want to continue?")
-                };
+                let len_msg = i18n::tr("The computer name is longer than 15 characters. Older computers and folder sharing (Samba's NetBIOS name) will see it shortened to \"{0}\". Do you want to continue?")
+                    .replace("{0}", &nb);
                 let cont = show_message_dialog(
                     ctx,
                     Some(dlg.win),
@@ -4607,21 +4505,10 @@ pub fn show_name_changes_dialog(
             } else {
                 &info.static_name
             };
-            let (hd, bd, pt1, pt2) = if i18n::is_uk() {
-                (
-                    format!("Перейменувати цей комп'ютер на {n}?"),
-                    format!("Нове ім'я почне діяти після перезавантаження. Для вузлів, які знали цей ПК як {old}:"),
-                    format!("Інші комп'ютери: підключені диски та записи ssh known_hosts для {old} перестануть збігатися."),
-                    format!("Пристрої та служби в мережі, що використовують {old}.local."),
-                )
-            } else {
-                (
-                    format!("Rename this computer to {n}?"),
-                    format!("The new name takes effect when you restart the PC. Things that know this PC as {old}:"),
-                    format!("Other computers: drive mappings and ssh known_hosts entries for {old} stop matching."),
-                    format!("Devices and services on your network that use {old}.local."),
-                )
-            };
+            let hd = i18n::tr("Rename this computer to {0}?").replace("{0}", &n);
+            let bd = i18n::tr("The new name takes effect when you restart the PC. Things that know this PC as {0}:").replace("{0}", old);
+            let pt1 = i18n::tr("Other computers: drive mappings and ssh known_hosts entries for {0} stop matching.").replace("{0}", old);
+            let pt2 = i18n::tr("Devices and services on your network that use {0}.local.").replace("{0}", old);
             let ok = show_red_warning_dialog(
                 ctx,
                 Some(dlg.win),
@@ -4659,11 +4546,8 @@ pub fn show_name_changes_dialog(
                     return true;
                 }
                 Err(e) => {
-                    let body = if i18n::is_uk() {
-                        format!("Комп'ютер не перейменовано.\n\n{}", e.message)
-                    } else {
-                        format!("The computer was not renamed.\n\n{}", e.message)
-                    };
+                    let body = i18n::tr("The computer was not renamed.\n\n{0}")
+                        .replace("{0}", &e.message);
                     show_message_dialog(
                         ctx,
                         Some(dlg.win),
@@ -4681,6 +4565,54 @@ pub fn show_name_changes_dialog(
         }
     }
     false
+}
+
+#[derive(Default)]
+struct EffScrollState {
+    scroll: usize,
+    max_scroll: usize,
+    list: Rect,
+    sb: Option<VScrollbar>,
+    hover: bool,
+    drag: Option<(VScrollbar, i32)>,
+}
+
+impl EffScrollState {
+    fn on_press(&mut self, x: i32, y: i32) -> bool {
+        let Some(sb) = self.sb else {
+            return false;
+        };
+        let Some((grab, jumped)) = sb.on_press(x, y) else {
+            return false;
+        };
+        self.drag = Some((sb, grab));
+        self.hover = true;
+        if let Some(ns) = jumped {
+            self.scroll = (ns as usize).min(self.max_scroll);
+        }
+        true
+    }
+
+    fn on_motion(&mut self, x: i32, y: i32) -> bool {
+        if let Some((sb, grab)) = self.drag {
+            let ns = (sb.drag_scroll(y, grab) as usize).min(self.max_scroll);
+            let changed = ns != self.scroll;
+            self.scroll = ns;
+            return changed;
+        }
+        let nh = self.sb.is_some_and(|sb| sb.hit_track(x, y));
+        let changed = nh != self.hover;
+        self.hover = nh;
+        changed
+    }
+
+    fn on_release(&mut self, x: i32, y: i32) -> bool {
+        if self.drag.take().is_some() {
+            self.hover = self.sb.is_some_and(|sb| sb.hit_track(x, y));
+            return true;
+        }
+        false
+    }
 }
 
 #[cfg(test)]
@@ -4721,5 +4653,29 @@ mod tests {
         assert!(t.ends_with("installer (it reads the boot menu, which only root may read, and changes it)."), "{t}");
         assert!(!t.contains(". ("));
         assert_eq!(helper_reason_text("No helper"), "No helper (it reads the boot menu, which only root may read, and changes it).");
+    }
+
+    #[test]
+    fn visual_effects_scrollbar_supports_thumb_drag_and_track_jump() {
+        let mut st = EffScrollState {
+            scroll: 0,
+            max_scroll: 10,
+            list: Rect::new(20, 100, 400, 200),
+            sb: VScrollbar::from_counts(404, 103, 12, 194, 8, 18, 0, 20, 14),
+            hover: false,
+            drag: None,
+        };
+        let sb = st.sb.expect("effects scrollbar");
+        assert!(st.on_press(sb.track_x + 2, sb.thumb_y + 4));
+        assert!(st.drag.is_some());
+        assert!(st.on_motion(sb.track_x - 40, sb.track_y + sb.track_h + 30));
+        assert_eq!(st.scroll, 10);
+        assert!(st.on_motion(sb.track_x + 40, sb.track_y - 30));
+        assert_eq!(st.scroll, 0);
+        assert!(st.on_release(sb.track_x, sb.track_y));
+        assert!(st.drag.is_none());
+        assert!(st.on_press(sb.hit_x + 1, sb.track_y + sb.track_h - 4));
+        assert!(st.scroll > 5);
+        assert!(st.on_release(sb.hit_x + 1, sb.track_y + sb.track_h - 4));
     }
 }

@@ -33,6 +33,29 @@ pub const USB_PAGE_ID: &str = "usb";
 pub const USB_LINK_MOUSE: &str = "USB Ports & Controller Cleanliness (Spot shared hubs & CPU-direct ports)";
 pub const USB_LINK_LATENCY: &str = "USB Ports & Controller Cleanliness";
 /// System → GPU Tuning and the links to it.
+/// Custom live wallpaper frame cap (`wallpaper.live_fps`): same range as the desktop's
+/// `MIN_LIVE_FPS..=MAX_LIVE_FPS`.
+pub const LIVE_FPS_CUSTOM_KEY: &str = "wallpaper.live_fps_custom";
+pub const LIVE_FPS_MIN: i64 = 5;
+pub const LIVE_FPS_MAX: i64 = 2000;
+/// Stepper stops for the custom cap: every common refresh rate is one or two clicks away, and a
+/// value set elsewhere steps to its nearest neighbour.
+pub const LIVE_FPS_STEPS: [i64; 38] = [
+    5, 10, 15, 20, 24, 25, 30, 40, 48, 50, 60, 72, 75, 90, 100, 120, 144, 160, 165, 180, 200, 240,
+    280, 300, 360, 400, 480, 500, 540, 600, 720, 750, 1000, 1024, 1200, 1440, 1500, 2000,
+];
+
+/// Next custom-cap stop strictly above (`dir > 0`) or below (`dir < 0`) `cur`, inside the range.
+pub fn step_live_fps(cur: i64, dir: i64) -> i64 {
+    let cur = cur.clamp(LIVE_FPS_MIN, LIVE_FPS_MAX);
+    let next = if dir > 0 {
+        LIVE_FPS_STEPS.iter().copied().find(|&v| v > cur)
+    } else {
+        LIVE_FPS_STEPS.iter().rev().copied().find(|&v| v < cur)
+    };
+    next.unwrap_or(cur)
+}
+
 pub const GPU_TUNING_PAGE: &str = "gpu-tuning";
 pub const GPU_TUNING_TITLE: &str = "GPU Tuning";
 pub const GPU_TUNING_ITEM: &str = "gput.cockpit";
@@ -54,7 +77,7 @@ pub fn gpu_tuning_items() -> Vec<PageItem> {
         PageItem::base("gput.display", "Display", ItemKind::Link { action: ItemAction::OpenPage("display") }),
         PageItem::base("gput.advdisp", "Advanced display", ItemKind::Link { action: ItemAction::OpenPage("advanced-display") }),
         PageItem::base("gput.power", "Power & sleep", ItemKind::Link { action: ItemAction::OpenPage("powersleep") }),
-        PageItem::base("gput.perf", "Performance (CPU clocks)", ItemKind::Link { action: ItemAction::OpenPage("performance") }),
+        PageItem::base("gput.perf", "CPU Tuning (clocks, mitigations & ZRAM)", ItemKind::Link { action: ItemAction::OpenPage("performance") }),
     ];
     if crate::adv_display::has_nvidia_driver_and_settings() {
         items.push(
@@ -104,6 +127,7 @@ pub enum NoteTone {
 pub enum CustomKind {
     ColourModePreview,
     UiStyleSelector,
+    GlassTransparency,
     ModernPalettePicker,
     AccentPalette,
     LiveWallpapers,
@@ -114,6 +138,8 @@ pub enum CustomKind {
     AboutCommunityCard,
     DisplayInfo,
     DisplayBrightness,
+    /// "Use HDR": capability from EDID and the opt-in HDR game session.
+    DisplayHdr,
     DisplayVrrAndGpu,
     GpuTuning,
     AdvancedDisplay,
@@ -339,10 +365,10 @@ pub const CATEGORIES: [CategoryDef; 12] = [
 
 pub const PAGES: &[PageDef] = &[
     // --- System (16) ---
-    PageDef { id: "display", cat_id: "system", title: "Display", icon: "page-display", aliases: &["system"], keywords: "brightness gsync resolution monitor variable refresh rate scale hidpi", hidden_in_nav: false },
-    PageDef { id: "advanced-display", cat_id: "system", title: "Advanced display", icon: "page-advanced-display", aliases: &["display-advanced", "advanceddisplay", "input-lag"], keywords: "advanced display monitor resolution refresh rate hz input lag latency vrr vsync frame cap fps", hidden_in_nav: false },
-    PageDef { id: "gpu-tuning", cat_id: "system", title: "GPU Tuning", icon: "page-gpu", aliases: &["gpu", "gpu-clocks", "graphics-tuning", "vram-floor", "powermizer"], keywords: "gpu tuning graphics power limit watts vram floor anti jelly clocks core cap powermizer downclock snappy p3 nvidia amd radeon intel arc iris hybrid laptop rtd3", hidden_in_nav: false },
-    PageDef { id: "performance", cat_id: "system", title: "CPU Tuning", icon: "page-cpu", aliases: &["system-performance", "perf", "performance", "cpu-tuning", "window-memory"], keywords: "performance cpu tuning clocks clock frequency downclock governor epp turbo boost mitigations zram memory swap index benchmark boot restore", hidden_in_nav: false },
+    PageDef { id: "display", cat_id: "system", title: "Display", icon: "page-display", aliases: &["system"], keywords: "brightness gsync resolution monitor variable refresh rate 144 160 240 360 480 500 540 1000 144hz 160hz 240hz 360hz 480hz 500hz 540hz 1000hz hz hdr color colour scale hidpi 100 150 200", hidden_in_nav: false },
+    PageDef { id: "advanced-display", cat_id: "system", title: "Advanced display", icon: "page-advanced-display", aliases: &["display-advanced", "advanceddisplay", "input-lag"], keywords: "advanced display monitor resolution refresh rate 144 160 240 360 480 500 540 1000 144hz 160hz 240hz 360hz 480hz 500hz 540hz 1000hz hz input lag latency vrr gsync freesync vsync frame cap fps nvidia hdr color colour", hidden_in_nav: false },
+    PageDef { id: "gpu-tuning", cat_id: "system", title: "GPU Tuning", icon: "page-gpu", aliases: &["gpu", "gpu-clocks", "graphics-tuning", "vram-floor", "powermizer"], keywords: "gpu tuning graphics power limit watts vram floor anti jelly clocks core cap powermizer downclock snappy p3 overclock undervolt fan cooling nvidia amd radeon intel arc iris hybrid laptop rtd3", hidden_in_nav: false },
+    PageDef { id: "performance", cat_id: "system", title: "CPU Tuning", icon: "page-cpu", aliases: &["system-performance", "perf", "performance", "cpu-tuning", "window-memory"], keywords: "performance cpu tuning clocks clock frequency downclock governor epp turbo boost overclock undervolt mitigations zram memory swap index benchmark boot restore", hidden_in_nav: false },
     PageDef { id: "nightlight", cat_id: "system", title: "Night light", icon: "page-display", aliases: &["nightlight-settings", "display-nightlight"], keywords: "night light blue light filter warm colour schedule sunset strength", hidden_in_nav: false },
     PageDef { id: "sound", cat_id: "system", title: "Sound", icon: "page-sound", aliases: &["audio", "volume"], keywords: "sound audio master volume mute speakers headphones output input microphone mixer", hidden_in_nav: false },
     PageDef { id: "powersleep", cat_id: "system", title: "Power & sleep", icon: "page-power-sleep", aliases: &["power-sleep", "powersleep-settings", "power"], keywords: "power sleep screen off display timeout battery lid hibernate shut down wakeup password power button sleep button", hidden_in_nav: false },
@@ -360,7 +386,7 @@ pub const PAGES: &[PageDef] = &[
     PageDef { id: "bluetooth", cat_id: "devices", title: "Bluetooth & other devices", icon: "settings-devices", aliases: &["bluetooth-devices", "connecteddevices"], keywords: "bluetooth adapter radio rfkill pair wireless devices", hidden_in_nav: false },
     PageDef { id: "printers", cat_id: "devices", title: "Printers & scanners", icon: "settings-devices", aliases: &["printers-scanners", "devices-printers", "devices"], keywords: "printers scanners print queue default ipp cups devices", hidden_in_nav: false },
     PageDef { id: "camera", cat_id: "devices", title: "Camera", icon: "settings-devices", aliases: &["devices-camera", "webcam", "privacy-camera"], keywords: "camera webcam video preview test v4l2 privacy", hidden_in_nav: false },
-    PageDef { id: "mouse", cat_id: "devices", title: "Mouse", icon: "page-mouse", aliases: &["mousetouchpad", "mouse-settings", "easeofaccess-mouse"], keywords: "mouse primary button cursor speed wheel scroll lines pointer middle-click paste cursor theme pointer size scheme", hidden_in_nav: false },
+    PageDef { id: "mouse", cat_id: "devices", title: "Mouse", icon: "page-mouse", aliases: &["mousetouchpad", "mouse-settings", "easeofaccess-mouse"], keywords: "mouse primary button cursor speed sensitivity dpi acceleration accel raw input flat polling wheel scroll lines pointer middle-click paste cursor theme pointer size scheme", hidden_in_nav: false },
     PageDef { id: "touchpad", cat_id: "devices", title: "Touchpad", icon: "page-mouse", aliases: &["devices-touchpad"], keywords: "touchpad trackpad tap to click natural scrolling palm rejection disable while typing", hidden_in_nav: false },
     PageDef { id: "usb", cat_id: "devices", title: "USB", icon: "settings-devices", aliases: &["usb-ports", "usb-poller", "usb-topology", "devices-usb"], keywords: "usb ports controller xhci polling hub latency direct cpu chipset hidraw autosuspend dongle", hidden_in_nav: false },
     PageDef { id: "autoplay", cat_id: "devices", title: "AutoPlay", icon: "page-storage", aliases: &["autoplay-settings"], keywords: "autoplay usb removable drive media devices safely remove eject", hidden_in_nav: false },
@@ -377,12 +403,12 @@ pub const PAGES: &[PageDef] = &[
     PageDef { id: "network-proxy", cat_id: "network", title: "Proxy", icon: "page-proxy", aliases: &["proxy"], keywords: "proxy server automatic pac manual http socks", hidden_in_nav: false },
 
     // --- Personalisation (10) ---
-    PageDef { id: "background", cat_id: "personalisation", title: "Background", icon: "page-background", aliases: &["personalisation", "personalization", "personalization-background", "wallpaper", "live-wallpapers"], keywords: "wallpaper live wallpapers aurora silk starfield polyhedra kepler geometry video loop desktop picture colour ambient hue shift", hidden_in_nav: false },
+    PageDef { id: "background", cat_id: "personalisation", title: "Background", icon: "page-background", aliases: &["personalisation", "personalization", "personalization-background", "wallpaper", "live-wallpapers"], keywords: "wallpaper live wallpapers aurora silk polyhedra kepler geometry video loop desktop picture colour color ambient hue shift", hidden_in_nav: false },
     PageDef { id: "desktop-icons", cat_id: "personalisation", title: "Desktop icons", icon: "page-desktop-icons", aliases: &["desktopicons", "desktop"], keywords: "desktop icons this pc recycle bin show icons grid", hidden_in_nav: false },
-    PageDef { id: "colours", cat_id: "personalisation", title: "Colours", icon: "page-colours", aliases: &["colors", "personalization-colors"], keywords: "dark light mode theme color colour accent palette custom swatches icon style home layout ui style shell menu style classic modern soft fluent rounded floating modern palette modern color palette titanium neon oled obsidian midnight cobalt carbon pitch velvet abyss high-sep graphite nfua studio", hidden_in_nav: false },
+    PageDef { id: "colours", cat_id: "personalisation", title: "Colours", icon: "page-colours", aliases: &["colors", "personalization-colors"], keywords: "dark light mode theme color colour accent palette custom swatches icon style home layout ui style shell menu style classic modern soft rounded floating modern palette modern color palette titanium neon oled obsidian midnight cobalt carbon pitch velvet abyss high-sep graphite nfua studio glass transparency uncomposited blur frosted smoked subtle balanced live wallpaper 144hz static snapshot", hidden_in_nav: false },
     PageDef { id: "taskbar", cat_id: "personalisation", title: "Taskbar", icon: "page-taskbar", aliases: &[], keywords: "taskbar style classic modern alignment tray pinned buttons badges peek clock", hidden_in_nav: false },
     PageDef { id: "start", cat_id: "personalisation", title: "Start menu", icon: "page-start", aliases: &["personalization-start"], keywords: "start menu layout classic modern grid recent size compact normal large power button", hidden_in_nav: false },
-    PageDef { id: "themes-icons", cat_id: "personalisation", title: "Themes & icons (NFUA Studio)", icon: "settings-personalisation", aliases: &["nfua-studio", "icons"], keywords: "themes icons icon pack nfua studio presets ui style shell menu style classic modern soft fluent rounded floating modern palette modern color palette titanium neon oled obsidian midnight cobalt carbon pitch velvet abyss high-sep graphite", hidden_in_nav: false },
+    PageDef { id: "themes-icons", cat_id: "personalisation", title: "Themes & icons (NFUA Studio)", icon: "settings-personalisation", aliases: &["nfua-studio", "icons"], keywords: "themes icons icon pack nfua studio presets ui style shell menu style classic modern soft rounded floating modern palette modern color palette titanium neon oled obsidian midnight cobalt carbon pitch velvet abyss high-sep graphite", hidden_in_nav: false },
     PageDef { id: "window-frames", cat_id: "personalisation", title: "Window frames", icon: "page-window-frames", aliases: &["themes", "frames"], keywords: "title bar theme xfwm4 borders rounded corners button style left right", hidden_in_nav: false },
     PageDef { id: "visual-effects", cat_id: "personalisation", title: "Visual effects", icon: "settings-personalisation", aliases: &["visualeffects", "performance-options"], keywords: "visual effects performance animations window physics springs rounded corners title bar buttons accent border live thumbnails dragging", hidden_in_nav: false },
     PageDef { id: "lockscreen", cat_id: "personalisation", title: "Lock screen", icon: "page-lockscreen", aliases: &["lock-screen", "personalization-lock"], keywords: "lock screen background picture slideshow sign-in clock idle timeout win+l", hidden_in_nav: false },
@@ -400,10 +426,10 @@ pub const PAGES: &[PageDef] = &[
     // --- Accounts (3) ---
     PageDef { id: "yourinfo", cat_id: "accounts", title: "Your info", icon: "settings-accounts", aliases: &["accounts", "nusrmgr.cpl"], keywords: "your info account picture name administrator local account", hidden_in_nav: false },
     PageDef { id: "otherusers", cat_id: "accounts", title: "Family & other users", icon: "page-family", aliases: &["family-group", "other-users", "netplwiz"], keywords: "family other users add remove account type", hidden_in_nav: false },
-    PageDef { id: "signin", cat_id: "accounts", title: "Sign-in options", icon: "page-signin", aliases: &["signinoptions", "sign-in-options"], keywords: "sign in options automatic sign in autologin password require sign in lock", hidden_in_nav: false },
+    PageDef { id: "signin", cat_id: "accounts", title: "Sign-in options", icon: "page-signin", aliases: &["signinoptions", "sign-in-options"], keywords: "sign in options automatic sign in auto login autologin password require sign in lock", hidden_in_nav: false },
 
     // --- Time & language (5) ---
-    PageDef { id: "dateandtime", cat_id: "time", title: "Date & time", icon: "settings-time-language", aliases: &["time", "datetime"], keywords: "clock date time format timezone ntp 24 hour calendar first day of week", hidden_in_nav: false },
+    PageDef { id: "dateandtime", cat_id: "time", title: "Date & time", icon: "settings-time-language", aliases: &["time", "datetime"], keywords: "clock date time format timezone time zone ntp 24 hour calendar first day of week", hidden_in_nav: false },
     PageDef { id: "region", cat_id: "time", title: "Region", icon: "page-region", aliases: &["regionformatting", "dateandtime-region"], keywords: "region regional format locale numbers decimal dates country", hidden_in_nav: false },
     PageDef { id: "region-formats", cat_id: "time", title: "Change data formats", icon: "page-region", aliases: &["regionformatting-change"], keywords: "data formats short date long date units", hidden_in_nav: true },
     PageDef { id: "language", cat_id: "time", title: "Language", icon: "page-language", aliases: &["regionlanguage", "regionlanguage-languageoptions"], keywords: "language display language preferred languages english ukrainian 111 global rtl locale", hidden_in_nav: false },
@@ -413,7 +439,7 @@ pub const PAGES: &[PageDef] = &[
     PageDef { id: "gaming-gamemode", cat_id: "gaming", title: "Game Mode", icon: "settings-gaming", aliases: &["gaming", "gamemode"], keywords: "game mode win+g cpu cores freeze background apps", hidden_in_nav: false },
     PageDef { id: "gaming-latency", cat_id: "gaming", title: "Performance & Latency", icon: "page-advanced-display", aliases: &["gaming-performance"], keywords: "latency fps vrr mitigations display link performance", hidden_in_nav: false },
     PageDef { id: "gaming-overlay", cat_id: "gaming", title: "Overlay & Capture", icon: "page-display", aliases: &["overlay", "capture"], keywords: "overlay alt+z replay record fps hud capture bitrate hotkeys", hidden_in_nav: false },
-    PageDef { id: "gaming-presets", cat_id: "gaming", title: "Preset Wheel", icon: "page-colours", aliases: &["presets"], keywords: "presets wheel max fps smooth beauty profiles", hidden_in_nav: false },
+    PageDef { id: "gaming-presets", cat_id: "gaming", title: "Preset Wheel", icon: "page-colours", aliases: &["presets"], keywords: "presets wheel max fps smooth beauty fan gpu profiles", hidden_in_nav: false },
     PageDef { id: "gaming-compat", cat_id: "gaming", title: "Compatibility & Storage", icon: "page-storage", aliases: &["gaming-storage"], keywords: "compatibility frame cap dxvk vkd3d games storage steam shader pre-caching", hidden_in_nav: false },
     PageDef { id: "gaming-controllers", cat_id: "gaming", title: "Controllers & Audio", icon: "page-sound", aliases: &["controllers", "gamepad"], keywords: "controller gamepad joystick stick button audio headset sound", hidden_in_nav: false },
 
@@ -591,7 +617,7 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
                 "Live Wallpapers",
                 ItemKind::Custom { kind: CustomKind::LiveWallpapers },
             )
-            .kw("live wallpaper aurora silk starfield polyhedra kepler geometry hue shift video loop mpv fps auto pause"),
+            .kw("live wallpaper aurora silk polyhedra kepler geometry hue shift video loop mpv fps auto pause"),
             PageItem::base(
                 "wallpaper.live_speed",
                 "Animation speed",
@@ -602,10 +628,10 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
                         ("1.0", "Normal (1\u{d7})"),
                         ("2.0", "Fast (2\u{d7})"),
                     ]),
-                    binding: SettingBinding::json("desktop", "config.json", "wallpaper.live_speed", json!(0.5)),
+                    binding: SettingBinding::json("desktop", "config.json", "wallpaper.live_speed", json!(1.0)),
                 },
             )
-            .desc("How fast Aurora Silk, Starfield and Polyhedra move. Same setting as Personalise.")
+            .desc("How fast Aurora Silk, Polyhedra and animated scenes move. Same setting as Personalise.")
             .stored("~/.config/nfua/desktop/config.json \u{2192} wallpaper.live_speed", "the desktop watches the file (live)")
             .kw("live wallpaper animation speed zen calm normal fast slow"),
             PageItem::base(
@@ -619,6 +645,20 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
             .desc("Most frames per second the animated scenes draw. Lower = less CPU. Same setting as Personalise.")
             .stored("~/.config/nfua/desktop/config.json \u{2192} wallpaper.live_fps", "the desktop watches the file (live)")
             .kw("live wallpaper frame rate fps cap limit cpu"),
+            PageItem::base(
+                LIVE_FPS_CUSTOM_KEY,
+                "Custom frame rate cap",
+                ItemKind::Number {
+                    min: LIVE_FPS_MIN,
+                    max: LIVE_FPS_MAX,
+                    step: 1,
+                    suffix: "fps",
+                    binding: SettingBinding::json("desktop", "config.json", "wallpaper.live_fps", json!(20)),
+                },
+            )
+            .desc("Any cap from 5 to 2000 FPS, for example your monitor's refresh rate. Same setting as Personalise.")
+            .stored("~/.config/nfua/desktop/config.json \u{2192} wallpaper.live_fps", "the desktop watches the file (live)")
+            .kw("live wallpaper custom frame rate fps cap limit refresh rate hz 240 360 500 1000 2000"),
             PageItem::base(
                 "wallpaper_hue_shift",
                 "Ambient wallpaper hue shift",
@@ -716,9 +756,17 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
                 "Shell & Menu Style",
                 ItemKind::Custom { kind: CustomKind::UiStyleSelector },
             )
-            .desc("Switch between sharp Classic flyouts & menus and Modern (Soft Fluent) rounded floating surfaces.")
+            .desc("Switch between sharp Classic flyouts & menus and Modern (Soft) rounded floating surfaces.")
             .stored("~/.config/nfua/shell/theme.json → ui_style", "all running shell daemons switch live")
-            .kw("ui style shell menu style classic modern soft fluent rounded floating cards flyouts search action center context menus"),
+            .kw("ui style shell menu style classic modern soft rounded floating cards flyouts search action center context menus"),
+            PageItem::base(
+                "shell.glass",
+                "Glass Transparency (Uncomposited Blur)",
+                ItemKind::Custom { kind: CustomKind::GlassTransparency },
+            )
+            .desc("Translucent blurred taskbar, menus, and flyouts with zero compositor overhead. Auto-pauses in fullscreen games.")
+            .stored("~/.config/nfua/shell/theme.json → glass_*", "all running shell daemons switch live")
+            .kw("glass transparency uncomposited blur frosted smoked subtle balanced live wallpaper 144hz static snapshot taskbar start menu action center search context menu"),
             PageItem::base(
                 "shell.modern_palette",
                 "Modern Color Palette",
@@ -800,7 +848,6 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
         ],
 
         "taskbar" => vec![
-            PageItem::base("tb.hdr", "Taskbar", ItemKind::Header { desc: "" }),
             PageItem::base(
                 "tb.style",
                 "Taskbar style",
@@ -1116,7 +1163,7 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
                     max: 11,
                     step: 1,
                     suffix: "",
-                    binding: SettingBinding::hook("startmenu", "config.json", "home_max", "nfua-startmenu", json!(9)),
+                    binding: SettingBinding::hook("startmenu", "config.json", "home_max", "nfua-startmenu", json!(11)),
                 },
             ),
             PageItem::base("start.pwr_hdr", "Power button", ItemKind::Header { desc: "The button at the bottom of the menu's right column." }),
@@ -1156,7 +1203,7 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
             PageItem::base(
                 "start.hover_ms",
                 "Hover delay for All Programs, Back and submenus",
-                ItemKind::Number { min: 0, max: 1000, step: 10, suffix: "ms", binding: SettingBinding::hook("startmenu", "config.json", "hover_ms", "nfua-startmenu", json!(180)) },
+                ItemKind::Number { min: 0, max: 1000, step: 10, suffix: "ms", binding: SettingBinding::hook("startmenu", "config.json", "hover_ms", "nfua-startmenu", json!(50)) },
             ).under("start.advanced"),
         ],
 
@@ -1166,9 +1213,9 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
                 "Shell & Menu Style",
                 ItemKind::Custom { kind: CustomKind::UiStyleSelector },
             )
-            .desc("Switch between sharp Classic flyouts & menus and Modern (Soft Fluent) rounded floating surfaces.")
+            .desc("Switch between sharp Classic flyouts & menus and Modern (Soft) rounded floating surfaces.")
             .stored("~/.config/nfua/shell/theme.json → ui_style", "all running shell daemons switch live")
-            .kw("ui style shell menu style classic modern soft fluent rounded floating cards flyouts search action center context menus"),
+            .kw("ui style shell menu style classic modern soft rounded floating cards flyouts search action center context menus"),
             PageItem::base(
                 "themes.modern_palette",
                 "Modern Color Palette",
@@ -1221,7 +1268,7 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
                 "frames.button_side",
                 "Window buttons",
                 ItemKind::Choice {
-                    options: opts(&[("right", "Right (O|HMC, title left)"), ("left", "Left (title centred)")]),
+                    options: opts(&[("right", "Right (Minimize, Maximize, Close)"), ("left", "Left (title centred)")]),
                     binding: SettingBinding::frames("button_side", json!("right")),
                 },
             ),
@@ -1241,7 +1288,7 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
         ],
 
         "visual-effects" => vec![
-            PageItem::base("vfx.hdr", "Visual effects", ItemKind::Header { desc: "How windows look and move. Every effect here is drawn directly by the NFUA window manager, so it stays fast and adds no input lag." }),
+            PageItem::base("vfx.hdr", "How windows look and move. Every effect here is drawn directly by the NFUA window manager, so it stays fast and adds no input lag.", ItemKind::Note { tone: NoteTone::Dim }),
             PageItem::base("vfx.motion_hdr", "Motion", ItemKind::Header { desc: "" }),
             PageItem::base(
                 "vfx.window_physics",
@@ -1293,8 +1340,8 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
             .kw("alt tab live thumbnails previews pictures task switcher"),
             PageItem::base("vfx.more_hdr", "More effects", ItemKind::Header { desc: "" }),
             PageItem::base("vfx.background", "Live wallpapers & 3D Polyhedra", ItemKind::Link { action: ItemAction::OpenPage("background") })
-                .desc("Aurora Silk, Starfield, Polyhedra and video wallpapers; they pause on their own in games.")
-                .kw("live wallpaper 3d polyhedra aurora starfield animated background"),
+                .desc("Aurora Silk, Polyhedra, Midnight Rain and other live scenes; they pause on their own in games.")
+                .kw("live wallpaper 3d polyhedra aurora animated background"),
             PageItem::base("vfx.fonts", "Font smoothing", ItemKind::Link { action: ItemAction::OpenPage("fonts") })
                 .desc("Crisp hard pixels or smooth anti-aliased text.")
                 .kw("font smoothing antialias crisp text"),
@@ -1356,6 +1403,8 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
                 },
             ).kw("night light blue light warm colour"),
             PageItem::base("display.nightlight-settings", "Night light settings", ItemKind::Link { action: ItemAction::OpenPage("nightlight") }),
+            PageItem::base("display.hdr", "Use HDR", ItemKind::Custom { kind: CustomKind::DisplayHdr })
+                .kw("hdr hdr10 pq hlg 10-bit bt.2020 high dynamic range brightness colour gamescope game session"),
             PageItem::base("disp.scale_hdr", "Scale and layout", ItemKind::Header { desc: "" }),
             PageItem::base(
                 "display.scale",
@@ -1379,6 +1428,13 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
                 .kw("display resolution refresh rate hz mode apply metamode xrandr"),
             PageItem::base("display.vrr_gpu", "Variable refresh rate", ItemKind::Custom { kind: CustomKind::DisplayVrrAndGpu })
                 .kw("variable refresh rate vrr gsync freesync"),
+            PageItem::base(
+                "display.latency_probe",
+                "Latency and frame-skip proof",
+                ItemKind::Link { action: ItemAction::Spawn("nfua-latency-probe", &["--tab", "frames"]) },
+            )
+            .desc("Shows on screen, in a form a camera can film, that every refresh is drawn, and measures your mouse's real report rate.")
+            .kw("latency frame skip stutter vblank proof camera flip present polling rate 8000 hz input lag"),
             gpu_tuning_link("display.gputune"),
             PageItem::base("disp.multi_hdr", "Multiple displays", ItemKind::Header { desc: "" }),
             PageItem::base(
@@ -1436,7 +1492,7 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
                     "Frame cap for games (Proton)",
                     ItemKind::Custom { kind: CustomKind::ProtonFrameCap },
                 )
-                .desc("For games run through Proton (DXVK and VKD3D); native Linux games are not affected. 0 = no cap; otherwise 30 to 1000.")
+                .desc("For games run through Proton (DXVK and VKD3D); native Linux games are not affected. 0 = no cap; otherwise 30 to 100000.")
                 .stored("~/.config/environment.d/proton-fps-limit.conf → DXVK_FRAME_RATE, VKD3D_FRAME_RATE", "games started after the next login")
                 .kw("frame cap fps limit proton dxvk vkd3d games steam"),
                 PageItem::base("advdisp.rel", "Related settings", ItemKind::Header { desc: "" }),
@@ -1462,18 +1518,19 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
         }
 
         "nightlight" => vec![
-            PageItem::base("nl.hdr", "Night light", ItemKind::Header { desc: "Warmer colours at night: less blue light, easier on the eyes in the dark." }),
             PageItem::base(
                 "nightlight.on",
-                "Night light",
+                "Enable Night light",
                 ItemKind::Toggle {
                     binding: SettingBinding::on_off("osd", "nightlight-state.json", "on", "nfua-osd", &["nightlight", "on"], &["nightlight", "off"], json!(false)),
                 },
-            ),
+            )
+            .desc("Warmer colours at night: less blue light, easier on the eyes in the dark.")
+            .kw("night light blue light warm colour color"),
             PageItem::base(
                 "nightlight.strength",
                 "Strength",
-                ItemKind::Slider { min: 0, max: 100, step: 5, suffix: "%", binding: SettingBinding::hook("osd", "config.json", "nightlight_strength", "nfua-osd", json!(45)) },
+                ItemKind::Slider { min: 0, max: 100, step: 5, suffix: "%", binding: SettingBinding::hook("osd", "config.json", "nightlight_strength", "nfua-osd", json!(50)) },
             ).desc("0 = daylight colours (6500 K), 100 = the warmest (2000 K)."),
             PageItem::base("nl.sched_hdr", "Schedule", ItemKind::Header { desc: "" }),
             PageItem::base(
@@ -1499,7 +1556,7 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
                 .desc("Decimal degrees, east positive."),
             PageItem::base("nightlight.from", "Turn on", ItemKind::Text { placeholder: "21:00", binding: SettingBinding::hook("osd", "config.json", "nightlight_from", "nfua-osd", json!("21:00")) }),
             PageItem::base("nightlight.to", "Turn off", ItemKind::Text { placeholder: "07:00", binding: SettingBinding::hook("osd", "config.json", "nightlight_to", "nfua-osd", json!("07:00")) }),
-            PageItem::base("nightlight.fade", "Fade", ItemKind::Number { min: 0, max: 600_000, step: 500, suffix: "ms", binding: SettingBinding::hook("osd", "config.json", "nightlight_fade_ms", "nfua-osd", json!(5000)) }),
+            PageItem::base("nightlight.fade", "Fade", ItemKind::Number { min: 0, max: 600_000, step: 500, suffix: "ms", binding: SettingBinding::hook("osd", "config.json", "nightlight_fade_ms", "nfua-osd", json!(2000)) }),
         ],
 
         "sound" => vec![
@@ -1768,15 +1825,15 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
                         ("window", "Centre of the active window"),
                         ("mouse", "At the mouse pointer"),
                     ]),
-                    binding: SettingBinding::hook("clipboard", "config.json", "position", "nfua-clipboard", json!("mouse")),
+                    binding: SettingBinding::hook("clipboard", "config.json", "position", "nfua-clipboard", json!("tray")),
                 },
             ),
-            PageItem::base("clip.history_size", "Recent items kept", ItemKind::Number { min: 1, max: 500, step: 5, suffix: "", binding: SettingBinding::hook("clipboard", "config.json", "history_size", "nfua-clipboard", json!(50)) }),
+            PageItem::base("clip.history_size", "Recent items kept", ItemKind::Number { min: 1, max: 500, step: 5, suffix: "", binding: SettingBinding::hook("clipboard", "config.json", "history_size", "nfua-clipboard", json!(25)) }),
             PageItem::base("clip.persistence", "Keep the history across restarts", ItemKind::Toggle { binding: SettingBinding::hook("clipboard", "config.json", "persistence", "nfua-clipboard", json!(true)) })
                 .desc("Off: recent items are dropped when the clipboard history starts and quits. Pinned items stay."),
             PageItem::base("clip.open", "Open clipboard history", ItemKind::Link { action: ItemAction::Spawn("nfua-clipboard", &[]) }),
             PageItem::base("clip.advanced", "Advanced", ItemKind::Expander { desc: "Pinned limit and storage budget." }),
-            PageItem::base("clip.pinned_limit", "Most items that can be pinned", ItemKind::Number { min: 1, max: 500, step: 5, suffix: "", binding: SettingBinding::hook("clipboard", "config.json", "pinned_limit", "nfua-clipboard", json!(50)) }).under("clip.advanced"),
+            PageItem::base("clip.pinned_limit", "Most items that can be pinned", ItemKind::Number { min: 1, max: 500, step: 5, suffix: "", binding: SettingBinding::hook("clipboard", "config.json", "pinned_limit", "nfua-clipboard", json!(100)) }).under("clip.advanced"),
             PageItem::base("clip.size_budget_mb", "Disk space for the recent items", ItemKind::Number { min: 16, max: 4096, step: 16, suffix: "MB", binding: SettingBinding::hook("clipboard", "config.json", "size_budget_mb", "nfua-clipboard", json!(256)) }).under("clip.advanced"),
         ],
 
@@ -1872,13 +1929,13 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
 
         "alttab" => vec![
             PageItem::base("at.hdr", "Alt+Tab switcher", ItemKind::Header { desc: "" }),
-            PageItem::base("alttab.delay", "Wait before the panel shows", ItemKind::Number { min: 0, max: 2000, step: 10, suffix: "ms", binding: SettingBinding::hook("alttab", "config.json", "show_delay_ms", "nfua-alttab", json!(80)) })
+            PageItem::base("alttab.delay", "Wait before the panel shows", ItemKind::Number { min: 0, max: 2000, step: 10, suffix: "ms", binding: SettingBinding::hook("alttab", "config.json", "show_delay_ms", "nfua-alttab", json!(120)) })
                 .desc("A quicker tap switches without showing it; 0 = show at once."),
             PageItem::base("alttab.live", "Live pictures while the panel is open", ItemKind::Toggle { binding: SettingBinding::hook("alttab", "config.json", "live", "nfua-alttab", json!(true)) }),
             PageItem::base("alttab.ws", "Show only windows of the current workspace", ItemKind::Toggle { binding: SettingBinding::hook("alttab", "config.json", "this_workspace_only", "nfua-alttab", json!(false)) }),
             PageItem::base("alttab.sticky", "Ctrl+Alt+Tab keeps the panel open until Enter, Esc or a click", ItemKind::Toggle { binding: SettingBinding::hook("alttab", "config.json", "sticky", "nfua-alttab", json!(true)) }),
             PageItem::base("alttab.advanced", "Advanced", ItemKind::Expander { desc: "Thumbnail height, FPS, and scale." }),
-            PageItem::base("alttab.thumb_h", "Picture height", ItemKind::Number { min: 48, max: 400, step: 4, suffix: "px", binding: SettingBinding::hook("alttab", "config.json", "thumb_height", "nfua-alttab", json!(140)) }).under("alttab.advanced"),
+            PageItem::base("alttab.thumb_h", "Picture height", ItemKind::Number { min: 48, max: 400, step: 4, suffix: "px", binding: SettingBinding::hook("alttab", "config.json", "thumb_height", "nfua-alttab", json!(180)) }).under("alttab.advanced"),
             PageItem::base("alttab.fps", "Live refreshes per second, per window", ItemKind::Number { min: 1, max: 60, step: 1, suffix: "fps", binding: SettingBinding::hook("alttab", "config.json", "live_fps", "nfua-alttab", json!(15)) }).under("alttab.advanced"),
             PageItem::base("alttab.snap", "Take a small picture of a window when it comes to the front", ItemKind::Toggle { binding: SettingBinding::hook("alttab", "config.json", "snapshot_on_focus", "nfua-alttab", json!(true)) }).under("alttab.advanced"),
         ],
@@ -1898,7 +1955,7 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
             PageItem::base("about.kernel", "Kernel", ItemKind::Value { text: hw.kernel.clone() }),
             PageItem::base("about.desktop", "Desktop", ItemKind::Value { text: format!("{} on {}", hw.desktop_env, hw.session_type) }),
             PageItem::base("about.taskmgr", "Open Task Manager", ItemKind::Link { action: ItemAction::Spawn("nfua-taskmgr", &["--show", "performance"]) }),
-            PageItem::base("about.performance", "Performance & CPU Mitigations", ItemKind::Link { action: ItemAction::OpenPage("performance") }),
+            PageItem::base("about.performance", "CPU Tuning (clocks, mitigations & ZRAM)", ItemKind::Link { action: ItemAction::OpenPage("performance") }),
             PageItem::base("about.bench", "NFUA Performance Index", ItemKind::Link { action: ItemAction::Spawn("nfua-bench", &[]) }).desc("Measure CPU, memory, disk, and GPU scores."),
             PageItem::base("about.classic", "Classic Control Panel > System", ItemKind::Link { action: ItemAction::OpenClassicSystem }).desc("View basic information about your computer & ELO rating card."),
             PageItem::base("about.sysprop_adv", "Advanced system settings", ItemKind::Link { action: ItemAction::Spawn("nfua-sysprop", &["--tab", "advanced"]) })
@@ -2011,10 +2068,58 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
             PageItem::base("pr.open", "Open Devices & Printers", ItemKind::Link { action: ItemAction::Spawn("nfua-devices", &["--printers"]) }).desc("Add printers, manage print queues, set default printer."),
         ],
 
-        "camera" => vec![
-            PageItem::base("cam.hdr", "Camera", ItemKind::Header { desc: "Check connected webcams with a compact live preview (only active while testing)." }),
-            PageItem::base("cam.note", "V4L2 webcam devices (/dev/video*) are opened only while testing.", ItemKind::Note { tone: NoteTone::Dim }),
-        ],
+        "camera" => {
+            let cams = detect_v4l2_cameras();
+            let mut items = vec![PageItem::base(
+                "cam.hdr",
+                "Connected video devices",
+                ItemKind::Header { desc: "Detected V4L2 camera devices on this PC." },
+            )];
+            if cams.is_empty() {
+                items.push(PageItem::base(
+                    "cam.none",
+                    "Video devices",
+                    ItemKind::Value { text: "No camera detected (/dev/video* not found).".into() },
+                ));
+            } else {
+                for (i, (name, dev)) in cams.into_iter().enumerate() {
+                    let key: &'static str = match i {
+                        0 => "cam.dev0",
+                        1 => "cam.dev1",
+                        2 => "cam.dev2",
+                        _ => "cam.dev_more",
+                    };
+                    items.push(PageItem::base(
+                        key,
+                        "Detected camera",
+                        ItemKind::Value { text: format!("{name} ({dev})") },
+                    ));
+                    if i >= 3 {
+                        break;
+                    }
+                }
+            }
+            items.push(PageItem::base("cam.priv_hdr", "Privacy & hardware", ItemKind::Header { desc: "" }));
+            items.push(
+                PageItem::base(
+                    "cam.indicator",
+                    "Show taskbar indicator when a camera is in use",
+                    ItemKind::Toggle {
+                        binding: SettingBinding::hook("taskbar", "config.json", "start.logo_camera", "nfua-taskbar", json!(true)),
+                    },
+                )
+                .desc("Lights up a camera indicator on the Start logo whenever an app opens /dev/video*."),
+            );
+            items.push(
+                PageItem::base("cam.devmgr", "Open Device Manager", ItemKind::Link { action: ItemAction::Spawn("nfua-devmgr", &[]) })
+                    .desc("Inspect, enable, or disable connected webcam hardware."),
+            );
+            items.push(
+                PageItem::base("cam.usb", "USB Ports & Controller Cleanliness", ItemKind::Link { action: ItemAction::OpenPage(USB_PAGE_ID) })
+                    .desc("Check which USB controller your webcam shares."),
+            );
+            items
+        }
 
         "typing" => vec![
             PageItem::base("typ.hdr", "Keyboard", ItemKind::Header { desc: "" }),
@@ -2028,7 +2133,7 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
                     max: 1000,
                     step: 10,
                     suffix: "ms",
-                    binding: SettingBinding::json("session", "config.json", "key_repeat_delay", json!(660)),
+                    binding: SettingBinding::json("session", "config.json", "key_repeat_delay", json!(250)),
                 },
             )
             .desc("How long a key is held before it starts repeating. Applied at once by the session.")
@@ -2041,7 +2146,7 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
                     max: 60,
                     step: 1,
                     suffix: "per second",
-                    binding: SettingBinding::json("session", "config.json", "key_repeat_rate", json!(25)),
+                    binding: SettingBinding::json("session", "config.json", "key_repeat_rate", json!(40)),
                 },
             )
             .desc("How fast a held key repeats. Applied at once by the session.")
@@ -2055,7 +2160,7 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
         ],
 
         "keyboard-shortcuts" => vec![
-            PageItem::base("ks.hdr", "Keyboard shortcuts", ItemKind::Header { desc: "Global desktop hotkeys and shell commands." }),
+            PageItem::base("ks.hdr", "Global desktop hotkeys and shell commands.", ItemKind::Note { tone: NoteTone::Dim }),
             PageItem::base("ks.win", "Start menu / Search / Action Center", ItemKind::Value { text: "Win · Win+S · Win+A · Win+V · Win+R · Win+P · Win+G · Alt+Tab".into() }),
             PageItem::base("ks.sys", "System utilities", ItemKind::Value { text: "Ctrl+Shift+Esc (Task Manager) · Print (Snip) · Ctrl+Alt+Del (CAD)".into() }),
         ],
@@ -2090,7 +2195,7 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
 
         // ============================================================ APPS
         "appsfeatures" => vec![
-            PageItem::base("apps.hdr", "Installed packages", ItemKind::Header { desc: "Native zero-subprocess /var/lib/dpkg/status reader." }),
+            PageItem::base("apps.hdr", "Installed packages", ItemKind::Header { desc: "Packages installed on this PC." }),
             PageItem::base("apps.open_inst", "Open App Installer", ItemKind::Link { action: ItemAction::Spawn("nfua-install", &[]) }),
             PageItem::base("apps.open_prog", "Programs and Features", ItemKind::Link { action: ItemAction::Spawn("nfua-programs", &[]) }),
             PageItem::base("apps.list", "Installed Packages", ItemKind::Custom { kind: CustomKind::InstalledApps }),
@@ -2218,7 +2323,6 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
 
         // ============================================================ ACCOUNTS
         "yourinfo" => vec![
-            PageItem::base("acc.hdr", "Your info", ItemKind::Header { desc: "" }),
             PageItem::base("acc.live", "Your info", ItemKind::Custom { kind: CustomKind::AccountsYourInfo })
                 .kw("your info account picture avatar name administrator local account"),
             PageItem::base("acc.pic", "Create your picture", ItemKind::Button { button_text: "Browse for one", action: ItemAction::Spawn("nfua-accounts", &["--dialog", "picture"]) })
@@ -2247,9 +2351,9 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
 
         // ============================================================ TIME & LANGUAGE
         "dateandtime" => vec![
-            PageItem::base("dt.sys_hdr", "Date & time", ItemKind::Header { desc: "System clock, NTP synchronisation, shell clock format, and dual-boot RTC." }),
+            PageItem::base("dt.sys_hdr", "System clock", ItemKind::Header { desc: "System clock, NTP synchronisation, shell clock format, and dual-boot RTC." }),
             PageItem::base("dt.live", "System clock & shell formats", ItemKind::Custom { kind: CustomKind::DateTimeLive })
-                .kw("date time clock timezone ntp automatic 12 hour 24 hour week start dual boot local rtc timedatectl"),
+                .kw("date time clock timezone time zone ntp automatic 12 hour 24 hour week start dual boot local rtc timedatectl"),
             PageItem::base("dt.hdr", "Taskbar clock", ItemKind::Header { desc: "Clock and calendar format shown on the taskbar." }),
             PageItem::base(
                 "clock.time",
@@ -2305,14 +2409,15 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
 
         // ============================================================ GAMING
         "gaming-gamemode" => vec![
-            PageItem::base("gm.hdr", "Game Mode", ItemKind::Header { desc: "Frees CPU cores for the active game and freezes selected background apps (Win+G)." }),
             PageItem::base(
                 "gaming.gamemode",
-                "Game Mode",
+                "Enable Game Mode",
                 ItemKind::Toggle {
                     binding: SettingBinding::runtime_on_off("gamemode", "state.json", "on", "nfua-gamemode", &["--on"], &["--off"], json!(false)),
                 },
-            ),
+            )
+            .desc("Frees CPU cores for the active game and freezes selected background apps (Win+G).")
+            .kw("game mode win+g cpu cores freeze background apps"),
             PageItem::base("gaming.gm.status", "Live Game Mode status", ItemKind::Custom { kind: CustomKind::GameModeStatus })
                 .kw("game mode status frozen split active"),
             PageItem::base(
@@ -2332,7 +2437,7 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
             PageItem::base("lat.smooth", "Smooth Gaming (Refresh - 3 FPS + VSync)", ItemKind::Custom { kind: CustomKind::SmoothGaming })
                 .kw("smooth gaming fps cap frame limit vsync tearing latency framepace pacing mailbox refresh"),
             PageItem::base("gaming.advdisp", "Advanced display settings", ItemKind::Link { action: ItemAction::OpenPage("advanced-display") }),
-            PageItem::base("gaming.perfpage", "Configure CPU mitigations & ZRAM in System → Performance", ItemKind::Link { action: ItemAction::OpenPage("performance") }),
+            PageItem::base("gaming.perfpage", "Configure CPU clocks, mitigations & ZRAM in CPU Tuning", ItemKind::Link { action: ItemAction::OpenPage("performance") }),
             gpu_tuning_link("lat.gpuclk"),
             PageItem::base("lat.mouse_hdr", "Mouse Input", ItemKind::Header { desc: "" }),
             PageItem::base("lat.esports_mouse", ESPORTS_LAB_TITLE, ItemKind::Link { action: ItemAction::Spawn("nfua-settings", ESPORTS_LAB_ARGS) })
@@ -2365,8 +2470,8 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
                 "gaming.ov.fps",
                 "Capture frame rate",
                 ItemKind::Choice {
-                    options: opts(&[("60", "60 fps"), ("120", "120 fps"), ("160", "160 fps")]),
-                    binding: SettingBinding::hook("overlay", "settings.json", "fps", "nfua-overlay", json!(60)),
+                    options: opts(&[("30", "30 fps"), ("60", "60 fps"), ("120", "120 fps"), ("160", "160 fps")]),
+                    binding: SettingBinding::hook("overlay", "settings.json", "fps", "nfua-overlay", json!("60")),
                 },
             ),
             PageItem::base(
@@ -2378,10 +2483,10 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
                 },
             ),
             PageItem::base("gaming.ov.replay", "Instant replay buffer", ItemKind::Number { min: 30, max: 1200, step: 10, suffix: "s", binding: SettingBinding::hook("overlay", "settings.json", "replay_seconds", "nfua-overlay", json!(60)) }),
-            PageItem::base("gaming.ov.bitrate", "Bitrate", ItemKind::Number { min: 5, max: 200, step: 5, suffix: "Mbps", binding: SettingBinding::hook("overlay", "settings.json", "bitrate", "nfua-overlay", json!(35)) }),
+            PageItem::base("gaming.ov.bitrate", "Bitrate", ItemKind::Number { min: 5, max: 200, step: 5, suffix: "Mbps", binding: SettingBinding::hook("overlay", "settings.json", "bitrate", "nfua-overlay", json!(50)) }),
             PageItem::base("gaming.ov.cursor", "Capture mouse cursor", ItemKind::Toggle { binding: SettingBinding::hook("overlay", "settings.json", "cursor", "nfua-overlay", json!(true)) }),
             PageItem::base("gaming.ov.audio", "Capture desktop audio", ItemKind::Toggle { binding: SettingBinding::hook("overlay", "settings.json", "desktop_audio", "nfua-overlay", json!(true)) }),
-            PageItem::base("gaming.ov.mic", "Capture microphone", ItemKind::Toggle { binding: SettingBinding::hook("overlay", "settings.json", "mic", "nfua-overlay", json!(false)) }),
+            PageItem::base("gaming.ov.mic", "Capture microphone", ItemKind::Toggle { binding: SettingBinding::hook("overlay", "settings.json", "mic", "nfua-overlay", json!(true)) }),
             PageItem::base("gaming.ov.panel", "Open Overlay panel (Alt+Z)", ItemKind::Link { action: ItemAction::Spawn("nfua-overlay", &[]) }),
         ],
         "gaming-presets" => vec![
@@ -2410,11 +2515,50 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
             PageItem::base("gaming.compat.games", "Open NFUA Games launcher", ItemKind::Link { action: ItemAction::Spawn("nfua-games", &[]) }),
             PageItem::base("gaming.compat.storage", "Storage settings", ItemKind::Link { action: ItemAction::OpenPage("storage") }),
         ],
-        "gaming-controllers" => vec![
-            PageItem::base("ctl.hdr", "Audio & Game Controllers", ItemKind::Header { desc: "" }),
-            PageItem::base("gaming.audio.sound", "Sound settings", ItemKind::Link { action: ItemAction::OpenPage("sound") }),
-            PageItem::base("gaming.audio.mmsys", "Classic Sound Dialog", ItemKind::Link { action: ItemAction::Spawn("nfua-sound", &[]) }),
-        ],
+        "gaming-controllers" => {
+            let ctrls = detect_game_controllers();
+            let mut items = vec![PageItem::base(
+                "ctl.hdr",
+                "Connected game controllers",
+                ItemKind::Header { desc: "Detected joystick and gamepad devices (/dev/input/js*)." },
+            )];
+            if ctrls.is_empty() {
+                items.push(PageItem::base(
+                    "ctl.none",
+                    "Controllers",
+                    ItemKind::Value { text: "No game controller connected (/dev/input/js* not found).".into() },
+                ));
+            } else {
+                for (i, (name, dev)) in ctrls.into_iter().enumerate() {
+                    let key: &'static str = match i {
+                        0 => "ctl.dev0",
+                        1 => "ctl.dev1",
+                        2 => "ctl.dev2",
+                        _ => "ctl.dev_more",
+                    };
+                    items.push(PageItem::base(
+                        key,
+                        "Detected controller",
+                        ItemKind::Value { text: format!("{name} ({dev})") },
+                    ));
+                    if i >= 3 {
+                        break;
+                    }
+                }
+            }
+            items.push(PageItem::base("ctl.audio_hdr", "Gaming audio & hardware", ItemKind::Header { desc: "" }));
+            items.push(PageItem::base("gaming.audio.sound", "Sound settings", ItemKind::Link { action: ItemAction::OpenPage("sound") }));
+            items.push(PageItem::base("gaming.audio.mmsys", "Classic Sound Dialog", ItemKind::Link { action: ItemAction::Spawn("nfua-sound", &[]) }));
+            items.push(
+                PageItem::base("gaming.ctl.usb", "USB Ports & Controller Cleanliness", ItemKind::Link { action: ItemAction::OpenPage(USB_PAGE_ID) })
+                    .desc("Check controller USB polling and shared hubs."),
+            );
+            items.push(
+                PageItem::base("gaming.ctl.devmgr", "Open Device Manager", ItemKind::Link { action: ItemAction::Spawn("nfua-devmgr", &[]) })
+                    .desc("Inspect connected gamepads, receivers, and audio hardware."),
+            );
+            items
+        }
 
         // ============================================================ ACCESSIBILITY
         "a11y-vision" => vec![
@@ -2503,7 +2647,7 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
                 "update.auto_hdr",
                 "Automatic updates",
                 ItemKind::Header {
-                    desc: "Off on this PC until you turn it on. Backed by nfua-install --updates auto.",
+                    desc: "Off on this PC until you turn it on.",
                 },
             ),
             PageItem::base(
@@ -2540,6 +2684,128 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
     }
 }
 
+/// Scan `/sys/class/video4linux/video*` (read-only, zero subprocess) for connected capture devices.
+fn detect_v4l2_cameras() -> Vec<(String, String)> {
+    let mut entries: Vec<(u32, String, String)> = Vec::new();
+    let Ok(rd) = std::fs::read_dir("/sys/class/video4linux") else {
+        return Vec::new();
+    };
+    for ent in rd.flatten() {
+        let fname = ent.file_name().to_string_lossy().into_owned();
+        let Some(num_s) = fname.strip_prefix("video") else {
+            continue;
+        };
+        let Ok(num) = num_s.parse::<u32>() else {
+            continue;
+        };
+        let dev_path = format!("/dev/{fname}");
+        if !std::path::Path::new(&dev_path).exists() {
+            continue;
+        }
+        let name = std::fs::read_to_string(ent.path().join("name"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("Video device {num}"));
+        entries.push((num, name, dev_path));
+    }
+    entries.sort_by_key(|(n, _, _)| *n);
+    // Many UVC webcams expose paired capture + metadata nodes under the same name; keep the first node per name.
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (_, name, dev) in entries {
+        if seen.insert(name.clone()) {
+            out.push((name, dev));
+        }
+    }
+    out
+}
+
+/// Scan `/dev/input/js*` (read-only, zero subprocess) for connected gamepads / joysticks.
+fn detect_game_controllers() -> Vec<(String, String)> {
+    let mut entries: Vec<(u32, String, String)> = Vec::new();
+    let Ok(rd) = std::fs::read_dir("/dev/input") else {
+        return Vec::new();
+    };
+    for ent in rd.flatten() {
+        let fname = ent.file_name().to_string_lossy().into_owned();
+        let Some(num_s) = fname.strip_prefix("js") else {
+            continue;
+        };
+        let Ok(num) = num_s.parse::<u32>() else {
+            continue;
+        };
+        let dev_path = format!("/dev/input/{fname}");
+        let name = std::fs::read_to_string(format!("/sys/class/input/{fname}/device/name"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("Game controller #{num}"));
+        entries.push((num, name, dev_path));
+    }
+    entries.sort_by_key(|(n, _, _)| *n);
+    entries.into_iter().map(|(_, n, d)| (n, d)).collect()
+}
+
+/// Normalize a search word: lowercase and strip `-` and `%` (`g-sync` → `gsync`,
+/// `200%` → `200`, `auto-login` → `autologin`, `wi-fi` → `wifi`).
+fn norm_word(w: &str) -> String {
+    w.chars()
+        .filter(|&c| c != '-' && c != '%')
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn is_search_delim(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '&' | '/' | '(' | ')' | ',' | ':' | ';' | '·' | '—' | '›' | '→' | '"' | '\'' | '|'
+        )
+}
+
+fn query_words(query: &str) -> Vec<String> {
+    query
+        .split(is_search_delim)
+        .map(norm_word)
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+fn norm_phrase(s: &str) -> String {
+    query_words(s).join(" ")
+}
+
+fn haystack_words(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in text.split(is_search_delim) {
+        if raw.is_empty() {
+            continue;
+        }
+        let joined = norm_word(raw);
+        if !joined.is_empty() {
+            out.push(joined.clone());
+        }
+        if raw.contains(['-', '+', '_', '%', '.']) {
+            for part in raw.split(['-', '+', '_', '%', '.']) {
+                let p = norm_word(part);
+                if !p.is_empty() && p != joined {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Every query word must match at least one haystack word by prefix (`hw.starts_with(qw)`).
+/// Prevents mid-word false positives such as `"light"` matching `"flight"` in `"Airplane mode"`.
+fn words_match_prefix(q_words: &[String], hay_words: &[String]) -> bool {
+    q_words
+        .iter()
+        .all(|qw| hay_words.iter().any(|hw| hw.starts_with(qw.as_str())))
+}
+
 #[derive(Debug, Clone)]
 pub struct SearchHit {
     pub page_id: &'static str,
@@ -2556,41 +2822,64 @@ pub fn search_catalog(query: &str, hw: &crate::sysdata::HardwareInfo, limit: usi
 
 /// Bilingual search across page titles, categories, item labels/descriptions, and keywords
 /// matching both canonical English identifiers and `locale`-translated UI strings.
+/// Filters out hidden/irrelevant pages (`hidden_in_nav` and conditional pages like `laptop` on desktops).
 pub fn search_catalog_in(
     locale: &str,
     query: &str,
     hw: &crate::sysdata::HardwareInfo,
     limit: usize,
 ) -> Vec<SearchHit> {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
+    search_catalog_in_filtered(locale, query, hw, limit, false)
+}
+
+fn search_catalog_in_filtered(
+    locale: &str,
+    query: &str,
+    hw: &crate::sysdata::HardwareInfo,
+    limit: usize,
+    include_hidden: bool,
+) -> Vec<SearchHit> {
+    let words = query_words(query);
+    if words.is_empty() {
         return Vec::new();
     }
-    let words: Vec<&str> = q.split_whitespace().collect();
-    let mut hits = Vec::new();
+    let q_norm = words.join(" ");
+    // (hit, lowercased title before "   —   ", is_link)
+    let mut raw_hits: Vec<(SearchHit, String, bool)> = Vec::new();
 
     // Classic System entry
-    let classic_en = "classic control panel system elo performance index hardware edition";
-    let classic_tr = if crate::l10n::is_uk(locale) {
-        "класична панель керування система індекс продуктивності elo обладнання випуск"
-    } else {
-        ""
-    };
-    if words.iter().all(|w| classic_en.contains(w) || classic_tr.contains(w)) {
-        hits.push(SearchHit {
-            page_id: "system-classic",
-            item_key: None,
-            display: crate::l10n::tr_classic_search_hit(locale),
-            score: 85,
-        });
+    let classic_en = "classic control panel system elo performance index hardware edition sysdm.cpl";
+    let classic_tr = crate::l10n::tr_for(locale, classic_en);
+    let classic_hit_lbl = crate::l10n::tr_classic_search_hit(locale);
+    let classic_words = haystack_words(&format!("{classic_en} {classic_tr} {classic_hit_lbl}"));
+    if words_match_prefix(&words, &classic_words) {
+        let exact_alias = q_norm == "sysdm.cpl" || q_norm == "classicsystem" || q_norm == "controlsystem";
+        let title_key = classic_hit_lbl
+            .split("   —   ")
+            .next()
+            .unwrap_or(&classic_hit_lbl)
+            .to_lowercase();
+        raw_hits.push((
+            SearchHit {
+                page_id: "system-classic",
+                item_key: None,
+                display: classic_hit_lbl,
+                score: if exact_alias { 105 } else { 85 },
+            },
+            title_key,
+            false,
+        ));
     }
 
     for p in PAGES {
+        if !include_hidden && (p.hidden_in_nav || !is_conditional_page_shown(p.id)) {
+            continue;
+        }
         let cat_title = find_category(p.cat_id).map(|c| c.title).unwrap_or("");
         let cat_tr = crate::l10n::tr_for(locale, cat_title);
         let p_tr = crate::l10n::tr_for(locale, p.title);
-        let title_low = p.title.to_lowercase();
-        let title_tr_low = p_tr.to_lowercase();
+        let title_norm = norm_phrase(p.title);
+        let title_tr_norm = norm_phrase(p_tr);
         let uk_syn = if crate::l10n::is_uk(locale) {
             crate::l10n::uk_page_search_synonyms(p.id)
         } else {
@@ -2599,35 +2888,65 @@ pub fn search_catalog_in(
         let syn_joined = uk_syn.join(" ");
         let hay = format!(
             "{} {} {} {} {} {} {} {}",
-            title_low,
-            title_tr_low,
-            cat_title.to_lowercase(),
-            cat_tr.to_lowercase(),
+            p.title,
+            p_tr,
+            cat_title,
+            cat_tr,
             p.id,
             p.aliases.join(" "),
             p.keywords,
             syn_joined
         );
-        if words.iter().all(|w| hay.contains(w)) {
+        let hay_words = haystack_words(&hay);
+        if words_match_prefix(&words, &hay_words) {
             let rank = |s: &str| {
-                if s == q {
-                    100
-                } else if s.starts_with(&q) {
-                    90
-                } else if s.contains(&q) {
-                    80
+                if s == q_norm {
+                    110
+                } else if s.starts_with(&q_norm) {
+                    95
+                } else if s.split_whitespace().any(|w| w.starts_with(&q_norm)) {
+                    88
+                } else if s.contains(&q_norm) {
+                    82
                 } else {
-                    60
+                    70
                 }
             };
-            let syn_score = uk_syn.iter().map(|s| rank(s)).max().unwrap_or(0);
-            let score = rank(&title_low).max(rank(&title_tr_low)).max(syn_score);
-            hits.push(SearchHit {
-                page_id: p.id,
-                item_key: None,
-                display: format!("{p_tr}   —   {cat_tr}"),
-                score,
-            });
+            let alias_score = p
+                .aliases
+                .iter()
+                .chain(std::iter::once(&p.id))
+                .map(|a| {
+                    let an = norm_phrase(a);
+                    if an == q_norm {
+                        105
+                    } else if an.starts_with(&q_norm) {
+                        90
+                    } else {
+                        0
+                    }
+                })
+                .max()
+                .unwrap_or(0);
+            let syn_score = uk_syn
+                .iter()
+                .map(|s| rank(&norm_phrase(s)))
+                .max()
+                .unwrap_or(0);
+            let score = rank(&title_norm)
+                .max(rank(&title_tr_norm))
+                .max(alias_score)
+                .max(syn_score);
+            raw_hits.push((
+                SearchHit {
+                    page_id: p.id,
+                    item_key: None,
+                    display: format!("{p_tr}   —   {cat_tr}"),
+                    score,
+                },
+                p_tr.to_lowercase(),
+                false,
+            ));
         }
 
         // Also match every individual setting item inside the page
@@ -2637,41 +2956,70 @@ pub fn search_catalog_in(
             }
             let it_lbl_tr = crate::l10n::tr_dyn_for(locale, it.label);
             let it_desc_tr = crate::l10n::tr_dyn_for(locale, it.desc);
-            let lbl_low = it.label.to_lowercase();
-            let lbl_tr_low = it_lbl_tr.to_lowercase();
+            let lbl_norm = norm_phrase(it.label);
+            let lbl_tr_norm = norm_phrase(&it_lbl_tr);
             let ihay = format!(
                 "{} {} {} {} {}",
-                lbl_low,
-                lbl_tr_low,
-                it.keywords,
-                it.desc.to_lowercase(),
-                it_desc_tr.to_lowercase()
+                it.label, it_lbl_tr, it.keywords, it.desc, it_desc_tr
             );
-            if words.iter().all(|w| ihay.contains(w)) {
+            let ihay_words = haystack_words(&ihay);
+            if words_match_prefix(&words, &ihay_words) {
                 let rank = |s: &str| {
-                    if s == q {
+                    if s == q_norm {
                         95
-                    } else if s.starts_with(&q) {
-                        75
-                    } else if s.contains(&q) {
+                    } else if s.starts_with(&q_norm) {
+                        80
+                    } else if s.split_whitespace().any(|w| w.starts_with(&q_norm)) {
+                        72
+                    } else if s.contains(&q_norm) {
                         65
                     } else {
-                        45
+                        55
                     }
                 };
-                let score = rank(&lbl_low).max(rank(&lbl_tr_low));
-                hits.push(SearchHit {
-                    page_id: p.id,
-                    item_key: Some(it.key),
-                    display: format!("{it_lbl_tr}   —   {cat_tr} › {p_tr}"),
-                    score,
-                });
+                let is_link = matches!(it.kind, ItemKind::Link { .. });
+                let mut score = rank(&lbl_norm).max(rank(&lbl_tr_norm));
+                // Deprioritize cross-page links below real pages and real controls.
+                if is_link {
+                    score -= 35;
+                }
+                let title_lower = it_lbl_tr.to_lowercase();
+                raw_hits.push((
+                    SearchHit {
+                        page_id: p.id,
+                        item_key: Some(it.key),
+                        display: format!("{it_lbl_tr}   —   {cat_tr} › {p_tr}"),
+                        score,
+                    },
+                    title_lower,
+                    is_link,
+                ));
             }
         }
     }
 
-    hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.display.cmp(&b.display)));
-    hits.truncate(limit);
+    raw_hits.sort_by(|a, b| {
+        b.0.score
+            .cmp(&a.0.score)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.0.display.cmp(&b.0.display))
+    });
+    let mut seen_page_title: std::collections::HashSet<(&'static str, String)> =
+        std::collections::HashSet::new();
+    let mut seen_link_title: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut hits = Vec::with_capacity(limit.min(raw_hits.len()));
+    for (hit, title_lower, is_link) in raw_hits {
+        if !seen_page_title.insert((hit.page_id, title_lower.clone())) {
+            continue;
+        }
+        if is_link && !seen_link_title.insert(title_lower) {
+            continue;
+        }
+        hits.push(hit);
+        if hits.len() >= limit {
+            break;
+        }
+    }
     hits
 }
 
@@ -2707,6 +3055,37 @@ pub fn list_pages_json() -> Value {
 mod tests {
     use super::*;
     use crate::sysdata::load_hardware_info;
+
+    #[test]
+    fn live_wallpaper_custom_cap_spans_5_to_2000_fps() {
+        let hw = crate::sysdata::HardwareInfo::default();
+        let page = PAGES.iter().find(|p| build_page_items(p.id, &hw).iter().any(|i| i.key == LIVE_FPS_CUSTOM_KEY));
+        let items = build_page_items(page.expect("a page offers the custom cap").id, &hw);
+        let item = items.iter().find(|i| i.key == LIVE_FPS_CUSTOM_KEY).unwrap();
+        let ItemKind::Number { min, max, binding, .. } = &item.kind else { panic!("custom cap is a number") };
+        assert_eq!((*min, *max, binding.key), (5, 2000, "wallpaper.live_fps"));
+        assert!(LIVE_FPS_STEPS.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!((LIVE_FPS_STEPS[0], *LIVE_FPS_STEPS.last().unwrap()), (LIVE_FPS_MIN, LIVE_FPS_MAX));
+        assert_eq!(step_live_fps(144, 1), 160);
+        assert_eq!(step_live_fps(500, 1), 540);
+        assert_eq!(step_live_fps(1500, 1), 2000);
+        assert_eq!(step_live_fps(2000, 1), 2000);
+        assert_eq!(step_live_fps(5, -1), 5);
+        assert_eq!(step_live_fps(170, -1), 165, "a typed value steps to its neighbour");
+        assert_eq!(step_live_fps(170, 1), 180);
+        assert_eq!(step_live_fps(9000, -1), 1500, "out-of-range values come back inside");
+    }
+
+    #[test]
+    fn fast_refresh_rates_find_the_display_pages() {
+        let hw = crate::sysdata::HardwareInfo::default();
+        for q in ["360hz", "540hz", "1000hz", "1000"] {
+            let hits = search_catalog_in("en", q, &hw, 30);
+            for page in ["display", "advanced-display"] {
+                assert!(hits.iter().any(|h| h.page_id == page), "{q} finds {page}");
+            }
+        }
+    }
 
     #[test]
     fn test_esports_mouse_lab_is_linked_from_mouse_and_gaming_latency() {
@@ -2814,8 +3193,12 @@ mod tests {
         assert_eq!(sys[bat + 1], "laptop", "right after Battery");
         let hw = crate::sysdata::HardwareInfo::default();
         for q in ["rapl", "psr", "fan", "freeze", "charge limit", "thermald", "fn lock"] {
-            let hits = search_catalog(q, &hw, 50);
-            assert!(hits.iter().any(|h| h.page_id == "laptop"), "{q:?} finds the Laptop page");
+            let hits = search_catalog_in_filtered("en", q, &hw, 50, true);
+            assert!(hits.iter().any(|h| h.page_id == "laptop"), "{q:?} finds the Laptop page when shown");
+        }
+        if !crate::sys_backends::is_laptop() {
+            let hits = search_catalog("rapl", &hw, 20);
+            assert!(!hits.iter().any(|h| h.page_id == "laptop"), "desktop search filters out hidden Laptop page");
         }
         let items = build_page_items("laptop", &hw);
         assert!(items.iter().any(|i| matches!(i.kind, ItemKind::Custom { kind: CustomKind::LaptopLive })));
@@ -3003,7 +3386,7 @@ mod tests {
             "UI style",
             "Modern",
             "Classic",
-            "Soft Fluent",
+            "Modern (Soft)",
             "modern palette",
             "titanium neon",
             "obsidian",
@@ -3118,5 +3501,94 @@ mod tests {
         assert!(json_str.contains("\"System\""));
         assert!(json_str.contains("\"Devices\""));
         assert!(json_str.contains("\"Network & Internet\""));
+    }
+
+    #[test]
+    fn test_search_normalization_word_prefix_and_gamer_keywords() {
+        let hw = crate::sysdata::HardwareInfo::default();
+
+        // Word-prefix matching: "light mode" MUST find Colours and NEVER match Airplane mode ("flight").
+        let light_hits = search_catalog_in("en", "light mode", &hw, 20);
+        assert!(
+            light_hits.iter().any(|h| h.page_id == "colours"),
+            "light mode must find colours: {light_hits:?}"
+        );
+        assert!(
+            !light_hits.iter().any(|h| h.page_id == "network-airplanemode"),
+            "light mode must NEVER match Airplane mode ('flight'): {light_hits:?}"
+        );
+
+        // Hyphen & % normalization + gamer keywords
+        for (q, expected_pages) in [
+            ("144", &["display", "advanced-display"][..]),
+            ("160", &["display", "advanced-display"][..]),
+            ("240", &["display", "advanced-display"][..]),
+            ("144 hz", &["display", "advanced-display"][..]),
+            ("200%", &["display"][..]),
+            ("g-sync", &["display", "advanced-display"][..]),
+            ("auto-login", &["signin"][..]),
+            ("sensitivity", &["mouse"][..]),
+            ("acceleration", &["mouse"][..]),
+            ("overclock", &["gpu-tuning", "performance"][..]),
+            ("fan", &["gpu-tuning", "gaming-presets", "laptop"][..]),
+            ("nvidia", &["gpu-tuning", "advanced-display"][..]),
+            ("hdr", &["display", "advanced-display"][..]),
+            ("color", &["colours", "display", "a11y-vision"][..]),
+        ] {
+            let hits = search_catalog_in("en", q, &hw, 20);
+            assert!(
+                hits.iter().any(|h| expected_pages.contains(&h.page_id)),
+                "query {q:?} expected one of {expected_pages:?}, got {:?}",
+                hits.iter().map(|h| (h.page_id, h.item_key, h.score)).collect::<Vec<_>>()
+            );
+        }
+
+        // Hidden nav pages never appear in search results.
+        let hidden_hits = search_catalog_in("en", "change data formats", &hw, 20);
+        assert!(
+            !hidden_hits.iter().any(|h| h.page_id == "region-formats"),
+            "hidden_in_nav page must be filtered out: {hidden_hits:?}"
+        );
+
+        // Exact aliases score above links and surface the target page first.
+        let gpu_hits = search_catalog_in("en", "gpu", &hw, 10);
+        assert_eq!(
+            gpu_hits.first().map(|h| (h.page_id, h.item_key)),
+            Some(("gpu-tuning", None)),
+            "exact alias 'gpu' should rank gpu-tuning page #1: {gpu_hits:?}"
+        );
+        let mouse_hits = search_catalog_in("en", "mouse", &hw, 10);
+        assert_eq!(
+            mouse_hits.first().map(|h| (h.page_id, h.item_key)),
+            Some(("mouse", None)),
+            "page 'mouse' should outrank cross-page links to mouse: {mouse_hits:?}"
+        );
+    }
+
+    #[test]
+    fn test_search_200_percent_deduplicates_identical_results() {
+        let hw = crate::sysdata::HardwareInfo::default();
+        for q in ["200%", "polling rate", "vram", "display"] {
+            let hits = search_catalog_in("en", q, &hw, 25);
+            assert!(!hits.is_empty(), "query {q:?} must return hits");
+            let mut seen_page_title = std::collections::HashSet::new();
+            let mut esports_count = 0usize;
+            for h in &hits {
+                let title = h.display.split("   —   ").next().unwrap_or(&h.display).to_lowercase();
+                assert!(
+                    seen_page_title.insert((h.page_id, title.clone())),
+                    "duplicate (page, title) for query {q:?}: ({}, {:?}) in {hits:?}",
+                    h.page_id,
+                    title
+                );
+                if title.contains("esports pro mouse lab") {
+                    esports_count += 1;
+                }
+            }
+            assert!(
+                esports_count <= 1,
+                "query {q:?} must never show duplicate Esports Pro Mouse Lab rows, got {esports_count}: {hits:?}"
+            );
+        }
     }
 }

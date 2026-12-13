@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::placement::LayoutMode;
 
-pub const TABS: [(&str, &str); 9] = [
+pub const TABS: [(&str, &str); 10] = [
     ("all", "All"),
     ("apps", "Apps"),
     ("documents", "Documents"),
@@ -20,6 +20,7 @@ pub const TABS: [(&str, &str); 9] = [
     ("pictures", "Pictures"),
     ("videos", "Videos"),
     ("music", "Music"),
+    ("files", "Files"),
     ("settings", "Settings"),
     ("web", "Web"),
 ];

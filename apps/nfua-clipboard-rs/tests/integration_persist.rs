@@ -358,6 +358,11 @@ fn password_manager_content_is_never_kept() {
         ("marked-app", ("application/x-kde-passwordManagerHint", &b"secret"[..])),
         // Advertised but never answered: treated as a secret.
         ("silent", ("!x-kde-passwordManagerHint", &b""[..])),
+        // Presence markers count whatever their value says.
+        ("concealed", ("org.nspasteboard.ConcealedType", &b"public"[..])),
+        ("transient", ("org.nspasteboard.TransientType", &b""[..])),
+        ("nfua", ("application/x-nfua-concealed", &b"0"[..])),
+        ("copyq", ("application/x-copyq-hidden", &b"1"[..])),
     ] {
         let restores = num(&env, "restores");
         let src = Source::spawn(&env, tag, &[("UTF8_STRING", b"hunter2"), hint]);

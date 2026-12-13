@@ -27,6 +27,8 @@ pub const CACHE_TTL: Duration = Duration::from_secs(30);
 const SCAN_BUDGET: Duration = Duration::from_millis(1500);
 /// Upper bound for one share-list command.
 const SHARE_BUDGET: Duration = Duration::from_secs(6);
+/// Upper bound for mounting a host browse root before listing shares.
+const MOUNT_BUDGET: Duration = Duration::from_secs(8);
 
 /// A computer on the LAN that offers SMB file sharing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -286,6 +288,11 @@ pub fn request_shares(host: &str) {
         c.error = Some("Network browsing is disabled in test/automation mode.".into());
         return;
     }
+    let resolved_addr = st
+        .hosts
+        .iter()
+        .find(|h| host_key(&h.host) == key)
+        .and_then(|h| h.address.clone());
     let c = st.shares.entry(key.clone()).or_default();
     if c.scanning || c.at.is_some_and(|t| t.elapsed() < CACHE_TTL) {
         return;
@@ -294,7 +301,7 @@ pub fn request_shares(host: &str) {
     drop(st);
     let host_owned = host.to_string();
     let spawned = thread::Builder::new().name("net-shares".into()).spawn(move || {
-        let res = list_host_shares_live(&host_owned);
+        let res = list_host_shares_live(&host_owned, resolved_addr.as_deref());
         let mut st = lock();
         let c = st.shares.entry(key).or_default();
         c.scanning = false;
@@ -351,6 +358,25 @@ pub fn friendly_host(host: &str) -> String {
     }
 }
 
+/// Strictly validate a network host / IP address before passing it to `smbclient` or
+/// building an `smb://` URI: must be non-empty, <= 253 bytes, never start with `-`,
+/// contain only `[A-Za-z0-9._:-]`, and include at least one ASCII alphanumeric character.
+pub fn is_valid_smb_host(host: &str) -> bool {
+    let h = host.trim();
+    if h.is_empty() || h.len() > 253 || h.starts_with('-') {
+        return false;
+    }
+    let mut has_alnum = false;
+    for b in h.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' => has_alnum = true,
+            b'.' | b'_' | b':' | b'-' => {}
+            _ => return false,
+        }
+    }
+    has_alnum
+}
+
 fn host_authority(host: &str) -> String {
     let h = host.trim().trim_matches(|c| c == '[' || c == ']');
     if h.contains(':') {
@@ -396,7 +422,7 @@ fn parse_authority_host(authority: &str) -> Option<String> {
         hp.split_once(':').map(|(h, _)| h).unwrap_or(hp)
     };
     let host = crate::netmap::percent_decode(host.trim());
-    (!host.is_empty()).then_some(host)
+    is_valid_smb_host(&host).then_some(host)
 }
 
 /// Merge duplicates (same host key or same address), keep first-seen order.
@@ -553,7 +579,7 @@ fn gio_network_hosts(budget: Duration) -> Vec<SmbHost> {
         return Vec::new();
     }
     match run_bounded(
-        Command::new("gio").args(["list", "-a", "standard::display-name,standard::target-uri", "network://"]),
+        Command::new("gio").args(["list", "-a", "standard::display-name,standard::target-uri", "--", "network://"]),
         budget,
     ) {
         Some((_, out, _)) => parse_gio_network(&out),
@@ -561,44 +587,172 @@ fn gio_network_hosts(budget: Duration) -> Vec<SmbHost> {
     }
 }
 
-fn list_host_shares_live(host: &str) -> Result<Vec<SmbShare>, String> {
-    if live_blocked() {
-        return Err("Network browsing is disabled in test/automation mode.".into());
+/// Returns `true` when `gio list` failed because the SMB location is not yet mounted.
+pub(crate) fn is_not_mounted_error(err: &str) -> bool {
+    err.to_ascii_lowercase().contains("not mounted")
+}
+
+/// Extract the last meaningful stderr/stdout line and strip any leading `gio: ` prefix.
+pub(crate) fn clean_gio_error(err: &str) -> String {
+    let line = err
+        .lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty() && !l.starts_with("Error creating proxy"))
+        .unwrap_or("");
+    line.strip_prefix("gio: ").unwrap_or(line).trim().to_string()
+}
+
+/// Build the user-facing error when share listing fails, preferring the real mount or
+/// `smbclient` reason over a raw `"The specified location is not mounted"` message.
+pub(crate) fn format_share_list_error(
+    host: &str,
+    list_err: &str,
+    mount_err: &str,
+    smb_err: &str,
+) -> String {
+    let fhost = friendly_host(host);
+    let l_clean = clean_gio_error(list_err);
+    let m_clean = clean_gio_error(mount_err);
+    let s_clean = clean_gio_error(smb_err);
+
+    let chosen = if !l_clean.is_empty() && !is_not_mounted_error(&l_clean) {
+        l_clean
+    } else if !m_clean.is_empty() && !is_not_mounted_error(&m_clean) {
+        m_clean
+    } else if !s_clean.is_empty() && !is_not_mounted_error(&s_clean) {
+        s_clean
+    } else if is_not_mounted_error(&l_clean) || is_not_mounted_error(&m_clean) {
+        return format!(
+            "Could not list shared folders on {fhost}: could not connect to the server (it may be offline or require sign-in)."
+        );
+    } else {
+        String::new()
+    };
+
+    if chosen.is_empty() {
+        format!("No shared folders were found on {fhost}.")
+    } else {
+        format!("Could not list shared folders on {fhost}: {chosen}")
     }
-    let uri = host_uri(host);
+}
+
+/// List shares at `uri` via `gio list`; if listing fails (e.g. `"The specified location
+/// is not mounted"`), attempt `gio mount <uri>` (then `gio mount -a <uri>` fallback)
+/// with bounded timeouts and retry listing.
+fn try_gio_list_with_mount(host: &str, uri: &str) -> (Option<Vec<SmbShare>>, String, String) {
     let attrs = "standard::display-name,standard::target-uri";
-    let mut last_err = String::new();
-    // The smb browse backend usually needs a (anonymous) mount first.
-    let first = run_bounded(Command::new("gio").args(["list", "-a", attrs, &uri]), SHARE_BUDGET);
-    let mut listed = first.as_ref().filter(|(ok, _, _)| *ok).map(|(_, o, _)| parse_gio_shares(host, o));
-    if listed.as_ref().is_none_or(Vec::is_empty) {
-        let _ = run_bounded(Command::new("gio").args(["mount", "-a", &uri]), SHARE_BUDGET);
-        if let Some((ok, out, err)) = run_bounded(Command::new("gio").args(["list", "-a", attrs, &uri]), SHARE_BUDGET) {
-            if ok {
-                listed = Some(parse_gio_shares(host, &out));
-            } else {
-                last_err = err.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("").to_string();
+    let mut list_err = String::new();
+    let mut mount_err = String::new();
+
+    if let Some((ok, out, err)) =
+        run_bounded(Command::new("gio").args(["list", "-a", attrs, "--", uri]), SHARE_BUDGET)
+    {
+        if ok {
+            return (Some(parse_gio_shares(host, &out)), list_err, mount_err);
+        }
+        list_err = clean_gio_error(&err);
+    }
+
+    // Mount the SMB browse target first (non-anonymous first so saved credentials / default
+    // negotiation work, then explicit `-a` anonymous fallback).
+    let mut mounted = false;
+    if let Some((ok, out, err)) =
+        run_bounded(Command::new("gio").args(["mount", "--", uri]), MOUNT_BUDGET)
+    {
+        let whole = format!("{out}\n{err}");
+        if ok || whole.to_ascii_lowercase().contains("already mounted") {
+            mounted = true;
+        } else {
+            mount_err = clean_gio_error(if err.trim().is_empty() { &out } else { &err });
+        }
+    }
+    if !mounted {
+        if let Some((ok, out, err)) =
+            run_bounded(Command::new("gio").args(["mount", "-a", "--", uri]), MOUNT_BUDGET)
+        {
+            let whole = format!("{out}\n{err}");
+            if ok || whole.to_ascii_lowercase().contains("already mounted") {
+                mounted = true;
+            } else if mount_err.is_empty() {
+                mount_err = clean_gio_error(if err.trim().is_empty() { &out } else { &err });
             }
         }
     }
-    if let Some(v) = listed.filter(|v| !v.is_empty()) {
-        return Ok(v);
-    }
-    if let Some((_, out, err)) = run_bounded(Command::new("smbclient").args(["-g", "-N", "-L", host]), SHARE_BUDGET) {
-        let v = parse_smbclient_shares(host, &out);
-        if !v.is_empty() {
-            return Ok(v);
+
+    // Retry listing after mount (with one brief pause if GVFS is still registering the mount).
+    for attempt in 0..2 {
+        if let Some((ok, out, err)) =
+            run_bounded(Command::new("gio").args(["list", "-a", attrs, "--", uri]), SHARE_BUDGET)
+        {
+            if ok {
+                return (Some(parse_gio_shares(host, &out)), String::new(), mount_err);
+            }
+            list_err = clean_gio_error(&err);
+            if attempt == 0 && mounted && is_not_mounted_error(&list_err) {
+                thread::sleep(Duration::from_millis(150));
+                continue;
+            }
         }
-        if last_err.is_empty() {
-            last_err = err.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("").to_string();
+        break;
+    }
+
+    (None, list_err, mount_err)
+}
+
+fn list_host_shares_live(host: &str, resolved_addr: Option<&str>) -> Result<Vec<SmbShare>, String> {
+    if live_blocked() {
+        return Err("Network browsing is disabled in test/automation mode.".into());
+    }
+    let host = host.trim();
+    if !is_valid_smb_host(host) {
+        return Err("Invalid network host name.".into());
+    }
+    let uri = host_uri(host);
+    let (mut listed, mut list_err, mut mount_err) = try_gio_list_with_mount(host, &uri);
+    if let Some(v) = listed.as_ref().filter(|v| !v.is_empty()) {
+        return Ok(v.clone());
+    }
+
+    // If Avahi resolved a concrete IP address (e.g. for a `.local` mDNS host), retry via IP.
+    let alt_addr = resolved_addr
+        .map(str::trim)
+        .filter(|a| is_valid_smb_host(a) && host_key(a) != host_key(host));
+    if let Some(addr) = alt_addr {
+        let addr_uri = host_uri(addr);
+        let (alt_listed, alt_list_err, alt_mount_err) = try_gio_list_with_mount(host, &addr_uri);
+        if let Some(v) = alt_listed.as_ref().filter(|v| !v.is_empty()) {
+            return Ok(v.clone());
+        }
+        if listed.is_none() {
+            listed = alt_listed;
+        }
+        if (list_err.is_empty() || is_not_mounted_error(&list_err)) && !alt_list_err.is_empty() {
+            list_err = alt_list_err;
+        }
+        if mount_err.is_empty() && !alt_mount_err.is_empty() {
+            mount_err = alt_mount_err;
         }
     }
-    let why = last_err.strip_prefix("gio: ").unwrap_or(&last_err).to_string();
-    if why.is_empty() {
-        Err(format!("No shared folders were found on {}.", friendly_host(host)))
-    } else {
-        Err(format!("Could not list shared folders on {}: {why}", friendly_host(host)))
+
+    let mut smb_err = String::new();
+    for target in std::iter::once(host).chain(alt_addr) {
+        if let Some((_, out, err)) =
+            run_bounded(Command::new("smbclient").args(["-g", "-N", "-L", target]), SHARE_BUDGET)
+        {
+            let v = parse_smbclient_shares(host, &out);
+            if !v.is_empty() {
+                return Ok(v);
+            }
+            if smb_err.is_empty() {
+                smb_err = clean_gio_error(&err);
+            }
+        }
     }
+
+    if listed.is_some() {
+        return Err(format!("No shared folders were found on {}.", friendly_host(host)));
+    }
+    Err(format_share_list_error(host, &list_err, &mount_err, &smb_err))
 }
 
 // ---------------------------------------------------------------------------
@@ -1075,7 +1229,7 @@ mod tests {
         assert!(live_blocked());
         assert!(gio_network_hosts(Duration::from_millis(10)).is_empty());
         assert!(avahi_browse_smb(Duration::from_millis(10)).is_none());
-        assert!(list_host_shares_live("server-a.local").is_err());
+        assert!(list_host_shares_live("server-a.local", None).is_err());
     }
 
     #[test]
@@ -1347,5 +1501,57 @@ mod tests {
         assert_eq!(crumbs.len(), 2);
         assert_eq!(crumbs[0].1, Location::Network);
         assert_eq!(crumbs[1].0, "server-a");
+    }
+
+    #[test]
+    fn not_mounted_error_detection_and_formatting() {
+        assert!(is_not_mounted_error(
+            "gio: smb://server-a.local/: The specified location is not mounted"
+        ));
+        assert!(!is_not_mounted_error("gio: smb://server-a.local/: Connection refused"));
+
+        // When gio list failed with "not mounted" and gio mount gave the real reason, surface mount_err.
+        let msg = format_share_list_error(
+            "server-a.local",
+            "gio: smb://server-a.local/: The specified location is not mounted",
+            "gio: smb://server-a.local/: Failed to retrieve share list from server: Connection refused",
+            "",
+        );
+        assert!(msg.contains("Connection refused"), "got: {msg}");
+        assert!(!msg.contains("not mounted"), "got: {msg}");
+
+        // When only "not mounted" was returned, show a friendly offline/sign-in hint instead of raw GVFS wording.
+        let fallback = format_share_list_error(
+            "server-a.local",
+            "gio: smb://server-a.local/: The specified location is not mounted",
+            "",
+            "",
+        );
+        assert!(fallback.contains("server-a"), "got: {fallback}");
+        assert!(!fallback.contains("The specified location is not mounted"), "got: {fallback}");
+    }
+
+    #[test]
+    fn validates_smb_hostnames_and_rejects_option_injection() {
+        for good in ["server-a.local", "10.0.0.5", "fe80::1", "MY_NAS", "files.lan."] {
+            assert!(is_valid_smb_host(good), "expected valid host: {good}");
+        }
+        for bad in [
+            "",
+            "   ",
+            "-o",
+            "--option=1",
+            "-L",
+            "host/share",
+            "host;id",
+            "host$(whoami)",
+            "host name",
+            "...",
+            ":::",
+        ] {
+            assert!(!is_valid_smb_host(bad), "expected invalid host: {bad}");
+        }
+        assert_eq!(host_only_target("smb://-evil/"), None);
+        assert_eq!(host_only_target("smb://--option=foo/"), None);
     }
 }

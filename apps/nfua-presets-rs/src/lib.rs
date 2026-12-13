@@ -10,9 +10,10 @@
 //! - Full CLI & config/state parity (`--list --json`, `--apply`, `--restore`, `--configure`,
 //!   `--standalone`, `--wheel`, `--daemon`, `--sync-fps`, `--game-env`, `--acquire-session`,
 //!   `--release-session`, `--recover`, `--status`, `--get`, `--set`, `--keys`, `--quit`) with
-//!   strict `CLAUDE*` / automation dry-run safety gate.
+//!   strict agent-session / automation dry-run safety gate.
 
 mod configurator;
+mod l10n;
 mod model;
 mod typing;
 mod wheel_render;
@@ -56,6 +57,24 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
 const CANCEL_AFTER_MS: u64 = 20_000;
+/// Repaint tick while the configurator animates.
+const ANIM_TICK_MS: u64 = 40;
+/// Retry interval while the open wheel is still missing its keyboard or pointer grab.
+const GRAB_RETRY_MS: u64 = 40;
+/// How often a recorded game session is checked for a crash / reboot / recycled PID.
+const RECOVER_CHECK: Duration = Duration::from_secs(5);
+
+/// `poll(2)` timeout for the nearest deadline: `-1` (sleep until an event) when there is none,
+/// rounded UP to whole ms so the loop never spins on a sub-millisecond remainder.
+fn poll_timeout_ms(next: Option<Duration>) -> libc::c_int {
+    match next {
+        None => -1,
+        Some(d) => {
+            let ms = d.as_micros().div_ceil(1000);
+            ms.clamp(1, libc::c_int::MAX as u128) as libc::c_int
+        }
+    }
+}
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -129,6 +148,22 @@ fn key_table() -> KeyTable {
     t
 }
 
+/// True when the user has already configured presets in `cfg_dir` (saved `settings.json`,
+/// `config.json`, or `presets.json`). Used by `--daemon` to idle-exit cleanly on fresh installs.
+pub fn has_configured_presets_in(cfg_dir: &Path) -> bool {
+    cfg_dir.join("settings.json").is_file()
+        || cfg_dir.join("config.json").is_file()
+        || cfg_dir.join("presets.json").is_file()
+}
+
+fn has_configured_presets() -> bool {
+    let cfg_file = model::config_path();
+    if cfg_file.is_file() {
+        return true;
+    }
+    cfg_file.parent().is_some_and(has_configured_presets_in)
+}
+
 fn read_theme_setting() -> String {
     config::read(&model::config_path())
         .get("theme")
@@ -162,7 +197,9 @@ impl<'a> WheelGrabGuard<'a> {
         if self.both_held() {
             return;
         }
-        // Always acquire keyboard + pointer atomically; never leave a half-grab dangling.
+        // Always acquire pointer + keyboard atomically; never leave a half-grab dangling.
+        // Grab pointer FIRST, and only grab keyboard if pointer succeeded so ALREADY_GRABBED
+        // never churns keyboard focus (which would emit FocusOut on wheel_win).
         if self.kbd {
             let _ = self.conn.ungrab_keyboard(x11rb::CURRENT_TIME);
             self.kbd = false;
@@ -170,22 +207,6 @@ impl<'a> WheelGrabGuard<'a> {
         if self.ptr {
             let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
             self.ptr = false;
-        }
-        let kbd_ok = self
-            .conn
-            .grab_keyboard(
-                true,
-                win,
-                x11rb::CURRENT_TIME,
-                GrabMode::ASYNC,
-                GrabMode::ASYNC,
-            )
-            .ok()
-            .and_then(|ck| ck.reply().ok())
-            .is_some_and(|rep| rep.status == GrabStatus::SUCCESS);
-        if !kbd_ok {
-            let _ = self.conn.flush();
-            return;
         }
         let mask = EventMask::BUTTON_PRESS
             | EventMask::BUTTON_RELEASE
@@ -206,7 +227,23 @@ impl<'a> WheelGrabGuard<'a> {
             .and_then(|ck| ck.reply().ok())
             .is_some_and(|rep| rep.status == GrabStatus::SUCCESS);
         if !ptr_ok {
-            let _ = self.conn.ungrab_keyboard(x11rb::CURRENT_TIME);
+            let _ = self.conn.flush();
+            return;
+        }
+        let kbd_ok = self
+            .conn
+            .grab_keyboard(
+                true,
+                win,
+                x11rb::CURRENT_TIME,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC,
+            )
+            .ok()
+            .and_then(|ck| ck.reply().ok())
+            .is_some_and(|rep| rep.status == GrabStatus::SUCCESS);
+        if !kbd_ok {
+            let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
             let _ = self
                 .conn
                 .allow_events(Allow::ASYNC_BOTH, x11rb::CURRENT_TIME);
@@ -221,6 +258,19 @@ impl<'a> WheelGrabGuard<'a> {
     fn both_held(&self) -> bool {
         self.kbd && self.ptr
     }
+}
+
+/// Decide whether a `FocusOut` event on `wheel_win` must be ignored rather than dismissing
+/// the radial wheel: ignore grab-transition modes (`GRAB`, `WHILE_GRABBED`, `UNGRAB`) and
+/// ignore any `FocusOut` while startup grab acquisition is still retrying (`!grabs_held`).
+fn should_ignore_wheel_focus_out(mode: xproto::NotifyMode, grabs_held: bool) -> bool {
+    !grabs_held
+        || matches!(
+            mode,
+            xproto::NotifyMode::GRAB
+                | xproto::NotifyMode::WHILE_GRABBED
+                | xproto::NotifyMode::UNGRAB
+        )
 }
 
 impl Drop for WheelGrabGuard<'_> {
@@ -356,6 +406,39 @@ enum ReleaseAction {
     DragOff,
     /// A release without a press seen by the wheel (the press opened it): ignored.
     Ignore,
+}
+
+/// True when `state` records a game session that is gone (crashed/SIGKILLed game, a reboot, or
+/// a recycled PID): `--recover` then drops it and, once no game is left, puts back the snapshot.
+/// Dead sessions are pruned even with no snapshot, so the daemon's 5 s check stops for good.
+pub fn has_orphaned_sessions(state: &Map<String, Value>, proc_root: &str) -> bool {
+    let had_sessions = state
+        .get("active_sessions")
+        .and_then(Value::as_object)
+        .is_some_and(|m| !m.is_empty());
+    had_sessions && model::prune_dead_sessions(state, proc_root).1
+}
+
+/// True when `state` lists at least one game session.
+fn sessions_tracked_in(state: &Map<String, Value>) -> bool {
+    state
+        .get("active_sessions")
+        .and_then(Value::as_object)
+        .is_some_and(|m| !m.is_empty())
+}
+
+fn spawn_recover_process(test_mode: bool) {
+    // An apply / session change / recover holds the state lock right now: it will leave a
+    // consistent state.json behind, and the next check (5 s later) looks again.
+    if test_mode || model::state_lock_busy() {
+        return;
+    }
+    let mut cmd = paths::self_command(APP);
+    cmd.arg("--recover")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let _ = paths::spawn_reaped(&mut cmd);
 }
 
 fn wheel_release_action(pressed: Option<HoverTarget>, released: HoverTarget) -> ReleaseAction {
@@ -503,11 +586,13 @@ fn run_app(initial: InitialMode) -> i32 {
         }
     };
 
+    let state_file = model::state_path();
     let mut watcher = FileWatcher::new(&[
         paths::shell_file("theme.json"),
         paths::shell_file("fonts.json"),
         model::config_path(),
         i18n::locale_file(),
+        state_file.clone(),
     ])
     .ok();
 
@@ -525,10 +610,14 @@ fn run_app(initial: InitialMode) -> i32 {
     let mut under_buf: Option<Vec<u8>> = None;
     let mut wheel_ctx = Ctx::new();
     let mut wheel_presets: Vec<Preset> = model::wheel_order(&model::load_presets().0);
-    let mut active_id: Option<String> = model::read_state()
+    let boot_state = model::read_state();
+    let mut active_id: Option<String> = boot_state
         .get("active")
         .and_then(Value::as_str)
         .map(String::from);
+    // Re-read only when inotify reports a state.json change (or for the 5 s session check).
+    let mut sessions_tracked = sessions_tracked_in(&boot_state);
+    drop(boot_state);
     let mut wheel_hover = HoverTarget::None;
     let mut wheel_pressed: Option<HoverTarget> = None;
     let mut wheel_edit_pill_w: f32 = edit_pill_w_logical(&mut text_engine, scale);
@@ -577,6 +666,7 @@ fn run_app(initial: InitialMode) -> i32 {
                               presets: &[Preset],
                               active: Option<&str>,
                               hover: HoverTarget,
+                              pressed: Option<HoverTarget>,
                               under: Option<&[u8]>,
                               ctx: &mut Ctx| {
         let hz = ctx.refresh();
@@ -585,6 +675,7 @@ fn run_app(initial: InitialMode) -> i32 {
             presets,
             active,
             hover,
+            pressed,
             selected_id: None,
             under_bgra: under,
             bg_rgb: (11, 16, 24),
@@ -612,10 +703,11 @@ fn run_app(initial: InitialMode) -> i32 {
                          paints: &mut u64,
                          ctx: &mut Ctx| {
         i18n::reload_active_locale();
+        // The refresh rate may have changed since the last open: never show a stale Auto cap.
+        ctx.forget_refresh();
         *edit_pill_w = edit_pill_w_logical(text, scale);
         *presets = model::wheel_order(&model::load_presets().0);
         *active_id = disk_active();
-        *hover = HoverTarget::None;
         let (px, py) = conn
             .query_pointer(root)
             .ok()
@@ -625,6 +717,14 @@ fn run_app(initial: InitialMode) -> i32 {
         let half = (side as i32) / 2;
         *win_x = (px - half).clamp(0, (scr_w - side as i32).max(0));
         *win_y = (py - half).clamp(0, (scr_h - side as i32).max(0));
+        *hover = wheel_hit(
+            side,
+            scale,
+            presets.len(),
+            px - *win_x,
+            py - *win_y,
+            *edit_pill_w,
+        );
 
         *under_buf = conn
             .get_image(
@@ -649,6 +749,7 @@ fn run_app(initial: InitialMode) -> i32 {
             presets,
             active_id.as_deref(),
             *hover,
+            None,
             under_buf.as_deref(),
             ctx,
         );
@@ -724,6 +825,7 @@ fn run_app(initial: InitialMode) -> i32 {
     let xfd = conn.stream().as_raw_fd();
     let sfd = server.as_ref().map(|s| s.listener_fd()).unwrap_or(-1);
     let ifd = watcher.as_ref().map(|w| w.as_raw_fd()).unwrap_or(-1);
+    let mut last_recover_check = Instant::now();
 
     while !STOP_REQUESTED.load(Ordering::Relaxed) {
         let mut need_wheel_repaint = false;
@@ -789,7 +891,7 @@ fn run_app(initial: InitialMode) -> i32 {
                 }
                 Event::MotionNotify(e) if Some(e.event) == ed_win && !wheel_shown => {
                     if let Some(ref mut ed) = editor {
-                        ed.handle_motion(&conn, e);
+                        ed.handle_motion(&conn, e, &mut text_engine);
                     }
                     continue;
                 }
@@ -801,7 +903,19 @@ fn run_app(initial: InitialMode) -> i32 {
                 }
                 Event::ButtonRelease(e) if Some(e.event) == ed_win && !wheel_shown => {
                     if let Some(ref mut ed) = editor {
-                        ed.handle_button_release(e);
+                        match ed.handle_button_release(
+                            &conn,
+                            screen_num,
+                            e,
+                            &mut text_engine,
+                            &mut icon_loader,
+                        ) {
+                            ConfigAction::Closed => close_editor = true,
+                            ConfigAction::ApplyPreset(pr) => {
+                                spawn_apply_process(&pr.id, test_mode);
+                            }
+                            ConfigAction::None => {}
+                        }
                     }
                     continue;
                 }
@@ -853,10 +967,8 @@ fn run_app(initial: InitialMode) -> i32 {
                     need_wheel_repaint = true;
                 }
                 Event::FocusOut(e) if e.event == wheel_win => {
-                    if !matches!(
-                        e.mode,
-                        xproto::NotifyMode::GRAB | xproto::NotifyMode::WHILE_GRABBED
-                    ) {
+                    let grabs_held = grab_guard.as_ref().is_some_and(WheelGrabGuard::both_held);
+                    if !should_ignore_wheel_focus_out(e.mode, grabs_held) {
                         hide_wheel(
                             "focus-out",
                             &conn,
@@ -886,6 +998,7 @@ fn run_app(initial: InitialMode) -> i32 {
                 }
                 Event::ButtonPress(e) => {
                     if e.detail == 3 {
+                        wheel_pressed = None;
                         hide_wheel(
                             "right button",
                             &conn,
@@ -896,7 +1009,6 @@ fn run_app(initial: InitialMode) -> i32 {
                             &mut wheel_shown_at,
                             &mut last_event,
                         );
-                        open_editor_tab = Some(ConfigTab::Wheel);
                     } else if e.detail == 1 || e.detail == 2 {
                         // Act on the release (MouseUp), like a real button: remember
                         // where the press landed; a release elsewhere drops the click.
@@ -908,6 +1020,7 @@ fn run_app(initial: InitialMode) -> i32 {
                             e.root_y as i32 - win_y,
                             wheel_edit_pill_w,
                         ));
+                        need_wheel_repaint = true;
                     }
                 }
                 Event::ButtonRelease(e) if e.detail == 1 || e.detail == 2 => {
@@ -965,8 +1078,11 @@ fn run_app(initial: InitialMode) -> i32 {
                         ReleaseAction::DragOff => {
                             last_event = Some(("drag-off".into(), String::new()));
                             wheel_shown_at = Some(Instant::now());
+                            need_wheel_repaint = true;
                         }
-                        ReleaseAction::Ignore => {}
+                        ReleaseAction::Ignore => {
+                            need_wheel_repaint = true;
+                        }
                     }
                 }
                 Event::KeyPress(e) => {
@@ -1199,6 +1315,20 @@ fn run_app(initial: InitialMode) -> i32 {
                 match verb {
                     "PING" => Some("OK".into()),
                     "WHEEL" => {
+                        if wheel_shown {
+                            wheel_pressed = None;
+                            hide_wheel(
+                                "toggle",
+                                &conn,
+                                &mut wheel_surface,
+                                &mut under_buf,
+                                &mut grab_guard,
+                                &mut wheel_shown,
+                                &mut wheel_shown_at,
+                                &mut last_event,
+                            );
+                            return Some("OK".into());
+                        }
                         drop(grab_guard.take());
                         show_wheel_fn(
                             &mut wheel_surface,
@@ -1312,7 +1442,12 @@ fn run_app(initial: InitialMode) -> i32 {
 
         // Theme / font / config / locale hot-reload
         if let Some(ref mut w) = watcher {
-            if !w.drain_changes().is_empty() {
+            let mut changed = w.drain_changes();
+            if changed.contains(&state_file) {
+                changed.retain(|p| *p != state_file);
+                sessions_tracked = sessions_tracked_in(&model::read_state());
+            }
+            if !changed.is_empty() {
                 let prev_locale = i18n::current_locale();
                 let locale_changed = i18n::reload_active_locale() != prev_locale;
                 if locale_changed {
@@ -1342,6 +1477,7 @@ fn run_app(initial: InitialMode) -> i32 {
 
         if let Some(ref mut ed) = editor {
             ed.tick_animation();
+            ed.poll_display_rate();
             if ed.needs_repaint {
                 ed.paint(&conn, &mut text_engine, &mut icon_loader);
             }
@@ -1355,6 +1491,7 @@ fn run_app(initial: InitialMode) -> i32 {
                 &wheel_presets,
                 active_id.as_deref(),
                 wheel_hover,
+                wheel_pressed,
                 under_buf.as_deref(),
                 &mut wheel_ctx,
             );
@@ -1363,9 +1500,37 @@ fn run_app(initial: InitialMode) -> i32 {
             wheel_paints += 1;
         }
 
-        // Zero idle wakeups when hidden & not animating (include connected IPC client fds!).
+        // Every 5 s while a game session is recorded: a dead one (crash, reboot, recycled PID)
+        // triggers `--recover`, which prunes it and puts the snapshot back once no game is left.
+        if sessions_tracked && last_recover_check.elapsed() >= RECOVER_CHECK {
+            last_recover_check = Instant::now();
+            let disk_state = model::read_state();
+            sessions_tracked = sessions_tracked_in(&disk_state);
+            if has_orphaned_sessions(&disk_state, "/proc") {
+                spawn_recover_process(test_mode);
+            }
+        }
+
+        // Zero idle wakeups when hidden & not animating. The open wheel sleeps until its own
+        // cancel deadline (or a short grab retry while a grab is still missing); the 5 s session
+        // check only runs while a game session is recorded.
         let anim_active = editor.as_ref().is_some_and(Configurator::is_animated);
-        let timeout_ms = if wheel_shown || anim_active { 40 } else { -1 };
+        let mut deadlines: Vec<Duration> = Vec::with_capacity(3);
+        if anim_active {
+            deadlines.push(Duration::from_millis(ANIM_TICK_MS));
+        }
+        if wheel_shown {
+            if grab_guard.as_ref().is_some_and(|g| !g.both_held()) {
+                deadlines.push(Duration::from_millis(GRAB_RETRY_MS));
+            }
+            if let Some(t) = wheel_shown_at {
+                deadlines.push(Duration::from_millis(CANCEL_AFTER_MS).saturating_sub(t.elapsed()));
+            }
+        }
+        if sessions_tracked {
+            deadlines.push(RECOVER_CHECK.saturating_sub(last_recover_check.elapsed()));
+        }
+        let timeout_ms = poll_timeout_ms(deadlines.into_iter().min());
         let mut pfds = Vec::with_capacity(8);
         pfds.push(libc::pollfd {
             fd: xfd,
@@ -1535,7 +1700,7 @@ fn cmd_apply(name: &str, plan_only: bool, quiet: bool, force: bool) -> i32 {
         != Some(false);
     let shown = if !quiet && osd_enabled {
         let line = model::apply_summary(&res);
-        model::show_feedback(&ctx, &p.name, &line)
+        model::show_feedback(&ctx, &i18n::tr_dyn(&p.name), &line)
     } else {
         "none"
     };
@@ -1567,7 +1732,8 @@ fn cmd_restart(sock: &Path) -> i32 {
         std::thread::sleep(Duration::from_millis(50));
     }
     let exe = resolve_self_binary().to_string_lossy().to_string();
-    let st = Command::new("systemd-run")
+    let mut st = Command::new("systemd-run");
+    st
         .args([
             "--user",
             "--collect",
@@ -1577,9 +1743,12 @@ fn cmd_restart(sock: &Path) -> i32 {
             "--",
             &exe,
             "--daemon",
+            "--force",
         ])
         .stdin(Stdio::null())
-        .status();
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let st = model::output_with_timeout(&mut st, Duration::from_secs(30)).map(|o| o.status);
     match st {
         Ok(s) if s.success() => {
             let dl2 = Instant::now() + Duration::from_secs(5);
@@ -1776,7 +1945,7 @@ fn __nfua_orig_main() {
         "-h" | "--help" => {
             println!(
                 "Performance Presets (NFUA OS): Esports Obsidian radial wheel & Start button customizer.\n\
-                 usage: nfua-presets [--configure [wheel|start] | --edit [wheel|start] | --standalone [wheel|start] | --wheel | --daemon | --restart |\n\
+                 usage: nfua-presets [--configure [wheel|start] | --edit [wheel|start] | --standalone [wheel|start] | --wheel | --daemon [--force] | --restart |\n\
                         --list [--json] | --apply NAME [--plan] [--quiet] [--force] | --restore [--plan] [--quiet] |\n\
                         --sync-fps [HZ] [--plan] [--force] | --game-env [--json] |\n\
                         --logo-patterns [--json] | --logo-check FILE | --logo-render PATTERN.json --size N --scale S --look dark|light --out FILE.png |\n\
@@ -1827,10 +1996,10 @@ fn __nfua_orig_main() {
 
     let rc = match a0 {
         "--daemon" => {
-            if matches!(
-                ipc::ask(&sock, "PING", Duration::from_millis(500)),
-                AskResult::Reply(_)
-            ) {
+            let force = args.iter().skip(1).any(|a| a == "--force");
+            // Nothing to apply yet, or a daemon already answers: nothing to start.
+            let idle = !force && !has_configured_presets();
+            if idle || matches!(ipc::ask(&sock, "PING", Duration::from_millis(500)), AskResult::Reply(_)) {
                 0
             } else {
                 run_app(InitialMode::Daemon)
@@ -2056,10 +2225,10 @@ mod tests {
         // The grabbed pointer can be far outside the window.
         assert_eq!(wheel_hit(side, 2.0, 3, -1000, -1000, EDIT_PILL_W), HoverTarget::None);
         assert_eq!(
-            wheel_hit(side, 2.0, 3, c + ((R_CHASSIS + 3.0) * 2.0) as i32, c, EDIT_PILL_W),
+            wheel_hit(side, 2.0, 3, c + ((R_CHASSIS + 3.0) * 2.0).round() as i32, c, EDIT_PILL_W),
             HoverTarget::None
         );
-        let r = ((R_IN + 40.0) * 2.0) as i32;
+        let r = ((R_IN + 40.0) * 2.0).round() as i32;
         assert!(matches!(wheel_hit(side, 2.0, 3, c + r, c, EDIT_PILL_W), HoverTarget::Slice(_)));
         assert!(matches!(wheel_hit(side, 2.0, 0, c + r, c, EDIT_PILL_W), HoverTarget::None));
     }
@@ -2068,11 +2237,13 @@ mod tests {
     fn test_presets_i18n_uk_and_en() {
         let _g = test_locale_guard("uk");
         assert_eq!(configurator::window_title(), "Кнопка «Пуск» і колесо");
-        assert_eq!(model::display_name(), "Профілі продуктивності");
+        assert_eq!(model::display_name(), "Набори продуктивності");
+        assert_eq!(i18n::tr("About Performance Presets"), "Про набори продуктивності");
+        assert_eq!(i18n::tr("Performance Presets wheel"), "Колесо наборів продуктивності");
         assert_eq!(model::setting_title("fps_cap"), "Обмеження кадрів");
         assert_eq!(model::plan_title("performance"), "Висока продуктивність");
         assert_eq!(i18n::tr("ACTIVE"), "АКТИВНО");
-        assert_eq!(i18n::tr("Edit"), "Правка");
+        assert_eq!(i18n::tr("Edit"), "Редагувати");
         let defs = model::default_presets();
         assert_eq!(model::wheel_subtitle(&defs[0], Some(160), false), "Без обмеження · V-Sync вимк.");
         assert_eq!(model::wheel_subtitle(&defs[2], Some(160), false), "Відновити параметри");
@@ -2083,5 +2254,103 @@ mod tests {
         let _ = i18n::set_active_locale("en");
         assert_eq!(configurator::window_title(), "Start button & wheel");
         assert_eq!(model::wheel_subtitle(&defs[0], Some(160), false), "Uncapped · V-Sync Off");
+    }
+
+    #[test]
+    fn test_has_orphaned_sessions_detects_all_dead_pids() {
+        let mut st = Map::new();
+        st.insert("snapshot".into(), json!({"taken_at": 1}));
+        st.insert(
+            "active_sessions".into(),
+            json!({"games-999999": {"pid": 999_999_999, "preset": "max-fps"}}),
+        );
+        // Fake empty proc dir: PID 999999999 is dead -> orphaned!
+        let fake_proc = std::env::temp_dir().join(format!("nfua-presets-proc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fake_proc);
+        std::fs::create_dir_all(&fake_proc).unwrap();
+        assert!(has_orphaned_sessions(&st, &fake_proc.to_string_lossy()));
+
+        // Live PID in proc dir -> NOT orphaned.
+        std::fs::create_dir_all(fake_proc.join("12345")).unwrap();
+        st.insert(
+            "active_sessions".into(),
+            json!({"games-12345": {"pid": 12345, "preset": "max-fps"}}),
+        );
+        assert!(!has_orphaned_sessions(&st, &fake_proc.to_string_lossy()));
+
+        // No snapshot -> NOT orphaned.
+        st.remove("snapshot");
+        assert!(!has_orphaned_sessions(&st, &fake_proc.to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&fake_proc);
+    }
+
+    #[test]
+    fn test_dead_session_without_snapshot_still_triggers_recover() {
+        let mut st = Map::new();
+        st.insert("active_sessions".into(), json!({"g": {"pid": 999_999_999}}));
+        let fake_proc = std::path::PathBuf::from("/var/tmp")
+            .join(format!("nfua-presets-proc-nosnap-{}", std::process::id()));
+        std::fs::create_dir_all(&fake_proc).unwrap();
+        assert!(has_orphaned_sessions(&st, &fake_proc.to_string_lossy()));
+        assert!(sessions_tracked_in(&st));
+        st.insert("active_sessions".into(), json!({}));
+        assert!(!has_orphaned_sessions(&st, &fake_proc.to_string_lossy()));
+        assert!(!sessions_tracked_in(&st));
+        let _ = std::fs::remove_dir_all(&fake_proc);
+    }
+
+    #[test]
+    fn test_poll_timeout_sleeps_until_nearest_deadline() {
+        assert_eq!(poll_timeout_ms(None), -1, "idle: zero wakeups");
+        assert_eq!(poll_timeout_ms(Some(Duration::from_millis(19_960))), 19_960);
+        assert_eq!(poll_timeout_ms(Some(Duration::from_micros(1_500))), 2, "rounded up, never spins");
+        assert_eq!(poll_timeout_ms(Some(Duration::ZERO)), 1);
+    }
+
+    #[test]
+    fn test_wheel_focus_out_ignores_grabs_ungrab_and_startup_retries() {
+        for mode in [
+            xproto::NotifyMode::GRAB,
+            xproto::NotifyMode::WHILE_GRABBED,
+            xproto::NotifyMode::UNGRAB,
+        ] {
+            assert!(
+                should_ignore_wheel_focus_out(mode, true),
+                "mode {mode:?} must not self-cancel held wheel"
+            );
+            assert!(
+                should_ignore_wheel_focus_out(mode, false),
+                "mode {mode:?} must not self-cancel during startup retry"
+            );
+        }
+        // During startup grab retries (grabs not yet acquired), NORMAL FocusOut is ignored.
+        assert!(should_ignore_wheel_focus_out(xproto::NotifyMode::NORMAL, false));
+        // Once both grabs are held, a real NORMAL FocusOut dismisses the wheel.
+        assert!(!should_ignore_wheel_focus_out(xproto::NotifyMode::NORMAL, true));
+    }
+
+    #[test]
+    fn test_has_configured_presets_in_empty_vs_populated() {
+        let base = std::env::temp_dir().join(format!("nfua-presets-cfgcheck-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // Non-existent dir -> false
+        assert!(!has_configured_presets_in(&base));
+        // Empty dir -> false
+        std::fs::create_dir_all(&base).unwrap();
+        assert!(!has_configured_presets_in(&base));
+        // Unrelated file -> false
+        std::fs::write(base.join("windows.json"), "{}").unwrap();
+        assert!(!has_configured_presets_in(&base));
+        // settings.json (canonical file written by model::save_presets) -> true
+        std::fs::write(base.join("settings.json"), r#"{"presets":[]}"#).unwrap();
+        assert!(has_configured_presets_in(&base));
+        std::fs::remove_file(base.join("settings.json")).unwrap();
+        // config.json / presets.json -> true
+        std::fs::write(base.join("config.json"), "{}").unwrap();
+        assert!(has_configured_presets_in(&base));
+        std::fs::remove_file(base.join("config.json")).unwrap();
+        std::fs::write(base.join("presets.json"), "{}").unwrap();
+        assert!(has_configured_presets_in(&base));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

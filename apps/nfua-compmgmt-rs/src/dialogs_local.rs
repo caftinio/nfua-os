@@ -398,7 +398,10 @@ pub fn show_customize_dialog(
                 _ => {}
             }
         }
-        if dirty && running {
+        if !running {
+            break;
+        }
+        if dirty {
             render(&mut surf, text, &state, focus_idx, hover_idx);
             let _ = surf.present(conn, win.window, win.gc, win.depth);
             let _ = conn.flush();
@@ -1143,7 +1146,10 @@ pub fn show_account_properties_dialog(
                 _ => {}
             }
         }
-        if dirty && running {
+        if !running {
+            break;
+        }
+        if dirty {
             let res = render(
                 &mut surf,
                 text,

@@ -1179,6 +1179,10 @@ fn __nfua_orig_main() {
     std::process::exit(rc);
 }
 
+/// Every test in this crate that changes the process environment holds this lock.
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;

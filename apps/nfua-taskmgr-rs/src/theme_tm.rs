@@ -427,7 +427,9 @@ pub struct TaskMgrConfig {
     pub cpu_per_core: bool,
     pub show_kernel_times: bool,
     pub show_side_graphs: bool,
+    pub perf_side_w_log: Option<i32>,
     pub speed: usize,              // 0=High(0.5s), 1=Normal(1s), 2=Low(2s), 3=Paused, 4=Ultra High(0.1s)
+    pub last_active_speed: usize,  // last non-paused speed (for freezing visible chart window on Pause)
     pub span: usize,               // 60, 120, 300, 900, 1800
     pub net_unit: usize,           // 0..=5 matching C++ util.cpp netUnit()
     pub font_family: String,       // "" = shell font (Arial), or explicit family (e.g. "Liberation Sans")
@@ -439,6 +441,9 @@ pub struct TaskMgrConfig {
     pub win_y: Option<i32>,
     pub win_w: Option<u32>,
     pub win_h: Option<u32>,
+    /// Scale the window geometry above was saved at (physical pixels). Missing in files written
+    /// before it was stored: then the geometry is taken as it is and only clamped.
+    pub win_scale: Option<f32>,
     pub fewer_w: Option<u32>,
     pub fewer_h: Option<u32>,
     pub perf_order: Vec<String>,
@@ -462,7 +467,9 @@ impl Default for TaskMgrConfig {
             cpu_per_core: false,
             show_kernel_times: false,
             show_side_graphs: true,
+            perf_side_w_log: None,
             speed: 1,
+            last_active_speed: 1,
             span: 60,
             net_unit: 0,
             font_family: String::new(),
@@ -474,6 +481,7 @@ impl Default for TaskMgrConfig {
             win_y: None,
             win_w: None,
             win_h: None,
+            win_scale: None,
             fewer_w: None,
             fewer_h: None,
             perf_order: Vec::new(),
@@ -649,8 +657,11 @@ impl TaskMgrConfig {
                 if let Some(b) = m.get("sideGraphs").and_then(|v| v.as_bool()) {
                     cfg.show_side_graphs = b;
                 }
+                if let Some(n) = m.get("perfSideW").and_then(|v| v.as_i64()) {
+                    cfg.perf_side_w_log = Some((n as i32).clamp(140, 520));
+                }
                 if let Some(n) = m.get("speed").and_then(|v| v.as_u64()) {
-                    cfg.speed = (n as usize).min(4);
+                    cfg.set_speed(n as usize);
                 }
                 if let Some(n) = m.get("span").and_then(|v| v.as_u64()) {
                     cfg.span = normalize_span(n as usize);
@@ -689,6 +700,11 @@ impl TaskMgrConfig {
                 if let Some(h) = m.get("winH").and_then(|v| v.as_u64()) {
                     if h >= 200 {
                         cfg.win_h = Some(h as u32);
+                    }
+                }
+                if let Some(s) = m.get("winScale").and_then(|v| v.as_f64()) {
+                    if s.is_finite() && (0.5..=8.0).contains(&s) {
+                        cfg.win_scale = Some(s as f32);
                     }
                 }
                 if let Some(w) = m.get("fewerW").and_then(|v| v.as_u64()) {
@@ -771,15 +787,27 @@ impl TaskMgrConfig {
         self.gpu_slots = DEFAULT_GPU_SLOTS.iter().map(|s| (*s).to_string()).collect();
     }
 
-    pub fn saved_normal_geom(&self) -> Option<(i32, i32, u32, u32)> {
-        Some((self.win_x?, self.win_y?, self.win_w?, self.win_h?))
+    /// The saved normal-window geometry for a display at `scale`, physical pixels. Saved at
+    /// another scale it is scaled along (a 1200×800 window saved at 100 % opens 2400×1600 at
+    /// 200 %, before it is clamped to the work area), so it never reopens at its old physical
+    /// size with the tabs and search box run off the edge.
+    pub fn saved_normal_geom(&self, scale: f32) -> Option<(i32, i32, u32, u32)> {
+        let g = (self.win_x?, self.win_y?, self.win_w?, self.win_h?);
+        let Some(saved) = self.win_scale.filter(|s| (s - scale).abs() > 0.01 && scale.is_finite() && scale > 0.0) else {
+            return Some(g);
+        };
+        let k = scale / saved;
+        let p = |v: i32| (v as f32 * k).round() as i32;
+        Some((p(g.0), p(g.1), (p(g.2 as i32).max(1)) as u32, (p(g.3 as i32).max(1)) as u32))
     }
 
-    pub fn set_normal_geom(&mut self, x: i32, y: i32, w: u32, h: u32) {
+    /// Remember the normal-window geometry (physical pixels at `scale`).
+    pub fn set_normal_geom(&mut self, x: i32, y: i32, w: u32, h: u32, scale: f32) {
         self.win_x = Some(x);
         self.win_y = Some(y);
         self.win_w = Some(w.max(240));
         self.win_h = Some(h.max(200));
+        self.win_scale = (scale.is_finite() && scale > 0.0).then_some(scale);
     }
 
     pub fn save_perf_order(&self) {
@@ -851,6 +879,9 @@ impl TaskMgrConfig {
         m.insert("cpuPerCore".into(), json!(self.cpu_per_core));
         m.insert("kernelTimes".into(), json!(self.show_kernel_times));
         m.insert("sideGraphs".into(), json!(self.show_side_graphs));
+        if let Some(w) = self.perf_side_w_log {
+            m.insert("perfSideW".into(), json!(w.clamp(140, 520)));
+        }
         m.insert("speed".into(), json!(self.speed));
         m.insert("span".into(), json!(normalize_span(self.span)));
         m.insert("netUnit".into(), json!(self.net_unit));
@@ -863,6 +894,7 @@ impl TaskMgrConfig {
         if let Some(y) = self.win_y { m.insert("winY".into(), json!(y)); }
         if let Some(w) = self.win_w { m.insert("winW".into(), json!(w)); }
         if let Some(h) = self.win_h { m.insert("winH".into(), json!(h)); }
+        if let Some(s) = self.win_scale { m.insert("winScale".into(), json!((f64::from(s) * 100.0).round() / 100.0)); }
         if let Some(w) = self.fewer_w { m.insert("fewerW".into(), json!(w)); }
         if let Some(h) = self.fewer_h { m.insert("fewerH".into(), json!(h)); }
         m.insert("gpuSlots".into(), json!(self.normalized_gpu_slots()));
@@ -880,6 +912,14 @@ impl TaskMgrConfig {
         }
     }
 
+    pub fn set_speed(&mut self, spd: usize) {
+        let s = spd.min(4);
+        if s != 3 {
+            self.last_active_speed = s;
+        }
+        self.speed = s;
+    }
+
     pub fn interval_ms(&self) -> u64 {
         match self.speed {
             4 => 100,
@@ -888,6 +928,31 @@ impl TaskMgrConfig {
             2 => 2000,
             _ => 60_000,
         }
+    }
+
+    /// Sample interval used to convert wall-clock `span` seconds into chart sample count.
+    /// When Paused (`speed == 3`), preserves the previous active speed (default 1000 ms)
+    /// so the visible chart freezes in place instead of collapsing to 2 points.
+    pub fn chart_interval_ms(&self) -> u64 {
+        let eff = if self.speed == 3 {
+            if self.last_active_speed == 3 { 1 } else { self.last_active_speed }
+        } else {
+            self.speed
+        };
+        match eff {
+            4 => 100,
+            0 => 500,
+            1 => 1000,
+            2 => 2000,
+            _ => 1000,
+        }
+    }
+
+    /// Wall-clock `cfg.span` converted to ring sample count using `chart_interval_ms()`.
+    pub fn chart_span_samples(&self) -> usize {
+        let iv = self.chart_interval_ms().max(100);
+        ((self.span as u64).saturating_mul(1000) / iv)
+            .clamp(2, crate::telemetry::RING_CAP as u64) as usize
     }
 }
 
@@ -946,9 +1011,9 @@ impl TableKind {
         match self {
             Self::Processes => {
                 // Status(76) + CPU(64) + Memory(92) + Disk(76) + Network(78) + GPU(56)
-                // + GPU engine(124) + Power usage(92) + Power usage trend(112) = 770
-                let name = (tw - 770).max(170);
-                vec![name, 76, 64, 92, 76, 78, 56, 124, 92, 112]
+                // + GPU engine(124) + Power usage(114) + Power usage trend(144) = 824
+                let name = (tw - 824).max(170);
+                vec![name, 76, 64, 92, 76, 78, 56, 124, 114, 144]
             }
             Self::AppHistory => {
                 let name = 300.min((tw - 460).max(180));
@@ -1117,5 +1182,41 @@ impl ColumnWidths {
                 let _ = fs::rename(&tmp, path);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod geom_tests {
+    use super::*;
+
+    #[test]
+    fn saved_geometry_follows_a_scale_change() {
+        let mut cfg = TaskMgrConfig::default();
+        cfg.set_normal_geom(300, 120, 1200, 800, 1.0);
+        assert_eq!(cfg.saved_normal_geom(1.0), Some((300, 120, 1200, 800)));
+        // Reopened at 200 % and 150 %: same logical size and spot, not the old physical one.
+        assert_eq!(cfg.saved_normal_geom(2.0), Some((600, 240, 2400, 1600)));
+        assert_eq!(cfg.saved_normal_geom(1.5), Some((450, 180, 1800, 1200)));
+        // Saved at 200 %, back at 125 %.
+        cfg.set_normal_geom(100, 60, 2000, 1400, 2.0);
+        assert_eq!(cfg.saved_normal_geom(1.25), Some((63, 38, 1250, 875)));
+        // Old files without a scale: taken as they are.
+        cfg.win_scale = None;
+        assert_eq!(cfg.saved_normal_geom(2.0), Some((100, 60, 2000, 1400)));
+    }
+
+    #[test]
+    fn the_scale_is_stored_with_the_geometry() {
+        let dir = std::env::temp_dir().join(format!("nfua-tm-geom-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let json = dir.join("taskmgr.json");
+        fs::write(&json, r#"{"winX": 10, "winY": 20, "winW": 1440, "winH": 960, "winScale": 1.5}"#).unwrap();
+        let cfg = TaskMgrConfig::load_from_paths(&dir.join("none.ini"), &json);
+        assert_eq!(cfg.win_scale, Some(1.5));
+        assert_eq!(cfg.saved_normal_geom(1.0), Some((7, 13, 960, 640)));
+        fs::write(&json, r#"{"winX": 10, "winY": 20, "winW": 1440, "winH": 960, "winScale": 99}"#).unwrap();
+        assert_eq!(TaskMgrConfig::load_from_paths(&dir.join("none.ini"), &json).win_scale, None, "nonsense ignored");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

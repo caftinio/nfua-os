@@ -436,7 +436,7 @@ pub fn mode_rate(dot_clock: u32, htotal: u16, vtotal: u16) -> Option<u32> {
         return None;
     }
     let r = dot_clock as f64 / (htotal as f64 * vtotal as f64);
-    (r > 1.0 && r < 1000.0).then(|| r.round() as u32)
+    (r > 1.0 && r <= nfua_common_rs::display_hz::MAX_SANE_HZ as f64).then(|| r.round() as u32)
 }
 
 // ---------------------------------------------------------------------------
@@ -564,6 +564,10 @@ mod tests {
         assert_eq!(mode_rate(594_000_000, 4400, 2250), Some(60));
         assert_eq!(mode_rate(1_584_000_000, 4400, 2250), Some(160));
         assert_eq!(mode_rate(1, 0, 10), None);
+        // 1000 Hz+ panels are real rates now (up to the 100 kHz sanity bound).
+        assert_eq!(mode_rate(1_000_000_000, 1000, 1000), Some(1000));
+        assert_eq!(mode_rate(4_000_000_000, 1000, 1000), Some(4000));
+        assert_eq!(mode_rate(u32::MAX, 10, 10), None, "beyond the sanity bound");
     }
 
     #[test]

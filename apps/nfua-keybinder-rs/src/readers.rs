@@ -12,7 +12,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 pub const CHANNEL: &str = "xfce4-keyboard-shortcuts";
 pub const ENV_XFCONF: &str = "NFUA_KEYBINDER_XFCONF";
@@ -55,10 +54,12 @@ pub fn query_channel(channel: &str) -> Option<BTreeMap<String, String>> {
         return None;
     }
     let exe = names::which_bin("xfconf-query")?;
-    let out = Command::new(exe)
-        .args(["-c", channel, "-lv"])
-        .output()
-        .ok()?;
+    let out = crate::xkbapply::run_cmd(
+        &exe.to_string_lossy(),
+        &["-c".into(), channel.into(), "-lv".into()],
+        None,
+    )
+    .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -1054,6 +1055,10 @@ pub fn collect() -> CollectResult {
 
     let programs = catalog::scan_programs();
     let (values, how, files) = read_channel();
+    if session_keys::active() {
+        // Each notice already carries its `hotkeys: ` prefix.
+        errors.extend(session_keys::notices());
+    }
     let mut xb = xfconf_bindings(&values, &programs);
     if session_keys::active() {
         let origin = session_keys::origin();

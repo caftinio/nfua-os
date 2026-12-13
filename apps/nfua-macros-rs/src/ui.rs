@@ -1754,9 +1754,7 @@ pub fn run_gui(theme_override: Option<String>, _standalone: bool) -> i32 {
                 keys = PhysicalKeys::from_connection(&conn);
                 crate::keymap::reload(&conn);
             }
-            Event::Unknown(ref raw)
-                if xkb_event.is_some_and(|code| crate::keymap::is_xkb_keymap_change(raw, code)) =>
-            {
+            ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
                 keys = PhysicalKeys::from_connection(&conn);
                 crate::keymap::reload(&conn);
             }
@@ -2848,14 +2846,13 @@ mod i18n_layout_tests {
             let _ = i18n::set_active_locale(loc);
             let mut st = AppState::new(Some(Vec::new()));
             st.on_locale_changed();
-            assert_eq!(
-                i18n::tr(model::NAME),
-                if loc == "uk" {
-                    "Макроси та сніпети NFUA"
-                } else {
-                    model::NAME
-                }
-            );
+            if loc == "uk" {
+                assert_eq!(i18n::tr(model::NAME), "Макроси та сніпети NFUA");
+            } else if loc == "en" {
+                assert_eq!(i18n::tr(model::NAME), model::NAME);
+            } else {
+                assert!(!i18n::tr(model::NAME).is_empty());
+            }
             for (lw, lh) in [(1040, 700), (780, 520)] {
                 let scale = 2.0;
                 let w = sc(lw as f32, scale);

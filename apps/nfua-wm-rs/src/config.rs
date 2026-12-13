@@ -2,7 +2,7 @@
 //! frame look shared with Welcome, Personalization and Settings (`~/.config/nfua/frames/config.json`).
 
 use crate::composite::Choice;
-use crate::frame::{ButtonSide, ButtonStyle, TitleAlign, MAX_CORNER_LPX};
+use crate::frame::{ButtonSide, ButtonStyle, Rgb, TitleAlign, MAX_CORNER_LPX};
 use crate::organize::LayoutId;
 use crate::physics::PhysicsMode;
 use nfua_common_rs::cli::{KeySpec, KeyTable};
@@ -279,6 +279,10 @@ pub struct FrameLook {
     pub show_icon: bool,
     /// Window motion: `off` (instant, the default), `springs` (crisp glide) or `elastic`.
     pub window_physics: PhysicsMode,
+    /// Explicit active title bar colour (`title_active` in `frames/config.json`), or `None` for the theme default.
+    pub title_active: Option<Rgb>,
+    /// Paint the active title bar with the shell accent (`title_follow_accent` in `frames/config.json`).
+    pub title_follow_accent: bool,
 }
 
 impl Default for FrameLook {
@@ -291,6 +295,8 @@ impl Default for FrameLook {
             accent_surfaces: false,
             show_icon: true,
             window_physics: PhysicsMode::Off,
+            title_active: None,
+            title_follow_accent: false,
         }
     }
 }
@@ -322,6 +328,26 @@ fn as_flag(v: &Value) -> Option<bool> {
         "false" | "off" | "no" | "0" => Some(false),
         _ => None,
     })
+}
+
+/// `title_active`: `null`, `""` or `"default"` explicitly clears the override (`Some(None)` so it
+/// wins over older files); a valid `#rrggbb` hex string yields `Some(Some(rgb))`; anything else
+/// yields `None` and falls through.
+fn as_title_active(v: &Value) -> Option<Option<Rgb>> {
+    match v {
+        Value::Null => Some(None),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+                Some(None)
+            } else {
+                nfua_common_rs::theme::parse_hex(trimmed)
+                    .and_then(|h| nfua_common_rs::theme::hex_to_rgb(&h))
+                    .map(Some)
+            }
+        }
+        _ => None,
+    }
 }
 
 /// `window_physics`: any word counts (an unknown one is `off`), so a bad value in the frames settings
@@ -360,6 +386,8 @@ impl FrameLook {
             accent_surfaces: first(maps, &["accent_border", "accent_surfaces"], as_flag).unwrap_or(d.accent_surfaces),
             show_icon: first(maps, &["show_app_icon"], as_flag).unwrap_or(d.show_icon),
             window_physics: first(maps, &["window_physics"], as_physics).unwrap_or(d.window_physics),
+            title_active: first(maps, &["title_active"], as_title_active).flatten(),
+            title_follow_accent: first(maps, &["title_follow_accent"], as_flag).unwrap_or(d.title_follow_accent),
         }
     }
 
@@ -615,5 +643,41 @@ mod tests {
         assert_eq!(t.parse("edge_magnet_px", &json!("0")).unwrap(), json!(0));
         assert!(t.parse("edge_magnet_px", &json!("-1")).is_err());
         assert!(t.parse("edge_magnet_px", &json!("101")).is_err());
+    }
+
+    #[test]
+    fn frame_look_reads_title_active_and_follow_accent_in_priority_order() {
+        let d = FrameLook::default();
+        assert_eq!(d.title_active, None);
+        assert!(!d.title_follow_accent);
+
+        let of = |v: Value| FrameLook::from_maps(&[map(v)]);
+        assert_eq!(of(json!({"title_active": "#E81123"})).title_active, Some((0xe8, 0x11, 0x23)));
+        assert_eq!(of(json!({"title_active": " #107c10 "})).title_active, Some((0x10, 0x7c, 0x10)));
+        assert_eq!(of(json!({"title_active": null})).title_active, None);
+        assert_eq!(of(json!({"title_active": ""})).title_active, None);
+        assert_eq!(of(json!({"title_active": "default"})).title_active, None);
+        assert_eq!(of(json!({"title_active": "DEFAULT"})).title_active, None);
+        assert_eq!(of(json!({"title_active": "not-a-hex"})).title_active, None);
+        assert_eq!(of(json!({"title_active": 123})).title_active, None);
+        assert!(of(json!({"title_follow_accent": true})).title_follow_accent);
+        assert!(of(json!({"title_follow_accent": "on"})).title_follow_accent);
+        assert!(!of(json!({"title_follow_accent": false})).title_follow_accent);
+
+        // An explicit null / "" / "default" in frames/config.json clears an older file's colour.
+        for clear in [Value::Null, json!(""), json!("default")] {
+            let l = FrameLook::from_maps(&[
+                map(json!({"title_active": clear, "title_follow_accent": false})),
+                map(json!({"title_active": "#e81123", "title_follow_accent": true})),
+            ]);
+            assert_eq!(l.title_active, None);
+            assert!(!l.title_follow_accent);
+        }
+        // A malformed value falls through to the next file.
+        let l = FrameLook::from_maps(&[
+            map(json!({"title_active": "bogus"})),
+            map(json!({"title_active": "#0078d7"})),
+        ]);
+        assert_eq!(l.title_active, Some((0x00, 0x78, 0xd7)));
     }
 }

@@ -114,6 +114,18 @@ pub const GAME_HELPER_COMM: &[&str] = &[
 
 pub const AUDIO_EXEMPT: &[&str] = &["pipewire", "pipewire-pulse", "wireplumber"];
 
+/// Voice/audio/streaming apps exempt from `BG_NICE=10` (nice 10 maps them to
+/// `CLASS_BATCH_BG` under `nfua-sched`).
+pub const VOICE_AUDIO_NICE_EXEMPT: &[&str] = &[
+    "discord",
+    "vesktop",
+    "mumble",
+    "obs",
+    "easyeffects",
+];
+
+pub const VOICE_AUDIO_NICE_EXEMPT_PREFIX: &[&str] = &["discord", "vesktop", "teamspeak"];
+
 const INTERPRETERS: &[&str] = &[
     "python", "perl", "ruby", "node", "bash", "sh", "dash", "java", "lua",
 ];
@@ -145,7 +157,8 @@ pub fn in_harness() -> bool {
         .any(|k| env::var(k).map(|v| !v.is_empty()).unwrap_or(false))
 }
 
-/// True when running inside an AI agent / automation session (mirrors `nfua_common.automation`).
+/// True when running inside an agent / automation session (mirrors `nfua_common.automation`;
+/// built-in prefixes are hashed in `agent_gate`, extra plain ones come from `automation.txt`).
 pub fn agent_session() -> bool {
     if env::var("NFUA_AUTOMATION")
         .map(|v| !v.is_empty() && v != "0")
@@ -153,11 +166,10 @@ pub fn agent_session() -> bool {
     {
         return true;
     }
-    let mut prefixes: Vec<String> = vec![
-        "CLAUDE".to_string(),
-        "ANTIGRAVITY_".to_string(),
-        "AGY_".to_string(),
-    ];
+    if nfua_common_rs::agent_gate::current_env_is_agent() {
+        return true;
+    }
+    let mut prefixes: Vec<String> = Vec::new();
     let mut candidates = Vec::new();
     if let Ok(over) = env::var("NFUA_AUTOMATION_FILE") {
         if !over.is_empty() {
@@ -311,6 +323,10 @@ pub fn logs_dir() -> PathBuf {
 
 pub fn state_path() -> PathBuf {
     runtime_dir().join("state.json")
+}
+
+pub fn sched_path() -> PathBuf {
+    runtime_dir().join("sched.json")
 }
 
 pub fn settings_path() -> PathBuf {
@@ -489,6 +505,40 @@ pub fn set_setting(key: &str, value: &str) -> Result<String, String> {
         }
         _ => Err(format!("unknown setting {key}")),
     }
+}
+
+/// True when `nfua-sched` is actively loaded as the kernel `sched_ext` scheduler.
+/// Honors `NFUA_GAMEMODE_TEST_SCHED_EXT=0|1` so unit/integration tests stay deterministic.
+pub fn is_nfua_sched_active() -> bool {
+    if let Ok(over) = env::var("NFUA_GAMEMODE_TEST_SCHED_EXT") {
+        match over.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "on" => return true,
+            "0" | "false" | "off" => return false,
+            _ => {}
+        }
+    }
+    let state = fs::read_to_string("/sys/kernel/sched_ext/state")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if state != "enabled" {
+        return false;
+    }
+    let ops = fs::read_to_string("/sys/kernel/sched_ext/root/ops")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    ops == "nfua_sched"
+}
+
+pub fn sched_ext_delegated_with(settings: &Value, sched_active: bool) -> bool {
+    let mode = settings
+        .get("cpu_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("auto");
+    mode == "auto" && sched_active
+}
+
+pub fn sched_ext_delegated_for(settings: &Value) -> bool {
+    sched_ext_delegated_with(settings, is_nfua_sched_active())
 }
 
 pub fn cpu_choice(settings: Option<&Value>) -> topo::Topology {
@@ -1272,6 +1322,38 @@ pub fn never_pinned(p: &Proc) -> bool {
     protected::classify_by_names(p.pid, &p.comm, &p.argv) == protected::Protection::Critical
 }
 
+fn matches_voice_audio_name(name: &str) -> bool {
+    let l = name.trim().to_ascii_lowercase();
+    if l.is_empty() {
+        return false;
+    }
+    AUDIO_EXEMPT.iter().any(|&a| l == a)
+        || VOICE_AUDIO_NICE_EXEMPT.iter().any(|&a| l == a)
+        || VOICE_AUDIO_NICE_EXEMPT_PREFIX
+            .iter()
+            .any(|&pre| l.starts_with(pre))
+}
+
+/// True for audio/voice/streaming apps that must never be reniced to `BG_NICE` (nice 10).
+pub fn nice_exempt_audio_voice(p: &Proc) -> bool {
+    if matches_voice_audio_name(&p.comm) {
+        return true;
+    }
+    if let Some(base) = Path::new(&p.exe).file_name().and_then(|s| s.to_str()) {
+        if matches_voice_audio_name(base) {
+            return true;
+        }
+    }
+    if let Some(a0) = p.argv.first() {
+        if let Some(base) = Path::new(a0).file_name().and_then(|s| s.to_str()) {
+            if matches_voice_audio_name(base) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn shell_program(p: &Proc) -> bool {
     if p.comm.starts_with("nfua-") {
         return true;
@@ -1998,6 +2080,13 @@ fn pid_tree_set(state: &Value, key: &str, procs: &BTreeMap<u32, Proc>, kids: &Ha
 /// is put back on the next tick. `track` remembers seen threads so drift of an
 /// already-pinned thread is counted as `re_enforced`.
 pub fn split_now(state: &mut Value, procs: &BTreeMap<u32, Proc>, track: bool) -> SplitStats {
+    if state
+        .get("sched_ext_delegated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return SplitStats::default();
+    }
     let default_topo = topo::choose(&json!({}), Some(sys::num_cpus()), None);
     let all_cpus = &default_topo.cpus;
     let games = game_pids(Some(procs));
@@ -2124,6 +2213,7 @@ pub fn heavy_pids(procs: &BTreeMap<u32, Proc>, skip: &BTreeSet<u32>) -> BTreeSet
                 && !skip.contains(&pid)
                 && !kept(p)
                 && !never_pinned(p)
+                && !nice_exempt_audio_voice(p)
             {
                 out.insert(pid);
             }
@@ -2173,7 +2263,7 @@ pub fn renice_now(
             }
             (game_target, "game")
         } else if bg.contains(&pid) {
-            if never_pinned(p) || shell_program(p) {
+            if never_pinned(p) || shell_program(p) || nice_exempt_audio_voice(p) {
                 continue;
             }
             (BG_NICE, "bg")
@@ -2714,6 +2804,40 @@ pub fn write_state(d: &Value) {
     let _ = sys::write_atomic_fsync(&p, bytes.as_bytes());
 }
 
+/// Filter out helper/crash-reporter processes (`GAME_HELPER_COMM`) before exporting
+/// `game_pids` to `nfua-sched` via `sched.json`.
+pub fn filter_game_pids_for_sched(
+    pids: &BTreeSet<u32>,
+    procs: &BTreeMap<u32, Proc>,
+) -> Vec<u32> {
+    pids.iter()
+        .copied()
+        .filter(|pid| {
+            procs
+                .get(pid)
+                .map(|p| !is_game_helper(&p.comm, &p.argv))
+                .unwrap_or(true)
+        })
+        .collect()
+}
+
+fn write_sched_state_to(path: &Path, on: bool, game_pids: &[u32]) {
+    let payload = if on {
+        json!({"on": true, "game_pids": game_pids})
+    } else {
+        json!({"on": false, "game_pids": []})
+    };
+    let bytes = serde_json::to_string(&payload)
+        .unwrap_or_else(|_| "{\"on\":false,\"game_pids\":[]}".into());
+    let _ = sys::write_atomic_fsync(path, bytes.as_bytes());
+}
+
+/// Atomically write the tiny `<runtime_dir>/sched.json` consumed by `nfua-sched`
+/// containing ONLY `{"on": <bool>, "game_pids": [...]}`.
+pub fn write_sched_state(on: bool, game_pids: &[u32]) {
+    write_sched_state_to(&sched_path(), on, game_pids);
+}
+
 pub fn journal(on: bool, detail: &Value) {
     let line = format!(
         "{:.3} {} {}\n",
@@ -2877,12 +3001,15 @@ pub fn plan(settings_opt: Option<&Value>) -> Value {
     let lower = chosen(&al, settings, tiers::LOWER);
     let games: Vec<u32> = game_pids(Some(&procs)).into_iter().collect();
     let cpu = cpu_choice(Some(settings));
+    let delegated = sched_ext_delegated_for(settings);
+    let effective_split = !delegated && cpu.split;
     json!({
         "apps": al,
         "freeze": keys,
         "lower": lower,
         "tiers": tier_map(&al, settings),
-        "split": cpu.split,
+        "split": effective_split,
+        "sched_ext_delegated": delegated,
         "game_pids": games,
         "game_running": !games.is_empty(),
         "game_cpus": cpu.game.iter().copied().collect::<Vec<_>>(),
@@ -2936,7 +3063,7 @@ pub fn on(settings_opt: Option<&Value>, freeze_keys_opt: Option<&[String]>, forc
         });
     }
 
-    let (keys, low_keys, split_flag, n_frozen, moved, focus_state) = {
+    let (keys, low_keys, split_flag, delegated, n_frozen, moved, focus_state) = {
         let _lk = sys::FileLock::lock_blocking(&lock_file_path());
         let mut st = read_state();
         let procs = processes(false);
@@ -2986,6 +3113,8 @@ pub fn on(settings_opt: Option<&Value>, freeze_keys_opt: Option<&[String]>, forc
 
         let now = now_epoch();
         let cpu = cpu_choice(Some(settings));
+        let delegated = sched_ext_delegated_for(settings);
+        let effective_split = !delegated && cpu.split;
         let planned_units: Vec<String> = unit_keys
             .iter()
             .filter_map(|k| by.get(k)?.get("unit")?.as_str().map(String::from))
@@ -3012,8 +3141,10 @@ pub fn on(settings_opt: Option<&Value>, freeze_keys_opt: Option<&[String]>, forc
         } else {
             now
         };
+        let cur_games = game_pids(Some(&procs));
+        let sched_games = filter_game_pids_for_sched(&cur_games, &procs);
         let game_seen = st.get("game_seen").and_then(Value::as_bool).unwrap_or(false)
-            || !game_pids(Some(&procs)).is_empty();
+            || !cur_games.is_empty();
 
         let mut kept_map = Map::new();
         for a in &al {
@@ -3053,7 +3184,8 @@ pub fn on(settings_opt: Option<&Value>, freeze_keys_opt: Option<&[String]>, forc
         if let Some(obj) = st.as_object_mut() {
             obj.insert("on".into(), json!(true));
             obj.insert("since".into(), json!(since));
-            obj.insert("split".into(), json!(cpu.split));
+            obj.insert("split".into(), json!(effective_split));
+            obj.insert("sched_ext_delegated".into(), json!(delegated));
             obj.insert("cpu_kind".into(), json!(cpu.kind));
             obj.insert(
                 "game_cpus".into(),
@@ -3070,6 +3202,10 @@ pub fn on(settings_opt: Option<&Value>, freeze_keys_opt: Option<&[String]>, forc
             obj.insert("apps".into(), json!(keys));
             obj.insert("lowered".into(), json!(low_keys));
             obj.insert("game_seen".into(), json!(game_seen));
+            obj.insert(
+                "game_pids".into(),
+                json!(cur_games.iter().copied().collect::<Vec<_>>()),
+            );
             obj.insert("game_last".into(), json!(now));
             obj.insert("reminded".into(), json!(now));
             obj.insert("kept".into(), Value::Object(kept_map));
@@ -3104,7 +3240,11 @@ pub fn on(settings_opt: Option<&Value>, freeze_keys_opt: Option<&[String]>, forc
             })
             .collect();
         lower_units(&low_unit_list, &mut st);
-        let stats = split_now(&mut st, &procs, false);
+        let stats = if delegated {
+            SplitStats::default()
+        } else {
+            split_now(&mut st, &procs, false)
+        };
         let moved = stats.moved;
         clear_heavy();
         let _ = heavy_pids(&procs, &BTreeSet::new());
@@ -3153,6 +3293,7 @@ pub fn on(settings_opt: Option<&Value>, freeze_keys_opt: Option<&[String]>, forc
             obj.remove("planned_units");
         }
         write_state(&st);
+        write_sched_state(true, &sched_games);
 
         let win_details = x11_probe::window_details();
         let focus_target = focus::detect_focus_target(&procs, &win_details, settings, true, now)
@@ -3163,7 +3304,7 @@ pub fn on(settings_opt: Option<&Value>, freeze_keys_opt: Option<&[String]>, forc
             });
         let focus_state = focus::engage(&focus_target, settings);
 
-        (keys, low_keys, cpu.split, n, moved, focus_state)
+        (keys, low_keys, effective_split, delegated, n, moved, focus_state)
     };
 
     let paused = jobs::pause_all(settings);
@@ -3194,6 +3335,8 @@ pub fn on(settings_opt: Option<&Value>, freeze_keys_opt: Option<&[String]>, forc
     }
     if split_flag {
         parts.push(i18n::tr("game on its own CPUs").to_string());
+    } else if delegated {
+        parts.push(i18n::tr("Auto (NFUA Scheduler)").to_string());
     }
     let mut out = json!({
         "ok": true,
@@ -3202,6 +3345,7 @@ pub fn on(settings_opt: Option<&Value>, freeze_keys_opt: Option<&[String]>, forc
         "apps": keys,
         "lowered": low_keys,
         "moved_threads": moved,
+        "sched_ext_delegated": delegated,
         "focus_profile": focus_state.profile.map(focus::FocusProfile::as_str),
         "auto_focus_active": focus_state.active,
         "say": format!("{}: {}", i18n::tr("Game Mode on"), parts.join(", ")),
@@ -3240,6 +3384,7 @@ fn off_locked(reason: &str) -> (Value, Option<Map<String, Value>>) {
     let paused = st.get("paused_jobs").and_then(Value::as_object).cloned();
 
     write_state(&json!({"on": false}));
+    write_sched_state(false, &[]);
     if was {
         journal(
             false,
@@ -3337,9 +3482,13 @@ pub fn tick(full_override: Option<bool>) -> Value {
     let _ = focus::sync(&procs, &win_details, &settings, true, &[], now);
     if !games.is_empty() {
         let game_seen = st.get("game_seen").and_then(Value::as_bool).unwrap_or(false);
+        let prev_gpids: BTreeSet<u32> = json_u32_vec(st.get("game_pids")).into_iter().collect();
         let gwl = st.get("game_window_last").and_then(Value::as_f64).unwrap_or(0.0);
         let gl = st.get("game_last").and_then(Value::as_f64).unwrap_or(0.0);
-        if !game_seen || (has_window && now - gwl > 60.0) || ((has_window || cpu_active) && now - gl > 60.0)
+        if !game_seen
+            || prev_gpids != games
+            || (has_window && now - gwl > 60.0)
+            || ((has_window || cpu_active) && now - gl > 60.0)
         {
             let _lk = sys::FileLock::lock_blocking(&lock_file_path());
             let mut st2 = read_state();
@@ -3347,6 +3496,7 @@ pub fn tick(full_override: Option<bool>) -> Value {
                 return st2;
             }
             st2["game_seen"] = json!(true);
+            st2["game_pids"] = json!(games.iter().copied().collect::<Vec<_>>());
             if has_window {
                 st2["game_window_last"] = json!(now);
             }
@@ -3354,6 +3504,8 @@ pub fn tick(full_override: Option<bool>) -> Value {
                 st2["game_last"] = json!(now);
             }
             write_state(&st2);
+            let sched_games = filter_game_pids_for_sched(&games, &procs);
+            write_sched_state(true, &sched_games);
         }
         if !has_window {
             let cur = read_state();
@@ -3369,20 +3521,29 @@ pub fn tick(full_override: Option<bool>) -> Value {
         feedback::show(&r, Some(&settings));
         return read_state();
     } else {
+        if !json_u32_vec(st.get("game_pids")).is_empty() {
+            write_sched_state(true, &[]);
+        }
         remind(&st, &settings, Some(now), false);
     }
 
     // Strict enforcement on every tick: masks and nices are re-checked for every
     // thread (read-only first), and only drifted ones are written back.
+    // When delegated to `nfua-sched` (`auto` mode), skip hard `sched_setaffinity` pinning
+    // while keeping nice tuning, Focus Assist, and `sched.json` export active.
     let st_now = read_state();
     let has_split = st_now.get("split").and_then(Value::as_bool).unwrap_or(false);
     let has_low = !json_u32_vec(st_now.get("low_pids")).is_empty();
+    let delegated = st_now
+        .get("sched_ext_delegated")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| sched_ext_delegated_for(&settings));
     let _lk = sys::FileLock::lock_blocking(&lock_file_path());
     let mut st2 = read_state();
     if !st2.get("on").and_then(Value::as_bool).unwrap_or(false) {
         return st2;
     }
-    let stats = if has_split || has_low {
+    let stats = if !delegated && (has_split || has_low) {
         split_now(&mut st2, &procs, true)
     } else {
         SplitStats::default()
@@ -3571,6 +3732,13 @@ pub fn status() -> Value {
     let procs = processes(false);
     let games = game_pids(Some(&procs));
     let split = st.get("split").and_then(Value::as_bool).unwrap_or(false);
+    let sched_ext_delegated = if on {
+        st.get("sched_ext_delegated")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| sched_ext_delegated_for(&settings))
+    } else {
+        sched_ext_delegated_for(&settings)
+    };
     let default_topo = topo::choose(&json!({}), Some(sys::num_cpus()), None);
     let game_cpus = json_cpu_set(st.get("game_cpus"), &default_topo.game);
     let rest_cpus = json_cpu_set(st.get("rest_cpus"), &default_topo.rest);
@@ -3604,6 +3772,7 @@ pub fn status() -> Value {
         "apps": st.get("apps").cloned().unwrap_or_else(|| json!([])),
         "frozen": frozen_n,
         "split": st.get("split").and_then(Value::as_bool).unwrap_or(false),
+        "sched_ext_delegated": sched_ext_delegated,
         "cpu_mode": cpu_mode,
         "focus_profile": fstate.profile.map(focus::FocusProfile::as_str),
         "focus_profile_label": fstate.profile.map(focus::FocusProfile::label),
@@ -3686,4 +3855,109 @@ pub fn results() -> Value {
         "runs": rs,
         "compare": cmp,
     })
+}
+
+#[cfg(test)]
+mod p3_synergy_tests {
+    use super::*;
+
+    fn mk_proc(pid: u32, comm: &str, argv: &[&str], exe: &str, game: bool) -> Proc {
+        Proc {
+            pid,
+            ppid: 1,
+            comm: comm.into(),
+            argv: argv.iter().map(|s| s.to_string()).collect(),
+            exe: exe.into(),
+            state: 'S',
+            game,
+            jiffies: 100,
+            start_ticks: "100".into(),
+        }
+    }
+
+    #[test]
+    fn sched_ext_delegation_respects_cpu_mode() {
+        assert!(sched_ext_delegated_with(&json!({"cpu_mode": "auto"}), true));
+        assert!(sched_ext_delegated_with(&json!({}), true));
+        assert!(!sched_ext_delegated_with(&json!({"cpu_mode": "auto"}), false));
+        assert!(!sched_ext_delegated_with(&json!({"cpu_mode": "manual"}), true));
+        assert!(!sched_ext_delegated_with(&json!({"cpu_mode": "off"}), true));
+
+        // split_now short-circuits cleanly when state carries sched_ext_delegated: true
+        let mut st = json!({"on": true, "split": true, "sched_ext_delegated": true});
+        let procs = BTreeMap::new();
+        assert_eq!(split_now(&mut st, &procs, true), SplitStats::default());
+    }
+
+    #[test]
+    fn sched_json_filters_game_helpers_and_writes_tiny_payload() {
+        let mut procs = BTreeMap::new();
+        procs.insert(100, mk_proc(100, "dota2", &["/games/dota2"], "/games/dota2", true));
+        procs.insert(101, mk_proc(101, "wineserver", &["wineserver"], "/usr/bin/wineserver", true));
+        procs.insert(
+            102,
+            mk_proc(102, "explorer.exe", &[r"C:\sys32\explorer.exe"], "/usr/bin/wine", true),
+        );
+        procs.insert(
+            103,
+            mk_proc(
+                103,
+                "crashpad_handle",
+                &["/games/crashpad_handler"],
+                "/games/crashpad_handler",
+                true,
+            ),
+        );
+        procs.insert(104, mk_proc(104, "Overwatch.exe", &[r"C:\Overwatch.exe"], "/usr/bin/wine", true));
+
+        let raw: BTreeSet<u32> = [100, 101, 102, 103, 104].into();
+        let filtered = filter_game_pids_for_sched(&raw, &procs);
+        assert_eq!(filtered, vec![100, 104]);
+
+        let tmp = env::temp_dir().join(format!("nfua-gm-sched-json-{}.json", std::process::id()));
+        write_sched_state_to(&tmp, true, &filtered);
+        let txt = fs::read_to_string(&tmp).unwrap();
+        assert!(txt.len() < 256, "sched.json must stay tiny: {txt}");
+        let v: Value = serde_json::from_str(&txt).unwrap();
+        assert_eq!(v, json!({"on": true, "game_pids": [100, 104]}));
+
+        write_sched_state_to(&tmp, false, &filtered);
+        let v_off: Value = serde_json::from_str(&fs::read_to_string(&tmp).unwrap()).unwrap();
+        assert_eq!(v_off, json!({"on": false, "game_pids": []}));
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn voice_and_audio_apps_exempt_from_bg_nice() {
+        for (comm, exe) in [
+            ("Discord", "/opt/discord/Discord"),
+            ("discord", "/usr/bin/discord"),
+            ("vesktop", "/usr/bin/vesktop"),
+            ("teamspeak3", "/opt/ts3/teamspeak3"),
+            ("TeamSpeak", "/opt/ts/teamspeak5"),
+            ("mumble", "/usr/bin/mumble"),
+            ("obs", "/usr/bin/obs"),
+            ("easyeffects", "/usr/bin/easyeffects"),
+            ("pipewire", "/usr/bin/pipewire"),
+        ] {
+            let p = mk_proc(500, comm, &[exe], exe, false);
+            assert!(nice_exempt_audio_voice(&p), "{comm} must be exempt from BG_NICE");
+        }
+        let bg = mk_proc(501, "indexer", &["/usr/bin/indexer"], "/usr/bin/indexer", false);
+        assert!(!nice_exempt_audio_voice(&bg));
+    }
+
+    #[test]
+    fn topo_layout_cache_avoids_reparsing_sysfs() {
+        let _ = topo::Layout::read(None);
+        let misses_before = topo::layout_cache_misses();
+        let _ = topo::Layout::read(None);
+        let _ = topo::choose(&json!({}), Some(sys::num_cpus()), None);
+        let _ = topo::choose(&json!({}), Some(sys::num_cpus()), None);
+        assert_eq!(
+            topo::layout_cache_misses(),
+            misses_before,
+            "repeated topo reads must hit cache without re-parsing /sys"
+        );
+    }
 }

@@ -15,7 +15,7 @@ use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::theme::{ThemeMode, UiStyle};
 
 use crate::catalog::{
-    app_sub_entries, ordered_folder_apps, ControlPanelEntry, DesktopApp, IconCache, RecentFile, recent_file_icon,
+    app_sub_entries, ordered_folder_apps, ControlPanelEntry, DesktopApp, IconCache, RecentFile,
     Rgb, NFUA_OS_LINKS,
 };
 use crate::gfx::{
@@ -49,7 +49,7 @@ pub const POWER_DEFS: &[PowerDef] = &[
         key: "switch",
         label: "Switch user",
         first_group: true,
-        run: PowerRun::Command(&["dm-tool", "switch-to-greeter"]),
+        run: PowerRun::Command(&["nfua-lockscreen", "--switch-user"]),
     },
     PowerDef {
         key: "lock",
@@ -772,7 +772,7 @@ pub fn build_recent_items_flyout(recent_files: &[RecentFile]) -> Vec<FlyoutItem>
                 label,
                 FlyoutAction::OpenRecentFile(f.path.to_string_lossy().to_string()),
             )
-            .with_icon(recent_file_icon(&f.path))
+            .with_icon(f.kind.icon_name())
         })
         .collect();
     if items.is_empty() {
@@ -1764,19 +1764,18 @@ mod tests {
 
     #[test]
     fn test_recent_items_and_jump_list_builders() {
-        let rf = vec![RecentFile {
-            path: PathBuf::from("/tmp/report.txt"),
-            title: "report.txt".into(),
-            subtitle: "Documents".into(),
-        }];
+        let rf = vec![RecentFile::new(
+            PathBuf::from("/tmp/report.txt"),
+            "Documents".into(),
+            crate::catalog::FileKind::Document,
+        )];
         let items = build_recent_items_flyout(&rf);
         assert_eq!(items.len(), 1);
         assert!(items[0].is_selectable());
 
-        let mk = |p: &str| RecentFile {
-            path: PathBuf::from(p),
-            title: p.rsplit('/').next().unwrap_or(p).into(),
-            subtitle: String::new(),
+        let mk = |p: &str| {
+            let ext = p.rsplit('.').next().unwrap_or_default();
+            RecentFile::new(PathBuf::from(p), String::new(), crate::catalog::FileKind::from_extension(ext))
         };
         let mixed = build_recent_items_flyout(&[
             mk("/tmp/Snip_20261205_230401_109.png"),
@@ -1813,6 +1812,8 @@ mod tests {
                 categories: vec!["Game".into()],
                 comment: String::new(),
                 keywords: String::new(),
+                name_en: String::new(),
+                search_alt: String::new(),
                 path: PathBuf::from("/tmp/steam.desktop"),
                 workdir: String::new(),
                 terminal: false,
@@ -1832,6 +1833,8 @@ mod tests {
                 categories: vec!["Game".into()],
                 comment: String::new(),
                 keywords: String::new(),
+                name_en: String::new(),
+                search_alt: String::new(),
                 path: PathBuf::from("/tmp/game1.desktop"),
                 workdir: String::new(),
                 terminal: false,

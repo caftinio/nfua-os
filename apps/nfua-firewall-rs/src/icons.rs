@@ -536,6 +536,33 @@ fn render_vector(name: &str, size: u32, pal: &Palette) -> IconPixmap {
             cv.fill_polygon(&pts, pal.blue);
             cv.stroke_polygon(&pts, 0.9, pal.glyph);
         }
+        // App Guard: a program window (sharp corners).
+        "app_generic" => {
+            cv.fill_rect(1.5, 2.5, 13.0, 11.0, pal.paper);
+            cv.stroke_rect(1.5, 2.5, 13.0, 11.0, 0.9, pal.paper_line);
+            cv.fill_rect(1.5, 2.5, 13.0, 2.5, pal.blue);
+            cv.fill_rect(3.5, 7.0, 4.0, 4.5, pal.green);
+            cv.stroke_line(9.0, 7.5, 12.5, 7.5, 1.0, pal.glyph);
+            cv.stroke_line(9.0, 10.0, 12.5, 10.0, 1.0, pal.glyph);
+        }
+        // A remote host: globe with a meridian.
+        "host" => {
+            cv.fill_circle(8.0, 8.0, 6.5, pal.globe);
+            cv.stroke_line(1.5, 8.0, 14.5, 8.0, 1.0, pal.globe_land);
+            cv.stroke_line(8.0, 1.5, 8.0, 14.5, 1.0, pal.globe_land);
+            cv.stroke_arc(8.0, 8.0, 6.5, 0.0, 360.0, 0.9, pal.glyph);
+        }
+        // Close a connection: a cut link.
+        "close_conn" => {
+            cv.stroke_line(2.0, 8.0, 6.0, 8.0, 2.0, pal.glyph);
+            cv.stroke_line(10.0, 8.0, 14.0, 8.0, 2.0, pal.glyph);
+            cv.stroke_line(6.0, 4.0, 10.0, 12.0, 1.6, pal.red);
+            cv.stroke_line(10.0, 4.0, 6.0, 12.0, 1.6, pal.red);
+        }
+        "undo" => {
+            cv.stroke_arc(9.0, 9.0, 4.5, 200.0, 450.0, 1.6, pal.blue);
+            cv.fill_polygon(&[(1.5, 8.5), (5.5, 4.0), (6.5, 9.5)], pal.blue);
+        }
         "properties" => {
             cv.fill_rect(3.5, 1.5, 9.0, 13.0, pal.paper);
             cv.stroke_rect(3.5, 1.5, 9.0, 13.0, 0.9, pal.paper_line);

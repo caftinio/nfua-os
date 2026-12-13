@@ -2,8 +2,8 @@
 //!
 //! 1:1 with `nfua-programs/uninstall.py` & `tools.py`:
 //! - `may_change()` ALWAYS refuses real modifications when `NFUA_PROGRAMS_READONLY=1`
-//!   or when any automation session variable (`CLAUDE*`, `ANTIGRAVITY*`, `CODEX*`,
-//!   `OPENAI*`, `AGENT_*`) is present against the real system.
+//!   or when any automation session variable (hashed agent-session, tool-family and vendor
+//!   credential prefixes, see `agent_gate`; `AI_AGENT`) is present against the real system.
 //! - Every deb uninstall runs `apt-get -s` first with strict `APT_OPTIONS`
 //!   (`AutomaticRemove=false`, `allow-change-held-packages=false`,
 //!   `allow-remove-essential=false`, `Download=false`, `Fix-Broken=false`,
@@ -73,10 +73,9 @@ pub fn may_change(ctx: &EnvCtx) -> (bool, String) {
             continue;
         }
         let u = k.to_ascii_uppercase();
-        if u.starts_with("CLAUDE")
-            || u.starts_with("ANTIGRAVITY")
-            || u.starts_with("CODEX")
-            || u.starts_with("OPENAI_")
+        if nfua_common_rs::agent_gate::is_secret_env_key(u.as_bytes())
+            || nfua_common_rs::agent_gate::is_family_env_key(u.as_bytes())
+            || nfua_common_rs::agent_gate::is_agent_env_pair(k.as_bytes(), v.as_bytes())
             || u == "AI_AGENT"
         {
             return (

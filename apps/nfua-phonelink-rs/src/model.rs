@@ -6,6 +6,7 @@ use std::env;
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nfua_common_rs::cli::{KeySpec, KeyTable};
@@ -107,13 +108,27 @@ pub const REPLY_ENV_APP: &str = "NFUA_PHONELINK_REPLY_APP";
 pub const REPLY_ENV_TITLE: &str = "NFUA_PHONELINK_REPLY_TITLE";
 pub const REPLY_ENV_TEXT: &str = "NFUA_PHONELINK_REPLY_TEXT";
 
-/// Read and remove one reply env value (so it is not passed on to anything the window starts).
+static REPLY_ENV_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+
+fn reply_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
+    REPLY_ENV_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Inject a reply value into the thread-safe side-channel without touching process `environ`.
+#[allow(dead_code)]
+pub fn set_reply_value(key: &str, value: String) {
+    let mut g = reply_cache().lock().unwrap_or_else(|e| e.into_inner());
+    g.insert(key.to_string(), Some(value));
+}
+
+/// Read and consume one reply value via a thread-safe side-channel (never calls `env::remove_var`).
 pub fn take_reply_env(key: &str) -> Option<String> {
-    let v = env::var(key).ok();
-    if v.is_some() {
-        // Called once at startup of the `--reply` process, before any other thread exists.
-        env::remove_var(key);
+    let mut g = reply_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = g.get_mut(key) {
+        return slot.take();
     }
+    let v = env::var(key).ok();
+    g.insert(key.to_string(), None);
     v
 }
 
@@ -152,7 +167,7 @@ pub fn safety_gate() -> Option<String> {
         if v.is_empty() {
             continue;
         }
-        if k.starts_with("CLAUDE") || k == "ANTIGRAVITY_AGENT" || k == "AGY_SESSION" {
+        if nfua_common_rs::agent_gate::is_agent_env_pair(k.as_bytes(), v.as_bytes()) {
             return Some(i18n::tr(AGENT_GATE_MSG).into());
         }
     }
@@ -1432,5 +1447,13 @@ mod tests {
         assert_eq!(loaded.ring_seconds, 30);
         assert!(loaded.notifications);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_take_reply_env_thread_safe_side_channel() {
+        let key = "NFUA_PHONELINK_TEST_REPLY_SIDE_CHANNEL";
+        set_reply_value(key, "Secret code 9999".to_string());
+        assert_eq!(take_reply_env(key).as_deref(), Some("Secret code 9999"));
+        assert_eq!(take_reply_env(key), None, "second take must consume once");
     }
 }

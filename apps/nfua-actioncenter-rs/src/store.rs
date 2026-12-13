@@ -23,10 +23,33 @@ pub const MAX_BODY_CHARS: usize = 4000;
 pub const MAX_ACTIONS: usize = 8;
 pub const MAX_ACTION_CHARS: usize = 128;
 
+fn is_unsafe_display_char(c: char, allow_newline: bool) -> bool {
+    // Strip NUL, C0 controls (except \n/\t when allowed), DEL, C1 controls, and Unicode BiDi
+    // override/isolate characters that spoof notification text direction.
+    if c == '\0' {
+        return true;
+    }
+    if c.is_control() {
+        if allow_newline && (c == '\n' || c == '\t') {
+            return false;
+        }
+        return true;
+    }
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
 pub fn trim_clean(s: &str, max_chars: usize, strip_outer_ws: bool) -> String {
     let base = if strip_outer_ws { s.trim() } else { s };
+    let allow_nl = !strip_outer_ws;
     base.chars()
-        .filter(|c| *c != '\0')
+        .filter(|c| !is_unsafe_display_char(*c, allow_nl))
         .take(max_chars)
         .collect()
 }
@@ -61,7 +84,7 @@ pub fn plain(text: &str, markup: bool) -> String {
     } else {
         slice
     };
-    s.retain(|c| c != '\0');
+    s.retain(|c| !is_unsafe_display_char(c, true));
     s.trim().to_string()
 }
 
@@ -903,5 +926,20 @@ mod tests {
             let _ = links(s);
         }
         assert_eq!(unescape_html("&lt;ї&gt;"), "<ї>");
+    }
+
+    #[test]
+    fn trim_clean_and_plain_strip_bidi_and_control_chars() {
+        let hostile = "hello\u{202E}fdp.exe\x1b[31m\u{0085}\u{2066}world\x07\nline2";
+        let cleaned_inline = trim_clean(hostile, 256, true);
+        assert!(!cleaned_inline.contains('\u{202E}'));
+        assert!(!cleaned_inline.contains('\u{2066}'));
+        assert!(!cleaned_inline.contains('\x1b'));
+        assert!(!cleaned_inline.contains('\u{0085}'));
+        assert!(!cleaned_inline.contains('\x07'));
+        assert!(!cleaned_inline.contains('\n'));
+
+        let cleaned_body = plain("<b>safe</b>\u{202E}spoof\x1b[1m\nnext", true);
+        assert_eq!(cleaned_body, "safespoof[1m\nnext");
     }
 }

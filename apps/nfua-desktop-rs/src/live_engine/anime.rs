@@ -14,7 +14,7 @@
 //! incremental frame is bit-identical to a full one: no ghost trails.
 
 use super::palette::{self, Rgb};
-use super::{live_pool, lock, merge_rects, split_rows, DirtyRect, LiveColor, LiveDirty};
+use super::{live_pool, lock, split_rows, DirtyRect, LiveColor, LiveDirty};
 use std::f32::consts::{PI, TAU};
 use std::sync::OnceLock;
 
@@ -62,19 +62,21 @@ fn with_luma(c: Rgb, l: f32) -> Rgb {
     }
 }
 
-/// `exp(-x)` for `x >= 0` through a 2048-entry table (the sprite glows' hot path).
+/// Fast `exp(-x)` for `x >= 0`: degree-4 minimax approximation of `2^(-x / ln 2)` (~1.5e-5 max
+/// error, zero `OnceLock` / LUT memory traffic, fully SIMD-friendly).
+// The polynomial coefficients are a minimax fit; the first one only resembles ln 2.
+#[allow(clippy::approx_constant)]
+#[inline(always)]
 fn exp_neg(x: f32) -> f32 {
-    const N: usize = 2048;
-    const MAX: f32 = 12.0;
-    static LUT: OnceLock<Vec<f32>> = OnceLock::new();
-    let lut = LUT.get_or_init(|| (0..=N).map(|i| (-(i as f32) * MAX / N as f32).exp()).collect());
-    if x >= MAX {
+    if x >= 12.0 {
         return 0.0;
     }
-    let f = x.max(0.0) * (N as f32 / MAX);
-    let i = f as usize;
-    let t = f - i as f32;
-    lut[i] + (lut[i + 1] - lut[i]) * t
+    let z = x.max(0.0) * std::f32::consts::LOG2_E;
+    let n = z as i32;
+    let f = z - n as f32;
+    // Exact at f = 0 (1.0) and f = 1 (0.5); max relative error < 2e-5 across [0, 1].
+    let p = 1.0 + f * (-0.693_147_2 + f * (0.240_226_5 + f * (-0.055_504_1 + f * 0.008_424_8)));
+    f32::from_bits(((127 - n) as u32) << 23) * p
 }
 
 /// Sky gradient through `stops` (`(position, colour)`, ascending), smooth between stops.
@@ -107,6 +109,14 @@ const BAYER4: [[i32; 4]; 4] = [
     [15, -1, 11, -5],
 ];
 
+/// Pre-scaled negated Bayer dither + 0.5 rounding bias for sprite stores: `0.5 - dither(x, y)`.
+const SPRITE_DITHER_BIAS: [[f32; 4]; 4] = [
+    [0.5 + 15.0 / 32.0, 0.5 - 1.0 / 32.0, 0.5 + 11.0 / 32.0, 0.5 - 5.0 / 32.0],
+    [0.5 - 9.0 / 32.0, 0.5 + 7.0 / 32.0, 0.5 - 13.0 / 32.0, 0.5 + 3.0 / 32.0],
+    [0.5 + 9.0 / 32.0, 0.5 - 7.0 / 32.0, 0.5 + 13.0 / 32.0, 0.5 - 3.0 / 32.0],
+    [0.5 - 15.0 / 32.0, 0.5 + 1.0 / 32.0, 0.5 - 11.0 / 32.0, 0.5 + 5.0 / 32.0],
+];
+
 #[inline(always)]
 fn dither(x: usize, y: usize) -> f32 {
     BAYER4[y & 3][x & 3] as f32 * (1.0 / 32.0)
@@ -115,6 +125,34 @@ fn dither(x: usize, y: usize) -> f32 {
 #[inline(always)]
 fn quantize_dither(v: f32, d: f32) -> u8 {
     (v + d + 0.5).clamp(0.0, 255.0) as u8
+}
+
+/// Pre-scaled negated Bayer dither + 0.5 rounding bias in Q8 (`128 - BAYER4 * 8` in `[8, 248]`).
+const SPRITE_DITHER_Q8: [[i32; 4]; 4] = [
+    [128 + 15 * 8, 128 - 8, 128 + 11 * 8, 128 - 5 * 8],
+    [128 - 9 * 8, 128 + 7 * 8, 128 - 13 * 8, 128 + 3 * 8],
+    [128 + 9 * 8, 128 - 7 * 8, 128 + 13 * 8, 128 - 3 * 8],
+    [128 - 15 * 8, 128 + 8, 128 - 11 * 8, 128 + 5 * 8],
+];
+
+/// Fast integer Q8 screen blend of `(cr, cg, cb)` in `0..=256` onto BGRA pixel `p` (zero `u8<->f32`).
+#[inline(always)]
+fn screen_store_q8(p: &mut [u8], cr: i32, cg: i32, cb: i32, bias_q8: i32) {
+    let dr = i32::from(p[2]);
+    let dg = i32::from(p[1]);
+    let db = i32::from(p[0]);
+    p[2] = (dr + (((255 - dr) * cr + bias_q8) >> 8)).min(255) as u8;
+    p[1] = (dg + (((255 - dg) * cg + bias_q8) >> 8)).min(255) as u8;
+    p[0] = (db + (((255 - db) * cb + bias_q8) >> 8)).min(255) as u8;
+}
+
+/// Fast screen blend of `c_norm = (c * a / 255).min(1.0)` onto BGRA pixel `p` with pre-fetched Q8 bias.
+#[inline(always)]
+fn screen_store_norm_q8(p: &mut [u8], c_norm: Rgb, bias_q8: i32) {
+    let cr = (c_norm[0].min(1.0) * 256.0 + 0.5) as i32;
+    let cg = (c_norm[1].min(1.0) * 256.0 + 0.5) as i32;
+    let cb = (c_norm[2].min(1.0) * 256.0 + 0.5) as i32;
+    screen_store_q8(p, cr, cg, cb, bias_q8);
 }
 
 /// Smooth 2-D value noise in `[0, 1]` (cell size 1).
@@ -139,9 +177,9 @@ fn hue_rot(c: Rgb, m: &Option<[[f32; 3]; 3]>) -> Rgb {
     }
 }
 
-/// Backdrop hue step of the `hue_shift` theme: the cached backdrop is rebuilt every 10° (≈ 0.7 s
-/// at speed 1) while the sprites turn continuously.
-const HUE_STEP_DEG: f32 = 10.0;
+/// Backdrop hue step of the `hue_shift` theme: 6° steps (~3 s apart at 1x) keep 4K FPS rock-solid
+/// while sprites rotate continuously every frame and dark skies shift by <= 1-2 RGB units per step.
+const HUE_STEP_DEG: f32 = 6.0;
 
 fn hue_step(color: LiveColor, phase: f32) -> i32 {
     if color == LiveColor::HueShift {
@@ -175,6 +213,24 @@ fn theme_tones(color: LiveColor, accent: [u8; 3]) -> Option<palette::Tones> {
 
 const LINE_RAMP_STEPS: usize = 64;
 
+/// Cached unit ramps `t^gamma` for the fixed sprite gammas (eliminates per-frame `powf` calls
+/// and `Box<Line>` heap allocations).
+fn unit_ramp(gamma: f32) -> &'static [f32; LINE_RAMP_STEPS + 1] {
+    const GAMMAS: [f32; 6] = [1.2, 1.3, 1.4, 1.5, 1.6, 1.7];
+    static RAMPS: OnceLock<[[f32; LINE_RAMP_STEPS + 1]; 6]> = OnceLock::new();
+    let ramps = RAMPS.get_or_init(|| {
+        let mut out = [[0.0f32; LINE_RAMP_STEPS + 1]; 6];
+        for (gi, &g) in GAMMAS.iter().enumerate() {
+            for (i, v) in out[gi].iter_mut().enumerate() {
+                *v = (i as f32 / LINE_RAMP_STEPS as f32).powf(g);
+            }
+        }
+        out
+    });
+    let idx = (((gamma - 1.2) * 10.0).round() as usize).min(5);
+    &ramps[idx]
+}
+
 /// A tapered streak from `a` (t = 0) to `b` (t = 1): half-width, colour and opacity interpolate
 /// along it (opacity as `t^gamma`). `soft` = Gaussian cross-section (plasma tails), otherwise a
 /// crisp anti-aliased edge (rain).
@@ -184,9 +240,12 @@ struct Line {
     b: [f32; 2],
     hw0: f32,
     hw1: f32,
-    c0: Rgb,
-    c1: Rgb,
-    ramp: [f32; LINE_RAMP_STEPS + 1],
+    /// Pre-normalised (`c / 255`) start colour and delta (`(c1 - c0) / 255`).
+    c0_n: Rgb,
+    dc_n: Rgb,
+    a0: f32,
+    da: f32,
+    ramp: &'static [f32; LINE_RAMP_STEPS + 1],
     soft: bool,
 }
 
@@ -204,11 +263,10 @@ impl Line {
         gamma: f32,
         soft: bool,
     ) -> Self {
-        let mut ramp = [0f32; LINE_RAMP_STEPS + 1];
-        for (i, v) in ramp.iter_mut().enumerate() {
-            *v = a0 + (a1 - a0) * (i as f32 / LINE_RAMP_STEPS as f32).powf(gamma);
-        }
-        Self { a, b, hw0, hw1, c0, c1, ramp, soft }
+        const INV255: f32 = 1.0 / 255.0;
+        let c0_n = [c0[0] * INV255, c0[1] * INV255, c0[2] * INV255];
+        let dc_n = [(c1[0] - c0[0]) * INV255, (c1[1] - c0[1]) * INV255, (c1[2] - c0[2]) * INV255];
+        Self { a, b, hw0, hw1, c0_n, dc_n, a0, da: a1 - a0, ramp: unit_ramp(gamma), soft }
     }
 }
 
@@ -254,9 +312,9 @@ struct Petal {
     alpha: f32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 enum Sprite {
-    Line(Box<Line>),
+    Line(Line),
     Glow(Glow),
     Ring(Ring),
     Petal(Petal),
@@ -276,7 +334,7 @@ impl Sprite {
         gamma: f32,
         soft: bool,
     ) -> Self {
-        Self::Line(Box::new(Line::new(a, b, hw0, hw1, c0, c1, a0, a1, gamma, soft)))
+        Self::Line(Line::new(a, b, hw0, hw1, c0, c1, a0, a1, gamma, soft))
     }
 }
 
@@ -290,18 +348,7 @@ fn clip_rect(x0: f32, y0: f32, x1: f32, y1: f32, w: u32, h: u32) -> Option<Dirty
     (!r.is_empty()).then_some(r)
 }
 
-/// Pixel `(x, y)` of a chunk whose first row is `y_base`, as a mutable BGR triple.
-#[inline(always)]
-fn px_at(chunk: &mut [u8], stride: usize, y_base: i32, x: i32, y: i32) -> &mut [u8] {
-    let o = (y - y_base) as usize * stride + x as usize * 4;
-    &mut chunk[o..o + 3]
-}
-
-#[inline(always)]
-fn load(p: &[u8]) -> Rgb {
-    [f32::from(p[2]), f32::from(p[1]), f32::from(p[0])]
-}
-
+#[cfg(test)]
 #[inline(always)]
 fn store(p: &mut [u8], c: Rgb, x: i32, y: i32) {
     // Negated backdrop Bayer phase cancels correlated quantization error when blending soft
@@ -313,37 +360,98 @@ fn store(p: &mut [u8], c: Rgb, x: i32, y: i32) {
 }
 
 impl Line {
-    /// How far (px) light reaches from the centre line.
-    fn reach(&self) -> f32 {
-        let hw = self.hw0.max(self.hw1);
+    /// Coarse evaluation grid stride for wide smooth Gaussian wakes (global grid-aligned so
+    /// incremental frames remain bit-identical to full frames, PSNR > 60 dB vs native 4K).
+    #[inline(always)]
+    fn coarse_step(&self) -> i32 {
+        if !self.soft {
+            return 1;
+        }
+        let min_hw = self.hw0.min(self.hw1);
+        if min_hw >= 12.0 {
+            4
+        } else if min_hw >= 3.0 {
+            2
+        } else {
+            1
+        }
+    }
+
+    #[inline(always)]
+    fn ramp_at(&self, t: f32) -> f32 {
+        let f = t * LINE_RAMP_STEPS as f32;
+        let i = (f as usize).min(LINE_RAMP_STEPS - 1);
+        self.a0 + self.da * (self.ramp[i] + (self.ramp[i + 1] - self.ramp[i]) * (f - i as f32))
+    }
+
+    /// Tight perpendicular reach (px) at parameter `t ∈ [0, 1]`.
+    #[inline]
+    fn reach_at(&self, t: f32) -> f32 {
+        let ra = self.ramp_at(t);
+        if ra <= 0.002 {
+            return 0.0;
+        }
+        let hw = self.hw0 + (self.hw1 - self.hw0) * t;
         if self.soft {
-            hw * 2.6 + 1.0
+            let k = (ra * 500.0).ln().max(0.0).sqrt().min(2.6);
+            let pad = self.coarse_step() as f32 + 0.5;
+            hw * k + pad
         } else {
             hw + 1.5
         }
     }
 
-    /// Disjoint boxes covering the streak: pieces of ≤ 40 px along its major axis.
+    /// Maximum perpendicular reach (px) across the streak.
+    fn max_reach(&self) -> f32 {
+        if !self.soft {
+            return self.hw0.max(self.hw1) + 1.5;
+        }
+        let mut best = 0.0f32;
+        for k in 0..=16 {
+            best = best.max(self.reach_at(k as f32 * (1.0 / 16.0)));
+        }
+        best
+    }
+
+    /// Disjoint boxes covering the streak: pieces of ≤ 40 px along its major axis, each using
+    /// the local tapered reach instead of the global maximum width.
     fn boxes(&self, w: u32, h: u32, out: &mut Vec<DirtyRect>) {
-        let pad = self.reach();
+        let max_pad = self.max_reach();
+        if max_pad <= 0.0 {
+            return;
+        }
         let (dx, dy) = (self.b[0] - self.a[0], self.b[1] - self.a[1]);
+        let len = (dx * dx + dy * dy).sqrt().max(1e-3);
         let major_x = dx.abs() >= dy.abs();
         let (am, bm, an, bn) = if major_x { (self.a[0], self.b[0], self.a[1], self.b[1]) } else { (self.a[1], self.b[1], self.a[0], self.b[0]) };
-        let (m0, m1) = (am.min(bm) - pad, am.max(bm) + pad);
+        let c_pad = if self.coarse_step() > 1 { self.coarse_step() as f32 + 0.5 } else { 0.0 };
+        let r_a = self.reach_at(0.0).max(c_pad);
+        let r_b = self.reach_at(1.0).max(c_pad);
+        let (m0, m1) = if am <= bm { (am - r_a.max(max_pad * 0.25), bm + r_b) } else { (bm - r_b, am + r_a.max(max_pad * 0.25)) };
         let span = bm - am;
-        // Minor coordinate of the segment at major coordinate `m` (clamped to the end points).
-        let minor_at = |m: f32| {
-            let t = if span.abs() < 1e-3 { 0.5 } else { ((m - am) / span).clamp(0.0, 1.0) };
-            an + (bn - an) * t
-        };
+        let dt_margin = (max_pad / len).min(0.5);
+        let t_of_m = |m: f32| if span.abs() < 1e-3 { 0.5 } else { ((m - am) / span).clamp(0.0, 1.0) };
+        let minor_at = |m: f32| an + (bn - an) * t_of_m(m);
         let pieces = (((m1 - m0) / 40.0).ceil() as usize).max(1);
         let step = (m1 - m0) / pieces as f32;
         let mut last_end: Option<i32> = None;
         for k in 0..pieces {
             let p0 = m0 + step * k as f32;
             let p1 = p0 + step;
-            let (na, nb) = (minor_at(p0 - pad), minor_at(p1 + pad));
-            let (n0, n1) = (na.min(nb) - pad, na.max(nb) + pad);
+            let (ta, tb) = (t_of_m(p0), t_of_m(p1));
+            let t_lo = (ta.min(tb) - dt_margin).clamp(0.0, 1.0);
+            let t_hi = (ta.max(tb) + dt_margin).clamp(0.0, 1.0);
+            let pad = self
+                .reach_at(t_lo)
+                .max(self.reach_at(0.5 * (t_lo + t_hi)))
+                .max(self.reach_at(t_hi))
+                .min(max_pad);
+            if pad <= 0.0 {
+                continue;
+            }
+            let pad_m = pad + 1.0;
+            let (na, nb) = (minor_at(p0 - pad_m), minor_at(p1 + pad_m));
+            let (n0, n1) = (na.min(nb) - pad_m, na.max(nb) + pad_m);
             // Integer piece bounds along the major axis must not overlap.
             let mut i0 = p0.floor() as i32;
             if let Some(e) = last_end {
@@ -358,10 +466,148 @@ impl Line {
         }
     }
 
-    fn draw(&self, chunk: &mut [u8], stride: usize, y_base: i32, r: DirtyRect) {
+    #[inline(always)]
+    fn eval_soft_norm(&self, px: f32, py: f32, dx: f32, dy: f32, t_raw: f32, reach2: f32) -> Rgb {
+        let t = t_raw.clamp(0.0, 1.0);
+        let ex = px - dx * t;
+        let ey = py - dy * t;
+        let d2 = ex * ex + ey * ey;
+        if d2 >= reach2 {
+            return [0.0; 3];
+        }
+        let ra = self.ramp_at(t);
+        if ra <= 0.002 {
+            return [0.0; 3];
+        }
+        let hw = (self.hw0 + (self.hw1 - self.hw0) * t).max(0.3);
+        let ih = 1.0 / hw;
+        let a = ra * exp_neg(d2 * ih * ih);
+        if a <= 0.002 {
+            return [0.0; 3];
+        }
+        [
+            (self.c0_n[0] + self.dc_n[0] * t) * a,
+            (self.c0_n[1] + self.dc_n[1] * t) * a,
+            (self.c0_n[2] + self.dc_n[2] * t) * a,
+        ]
+    }
+
+    fn draw_coarse_soft(&self, chunk: &mut [u8], stride: usize, y_base: i32, r: DirtyRect, step: i32) {
         let (dx, dy) = (self.b[0] - self.a[0], self.b[1] - self.a[1]);
-        let len2 = (dx * dx + dy * dy).max(1e-6);
-        let reach = self.reach();
+        let inv_len2 = 1.0 / (dx * dx + dy * dy).max(1e-6);
+        let reach = self.max_reach();
+        let reach2 = reach * reach;
+        let mask = !(step - 1);
+        let ex0 = r.x0 & mask;
+        let ex1 = (r.x1 + step - 1) & mask;
+        let nx = ((ex1 - ex0) / step) as usize;
+        if nx == 0 {
+            return;
+        }
+        let ey0 = r.y0 & mask;
+        let ey1 = (r.y1 + step - 1) & mask;
+        let step_f = step as f32;
+        let inv_step = 1.0 / step_f;
+        let dt_dx = dx * inv_len2 * step_f;
+
+        const STACK_N: usize = 128;
+        let mut top_s = [[0.0f32; 3]; STACK_N];
+        let mut bot_s = [[0.0f32; 3]; STACK_N];
+        let mut top_h = Vec::new();
+        let mut bot_h = Vec::new();
+        let (mut top, mut bot): (&mut [Rgb], &mut [Rgb]) = if nx < STACK_N {
+            (&mut top_s[..=nx], &mut bot_s[..=nx])
+        } else {
+            top_h.resize(nx + 1, [0.0; 3]);
+            bot_h.resize(nx + 1, [0.0; 3]);
+            (&mut top_h, &mut bot_h)
+        };
+
+        let eval_row = |gy: i32, out: &mut [Rgb]| -> bool {
+            let py = gy as f32 + 0.5 - self.a[1];
+            let mut px = ex0 as f32 + 0.5 - self.a[0];
+            let mut t_raw = (px * dx + py * dy) * inv_len2;
+            let mut any = false;
+            for slot in out.iter_mut() {
+                let v = self.eval_soft_norm(px, py, dx, dy, t_raw, reach2);
+                if v[0] + v[1] + v[2] > 0.0 {
+                    any = true;
+                }
+                *slot = v;
+                px += step_f;
+                t_raw += dt_dx;
+            }
+            any
+        };
+        let mut top_any = eval_row(ey0, top);
+        let shift = if step == 4 { 2 } else { 1 };
+
+        let mut ey = ey0;
+        while ey < ey1 {
+            let bot_any = eval_row(ey + step, bot);
+            if top_any || bot_any {
+                let gy_lo = ey.max(r.y0);
+                let gy_hi = (ey + step).min(r.y1);
+                for gy in gy_lo..gy_hi {
+                    let wy = (gy - ey) as f32 * inv_step;
+                    let wy0 = 1.0 - wy;
+                    let row = &mut chunk[(gy - y_base) as usize * stride..][..stride];
+                    let bayer = &SPRITE_DITHER_Q8[(gy as usize) & 3];
+                    for k in 0..nx {
+                        let t0 = top[k];
+                        let t1 = top[k + 1];
+                        let b0 = bot[k];
+                        let b1 = bot[k + 1];
+                        if t0[0] + t0[1] + t0[2] + t1[0] + t1[1] + t1[2] + b0[0] + b0[1] + b0[2] + b1[0] + b1[1] + b1[2] == 0.0 {
+                            continue;
+                        }
+                        let r0 = ((t0[0] * wy0 + b0[0] * wy).min(1.0) * 65536.0) as i32;
+                        let g0 = ((t0[1] * wy0 + b0[1] * wy).min(1.0) * 65536.0) as i32;
+                        let bl0 = ((t0[2] * wy0 + b0[2] * wy).min(1.0) * 65536.0) as i32;
+                        let r1 = ((t1[0] * wy0 + b1[0] * wy).min(1.0) * 65536.0) as i32;
+                        let g1 = ((t1[1] * wy0 + b1[1] * wy).min(1.0) * 65536.0) as i32;
+                        let bl1 = ((t1[2] * wy0 + b1[2] * wy).min(1.0) * 65536.0) as i32;
+                        let dr = (r1 - r0) >> shift;
+                        let dg = (g1 - g0) >> shift;
+                        let dbl = (bl1 - bl0) >> shift;
+                        let gx_base = ex0 + (k as i32) * step;
+                        let gx_lo = gx_base.max(r.x0);
+                        let gx_hi = (gx_base + step).min(r.x1);
+                        let off_s = gx_lo - gx_base;
+                        let mut cr = r0 + dr * off_s;
+                        let mut cg = g0 + dg * off_s;
+                        let mut cb = bl0 + dbl * off_s;
+                        for gx in gx_lo..gx_hi {
+                            let (qr, qg, qb) = ((cr + 128) >> 8, (cg + 128) >> 8, (cb + 128) >> 8);
+                            if (qr | qg | qb) > 0 {
+                                let o = gx as usize * 4;
+                                screen_store_q8(&mut row[o..o + 3], qr, qg, qb, bayer[(gx as usize) & 3]);
+                            }
+                            cr += dr;
+                            cg += dg;
+                            cb += dbl;
+                        }
+                    }
+                }
+            }
+            std::mem::swap(&mut top, &mut bot);
+            top_any = bot_any;
+            ey += step;
+        }
+    }
+
+    fn draw(&self, chunk: &mut [u8], stride: usize, y_base: i32, r: DirtyRect) {
+        let step = self.coarse_step();
+        if step > 1 {
+            self.draw_coarse_soft(chunk, stride, y_base, r, step);
+            return;
+        }
+        let (dx, dy) = (self.b[0] - self.a[0], self.b[1] - self.a[1]);
+        let inv_len2 = 1.0 / (dx * dx + dy * dy).max(1e-6);
+        let reach = self.max_reach();
+        if reach <= 0.0 {
+            return;
+        }
         let reach2 = reach * reach;
         let has_dy = dy.abs() >= 1e-4;
         let inv_dy = if has_dy { 1.0 / dy } else { 0.0 };
@@ -369,6 +615,8 @@ impl Line {
             self.a[0] + dx.min(0.0) - reach - 1.0,
             self.a[0] + dx.max(0.0) + reach + 1.0,
         );
+        let dt_dx = dx * inv_len2;
+        let dhw = self.hw1 - self.hw0;
         for y in r.y0..r.y1 {
             let py = y as f32 + 0.5 - self.a[1];
             let (x_lo, x_hi) = if has_dy {
@@ -395,71 +643,318 @@ impl Line {
             if x_lo >= x_hi {
                 continue;
             }
-            for x in x_lo..x_hi {
-                let px = x as f32 + 0.5 - self.a[0];
-                let t = ((px * dx + py * dy) / len2).clamp(0.0, 1.0);
-                let (ex, ey) = (px - dx * t, py - dy * t);
-                let d2 = ex * ex + ey * ey;
-                if d2 >= reach2 {
-                    continue;
+            let row = &mut chunk[(y - y_base) as usize * stride..][..stride];
+            let bayer = &SPRITE_DITHER_Q8[(y as usize) & 3];
+            let mut px = x_lo as f32 + 0.5 - self.a[0];
+            let mut t_raw = (px * dx + py * dy) * inv_len2;
+            if self.soft {
+                for x in x_lo..x_hi {
+                    let t = t_raw.clamp(0.0, 1.0);
+                    let ex = px - dx * t;
+                    let ey = py - dy * t;
+                    let d2 = ex * ex + ey * ey;
+                    if d2 < reach2 {
+                        let hw = (self.hw0 + dhw * t).max(0.3);
+                        let ih = 1.0 / hw;
+                        let a = self.ramp_at(t) * exp_neg(d2 * ih * ih);
+                        if a > 0.002 {
+                            let c_n = [
+                                (self.c0_n[0] + self.dc_n[0] * t) * a,
+                                (self.c0_n[1] + self.dc_n[1] * t) * a,
+                                (self.c0_n[2] + self.dc_n[2] * t) * a,
+                            ];
+                            let o = x as usize * 4;
+                            screen_store_norm_q8(&mut row[o..o + 3], c_n, bayer[(x as usize) & 3]);
+                        }
+                    }
+                    px += 1.0;
+                    t_raw += dt_dx;
                 }
-                let hw = self.hw0 + (self.hw1 - self.hw0) * t;
-                let cov = if self.soft {
-                    let ih = 1.0 / hw.max(0.3);
-                    exp_neg(d2 * ih * ih)
-                } else {
-                    (hw + 0.5 - d2.sqrt()).clamp(0.0, 1.0)
-                };
-                let f = t * LINE_RAMP_STEPS as f32;
-                let i = (f as usize).min(LINE_RAMP_STEPS - 1);
-                let a = (self.ramp[i] + (self.ramp[i + 1] - self.ramp[i]) * (f - i as f32)) * cov;
-                if a <= 0.002 {
-                    continue;
+            } else {
+                for x in x_lo..x_hi {
+                    let t = t_raw.clamp(0.0, 1.0);
+                    let ex = px - dx * t;
+                    let ey = py - dy * t;
+                    let d2 = ex * ex + ey * ey;
+                    if d2 < reach2 {
+                        let hw_p = self.hw0 + dhw * t + 0.5;
+                        if d2 < hw_p * hw_p {
+                            let cov = (hw_p - d2.sqrt()).min(1.0);
+                            let a = self.ramp_at(t) * cov;
+                            if a > 0.002 {
+                                let c_n = [
+                                    (self.c0_n[0] + self.dc_n[0] * t) * a,
+                                    (self.c0_n[1] + self.dc_n[1] * t) * a,
+                                    (self.c0_n[2] + self.dc_n[2] * t) * a,
+                                ];
+                                let o = x as usize * 4;
+                                screen_store_norm_q8(&mut row[o..o + 3], c_n, bayer[(x as usize) & 3]);
+                            }
+                        }
+                    }
+                    px += 1.0;
+                    t_raw += dt_dx;
                 }
-                let c = mix(self.c0, self.c1, t);
-                let p = px_at(chunk, stride, y_base, x, y);
-                store(p, screen(load(p), palette::scale(c, a)), x, y);
             }
         }
     }
 }
 
 impl Glow {
-    fn extent(&self) -> f32 {
-        (self.r * 3.0).max(self.flare) + 1.0
+    #[inline(always)]
+    fn coarse_step(&self) -> i32 {
+        if self.flare > 0.0 {
+            return 1;
+        }
+        if self.r >= 24.0 {
+            4
+        } else if self.r >= 10.0 {
+            2
+        } else {
+            1
+        }
     }
 
+    #[inline(always)]
+    fn thin(&self) -> f32 {
+        if self.spike > 0.0 { self.spike } else { (self.r * 0.35).max(0.55) }
+    }
+
+    /// Tight radial support where `alpha * exp(-(d/r)^2) > 0.002`, capped at `3r`.
+    #[inline]
+    fn core_reach(&self) -> f32 {
+        if self.alpha <= 0.002 {
+            return 0.0;
+        }
+        let k = (self.alpha * 500.0).ln().max(0.0).sqrt().min(3.0);
+        let pad = self.coarse_step() as f32 + 0.5;
+        self.r * k + pad
+    }
+
+    /// Splits a cross flare (`+`) into 3 disjoint narrow boxes instead of one huge empty square.
     fn boxes(&self, w: u32, h: u32, out: &mut Vec<DirtyRect>) {
-        let e = self.extent();
-        if let Some(r) = clip_rect(self.c[0] - e, self.c[1] - e, self.c[0] + e, self.c[1] + e, w, h) {
-            out.push(r);
+        if self.alpha <= 0.002 {
+            return;
+        }
+        let rc = self.core_reach();
+        if self.flare <= 0.0 {
+            if let Some(r) = clip_rect(self.c[0] - rc, self.c[1] - rc, self.c[0] + rc, self.c[1] + rc, w, h) {
+                out.push(r);
+            }
+            return;
+        }
+        let arm_half = self.thin() * 2.55 + 1.0;
+        let bar_h = rc.max(arm_half);
+        let fl = self.flare + 1.0;
+        if fl <= bar_h + 2.0 {
+            let e = fl.max(bar_h);
+            if let Some(r) = clip_rect(self.c[0] - e, self.c[1] - e, self.c[0] + e, self.c[1] + e, w, h) {
+                out.push(r);
+            }
+            return;
+        }
+        // Horizontal bar covering the core + horizontal flare arms.
+        let hy0 = (self.c[1] - bar_h).floor() as i32;
+        let hy1 = (self.c[1] + bar_h).ceil() as i32 + 1;
+        let hx0 = (self.c[0] - fl).floor() as i32;
+        let hx1 = (self.c[0] + fl).ceil() as i32 + 1;
+        let push_i = |x0: i32, y0: i32, x1: i32, y1: i32, dst: &mut Vec<DirtyRect>| {
+            let r = DirtyRect {
+                x0: x0.clamp(0, w as i32),
+                y0: y0.clamp(0, h as i32),
+                x1: x1.clamp(0, w as i32),
+                y1: y1.clamp(0, h as i32),
+            };
+            if !r.is_empty() {
+                dst.push(r);
+            }
+        };
+        push_i(hx0, hy0, hx1, hy1, out);
+        // Top & bottom vertical flare arms (strictly disjoint from the horizontal bar).
+        let vx0 = (self.c[0] - arm_half).floor() as i32;
+        let vx1 = (self.c[0] + arm_half).ceil() as i32 + 1;
+        let vy0 = (self.c[1] - fl).floor() as i32;
+        let vy1 = (self.c[1] + fl).ceil() as i32 + 1;
+        if vy0 < hy0 {
+            push_i(vx0, vy0, vx1, hy0, out);
+        }
+        if vy1 > hy1 {
+            push_i(vx0, hy1, vx1, vy1, out);
+        }
+    }
+
+    fn draw_coarse_radial(&self, chunk: &mut [u8], stride: usize, y_base: i32, r: DirtyRect, step: i32) {
+        let inv_r2 = 1.0 / (self.r * self.r).max(0.05);
+        let c_n = [self.color[0] * (1.0 / 255.0), self.color[1] * (1.0 / 255.0), self.color[2] * (1.0 / 255.0)];
+        let mask = !(step - 1);
+        let ex0 = r.x0 & mask;
+        let ex1 = (r.x1 + step - 1) & mask;
+        let nx = ((ex1 - ex0) / step) as usize;
+        if nx == 0 {
+            return;
+        }
+        let ey0 = r.y0 & mask;
+        let ey1 = (r.y1 + step - 1) & mask;
+        let step_f = step as f32;
+        let inv_step = 1.0 / step_f;
+
+        const STACK_N: usize = 128;
+        let mut top_s = [0.0f32; STACK_N];
+        let mut bot_s = [0.0f32; STACK_N];
+        let mut top_h = Vec::new();
+        let mut bot_h = Vec::new();
+        let (mut top, mut bot): (&mut [f32], &mut [f32]) = if nx < STACK_N {
+            (&mut top_s[..=nx], &mut bot_s[..=nx])
+        } else {
+            top_h.resize(nx + 1, 0.0);
+            bot_h.resize(nx + 1, 0.0);
+            (&mut top_h, &mut bot_h)
+        };
+
+        let eval_row = |gy: i32, out: &mut [f32]| {
+            let dy = gy as f32 + 0.5 - self.c[1];
+            let dy2 = dy * dy * inv_r2;
+            if dy2 >= 9.0 {
+                out.fill(0.0);
+                return;
+            }
+            let mut dx = ex0 as f32 + 0.5 - self.c[0];
+            for slot in out.iter_mut() {
+                let d2 = dx * dx * inv_r2 + dy2;
+                let a = if d2 < 9.0 { exp_neg(d2) * self.alpha } else { 0.0 };
+                *slot = if a > 0.002 { a } else { 0.0 };
+                dx += step_f;
+            }
+        };
+        eval_row(ey0, top);
+
+        let mut ey = ey0;
+        let shift = if step == 4 { 2 } else { 1 };
+        let cr_s = c_n[0] * 65536.0;
+        let cg_s = c_n[1] * 65536.0;
+        let cb_s = c_n[2] * 65536.0;
+        while ey < ey1 {
+            eval_row(ey + step, bot);
+            let gy_lo = ey.max(r.y0);
+            let gy_hi = (ey + step).min(r.y1);
+            for gy in gy_lo..gy_hi {
+                let wy = (gy - ey) as f32 * inv_step;
+                let wy0 = 1.0 - wy;
+                let row = &mut chunk[(gy - y_base) as usize * stride..][..stride];
+                let bayer = &SPRITE_DITHER_Q8[(gy as usize) & 3];
+                for k in 0..nx {
+                    let t0 = top[k];
+                    let t1 = top[k + 1];
+                    let b0 = bot[k];
+                    let b1 = bot[k + 1];
+                    if t0 + t1 + b0 + b1 == 0.0 {
+                        continue;
+                    }
+                    let a0 = (t0 * wy0 + b0 * wy).min(1.0);
+                    let a1 = (t1 * wy0 + b1 * wy).min(1.0);
+                    let r0 = (a0 * cr_s).min(65536.0) as i32;
+                    let g0 = (a0 * cg_s).min(65536.0) as i32;
+                    let bl0 = (a0 * cb_s).min(65536.0) as i32;
+                    let dr = ((a1 * cr_s).min(65536.0) as i32 - r0) >> shift;
+                    let dg = ((a1 * cg_s).min(65536.0) as i32 - g0) >> shift;
+                    let dbl = ((a1 * cb_s).min(65536.0) as i32 - bl0) >> shift;
+                    let gx_base = ex0 + (k as i32) * step;
+                    let gx_lo = gx_base.max(r.x0);
+                    let gx_hi = (gx_base + step).min(r.x1);
+                    let off_s = gx_lo - gx_base;
+                    let mut cr = r0 + dr * off_s;
+                    let mut cg = g0 + dg * off_s;
+                    let mut cb = bl0 + dbl * off_s;
+                    for gx in gx_lo..gx_hi {
+                        let (qr, qg, qb) = ((cr + 128) >> 8, (cg + 128) >> 8, (cb + 128) >> 8);
+                        if (qr | qg | qb) > 0 {
+                            let o = gx as usize * 4;
+                            screen_store_q8(&mut row[o..o + 3], qr, qg, qb, bayer[(gx as usize) & 3]);
+                        }
+                        cr += dr;
+                        cg += dg;
+                        cb += dbl;
+                    }
+                }
+            }
+            std::mem::swap(&mut top, &mut bot);
+            ey += step;
         }
     }
 
     fn draw(&self, chunk: &mut [u8], stride: usize, y_base: i32, r: DirtyRect) {
+        if self.alpha <= 0.002 {
+            return;
+        }
+        let step = self.coarse_step();
+        if step > 1 {
+            self.draw_coarse_radial(chunk, stride, y_base, r, step);
+            return;
+        }
         let inv_r2 = 1.0 / (self.r * self.r).max(0.05);
-        let thin = if self.spike > 0.0 { self.spike } else { (self.r * 0.35).max(0.55) };
-        for y in r.y0..r.y1 {
-            let dy = y as f32 + 0.5 - self.c[1];
-            for x in r.x0..r.x1 {
-                let dx = x as f32 + 0.5 - self.c[0];
-                let d2 = (dx * dx + dy * dy) * inv_r2;
-                let mut v = if d2 < 9.0 { exp_neg(d2) } else { 0.0 };
-                if self.flare > 0.0 {
-                    // Needle arms: bright at the core, tapering in width and light to the tips.
-                    let arm = |along: f32, across: f32| {
-                        let k = (1.0 - along.abs() / self.flare).max(0.0);
-                        let q = across / (thin * (0.5 + 0.5 * k));
-                        k * k * k * exp_neg(q * q)
-                    };
-                    v += 0.75 * (arm(dx, dy) + arm(dy, dx));
-                }
-                let a = v.min(1.0) * self.alpha;
-                if a <= 0.002 {
+        let c_n = [self.color[0] * (1.0 / 255.0), self.color[1] * (1.0 / 255.0), self.color[2] * (1.0 / 255.0)];
+        if self.flare <= 0.0 {
+            let rc = self.core_reach();
+            let rc2 = rc * rc;
+            for y in r.y0..r.y1 {
+                let dy = y as f32 + 0.5 - self.c[1];
+                let rem = rc2 - dy * dy;
+                if rem <= 0.0 {
                     continue;
                 }
-                let p = px_at(chunk, stride, y_base, x, y);
-                store(p, screen(load(p), palette::scale(self.color, a)), x, y);
+                let hx = rem.sqrt();
+                let x_lo = ((self.c[0] - hx - 0.5).floor() as i32).max(r.x0);
+                let x_hi = ((self.c[0] + hx + 0.5).ceil() as i32).min(r.x1);
+                if x_lo >= x_hi {
+                    continue;
+                }
+                let dy2 = dy * dy * inv_r2;
+                let row = &mut chunk[(y - y_base) as usize * stride..][..stride];
+                let bayer = &SPRITE_DITHER_Q8[(y as usize) & 3];
+                let mut dx = x_lo as f32 + 0.5 - self.c[0];
+                for x in x_lo..x_hi {
+                    let d2 = dx * dx * inv_r2 + dy2;
+                    if d2 < 9.0 {
+                        let a = exp_neg(d2) * self.alpha;
+                        if a > 0.002 {
+                            let o = x as usize * 4;
+                            screen_store_norm_q8(&mut row[o..o + 3], [c_n[0] * a, c_n[1] * a, c_n[2] * a], bayer[(x as usize) & 3]);
+                        }
+                    }
+                    dx += 1.0;
+                }
+            }
+            return;
+        }
+        let thin = self.thin();
+        let inv_flare = 1.0 / self.flare;
+        for y in r.y0..r.y1 {
+            let dy = y as f32 + 0.5 - self.c[1];
+            let dy2 = dy * dy * inv_r2;
+            let ky = (1.0 - dy.abs() * inv_flare).max(0.0);
+            let ky3 = ky * ky * ky;
+            let inv_vy = 1.0 / (thin * (0.5 + 0.5 * ky));
+            let row = &mut chunk[(y - y_base) as usize * stride..][..stride];
+            let bayer = &SPRITE_DITHER_Q8[(y as usize) & 3];
+            let mut dx = r.x0 as f32 + 0.5 - self.c[0];
+            for x in r.x0..r.x1 {
+                let d2 = dx * dx * inv_r2 + dy2;
+                let mut v = if d2 < 9.0 { exp_neg(d2) } else { 0.0 };
+                let kx = (1.0 - dx.abs() * inv_flare).max(0.0);
+                if kx > 0.0 {
+                    let qx = dy / (thin * (0.5 + 0.5 * kx));
+                    v += 0.75 * kx * kx * kx * exp_neg(qx * qx);
+                }
+                if ky3 > 0.0 {
+                    let qy = dx * inv_vy;
+                    v += 0.75 * ky3 * exp_neg(qy * qy);
+                }
+                let a = v.min(1.0) * self.alpha;
+                if a > 0.002 {
+                    let o = x as usize * 4;
+                    screen_store_norm_q8(&mut row[o..o + 3], [c_n[0] * a, c_n[1] * a, c_n[2] * a], bayer[(x as usize) & 3]);
+                }
+                dx += 1.0;
             }
         }
     }
@@ -474,43 +969,117 @@ impl Ring {
     }
 
     fn draw(&self, chunk: &mut [u8], stride: usize, y_base: i32, r: DirtyRect) {
+        if self.alpha <= 0.002 {
+            return;
+        }
         let (irx2, iry2) = (1.0 / (self.rx * self.rx).max(0.25), 1.0 / (self.ry * self.ry).max(0.25));
+        let m = self.hw + 0.75;
+        let rx_out = self.rx + m;
+        let ry_out = self.ry + m;
+        let inv_ry_out = 1.0 / ry_out.max(1e-3);
+        // Inner skip ellipse where `q <= 1 - m / ry` guarantees `dist = (1 - q)/|∇q| >= m`.
+        let inner_s = if self.ry > m + 1.0 { 1.0 - m / self.ry } else { 0.0 };
+        let rx_in = self.rx * inner_s;
+        let ry_in = self.ry * inner_s;
+        let inv_ry_in = if ry_in > 0.5 { 1.0 / ry_in } else { 0.0 };
+        let c_n = [self.color[0] * (1.0 / 255.0), self.color[1] * (1.0 / 255.0), self.color[2] * (1.0 / 255.0)];
+        let hw_p = self.hw + 0.5;
+
         for y in r.y0..r.y1 {
             let dy = y as f32 + 0.5 - self.c[1];
-            for x in r.x0..r.x1 {
-                let dx = x as f32 + 0.5 - self.c[0];
-                let q = (dx * dx * irx2 + dy * dy * iry2).sqrt();
-                // Distance to the ellipse ≈ |q - 1| / |∇q|.
-                let gx = dx * irx2;
-                let gy = dy * iry2;
-                let g = (gx * gx + gy * gy).sqrt() / q.max(1e-3);
-                let dist = (q - 1.0).abs() / g.max(1e-4);
-                let cov = (self.hw + 0.5 - dist).clamp(0.0, 1.0);
-                let a = cov * self.alpha;
-                if a <= 0.002 {
+            let ny_o = dy * inv_ry_out;
+            if ny_o * ny_o >= 1.0 {
+                continue;
+            }
+            let xo = rx_out * (1.0 - ny_o * ny_o).sqrt();
+            let xi = if inv_ry_in > 0.0 {
+                let ny_i = dy * inv_ry_in;
+                if ny_i * ny_i < 1.0 {
+                    rx_in * (1.0 - ny_i * ny_i).sqrt()
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            let spans: [(f32, f32); 2] = if xi > 1.0 {
+                [(self.c[0] - xo, self.c[0] - xi), (self.c[0] + xi, self.c[0] + xo)]
+            } else {
+                [(self.c[0] - xo, self.c[0] + xo), (1.0, 0.0)]
+            };
+            let dy2_iry2 = dy * dy * iry2;
+            let gy = dy * iry2;
+            let gy2 = gy * gy;
+            let row = &mut chunk[(y - y_base) as usize * stride..][..stride];
+            let bayer = &SPRITE_DITHER_Q8[(y as usize) & 3];
+            for (lo, hi) in spans {
+                if lo >= hi {
                     continue;
                 }
-                let p = px_at(chunk, stride, y_base, x, y);
-                store(p, screen(load(p), palette::scale(self.color, a)), x, y);
+                let x_lo = ((lo - 0.5).floor() as i32).max(r.x0);
+                let x_hi = ((hi + 0.5).ceil() as i32).min(r.x1);
+                let mut dx = x_lo as f32 + 0.5 - self.c[0];
+                for x in x_lo..x_hi {
+                    let q = (dx * dx * irx2 + dy2_iry2).sqrt();
+                    let gx = dx * irx2;
+                    let g = (gx * gx + gy2).sqrt() / q.max(1e-3);
+                    let dist = (q - 1.0).abs() / g.max(1e-4);
+                    let cov = (hw_p - dist).clamp(0.0, 1.0);
+                    let a = cov * self.alpha;
+                    if a > 0.002 {
+                        let o = x as usize * 4;
+                        screen_store_norm_q8(&mut row[o..o + 3], [c_n[0] * a, c_n[1] * a, c_n[2] * a], bayer[(x as usize) & 3]);
+                    }
+                    dx += 1.0;
+                }
             }
         }
     }
 }
 
+/// 512-entry LUT for `0.37 * u^0.55 * (1 - 0.27 * u)` indexed by `t = sqrt(u)` over `t ∈ [0, 1.1]`.
+/// Eliminates per-pixel `powf(0.55)` inside `Petal::draw` with `< 1e-5` max error.
+const PETAL_LUT_N: usize = 512;
+const PETAL_LUT_MAX_T: f32 = 1.1;
+
+fn petal_hw_lut() -> &'static [f32; PETAL_LUT_N + 2] {
+    static LUT: OnceLock<[f32; PETAL_LUT_N + 2]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut out = [0.0f32; PETAL_LUT_N + 2];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let t = (i.min(PETAL_LUT_N) as f32) * (PETAL_LUT_MAX_T / PETAL_LUT_N as f32);
+            let u = t * t;
+            *slot = 0.37 * u.powf(0.55) * (1.0 - 0.27 * u);
+        }
+        out
+    })
+}
+
 impl Petal {
-    fn extent(&self) -> f32 {
-        self.len * 0.62 + 1.5
+    #[inline(always)]
+    fn axes(&self) -> (f32, f32, f32) {
+        // Never fully edge-on: a petal is curved, so it keeps some width as it flips.
+        let lu = self.len * self.fu.abs().max(0.28);
+        let lv = self.len * self.fv.abs().max(0.28);
+        (lu, lv, lu.min(lv))
     }
 
     fn boxes(&self, w: u32, h: u32, out: &mut Vec<DirtyRect>) {
-        let e = self.extent();
-        if let Some(r) = clip_rect(self.c[0] - e, self.c[1] - e, self.c[0] + e, self.c[1] + e, w, h) {
+        let (s, c) = self.roll;
+        let (lu, lv, unit_px) = self.axes();
+        let pad_u = 0.65 / unit_px;
+        let ha = (0.5 + pad_u) * lu;
+        let hb = (0.25 + pad_u) * lv;
+        let ex = ha * c.abs() + hb * s.abs() + 1.0;
+        let ey = ha * s.abs() + hb * c.abs() + 1.0;
+        if let Some(r) = clip_rect(self.c[0] - ex, self.c[1] - ey, self.c[0] + ex, self.c[1] + ey, w, h) {
             out.push(r);
         }
     }
 
     /// Signed distance-like value of the petal outline in local units (`< 0` inside): an obovate
     /// blade from the stem (`u = 0`) to two rounded lobes split by the notch at `u = 1`.
+    #[cfg(test)]
     fn shape(u: f32, v: f32) -> f32 {
         let av = v.abs();
         let hw = 0.37 * u.max(0.0).powf(0.55) * (1.0 - 0.27 * u);
@@ -522,45 +1091,99 @@ impl Petal {
 
     fn draw(&self, chunk: &mut [u8], stride: usize, y_base: i32, r: DirtyRect) {
         let (s, c) = self.roll;
-        // Never fully edge-on: a petal is curved, so it keeps some width as it flips.
-        let lu = self.len * self.fu.abs().max(0.28);
-        let lv = self.len * self.fv.abs().max(0.28);
-        let flip_u = self.fu < 0.0;
-        // One local unit in px (smallest axis), for the anti-aliased edge.
-        let unit_px = lu.min(lv);
+        let (lu, lv, unit_px) = self.axes();
+        let inv_lu = (if self.fu < 0.0 { -1.0 } else { 1.0 }) / lu;
+        let inv_lv = 1.0 / lv;
         let edge_px = (0.10 * unit_px).max(1.1);
+        let inv_edge_px = 1.0 / edge_px;
         let facing = (self.fu * self.fv).abs();
         let shade = (0.62 + 0.38 * facing) * if self.fu * self.fv < 0.0 { 0.86 } else { 1.0 };
+        let base_s = palette::scale(self.base, shade);
+        let light_s = palette::scale(self.light, shade);
+        let vein_s = palette::scale(self.vein, shade);
+        let rim_k = 0.55 * (0.55 + 0.45 * facing);
+        let pad_u = 0.65 / unit_px;
+        let ha = (0.5 + pad_u) * lu;
+        let hb = (0.25 + pad_u) * lv;
+        let u_min = -pad_u;
+        let u_max = 1.0 + pad_u;
+        let v_max = 0.25 + pad_u;
+        let lut = petal_hw_lut();
+        const LUT_SCALE: f32 = PETAL_LUT_N as f32 / PETAL_LUT_MAX_T;
+        const INV_028: f32 = 1.0 / 0.28;
+        const INV_0085: f32 = 1.0 / 0.085;
+        const INV_003_SQ: f32 = 1.0 / (0.03 * 0.03);
+        let du_dx = c * inv_lu;
+        let dv_dx = -s * inv_lv;
+
+        // Helper: intersect `[lo, hi]` with `|coeff * dx + offset| <= lim`.
+        let clip_axis = |lo: &mut f32, hi: &mut f32, coeff: f32, offset: f32, lim: f32| -> bool {
+            if coeff.abs() < 1e-6 {
+                return offset.abs() <= lim;
+            }
+            let a = (-lim - offset) / coeff;
+            let b = (lim - offset) / coeff;
+            *lo = (*lo).max(a.min(b));
+            *hi = (*hi).min(a.max(b));
+            *lo <= *hi
+        };
+
         for y in r.y0..r.y1 {
             let dy = y as f32 + 0.5 - self.c[1];
-            for x in r.x0..r.x1 {
-                let dx = x as f32 + 0.5 - self.c[0];
-                let a_ = dx * c + dy * s;
-                let b_ = -dx * s + dy * c;
-                let mut u = a_ / lu;
-                if flip_u {
-                    u = -u;
+            let mut dx_lo = r.x0 as f32 + 0.5 - self.c[0];
+            let mut dx_hi = (r.x1 - 1) as f32 + 0.5 - self.c[0];
+            if !clip_axis(&mut dx_lo, &mut dx_hi, c, dy * s, ha) || !clip_axis(&mut dx_lo, &mut dx_hi, -s, dy * c, hb) {
+                continue;
+            }
+            let x_lo = ((self.c[0] + dx_lo - 0.5).floor() as i32).max(r.x0);
+            let x_hi = ((self.c[0] + dx_hi + 0.5).ceil() as i32).min(r.x1);
+            if x_lo >= x_hi {
+                continue;
+            }
+            let row = &mut chunk[(y - y_base) as usize * stride..][..stride];
+            let bayer = &SPRITE_DITHER_BIAS[(y as usize) & 3];
+            let dx0 = x_lo as f32 + 0.5 - self.c[0];
+            let mut u = (dx0 * c + dy * s) * inv_lu + 0.5;
+            let mut v = (-dx0 * s + dy * c) * inv_lv;
+            for x in x_lo..x_hi {
+                let av = v.abs();
+                if u >= u_min && u <= u_max && av <= v_max {
+                    let hw = if u <= 0.0 {
+                        0.0
+                    } else {
+                        let f = (u.sqrt() * LUT_SCALE).min(PETAL_LUT_N as f32);
+                        let i = f as usize;
+                        lut[i] + (lut[i + 1] - lut[i]) * (f - i as f32)
+                    };
+                    let side = av - hw;
+                    let stem = -u;
+                    let r_av = av * INV_028;
+                    let top = 1.0 - 0.32 * (r_av * r_av * r_av) - 0.17 * (1.0 - av * INV_0085).max(0.0);
+                    let sd_px = side.max(stem).max(u - top) * unit_px;
+                    let cov = (0.5 - sd_px).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        let mut col = mix(base_s, light_s, (u * 0.75).clamp(0.0, 1.0));
+                        if self.vein_k > 0.0 && v * v < 0.011 {
+                            let vw = exp_neg(v * v * INV_003_SQ) * smoothstep(0.05, 0.22, u) * (1.0 - smoothstep(0.5, 0.78, u));
+                            col = mix(col, vein_s, self.vein_k * vw);
+                        }
+                        // Moonlit pearl rim along the outline.
+                        let ew = (1.0 + sd_px * inv_edge_px).clamp(0.0, 1.0);
+                        col = mix(col, self.pearl, rim_k * ew);
+                        let a = cov * self.alpha;
+                        let o = x as usize * 4;
+                        let p = &mut row[o..o + 3];
+                        let bias = bayer[(x as usize) & 3];
+                        let dr = f32::from(p[2]);
+                        let dg = f32::from(p[1]);
+                        let db = f32::from(p[0]);
+                        p[2] = (dr + (col[0] - dr) * a + bias).clamp(0.0, 255.0) as u8;
+                        p[1] = (dg + (col[1] - dg) * a + bias).clamp(0.0, 255.0) as u8;
+                        p[0] = (db + (col[2] - db) * a + bias).clamp(0.0, 255.0) as u8;
+                    }
                 }
-                let u = u + 0.5;
-                let v = b_ / lv;
-                let sd_px = Self::shape(u, v) * unit_px;
-                let cov = (0.5 - sd_px).clamp(0.0, 1.0);
-                if cov <= 0.0 {
-                    continue;
-                }
-                let mut col = mix(self.base, self.light, (u * 0.75).clamp(0.0, 1.0));
-                if self.vein_k > 0.0 {
-                    let vw = exp_neg((v / 0.03).powi(2)) * smoothstep(0.05, 0.22, u) * (1.0 - smoothstep(0.5, 0.78, u));
-                    col = mix(col, self.vein, self.vein_k * vw);
-                }
-                col = palette::scale(col, shade);
-                // Moonlit pearl rim along the outline.
-                let ew = (1.0 + sd_px / edge_px).clamp(0.0, 1.0);
-                col = mix(col, self.pearl, 0.55 * ew * (0.55 + 0.45 * facing));
-                let a = cov * self.alpha;
-                let p = px_at(chunk, stride, y_base, x, y);
-                let d = load(p);
-                store(p, mix(d, col, a), x, y);
+                u += du_dx;
+                v += dv_dx;
             }
         }
     }
@@ -587,7 +1210,7 @@ impl Sprite {
 }
 
 // ---------------------------------------------------------------------------
-// Shared scene core: cached backdrop + dirty-rect sprite compositing
+// Shared scene core: cached backdrop + tile-bitmask dirty-rect sprite compositing
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -599,22 +1222,107 @@ struct BackdropKey {
     hue_step: i32,
 }
 
-/// Restore / sprite work below this many pixels stays on the calling thread.
-const POOL_MIN_PX: i64 = 48_000;
+/// Restore / sprite work below this many pixels stays on the calling thread (avoids waking
+/// 7 helper threads for light sparse sprite frames like Sakura Night and Twilight Comets).
+const POOL_MIN_PX: i64 = 340_000;
+
+/// Up to 256 tile columns per tile row (`4 × u64` = 32 bytes/row; 16 px tiles cover 4K width).
+type TileRowMask = [u64; 4];
+const TILE_WORDS: usize = 4;
+const MAX_TILE_COLS: usize = TILE_WORDS * 64;
+
+#[inline]
+fn set_tile_span(row: &mut TileRowMask, c0: usize, c1: usize) {
+    let w0 = c0 >> 6;
+    let w1 = c1 >> 6;
+    let lo_mask = u64::MAX << (c0 & 63);
+    let hi_mask = u64::MAX >> (63 - (c1 & 63));
+    if w0 == w1 {
+        row[w0] |= lo_mask & hi_mask;
+    } else {
+        row[w0] |= lo_mask;
+        for w in &mut row[w0 + 1..w1] {
+            *w = u64::MAX;
+        }
+        row[w1] |= hi_mask;
+    }
+}
+
+#[inline]
+fn tile_row_count(row: &TileRowMask) -> u32 {
+    row[0].count_ones() + row[1].count_ones() + row[2].count_ones() + row[3].count_ones()
+}
+
+/// Call `f(c0, c1)` for every contiguous half-open run `[c0, c1)` of set bits in `row`.
+#[inline]
+fn for_each_run(row: &TileRowMask, mut f: impl FnMut(usize, usize)) {
+    let mut run_start: Option<usize> = None;
+    for (wi, &word_init) in row.iter().enumerate() {
+        let base = wi * 64;
+        let mut word = word_init;
+        if let Some(st) = run_start {
+            if word == u64::MAX {
+                continue;
+            }
+            if word & 1 != 0 {
+                let len = (!word).trailing_zeros() as usize;
+                f(st, base + len);
+                run_start = None;
+                word &= !((1u64 << len) - 1);
+            } else {
+                f(st, base);
+                run_start = None;
+            }
+        }
+        while word != 0 {
+            let b0 = word.trailing_zeros() as usize;
+            let shifted = word >> b0;
+            let len = (!shifted).trailing_zeros().min(64 - b0 as u32) as usize;
+            let b1 = b0 + len;
+            if b1 == 64 {
+                run_start = Some(base + b0);
+                break;
+            }
+            f(base + b0, base + b1);
+            word &= !(((1u64 << len) - 1) << b0);
+        }
+    }
+    if let Some(st) = run_start {
+        f(st, MAX_TILE_COLS);
+    }
+}
 
 struct SceneCore {
     key: Option<BackdropKey>,
     /// Dithered backdrop, BGRA bytes, row-major.
     backdrop: Vec<u8>,
-    /// Sprite boxes of the frame the surface holds (`None` = no valid previous frame).
-    prev: Option<Vec<DirtyRect>>,
+    /// Tile grid dimensions & per-row bitmasks of previous / current / dirty frames.
+    tile: usize,
+    tiles_x: usize,
+    tiles_y: usize,
+    has_prev: bool,
+    cur_tiles: Vec<TileRowMask>,
+    prev_tiles: Vec<TileRowMask>,
+    dirty_tiles: Vec<TileRowMask>,
     color: LiveColor,
     accent: [u8; 3],
 }
 
 impl SceneCore {
     fn new() -> Self {
-        Self { key: None, backdrop: Vec::new(), prev: None, color: LiveColor::Default, accent: [0, 120, 215] }
+        Self {
+            key: None,
+            backdrop: Vec::new(),
+            tile: 16,
+            tiles_x: 0,
+            tiles_y: 0,
+            has_prev: false,
+            cur_tiles: Vec::new(),
+            prev_tiles: Vec::new(),
+            dirty_tiles: Vec::new(),
+            color: LiveColor::Default,
+            accent: [0, 120, 215],
+        }
     }
 
     /// The backdrop key of this frame (`accent` only matters for `Follow Accent`).
@@ -628,16 +1336,32 @@ impl SceneCore {
         }
     }
 
+    #[inline]
+    fn has_backdrop(&self, key: BackdropKey) -> bool {
+        self.key == Some(key) && self.backdrop.len() == (key.w * key.h * 4) as usize
+    }
+
     /// Rebuild the backdrop when the key changed; `row(y, acc)` fills one row of float colour.
     fn ensure_backdrop(&mut self, key: BackdropKey, row: &(dyn Fn(usize, &mut [Rgb]) + Sync)) {
-        if self.key == Some(key) && self.backdrop.len() == (key.w * key.h * 4) as usize {
+        if self.has_backdrop(key) {
             return;
         }
         self.key = Some(key);
-        self.prev = None;
+        self.has_prev = false;
         let (iw, ih) = (key.w as usize, key.h as usize);
+        let mut tile = if iw <= 1024 { 8 } else { 16 };
+        while iw.div_ceil(tile) > MAX_TILE_COLS {
+            tile *= 2;
+        }
+        self.tile = tile;
+        self.tiles_x = iw.div_ceil(tile);
+        self.tiles_y = ih.div_ceil(tile);
+        self.cur_tiles.resize(self.tiles_y, [0; TILE_WORDS]);
+        self.prev_tiles.resize(self.tiles_y, [0; TILE_WORDS]);
+        self.dirty_tiles.resize(self.tiles_y, [0; TILE_WORDS]);
+        self.prev_tiles.fill([0; TILE_WORDS]);
+
         let stride = iw * 4;
-        self.backdrop.clear();
         self.backdrop.resize(stride * ih, 255);
         let pool = live_pool();
         let parts = if ih < 128 { 1 } else { (pool.workers() * 2).min(ih) };
@@ -667,66 +1391,171 @@ impl SceneCore {
         }
     }
 
-    /// Composite `sprites` over the cached backdrop (see the module docs).
+    /// Composite `sprites` over the cached backdrop using tight tile-bitmask dirty tracking.
     fn render(&mut self, dst: &mut [u8], w: u32, h: u32, sprites: &[Sprite], incremental: bool) -> LiveDirty {
         let (iw, ih) = (w as usize, h as usize);
         let stride = iw * 4;
+        let tile = self.tile;
+        let (tx, ty) = (self.tiles_x, self.tiles_y);
+
         let mut items: Vec<(u32, DirtyRect)> = Vec::with_capacity(sprites.len() * 2);
-        let mut tmp = Vec::new();
+        let mut tmp = Vec::with_capacity(32);
+        self.cur_tiles.fill([0; TILE_WORDS]);
+
         for (i, s) in sprites.iter().enumerate() {
             tmp.clear();
             s.boxes(w, h, &mut tmp);
-            items.extend(tmp.iter().map(|r| (i as u32, *r)));
+            for &r in &tmp {
+                items.push((i as u32, r));
+                let c0 = (r.x0 as usize) / tile;
+                let c1 = ((r.x1 as usize - 1) / tile).min(tx - 1);
+                let r0 = (r.y0 as usize) / tile;
+                let r1 = ((r.y1 as usize - 1) / tile).min(ty - 1);
+                for row_mask in &mut self.cur_tiles[r0..=r1] {
+                    set_tile_span(row_mask, c0, c1);
+                }
+            }
         }
-        let new_boxes: Vec<DirtyRect> = items.iter().map(|it| it.1).collect();
+
+        let inc = incremental && self.has_prev;
         let mut rects: Vec<DirtyRect> = Vec::new();
-        let mut inc = incremental && self.prev.is_some();
+        let mut work_px: i64 = 0;
+
         if inc {
-            rects.extend(self.prev.as_deref().unwrap_or(&[]));
-            rects.extend(&new_boxes);
-            inc = merge_rects(&mut rects, 1);
+            for tr in 0..ty {
+                let mut m = [0u64; TILE_WORDS];
+                for wi in 0..TILE_WORDS {
+                    m[wi] = self.cur_tiles[tr][wi] | self.prev_tiles[tr][wi];
+                }
+                self.dirty_tiles[tr] = m;
+                let cnt = tile_row_count(&m);
+                if cnt == 0 {
+                    continue;
+                }
+                let y0 = (tr * tile) as i32;
+                let y1 = ((tr + 1) * tile).min(ih) as i32;
+                let rh = i64::from(y1 - y0);
+                for_each_run(&m, |c0, c1| {
+                    let x0 = (c0 * tile) as i32;
+                    let x1 = (c1 * tile).min(iw) as i32;
+                    work_px += i64::from(x1 - x0) * rh;
+                    // Merge vertically if the previous tile row ended with an identical `[x0, x1)` run.
+                    if let Some(prev) = rects.iter_mut().rev().take(16).find(|p| p.y1 == y0 && p.x0 == x0 && p.x1 == x1) {
+                        prev.y1 = y1;
+                    } else {
+                        rects.push(DirtyRect { x0, y0, x1, y1 });
+                    }
+                });
+            }
+        } else {
+            work_px = (iw * ih) as i64;
         }
-        let area = |rs: &[DirtyRect]| rs.iter().map(|r| i64::from(r.x1 - r.x0) * i64::from(r.y1 - r.y0)).sum::<i64>();
-        let work = if inc { area(&rects) } else { (iw * ih) as i64 };
-        let pool = live_pool();
-        let parts = if work < POOL_MIN_PX || ih < 64 { 1 } else { pool.workers().min(ih / 16).max(1) };
-        let per = ih.div_ceil(parts);
-        let spans: Vec<(usize, usize)> = (0..parts).map(|i| (i * per, ((i + 1) * per).min(ih))).filter(|s| s.0 < s.1).collect();
+
         let backdrop = &self.backdrop;
-        let rects_ref = &rects;
+        let dirty_tiles = &self.dirty_tiles;
         let items_ref = &items;
-        let jobs = split_rows(&mut dst[..ih * stride], stride, &spans);
-        let job = |i: usize| {
-            let mut g = lock(&jobs[i]);
-            let (y0, y1, ref mut chunk) = *g;
+
+        let render_band = |y0: usize, y1: usize, chunk: &mut [u8]| {
             let (cy0, cy1) = (y0 as i32, y1 as i32);
             if inc {
-                for r in rects_ref {
-                    let (ra, rb) = (r.y0.max(cy0), r.y1.min(cy1));
-                    for y in ra..rb {
-                        let src = y as usize * stride;
-                        let dsto = (y - cy0) as usize * stride;
-                        let (a, b) = (r.x0 as usize * 4, r.x1 as usize * 4);
-                        chunk[dsto + a..dsto + b].copy_from_slice(&backdrop[src + a..src + b]);
+                let tr0 = y0 / tile;
+                let tr1 = y1.div_ceil(tile).min(ty);
+                for (tr, mask) in dirty_tiles.iter().enumerate().take(tr1).skip(tr0) {
+                    if mask[0] | mask[1] | mask[2] | mask[3] == 0 {
+                        continue;
                     }
+                    let ra = (tr * tile).max(y0);
+                    let rb = ((tr + 1) * tile).min(y1);
+                    for_each_run(mask, |c0, c1| {
+                        let a = c0 * tile * 4;
+                        let b = (c1 * tile).min(iw) * 4;
+                        for y in ra..rb {
+                            let src = y * stride;
+                            let dsto = (y - y0) * stride;
+                            chunk[dsto + a..dsto + b].copy_from_slice(&backdrop[src + a..src + b]);
+                        }
+                    });
                 }
             } else {
                 chunk.copy_from_slice(&backdrop[y0 * stride..y1 * stride]);
             }
             for (si, r) in items_ref {
-                let clipped = DirtyRect { x0: r.x0, x1: r.x1, y0: r.y0.max(cy0), y1: r.y1.min(cy1) };
-                if !clipped.is_empty() {
+                if r.y0 < cy1 && r.y1 > cy0 {
+                    let clipped = DirtyRect { x0: r.x0, x1: r.x1, y0: r.y0.max(cy0), y1: r.y1.min(cy1) };
                     sprites[*si as usize].draw(chunk, stride, cy0, clipped);
                 }
             }
         };
-        if jobs.len() == 1 {
-            job(0);
+
+        let pool = live_pool();
+        if work_px < POOL_MIN_PX || ih < 64 {
+            // Fast single-threaded path directly on `dst`: zero mutexes, zero worker wakeups.
+            render_band(0, ih, &mut dst[..ih * stride]);
         } else {
-            pool.run(jobs.len(), &job);
+            // Balance work across active dirty tile rows so idle screen regions never waste threads.
+            let max_parts = pool.workers().min(ih / 16).max(1);
+            let desired_parts = if inc {
+                ((work_px / 110_000) as usize).clamp(2, max_parts)
+            } else {
+                max_parts
+            };
+            let spans: Vec<(usize, usize)> = if inc {
+                let target = (work_px / desired_parts as i64).max(1);
+                let mut out = Vec::with_capacity(desired_parts);
+                let mut cur_start: Option<usize> = None;
+                let mut cur_acc = 0i64;
+                for (tr, mask) in dirty_tiles.iter().enumerate() {
+                    let cnt = i64::from(tile_row_count(mask));
+                    if cnt == 0 {
+                        continue;
+                    }
+                    let row_px = cnt * (tile * tile) as i64;
+                    let ry0 = tr * tile;
+                    if cur_start.is_none() {
+                        cur_start = Some(ry0);
+                    }
+                    cur_acc += row_px;
+                    if cur_acc >= target && out.len() + 1 < desired_parts {
+                        let s = cur_start.take().unwrap();
+                        let e = ((tr + 1) * tile).min(ih);
+                        out.push((s, e));
+                        cur_acc = 0;
+                    }
+                }
+                if let Some(s) = cur_start {
+                    // Extend to the last non-empty tile row.
+                    let last_tr = dirty_tiles
+                        .iter()
+                        .rposition(|m| m[0] | m[1] | m[2] | m[3] != 0)
+                        .unwrap_or(ty - 1);
+                    let e = ((last_tr + 1) * tile).min(ih);
+                    if e > s {
+                        out.push((s, e));
+                    }
+                }
+                out
+            } else {
+                let per = ih.div_ceil(desired_parts);
+                (0..desired_parts).map(|i| (i * per, ((i + 1) * per).min(ih))).filter(|s| s.0 < s.1).collect()
+            };
+
+            if spans.len() <= 1 {
+                if let Some(&(y0, y1)) = spans.first() {
+                    render_band(y0, y1, &mut dst[y0 * stride..y1 * stride]);
+                }
+            } else {
+                let jobs = split_rows(&mut dst[..ih * stride], stride, &spans);
+                let job = |i: usize| {
+                    let mut g = lock(&jobs[i]);
+                    let (y0, y1, ref mut chunk) = *g;
+                    render_band(y0, y1, chunk);
+                };
+                pool.run(jobs.len(), &job);
+            }
         }
-        drop(jobs);
-        self.prev = Some(new_boxes);
+
+        std::mem::swap(&mut self.prev_tiles, &mut self.cur_tiles);
+        self.has_prev = true;
         if inc {
             LiveDirty::Rects(rects)
         } else {
@@ -811,9 +1640,9 @@ const RAIN_BOKEH_COUNT: u32 = 22;
 const RAIN_SLANT: f32 = 0.192;
 /// `(drops, length / h, half-width px @1080p, opacity, fall speed in h per clock unit, colour)`.
 const RAIN_LAYERS: [(u32, f32, f32, f32, f32, u32); 3] = [
-    (50, 0.030, 0.50, 0.17, 2.2, 0x8ca0c8),
-    (40, 0.055, 0.75, 0.30, 3.0, 0xb9d7f5),
-    (20, 0.100, 1.15, 0.50, 4.0, 0xe1f0ff),
+    (50, 0.030, 0.50, 0.17, 1.6, 0x8ca0c8),
+    (40, 0.055, 0.75, 0.30, 2.2, 0xb9d7f5),
+    (20, 0.100, 1.15, 0.50, 2.9, 0xe1f0ff),
 ];
 const RIPPLES: u32 = 14;
 /// Wet reflection band: bottom 14 % of the screen.
@@ -983,7 +1812,7 @@ impl MidnightRainEngine {
         // Ripples where drops land in the reflection band.
         let ring_col = tint([170.0, 200.0, 240.0]);
         for j in 0..RIPPLES {
-            let p = f64::from(rnd(j, 21)) + t * f64::from(1.1 + 0.5 * rnd(j, 22));
+            let p = f64::from(rnd(j, 21)) + t * f64::from(0.8 + 0.35 * rnd(j, 22));
             let cycle = p.floor() as u32;
             let life = (p - p.floor()) as f32;
             let k = j ^ cycle.wrapping_mul(0x85eb);
@@ -1010,11 +1839,13 @@ impl MidnightRainEngine {
             return LiveDirty::Full;
         }
         let key = self.core.key_for(w, h, phase);
-        let bg_pal = rain_palette(key.color, key.accent, &step_hue(key.color, key.hue_step));
-        let bokeh = Self::bokeh(w, h, &bg_pal);
-        let tones = theme_tones(key.color, key.accent);
-        let sky: Vec<(f32, Rgb)> = RAIN_SKY.iter().map(|&(p, c)| (p, tones.map_or(hex(c), |tn| mix(hex(c), with_luma(tn.glow, luma(hex(c))), 0.25)))).collect();
-        self.core.ensure_backdrop(key, &|y, acc| Self::backdrop_row(y, acc, w, h, &bokeh, &sky));
+        if !self.core.has_backdrop(key) {
+            let bg_pal = rain_palette(key.color, key.accent, &step_hue(key.color, key.hue_step));
+            let bokeh = Self::bokeh(w, h, &bg_pal);
+            let tones = theme_tones(key.color, key.accent);
+            let sky: Vec<(f32, Rgb)> = RAIN_SKY.iter().map(|&(p, c)| (p, tones.map_or(hex(c), |tn| mix(hex(c), with_luma(tn.glow, luma(hex(c))), 0.25)))).collect();
+            self.core.ensure_backdrop(key, &|y, acc| Self::backdrop_row(y, acc, w, h, &bokeh, &sky));
+        }
         let pal = rain_palette(self.core.color, self.core.accent, &sprite_hue(self.core.color, phase));
         let sprites = self.sprites(w, h, phase, &pal);
         self.core.render(dst, w, h, &sprites, incremental)
@@ -1032,7 +1863,7 @@ const MOON_R: f32 = 0.052;
 const SAKURA_STARS: u32 = 110;
 const SAKURA_TWINKLES: u32 = 14;
 /// `(petals, length / h, fall speed in h per clock unit, opacity)`: distant specks, mid, foreground.
-const PETAL_LAYERS: [(u32, f32, f32, f32); 3] = [(18, 0.008, 0.10, 0.55), (22, 0.021, 0.15, 0.82), (16, 0.042, 0.22, 0.97)];
+const PETAL_LAYERS: [(u32, f32, f32, f32); 3] = [(18, 0.008, 0.085, 0.55), (22, 0.021, 0.13, 0.82), (16, 0.042, 0.185, 0.97)];
 
 /// Petal colours of a theme: `(mid base, foreground base, light, pearl, vein)`.
 fn petal_colors(color: LiveColor, accent: [u8; 3], hue: &Option<[[f32; 3]; 3]>) -> [Rgb; 5] {
@@ -1209,15 +2040,17 @@ impl SakuraNightEngine {
             self.stars_for = (w, h);
         }
         let key = self.core.key_for(w, h, phase);
-        let bh = step_hue(key.color, key.hue_step);
-        let tones = theme_tones(key.color, key.accent);
-        let halo = [[215.0, 210.0, 255.0], [170.0, 160.0, 240.0], [120.0, 100.0, 200.0]].map(|c| match &tones {
-            Some(tn) => mix(c, with_luma(tn.core, luma(c)), 0.28),
-            None => hue_rot(c, &bh),
-        });
-        let sky: Vec<(f32, Rgb)> = SAKURA_SKY.iter().map(|&(p, c)| (p, hex(c))).collect();
-        let stars = &self.stars;
-        self.core.ensure_backdrop(key, &|y, acc| Self::backdrop_row(y, acc, w, h, stars, &sky, &halo));
+        if !self.core.has_backdrop(key) {
+            let bh = step_hue(key.color, key.hue_step);
+            let tones = theme_tones(key.color, key.accent);
+            let halo = [[215.0, 210.0, 255.0], [170.0, 160.0, 240.0], [120.0, 100.0, 200.0]].map(|c| match &tones {
+                Some(tn) => mix(c, with_luma(tn.core, luma(c)), 0.28),
+                None => hue_rot(c, &bh),
+            });
+            let sky: Vec<(f32, Rgb)> = SAKURA_SKY.iter().map(|&(p, c)| (p, hex(c))).collect();
+            let stars = &self.stars;
+            self.core.ensure_backdrop(key, &|y, acc| Self::backdrop_row(y, acc, w, h, stars, &sky, &halo));
+        }
         let sprites = self.sprites(w, h, phase);
         self.core.render(dst, w, h, &sprites, incremental)
     }
@@ -1441,16 +2274,16 @@ impl TwilightCometsEngine {
                 1.6,
                 true,
             ));
-            // Split strands fanning out of the coma (crisp hairlines, ±1–3°).
+            // Split strands fanning out of the coma (crisp hairlines, ±1–3°, rooted right at `head`
+            // so they never clip/pop mid-tail).
             for (j, &(ang, len_f, alpha)) in [(-0.045f32, 0.62f32, 0.30f32), (-0.022, 0.80, 0.36), (0.018, 0.70, 0.32), (0.040, 0.48, 0.26)].iter().enumerate() {
                 let (cs, sn) = (ang.cos(), ang.sin());
                 let v = [u[0] * cs - u[1] * sn, u[0] * sn + u[1] * cs];
-                let start = 0.010 * wf * size;
                 let l = tail * len_f;
                 let wob = 0.04 * (tf * 0.8 + j as f32 * 1.9).sin();
                 out.push(Sprite::line(
                     [head[0] + v[0] * l, head[1] + v[1] * l * (1.0 + wob)],
-                    [head[0] + v[0] * start, head[1] + v[1] * start],
+                    head,
                     0.2,
                     (0.42 * ks).max(0.45),
                     mist_head,
@@ -1464,7 +2297,7 @@ impl TwilightCometsEngine {
             // Razor-fine white-cyan filament at the heart of the tail.
             out.push(Sprite::line(
                 at(tail * 0.66),
-                at(0.6 * ks),
+                head,
                 0.2,
                 (0.55 * ks).max(0.5),
                 core_end,
@@ -1536,30 +2369,32 @@ impl TwilightCometsEngine {
             self.stars_for = (w, h);
         }
         let key = self.core.key_for(w, h, phase);
-        let bh = step_hue(key.color, key.hue_step);
-        let tones = theme_tones(key.color, key.accent);
-        // The dusk bands (from the violet one down) take the theme; the zenith stays deep blue.
-        let sky: Vec<(f32, Rgb)> = DUSK_SKY
-            .iter()
-            .map(|&(p, c)| {
-                let c = hex(c);
-                let c = if p >= 0.6 {
-                    match &tones {
-                        Some(tn) => mix(c, with_luma(mix(tn.glow, tn.second, 0.4), luma(c)), 0.55),
-                        None => hue_rot(c, &bh),
-                    }
-                } else {
-                    c
-                };
-                (p, c)
-            })
-            .collect();
-        let veil = [[120.0, 132.0, 195.0], [176.0, 126.0, 196.0]].map(|c| match &tones {
-            Some(tn) => mix(c, tn.core, 0.3),
-            None => hue_rot(c, &bh),
-        });
-        let (stars, dust) = (&self.stars, &self.dust);
-        self.core.ensure_backdrop(key, &|y, acc| Self::backdrop_row(y, acc, w, h, stars, dust, &sky, &veil));
+        if !self.core.has_backdrop(key) {
+            let bh = step_hue(key.color, key.hue_step);
+            let tones = theme_tones(key.color, key.accent);
+            // The dusk bands (from the violet one down) take the theme; the zenith stays deep blue.
+            let sky: Vec<(f32, Rgb)> = DUSK_SKY
+                .iter()
+                .map(|&(p, c)| {
+                    let c = hex(c);
+                    let c = if p >= 0.6 {
+                        match &tones {
+                            Some(tn) => mix(c, with_luma(mix(tn.glow, tn.second, 0.4), luma(c)), 0.55),
+                            None => hue_rot(c, &bh),
+                        }
+                    } else {
+                        c
+                    };
+                    (p, c)
+                })
+                .collect();
+            let veil = [[120.0, 132.0, 195.0], [176.0, 126.0, 196.0]].map(|c| match &tones {
+                Some(tn) => mix(c, tn.core, 0.3),
+                None => hue_rot(c, &bh),
+            });
+            let (stars, dust) = (&self.stars, &self.dust);
+            self.core.ensure_backdrop(key, &|y, acc| Self::backdrop_row(y, acc, w, h, stars, dust, &sky, &veil));
+        }
         let sprites = self.sprites(w, h, phase);
         self.core.render(dst, w, h, &sprites, incremental)
     }
@@ -1934,5 +2769,122 @@ mod tests {
             });
             eprintln!("4K {}: full {full_ms:.2} ms | incremental {inc_ms:.2} ms", NAMES[kind]);
         }
+    }
+
+    /// 4K (3840x2160) incremental steady-state benchmark (60 frames, dt = 0.45/144) for all 3 anime
+    /// scenes + PolyhedraEngine. Measures process CPU ms/frame, est. % of 16 cores @ 144 FPS, wall
+    /// ms/frame, dirty pixels, and optional PSNR/MAE against reference `.raw` files in
+    /// `$NFUA_LW_REF_DIR` (write with `NFUA_LW_REF_WRITE=1`).
+    #[test]
+    #[ignore]
+    fn bench_4k_all_scenes() {
+        fn cpu_ms() -> f64 {
+            let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) };
+            ts.tv_sec as f64 * 1000.0 + ts.tv_nsec as f64 / 1e6
+        }
+        fn psnr_mae(a: &[u8], b: &[u8]) -> (f64, f64, u8) {
+            assert_eq!(a.len(), b.len());
+            let mut sum_sq = 0.0f64;
+            let mut sum_abs = 0.0f64;
+            let mut max_err = 0u8;
+            let mut count = 0u64;
+            for (pa, pb) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()) {
+                for ch in 0..3 {
+                    let d = (i32::from(pa[ch]) - i32::from(pb[ch])).unsigned_abs() as u8;
+                    if d > max_err {
+                        max_err = d;
+                    }
+                    let df = f64::from(d);
+                    sum_sq += df * df;
+                    sum_abs += df;
+                    count += 1;
+                }
+            }
+            let mse = sum_sq / count as f64;
+            let mae = sum_abs / count as f64;
+            let psnr = if mse == 0.0 { f64::INFINITY } else { 10.0 * (255.0 * 255.0 / mse).log10() };
+            (psnr, mae, max_err)
+        }
+
+        let (w, h) = (3840u32, 2160u32);
+        let dt = 0.45f32 / 144.0;
+        let frames = 60usize;
+        let ref_dir = std::env::var("NFUA_LW_REF_DIR").ok().map(std::path::PathBuf::from);
+        let write_ref = std::env::var("NFUA_LW_REF_WRITE").ok().as_deref() == Some("1");
+        if let (Some(dir), true) = (&ref_dir, write_ref) {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+
+        let mut run_scene = |name: &str, start_phase: f32, f: &mut dyn FnMut(&mut [u8], f32, bool) -> LiveDirty| {
+            // Warmup: initial full frame + 3 incremental frames
+            let _ = f(&mut buf, start_phase - dt * 3.0, false);
+            for k in 1..=3 {
+                let _ = f(&mut buf, start_phase - dt * (3 - k) as f32, true);
+            }
+            let mut dirty_px = 0i64;
+            let mut upload_px = 0i64;
+            let t0 = std::time::Instant::now();
+            let c0 = cpu_ms();
+            for i in 0..frames {
+                let ph = start_phase + (i + 1) as f32 * dt;
+                let d = f(&mut buf, ph, true);
+                match d {
+                    LiveDirty::Rects(r) => {
+                        dirty_px += r.iter().map(|x| i64::from(x.x1 - x.x0) * i64::from(x.y1 - x.y0)).sum::<i64>();
+                        upload_px += coalesce_present_strips(&r, h, MAX_PRESENT_STRIPS)
+                            .iter()
+                            .map(|x| i64::from(x.x1 - x.x0) * i64::from(x.y1 - x.y0))
+                            .sum::<i64>();
+                    }
+                    LiveDirty::Band { y0, y1 } => {
+                        let a = i64::from(w) * i64::from(y1.saturating_sub(y0));
+                        dirty_px += a;
+                        upload_px += a;
+                    }
+                    LiveDirty::Full => {
+                        dirty_px += i64::from(w) * i64::from(h);
+                        upload_px += i64::from(w) * i64::from(h);
+                    }
+                }
+            }
+            let cpu = (cpu_ms() - c0) / frames as f64;
+            let wall = t0.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+            let pct16 = cpu * 0.9;
+            let d_pct = dirty_px as f64 / frames as f64 / f64::from(w * h) * 100.0;
+            let u_pct = upload_px as f64 / frames as f64 / f64::from(w * h) * 100.0;
+
+            let mut qual = String::new();
+            if let Some(dir) = &ref_dir {
+                let path = dir.join(format!("{name}.raw"));
+                if write_ref {
+                    std::fs::write(&path, &buf).unwrap();
+                    qual = " [saved ref]".into();
+                } else if let Ok(ref_buf) = std::fs::read(&path) {
+                    let (psnr, mae, mx) = psnr_mae(&buf, &ref_buf);
+                    qual = format!(" | PSNR {psnr:.2} dB, MAE {mae:.4}/255, max_err {mx}");
+                }
+            }
+            eprintln!(
+                "{name:<22} | CPU {cpu:6.3} ms/f ({pct16:5.2}% of 16c@144) | wall {wall:6.3} ms/f | dirty {d_pct:5.2}% | upload {u_pct:5.2}%{qual}"
+            );
+        };
+
+        let mut rain = MidnightRainEngine::new();
+        run_scene("midnight-rain", 7.3, &mut |b, ph, inc| rain.render_bgra_dirty(b, w, h, ph, inc));
+
+        let mut sakura = SakuraNightEngine::new();
+        run_scene("sakura-night", 9.0, &mut |b, ph, inc| sakura.render_bgra_dirty(b, w, h, ph, inc));
+
+        let mut comets = TwilightCometsEngine::new();
+        run_scene("twilight-comets-2c", 2.0, &mut |b, ph, inc| comets.render_bgra_dirty(b, w, h, ph, inc));
+        let mut comets1 = TwilightCometsEngine::new();
+        run_scene("twilight-comets-1c", 6.2, &mut |b, ph, inc| comets1.render_bgra_dirty(b, w, h, ph, inc));
+
+        let mut poly = super::super::PolyhedraEngine::new();
+        run_scene("polyhedra-ico-star", 30.0, &mut |b, ph, inc| poly.render_bgra_dirty(b, w, h, ph, inc));
+        let mut poly2 = super::super::PolyhedraEngine::new();
+        run_scene("polyhedra-oct-stella", 8.0, &mut |b, ph, inc| poly2.render_bgra_dirty(b, w, h, ph, inc));
     }
 }

@@ -5,7 +5,7 @@
 //! 3. Optional `lg-laptop` 4-level `fan_mode` detection (`/sys/devices/platform/lg-laptop/fan_mode`).
 //!
 //! Respects `$NFUA_POWER_SYSROOT` (default `/`) for isolated testing and enforces a strict
-//! read-only gate inside agent automation sessions (`CLAUDE*` / `NFUA_AUTOMATION`).
+//! read-only gate inside agent automation sessions (agent-session env / `NFUA_AUTOMATION`).
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -143,25 +143,57 @@ pub fn sysroot(explicit: Option<&Path>) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
+/// True when this process runs for an automation session: its own environment carries agent
+/// markers, or one of its ancestors does (so `env -i nfua-power --do shutdown` launched from such
+/// a session is still recognised). Hidden test runs may opt out with
+/// `NFUA_ALLOW_AUTOMATION_WRITE=1`.
 pub fn in_automation() -> bool {
     if (cfg!(test) || crate::power::in_test())
         && env::var("NFUA_ALLOW_AUTOMATION_WRITE").ok().as_deref() == Some("1")
     {
         return false;
     }
-    for (k, v) in env::vars() {
-        if v.is_empty() {
-            continue;
-        }
-        if k.starts_with("CLAUDE")
-            || k.starts_with("ANTIGRAVITY_")
-            || k.starts_with("AGY_")
-            || (k == "NFUA_AUTOMATION" && v != "0")
-        {
-            return true;
-        }
+    env_is_automation(env::vars_os()) || ancestry_is_automation()
+}
+
+/// `true` if any non-empty variable of an environment marks an agent session.
+fn env_is_automation(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> bool {
+    vars.into_iter().any(|(k, v)| {
+        !v.is_empty() && nfua_common_rs::agent_gate::is_agent_env_pair(k.as_encoded_bytes(), v.as_encoded_bytes())
+    })
+}
+
+/// [`ancestry_is_automation_in`] for the real `/proc`, evaluated once per process (the
+/// launching ancestry never changes meaningfully after start).
+fn ancestry_is_automation() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        // SAFETY: `getppid` has no preconditions.
+        let ppid = unsafe { libc::getppid() };
+        ancestry_is_automation_in(Path::new("/proc"), u32::try_from(ppid).unwrap_or(0))
+    })
+}
+
+/// Walk the ancestors of a process whose parent is `ppid` (shared ancestry-aware IPC gate).
+/// A process reparented to init (`ppid <= 1`) has no launching session left and is not marked;
+/// a parent whose environment cannot be read counts as automation unless it is a system
+/// boundary: root-owned (a login manager) or the user's own `systemd --user`, which Linux marks
+/// non-dumpable (so `nfua-power.service` started by it is not refused).
+pub(crate) fn ancestry_is_automation_in(proc_root: &Path, ppid: u32) -> bool {
+    if ppid <= 1 {
+        return false;
     }
-    false
+    let dir = proc_root.join(ppid.to_string());
+    if fs::read(dir.join("environ")).is_err() {
+        let root_owned = fs::read_to_string(dir.join("status")).ok().is_some_and(|t| {
+            t.lines()
+                .find_map(|l| l.strip_prefix("Uid:"))
+                .and_then(|r| r.split_whitespace().next())
+                == Some("0")
+        });
+        return !(root_owned || nfua_common_rs::ipc::is_user_service_manager_in(&dir));
+    }
+    nfua_common_rs::ipc::peer_is_automation_in(proc_root, ppid, std::process::id())
 }
 
 fn write_gate() -> Option<String> {
@@ -248,7 +280,7 @@ fn helperd_fan_available(explicit_root: Option<&Path>) -> bool {
     if custom_sysroot {
         let test_bus = env::var("DBUS_SYSTEM_BUS_ADDRESS")
             .ok()
-            .filter(|s| !s.is_empty() && !s.contains("/run/dbus"))
+            .filter(|s| crate::power::is_private_bus_address(s))
             .is_some();
         if !test_bus {
             return false;
@@ -789,6 +821,29 @@ pub fn sync_for_plan(
     fan_boost: &str,
     vendor_mode: &str,
 ) -> Value {
+    sync_for_plan_opts(plan, explicit_root, probe, fan_boost, vendor_mode, true)
+}
+
+/// Background-safe variant used by `nfua-powerd::apply_all`: never triggers `auth_admin`
+/// `ChargeLimit1.SetFanProfile` opportunistically when sysfs `fan_mode` is not directly writable.
+pub fn sync_for_plan_background(
+    plan: &str,
+    explicit_root: Option<&Path>,
+    probe: bool,
+    fan_boost: &str,
+    vendor_mode: &str,
+) -> Value {
+    sync_for_plan_opts(plan, explicit_root, probe, fan_boost, vendor_mode, false)
+}
+
+fn sync_for_plan_opts(
+    plan: &str,
+    explicit_root: Option<&Path>,
+    probe: bool,
+    fan_boost: &str,
+    vendor_mode: &str,
+    allow_privileged_helper: bool,
+) -> Value {
     if let Some(why) = write_gate() {
         return json!({"ok": false, "refused": why, "tier": Value::Null});
     }
@@ -828,7 +883,10 @@ pub fn sync_for_plan(
     }
 
     let mut t3_res = Value::Null;
-    if info.vendor_fan.available && info.vendor_fan.writable {
+    let can_write_vendor = info.vendor_fan.available
+        && (is_writable(&info.vendor_fan.path)
+            || (allow_privileged_helper && info.vendor_fan.writable));
+    if can_write_vendor {
         let target_v = if vendor_mode == "auto" {
             plan_to_lg_fan_mode(plan).map(|n| n.to_string())
         } else {
@@ -856,4 +914,100 @@ pub fn sync_for_plan(
         "fan_boost": t2_res,
         "vendor_fan": t3_res,
     })
+
+}
+
+#[cfg(test)]
+mod ancestry_tests {
+    use super::*;
+
+    fn fake_proc(base: &Path, pid: u32, ppid: u32, comm: &str, environ: Option<&[u8]>, uid: u32) {
+        let d = base.join(pid.to_string());
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("stat"), format!("{pid} ({comm}) S {ppid} 0 0")).unwrap();
+        fs::write(d.join("comm"), format!("{comm}\n")).unwrap();
+        fs::write(
+            d.join("status"),
+            format!("Name:\t{comm}\nPPid:\t{ppid}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
+        )
+        .unwrap();
+        if let Some(e) = environ {
+            fs::write(d.join("environ"), e).unwrap();
+        }
+    }
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let base = std::env::temp_dir().join(format!("nfua-power-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        base
+    }
+
+    /// `nfua-power --daemon` as `nfua-power.service`: its parent is `systemd --user`, whose
+    /// `environ` is unreadable (non-dumpable) although it runs as the same user.
+    #[test]
+    fn user_service_manager_parent_is_not_automation() {
+        let base = scratch("user-systemd");
+        fake_proc(&base, 1367, 1, "systemd", None, 1000);
+        fs::write(base.join("1367/cmdline"), b"/usr/lib/systemd/systemd\0--user\0").unwrap();
+        assert!(!ancestry_is_automation_in(&base, 1367));
+        fs::write(base.join("1367/cmdline"), b"/lib/systemd/systemd\0--user\0").unwrap();
+        assert!(!ancestry_is_automation_in(&base, 1367));
+        // Same shape but not the real service manager: still fails closed.
+        fs::write(base.join("1367/cmdline"), b"/home/u/systemd\0--user\0").unwrap();
+        assert!(ancestry_is_automation_in(&base, 1367));
+        fake_proc(&base, 1368, 900, "systemd", None, 1000);
+        fs::write(base.join("1368/cmdline"), b"/usr/lib/systemd/systemd\0--user\0").unwrap();
+        assert!(ancestry_is_automation_in(&base, 1368), "a nested 'systemd' is not the session boundary");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unreadable_same_user_shell_still_fails_closed() {
+        let base = scratch("bash");
+        fake_proc(&base, 800, 1, "bash", None, 1000);
+        fs::write(base.join("800/cmdline"), b"/usr/lib/systemd/systemd\0--user\0").unwrap();
+        assert!(ancestry_is_automation_in(&base, 800));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn agent_markers_still_refuse() {
+        // On ourselves.
+        let os = |k: &str, v: &str| (std::ffi::OsString::from(k), std::ffi::OsString::from(v));
+        assert!(env_is_automation([os("HOME", "/h"), os("NFUA_AGENT_READONLY", "1")]));
+        assert!(!env_is_automation([os("HOME", "/h"), os("NFUA_AGENT_READONLY", "")]));
+        assert!(!env_is_automation([os("HOME", "/h"), os("DISPLAY", ":0")]));
+        // On a readable ancestor, even with `systemd --user` further up.
+        let base = scratch("agent");
+        fake_proc(&base, 1367, 1, "systemd", None, 1000);
+        fs::write(base.join("1367/cmdline"), b"/usr/lib/systemd/systemd\0--user\0").unwrap();
+        fake_proc(&base, 900, 1367, "bash", Some(b"NFUA_AGENT_READONLY=1\0HOME=/h\0"), 1000);
+        fake_proc(&base, 901, 900, "env", Some(b""), 1000);
+        assert!(ancestry_is_automation_in(&base, 900));
+        assert!(ancestry_is_automation_in(&base, 901));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn launching_ancestry_marks_an_emptied_environment() {
+        let base = std::env::temp_dir().join(format!("nfua-power-ancestry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        // marked shell (300) -> env -i wrapper (400) -> us
+        fake_proc(&base, 300, 200, "bash", Some(b"NFUA_AGENT_READONLY=1\0HOME=/h\0"), 1000);
+        fake_proc(&base, 200, 100, "systemd", Some(b"HOME=/h\0"), 1000);
+        fake_proc(&base, 400, 300, "env", Some(b""), 1000);
+        assert!(ancestry_is_automation_in(&base, 400));
+        // clean session: shell started by the session manager under systemd
+        fake_proc(&base, 500, 200, "bash", Some(b"HOME=/h\0"), 1000);
+        assert!(!ancestry_is_automation_in(&base, 500));
+        // reparented to init: no launching session left
+        assert!(!ancestry_is_automation_in(&base, 1));
+        // unreadable root-owned parent (login manager) is the boundary
+        fake_proc(&base, 600, 1, "lightdm", None, 0);
+        assert!(!ancestry_is_automation_in(&base, 600));
+        // unreadable parent of the same user fails closed
+        fake_proc(&base, 700, 1, "mystery", None, 1000);
+        assert!(ancestry_is_automation_in(&base, 700));
+        let _ = fs::remove_dir_all(&base);
+    }
 }

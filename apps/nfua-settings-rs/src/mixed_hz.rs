@@ -76,8 +76,7 @@ impl RandrOutput {
         !self.name.trim().is_empty()
             && self.width > 0
             && self.height > 0
-            && self.refresh_hz.is_finite()
-            && self.refresh_hz > 0.0
+            && nfua_common_rs::display_hz::sane_hz(self.refresh_hz)
     }
 
     fn pixel_area(&self) -> u64 {
@@ -243,7 +242,7 @@ fn is_safe_temp_path(path: &Path) -> bool {
     path.starts_with("/tmp") || path.starts_with(env::temp_dir())
 }
 
-/// True when `target` points outside temp space while running inside a test/CLAUDE sandbox.
+/// True when `target` points outside temp space while running inside a test/agent sandbox.
 pub fn is_live_write_blocked(target: &Path) -> bool {
     !is_safe_temp_path(target)
         && (cfg!(test) || backends::is_sandboxed() || paths::in_test() || paths::in_automation())
@@ -312,7 +311,7 @@ pub enum SyncPersistOutcome {
 /// Generate & atomically persist `<config_dir>/environment.d/60-nfua-display-sync.conf`
 /// when `pin_enabled && mixed_hz`, or remove any stale drop-in otherwise.
 ///
-/// Strictly refuses writes outside temp dirs during tests / `CLAUDE*` / automation sessions.
+/// Strictly refuses writes outside temp dirs during tests / agent / automation sessions.
 pub fn persist_sync_dropin_at(
     config_dir: &Path,
     outputs: &[RandrOutput],
@@ -471,14 +470,11 @@ pub fn probe_randr_outputs(conn: &RustConnection, root: Window) -> Vec<RandrOutp
         .map(|r| r.output)
         .unwrap_or(0);
 
+    // Exact rate as xrandr shows it (DoubleScan / Interlace aware). An unknown rate stays 0 so
+    // `is_active` leaves the output out instead of guessing 60 Hz.
     let mut mode_info = std::collections::HashMap::new();
     for m in &res.modes {
-        let tot = f64::from(m.htotal) * f64::from(m.vtotal);
-        let hz = if tot > 0.0 {
-            f64::from(m.dot_clock) / tot
-        } else {
-            60.0
-        };
+        let hz = nfua_common_rs::display_hz::mode_refresh_hz(m).unwrap_or(0.0);
         mode_info.insert(m.id, (u32::from(m.width), u32::from(m.height), hz));
     }
 
@@ -516,9 +512,9 @@ pub fn probe_randr_outputs(conn: &RustConnection, root: Window) -> Vec<RandrOutp
         let portrait = matches!(rotation, "left" | "right");
         let (mode_w, mode_h, hz) = mode_info.get(&crtc.mode).copied().unwrap_or_else(|| {
             if portrait {
-                (u32::from(crtc.height), u32::from(crtc.width), 60.0)
+                (u32::from(crtc.height), u32::from(crtc.width), 0.0)
             } else {
-                (u32::from(crtc.width), u32::from(crtc.height), 60.0)
+                (u32::from(crtc.width), u32::from(crtc.height), 0.0)
             }
         });
         let name = String::from_utf8_lossy(&info.name).into_owned();
@@ -917,6 +913,15 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn unknown_or_corrupt_rates_never_count_as_active() {
+        assert!(RandrOutput::new("DP-0", 1920, 1080, 4000.0, false).is_active());
+        assert!(RandrOutput::new("DP-0", 1920, 1080, 100_000.0, false).is_active());
+        for hz in [0.0, -1.0, f64::NAN, f64::INFINITY, 100_001.0] {
+            assert!(!RandrOutput::new("DP-0", 1920, 1080, hz, false).is_active(), "{hz}");
+        }
+    }
 
     fn make_temp_config_dir(tag: &str) -> PathBuf {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);

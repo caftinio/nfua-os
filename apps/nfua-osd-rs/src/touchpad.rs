@@ -331,8 +331,7 @@ mod tests {
 
     #[test]
     fn test_udev_touchpad_name_and_session_persistence() {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev_udev = env::var_os("NFUA_OSD_UDEV_DATA");
         let prev_sys = env::var_os("NFUA_OSD_SYSFS");
         let prev_cfg = env::var_os("XDG_CONFIG_HOME");

@@ -114,7 +114,7 @@ impl Sandbox {
         env.insert("NFUA_HARNESS".into(), "1".into());
         env.insert("NFUA_CLEANUP_UNAME".into(), "6.8.0-50-generic".into());
         if !clean_env {
-            env.insert("CLAUDE_SESSION".into(), "1".into());
+            env.insert("NFUA_AGENT_READONLY".into(), "1".into());
         }
         for (k, v) in extra_env {
             env.insert((*k).to_string(), (*v).to_string());
@@ -345,6 +345,7 @@ fn test_automation_gate_refuses_clean_and_sense_writes() {
         "ANTIGRAVITY_AGENT",
         "AGY_TEST",
         "NFUA_AUTOMATION",
+        "NFUA_AGENT_READONLY",
     ] {
         let ctx = sb.ctx(true, &[(var, "1")]);
         assert!(gate::refusal(Some(&ctx.env)).is_some(), "expected refusal for {var}");
@@ -899,4 +900,49 @@ fn w6_config_protected_and_overlapping_xdg_ignored_and_unknown_home_refused() {
     assert!(ctx_no_home
         .fence(&[sb.root.join("tmp").to_string_lossy().into_owned()], false)
         .is_err());
+}
+
+#[test]
+fn test_kernel_rows_come_from_the_helpers_plan() {
+    let plan = serde_json::json!({
+        "running": "7.3.8-nfua2", "plan_id": "x",
+        "kernels": [
+            {"abi": "7.3.8-nfua2", "keep": true, "why": ["running", "newest-nfua"], "packages": ["linux-image-7.3.8-nfua2"], "bytes": 300},
+            {"abi": "7.0.0-48-generic", "keep": true, "why": ["newest-signed-generic", "secure-boot-fallback"], "packages": ["linux-image-7.0.0-48-generic"], "bytes": 200},
+            {"abi": "7.0.14-nfua2", "keep": false, "why": [], "packages": ["linux-image-7.0.14-nfua2", "linux-headers-7.0.14-nfua2"], "bytes": 100},
+            {"abi": "7.0.0-30-generic", "keep": false, "why": [], "packages": [], "bytes": 0}
+        ],
+        "refuse": null
+    });
+    let r = categories::scan_from_plan(&plan);
+    assert!(r.available);
+    assert_eq!(r.items, vec!["7.0.14-nfua2 (2 packages)".to_string()]);
+    assert_eq!(r.extra["offered"], 100);
+    let rows = r.options["kernels"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "a kernel with nothing left to remove is not listed");
+    assert_eq!(rows[0]["blocked"], true);
+    assert_eq!(rows[0]["why"], "This is the kernel running now.");
+    assert_eq!(rows[1]["blocked"], true);
+    assert_eq!(rows[2]["blocked"], false);
+    let refused = categories::scan_from_plan(&serde_json::json!({"refuse": {"code": "restore-pending", "text": "a restore is waiting"}}));
+    assert!(!refused.available && refused.reason == "a restore is waiting");
+}
+
+#[test]
+fn scale_change_updates_metrics_and_wiring() {
+    use nfua_common_rs::monitor_scale::{WindowScale, WindowScaleValue};
+    let mut ws = WindowScale::detached(1, 2.0);
+    for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+        let ch = ws
+            .apply(WindowScaleValue { pct, gen: 1, monitor: 1 })
+            .expect("scale change");
+        assert!((ch.new - want).abs() < 1e-4);
+        let min_w = (460.0 * ch.new).round() as u32;
+        let min_h = (420.0 * ch.new).round() as u32;
+        assert_eq!(min_w, (460.0 * want).round() as u32);
+        assert_eq!(min_h, (420.0 * want).round() as u32);
+    }
+    let src = include_str!("ui.rs");
+    assert!(src.contains("WindowScale::attach(conn, win.root, win.window, scale)"));
+    assert!(src.contains("self.win_scale.on_event(conn, &ev)"));
 }

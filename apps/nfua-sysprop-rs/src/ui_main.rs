@@ -27,6 +27,7 @@ use nfua_common_rs::dialogs::{self, AboutInfo};
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::LineServer;
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::session;
 use nfua_common_rs::shm_surface::{
     detect_scale_strict, PhysicalKeys, ShmSurface, XK_ESCAPE, XK_LEFT, XK_RETURN, XK_RIGHT, XK_TAB,
@@ -40,7 +41,9 @@ use serde_json::{json, Map, Value};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConnectionExt, EventMask, KeyButMask, Window};
+use x11rb::protocol::xproto::{
+    AtomEnum, ConfigureWindowAux, ConnectionExt, EventMask, KeyButMask, PropMode, Window,
+};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
@@ -124,15 +127,14 @@ struct MainHits {
     btn_configure: Rect,
     btn_create: Rect,
     // Remote tab
-    btn_sun_install: Rect,
-    chk_sun_auto: Rect,
-    btn_sun_toggle: Rect,
-    btn_sun_webui: Rect,
-    btn_sun_fw: Rect,
-    btn_moonlight: Rect,
+    chk_remote_auto: Rect,
+    btn_remote_toggle: Rect,
+    btn_remote_open_host: Rect,
+    btn_remote_fw: Rect,
+    btn_remote_open_client: Rect,
     btn_rem_services: Rect,
-    btn_ssh: Rect,
-    btn_ssh_port: Rect,
+    chk_ssh: Rect,
+    btn_ssh_copy: Rect,
     // Strip
     btn_ok: Rect,
     btn_cancel: Rect,
@@ -161,6 +163,18 @@ struct AppState {
     prot_rows: Vec<ProtRow>,
     prot_tbl: TableState,
     remote_st: RemoteState,
+    /// "Enable SSH access" turning on / off in the background (Remote tab).
+    ssh_job: Option<crate::ssh_install::SshAccessJob>,
+    /// What the last SSH job left to say (translated), shown under the SSH status.
+    ssh_note: Option<String>,
+    /// `ssh user@address` for this computer while SSH access is on.
+    ssh_connect: Option<String>,
+    /// The connect command was just copied (the button says so until the next refresh).
+    ssh_copied: bool,
+    /// The Remote tab readout running on its worker thread.
+    remote_refresh: Option<RemoteRefresh>,
+    /// Another refresh was asked for while one was running.
+    remote_again: bool,
     hovered_tab: Option<usize>,
     hovered_id: Option<&'static str>,
     restart_needed: bool,
@@ -198,6 +212,7 @@ impl AppState {
             ..TableState::default()
         };
         let remote_st = sysinfo::remote();
+        let ssh_connect = ssh_connect_line(&remote_st);
 
         Self {
             active_tab: initial_tab.min(TABS.len() - 1),
@@ -215,6 +230,12 @@ impl AppState {
             prot_rows,
             prot_tbl,
             remote_st,
+            ssh_job: None,
+            ssh_note: None,
+            ssh_connect,
+            ssh_copied: false,
+            remote_refresh: None,
+            remote_again: false,
             hovered_tab: None,
             hovered_id: None,
             restart_needed: false,
@@ -246,8 +267,40 @@ impl AppState {
         }
     }
 
+    /// Read the Remote tab again (on a worker: it runs systemctl and the firewall listing) and
+    /// clear what the last SSH job said.
     fn refresh_remote(&mut self) {
-        self.remote_st = sysinfo::remote();
+        self.ssh_note = None;
+        self.ssh_copied = false;
+        self.request_remote();
+    }
+
+    fn request_remote(&mut self) {
+        if self.remote_refresh.is_some() {
+            self.remote_again = true;
+            return;
+        }
+        match RemoteRefresh::start() {
+            Ok(r) => self.remote_refresh = Some(r),
+            Err(_) => {
+                // No thread or pipe: read it here once rather than not at all.
+                self.remote_st = sysinfo::remote();
+                self.ssh_connect = ssh_connect_line(&self.remote_st);
+            }
+        }
+    }
+
+    /// Take a finished Remote readout; `true` when something new arrived.
+    fn take_remote(&mut self) -> bool {
+        let Some(fresh) = self.remote_refresh.as_ref().and_then(RemoteRefresh::try_take) else {
+            return false;
+        };
+        self.remote_refresh = None;
+        (self.remote_st, self.ssh_connect) = fresh;
+        if std::mem::take(&mut self.remote_again) {
+            self.request_remote();
+        }
+        true
     }
 
     fn desc_changed(&self) -> bool {
@@ -293,23 +346,174 @@ impl AppState {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The Remote tab readout on a worker thread; it wakes the main `poll(2)` loop when done.
+struct RemoteRefresh {
+    rx: std::sync::mpsc::Receiver<(RemoteState, Option<String>)>,
+    wake_r: std::os::fd::OwnedFd,
+}
+
+impl RemoteRefresh {
+    fn start() -> std::io::Result<Self> {
+        let (wake_r, wake_w) = crate::ssh_install::pipe_cloexec()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new().name("sysprop-remote-read".into()).spawn(move || {
+            let st = sysinfo::remote();
+            let line = ssh_connect_line(&st);
+            let _ = tx.send((st, line));
+            crate::ssh_install::poke(wake_w.as_raw_fd());
+        })?;
+        Ok(Self { rx, wake_r })
+    }
+
+    fn wake_fd(&self) -> i32 {
+        self.wake_r.as_raw_fd()
+    }
+
+    fn try_take(&self) -> Option<(RemoteState, Option<String>)> {
+        let mut buf = [0u8; 16];
+        // SAFETY: reads into a valid buffer from our non-blocking pipe end.
+        while unsafe { libc::read(self.wake_r.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+        self.rx.try_recv().ok()
+    }
+}
+
+/// `ssh <user>@<lan address>` while SSH access is on (read live, never stored).
+fn ssh_connect_line(st: &RemoteState) -> Option<String> {
+    if nfua_common_rs::paths::in_test() {
+        return None;
+    }
+    remote_ssh::access_on(&st.ssh).then(crate::ssh_connect::connect_command_live).flatten()
+}
+
 /// systemd on the system bus; every call may ask polkit for the password.
 struct SystemSshOps;
 
+fn sd_err(e: sysbus::ServiceError) -> remote_ssh::PkgError {
+    remote_ssh::PkgError { kind: e.kind, message: e.message, tail: e.detail }
+}
+
 impl remote_ssh::SshOps for SystemSshOps {
-    fn enable(&self, unit: &str) -> Result<(), String> {
-        SystemdClient::new(false).enable(unit).map_err(|e| e.message)
+    fn enable(&self, unit: &str) -> Result<(), remote_ssh::PkgError> {
+        SystemdClient::new(false).enable(unit).map_err(sd_err)
     }
-    fn disable(&self, unit: &str) -> Result<(), String> {
-        SystemdClient::new(false).disable(unit).map_err(|e| e.message)
+    fn disable(&self, unit: &str) -> Result<(), remote_ssh::PkgError> {
+        SystemdClient::new(false).disable(unit).map_err(sd_err)
     }
-    fn start(&self, unit: &str) -> Result<(), String> {
-        SystemdClient::new(false).start(unit).map_err(|e| e.message)
+    fn start(&self, unit: &str) -> Result<(), remote_ssh::PkgError> {
+        SystemdClient::new(false).start_and_wait(unit).map_err(sd_err)
     }
-    fn stop(&self, unit: &str) -> Result<(), String> {
-        SystemdClient::new(false).stop(unit).map_err(|e| e.message)
+    fn stop(&self, unit: &str) -> Result<(), remote_ssh::PkgError> {
+        SystemdClient::new(false).stop_and_wait(unit).map_err(sd_err)
     }
+}
+
+/// The work of an SSH access job; every D-Bus client is built on the worker thread.
+fn ssh_access_work(action: remote_ssh::AccessAction) -> crate::ssh_install::AccessWork {
+    Box::new(move |stage| {
+        let pkg = crate::ssh_install::HelperPkg::system()?;
+        let fw = crate::ssh_firewall::HelperFirewall::system()?;
+        // A VPN or VM bridge holding the default route says nothing about the LAN's type.
+        let iface = crate::ssh_connect::default_route_iface_live().filter(|i| !crate::ssh_connect::virtual_iface(i));
+        let state = sysinfo::ssh_remote_state;
+        let c = remote_ssh::Clients { pkg: &pkg, ops: &SystemSshOps, fw: &fw, state: &state, lan_iface: iface.as_deref() };
+        match action {
+            remote_ssh::AccessAction::Enable => remote_ssh::enable_access(None, true, &c, stage),
+            remote_ssh::AccessAction::Disable => remote_ssh::disable_access(None, true, &c, stage),
+        }
+    })
+}
+
+/// What the window says after an SSH access job: a quiet note under the status (translated),
+/// and / or a dialog (body, detail, icon). A closed password dialog stays silent; the checkbox
+/// shows the real state again after the refresh.
+type SshDialog = (String, Option<String>, MsgIcon);
+
+/// Most rows a note under the SSH status may wrap to.
+const SSH_NOTE_ROWS: usize = 3;
+
+fn ssh_job_report(
+    action: remote_ssh::AccessAction,
+    result: &Result<remote_ssh::AccessOutcome, remote_ssh::PkgError>,
+) -> (Option<String>, Option<SshDialog>) {
+    use crate::ssh_firewall::FwStep;
+    use remote_ssh::AccessAction::{Disable, Enable};
+    let out = match result {
+        Err(e) if e.dismissed() => return (None, None),
+        // Closed part-way, with a consistent state: a quiet note says what it is.
+        Err(e) if e.kind == "Interrupted" => return (Some(i18n::tr_dyn(&e.message).into_owned()), None),
+        Err(e) => {
+            let head = match action {
+                Enable => i18n::tr("Could not turn on SSH access.\n\n{0}"),
+                Disable => i18n::tr("Could not turn off SSH access.\n\n{0}"),
+            };
+            let tail = e.display();
+            let detail = tail.get(e.message.len()..).map(str::trim).filter(|d| !d.is_empty()).map(i18n::ssh_detail_tr);
+            return (None, Some((head.replace("{0}", &i18n::tr_dyn(&e.message)), detail, MsgIcon::Error)));
+        }
+        Ok(out) => out,
+    };
+    match (action, &out.firewall) {
+        (Enable, FwStep::Failed(m)) => {
+            let body = i18n::tr("SSH access is on, but the firewall rule for port 22/tcp could not be added.\n\n{0}");
+            (None, Some((body.replace("{0}", &i18n::tr_dyn(m)), None, MsgIcon::Warning)))
+        }
+        (Disable, FwStep::Failed(m)) => {
+            let body = i18n::tr("SSH access is off, but the firewall rule for port 22/tcp could not be removed.\n\n{0}");
+            (None, Some((body.replace("{0}", &i18n::tr_dyn(m)), None, MsgIcon::Warning)))
+        }
+        (Enable, FwStep::Dismissed) => {
+            (Some(i18n::tr("SSH is on; port 22/tcp was not opened in the firewall (password window closed).").into()), None)
+        }
+        (Disable, FwStep::Dismissed) => {
+            (Some(i18n::tr("SSH is off; the firewall rule for port 22/tcp was kept (password window closed).").into()), None)
+        }
+        (Disable, FwStep::Removed { still_allowed: true, .. } | FwStep::NothingToRemove { still_allowed: true }) => {
+            (Some(i18n::tr("SSH is off; other firewall rules still allow port 22/tcp.").into()), None)
+        }
+        (Enable, FwStep::Added(_) | FwStep::Updated | FwStep::AlreadyAllowed) if out.blocked_here => (
+            Some(i18n::tr("SSH is on. This network is Public, so the firewall still blocks SSH here; set it to Private in the firewall to allow it.").into()),
+            None,
+        ),
+        _ => (None, None),
+    }
+}
+
+/// The window is closing while SSH access changes: a package job finishes on its own in the
+/// helper, but the remaining steps would not run. `true` = close anyway.
+#[allow(clippy::too_many_arguments)]
+fn confirm_close_during_install(
+    conn: &RustConnection,
+    screen_num: usize,
+    depth: u8,
+    scale: f32,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    clip: &mut ClipboardManager,
+    cursors: &mut CursorManager,
+    keys: &PhysicalKeys,
+    pal: Palette,
+    geom_store: &WindowGeomStore,
+    win: Window,
+    surf: &ShmSurface,
+    gc: u32,
+) -> bool {
+    let mut ctx = UiCtx { conn, screen_num, depth, scale, text, icons, clip, cursors, keys, pal, geom_store };
+    let mut repaint_host = |c: &RustConnection| {
+        let _ = surf.present(c, win, gc, depth);
+    };
+    show_message_dialog(
+        &mut ctx,
+        Some(win),
+        i18n::tr("System Properties"),
+        i18n::tr("SSH access is still being changed."),
+        Some(i18n::tr("If you close System Properties now, a package installation in progress finishes, but the remaining steps (starting the server, the firewall rule) are not done.")),
+        MsgIcon::Warning,
+        &[("wait", i18n::tr("Wait")), ("close", i18n::tr("Close anyway"))],
+        "wait",
+        &mut repaint_host,
+    )
+    .as_deref()
+        == Some("close")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -575,26 +779,14 @@ fn paint_main(
 
             // Optional pending restart banner or tidy /etc/hosts link
             if state.info.pending {
-                let ptxt = if i18n::is_uk() {
-                    format!(
-                        "Потрібне перезавантаження, щоб застосувати нове ім'я комп'ютера ({}).",
-                        state.info.static_name
-                    )
-                } else {
-                    format!(
-                        "Restart required to apply the new computer name ({}).",
-                        state.info.static_name
-                    )
-                };
+                let ptxt = i18n::tr("Restart required to apply the new computer name ({0}).")
+                    .replace("{0}", &state.info.static_name);
                 let br = draw_banner(surf, text, x, cy, pw, &ptxt, pal.warn_bg, pal.warn_line, pal.text, scale);
                 cy = br.y + br.h + spx(8, scale);
             }
             if state.info.tidy {
-                let lbl = if i18n::is_uk() {
-                    format!("Прибрати старе ім'я {} із /etc/hosts", state.info.old_name)
-                } else {
-                    format!("Remove the old name {} from /etc/hosts", state.info.old_name)
-                };
+                let lbl = i18n::tr("Remove the old name {0} from /etc/hosts")
+                    .replace("{0}", &state.info.old_name);
                 hits.link_tidy = draw_link_button(
                     surf,
                     text,
@@ -822,13 +1014,9 @@ fn paint_main(
                 ),
                 Some(ProtRow::Backup(b)) => {
                     let det = if let Some(ref e) = b.error {
-                        if i18n::is_uk() {
-                            format!("Не вдається прочитати: {e}")
-                        } else {
-                            format!("Not readable: {e}")
-                        }
+                        i18n::tr("Not readable: {0}").replace("{0}", e)
                     } else {
-                        let never = if i18n::is_uk() { "ніколи" } else { "never" };
+                        let never = i18n::tr("never");
                         let last = b
                             .last_start
                             .or(b.last_trigger)
@@ -839,15 +1027,14 @@ fn paint_main(
                             .map(sysinfo::format_timestamp)
                             .unwrap_or_else(|| never.into());
                         let res = match b.result.as_deref() {
-                            Some("success") => if i18n::is_uk() { " (успішно)" } else { " (succeeded)" }.to_string(),
+                            Some("success") => format!(" {}", i18n::tr("(succeeded)")),
                             Some(s) if !s.is_empty() => format!(" ({s})"),
                             _ => String::new(),
                         };
-                        if i18n::is_uk() {
-                            format!("Останній запуск: {last}{res}.  Наступний: {next}.")
-                        } else {
-                            format!("Last run: {last}{res}.  Next run: {next}.")
-                        }
+                        i18n::tr("Last run: {0}{1}.  Next run: {2}.")
+                            .replace("{0}", &last)
+                            .replace("{1}", &res)
+                            .replace("{2}", &next)
                     };
                     let cen = state.gate.is_none() && b.installed != Some(false) && !b.running;
                     (
@@ -860,17 +1047,8 @@ fn paint_main(
                     )
                 }
                 None => (
-                    if i18n::is_uk() {
-                        format!(
-                            "Резервних копій не додано. Додайте таймери копіювання до {}.",
-                            sysinfo::backups_file().display()
-                        )
-                    } else {
-                        format!(
-                            "No backups are listed. Add your backup timers to {}.",
-                            sysinfo::backups_file().display()
-                        )
-                    },
+                    i18n::tr("No backups are listed. Add your backup timers to {0}.")
+                        .replace("{0}", &sysinfo::backups_file().display().to_string()),
                     i18n::tr("See what the selected backup keeps, where, and how to restore from it."),
                     i18n::tr("Run the selected backup right now."),
                     false,
@@ -903,26 +1081,135 @@ fn paint_main(
             draw_button(surf, text, icons, hits.btn_create, cre_lbl, scale, pal, cre_en, false, state.hovered_id == Some("cre"), false, cre_shield);
         }
         _ => {
-            // ---- Remote (Sunshine + Moonlight + SSH/xrdp) ----
+            // ---- Remote (NFUA Remote Host + Client + SSH/xrdp) ----
             let x = pane.x;
             let pw = pane.w;
             let mut cy = pane.y;
 
-            let sun = &state.remote_st.sunshine;
+            let nr = &state.remote_st.nfua_remote;
             let tools = &state.remote_st.tools;
-            let g1_h = if sun.installed { spx(186, scale) } else { spx(146, scale) };
+            let card_in_w = (pw - spx(28, scale)).max(spx(160, scale));
+            let isz = spx(32, scale);
+            let (_, _, lh_t) = text.line_metrics(crate::widgets::CARD_TITLE_LPX, scale, FontRole::UiBold);
+            let card_chrome_h = spx(11, scale) + lh_t + spx(9, scale) + spx(12, scale);
+
+            let host_desc = i18n::tr(
+                "Stream your desktop and games over LAN with hardware encoding, 6-digit PIN pairing, and mobile QR connect.",
+            );
+            let host_st = if !nr.installed {
+                i18n::tr("Status: Not installed")
+            } else if nr.running && nr.running_via_service {
+                i18n::tr("Status: Running (user service)")
+            } else if nr.running {
+                i18n::tr("Status: Running")
+            } else {
+                i18n::tr("Status: Stopped")
+            };
+            let host_tw = (card_in_w - isz - spx(10, scale)).max(spx(120, scale));
+            let host_desc_h = crate::widgets::measure_wrapped_height(
+                text,
+                host_desc,
+                host_tw,
+                UI_FONT_LPX,
+                scale,
+                FontRole::UiRegular,
+            );
+            let host_st_h = crate::widgets::measure_wrapped_height(
+                text,
+                host_st,
+                host_tw,
+                UI_FONT_LPX,
+                scale,
+                FontRole::UiBold,
+            );
+            let host_top_h = isz.max(host_desc_h + spx(4, scale) + host_st_h);
+
+            let miss_txt = i18n::tr("NFUA Remote is not installed. No streaming ports are open by default.");
+            let host_ctrl_h = if nr.installed {
+                spx(8, scale) + bh + spx(8, scale) + bh
+            } else {
+                let mh = crate::widgets::measure_wrapped_height(
+                    text,
+                    miss_txt,
+                    card_in_w,
+                    UI_FONT_LPX,
+                    scale,
+                    FontRole::UiRegular,
+                );
+                spx(8, scale) + mh
+            };
+
+            // Measure Card 2 & Card 3 up-front so all 3 cards always fit cleanly inside `pane.h`
+            // across 100%/125%/150%/175%/200% scaling in both EN and UK.
+            let c_txt = if nr.installed {
+                i18n::tr("Connect to another PC running NFUA Remote with low-latency hardware streaming.\nStatus: Built-in")
+            } else {
+                i18n::tr("Connect to another PC running NFUA Remote with low-latency hardware streaming.\nStatus: Not installed")
+            };
+            let c_btn_lbl = i18n::tr("Open NFUA Remote");
+            let cbw = (text.measure_width(c_btn_lbl, UI_FONT_LPX, scale, FontRole::UiRegular) + spx(24, scale))
+                .max(spx(142, scale))
+                .min((card_in_w * 46 / 100).max(spx(142, scale)));
+            let c_tw = (card_in_w - cbw - spx(10, scale)).max(spx(120, scale));
+            let c_body_h = crate::widgets::measure_wrapped_height(
+                text,
+                c_txt,
+                c_tw,
+                UI_FONT_LPX,
+                scale,
+                FontRole::UiRegular,
+            )
+            .max(bh);
+
+            let line_h = text.line_metrics(UI_FONT_LPX, scale, FontRole::UiRegular).2;
+            // Second status line: the job's progress, its note, or the port. A note is a
+            // sentence and wraps (up to three rows) instead of being cut off.
+            let ssh_stage = state.ssh_job.as_ref().map(|j| j.stage().unwrap_or(remote_ssh::AccessStage::Authorizing));
+            let ssh_line2: Vec<String> = match (ssh_stage, state.ssh_note.as_deref()) {
+                (Some(st), _) => vec![i18n::ssh_access_status(&st)],
+                (None, Some(note)) => {
+                    let mut rows = crate::widgets::wrap_lines(text, note, card_in_w, UI_FONT_LPX, scale, FontRole::UiRegular);
+                    if rows.len() > SSH_NOTE_ROWS {
+                        let tail = rows.split_off(SSH_NOTE_ROWS - 1).join(" ");
+                        rows.push(tail);
+                    }
+                    rows
+                }
+                (None, None) => vec![i18n::tr_dyn(remote_ssh::port_status_text(&state.remote_st.ssh_port)).into_owned()],
+            };
+            let ssh_rows = 1 + ssh_line2.len().max(1) as i32;
+            let card3_h = card_chrome_h + remote_ssh::ssh_card_content_h(bh, line_h, ssh_rows, scale);
+            let g1_need = (card_chrome_h + host_top_h + host_ctrl_h).max(if nr.installed {
+                spx(180, scale)
+            } else {
+                spx(136, scale)
+            });
+            let g2_need = (card_chrome_h + c_body_h).max(spx(98, scale));
+
+            let mut card_gap = gap_c;
+            if g1_need + g2_need + card3_h + card_gap * 2 > pane.h {
+                card_gap = spx(6, scale);
+            }
+            let avail_top = (pane.h - card3_h - card_gap * 2).max(spx(220, scale));
+            let (g1_h, g2_h) = if g1_need + g2_need <= avail_top {
+                (g1_need, g2_need)
+            } else {
+                let g2 = g2_need.min((avail_top - g1_need).max(spx(92, scale)));
+                let g1 = (avail_top - g2).max(spx(136, scale));
+                (g1, g2)
+            };
+
             let in1 = draw_section_card(
                 surf,
                 text,
                 Rect::new(x, cy, pw, g1_h),
-                i18n::tr("Game & Desktop Streaming Host (Sunshine)"),
+                i18n::tr("NFUA Remote — Streaming Host"),
                 None,
                 scale,
                 pal,
                 true,
             );
             let mut y1 = in1.y;
-            let isz = spx(32, scale);
             palette::draw_monitor_icon(surf, in1.x, y1, isz, pal, true);
             let tx = in1.x + isz + spx(10, scale);
             let tw = in1.w - isz - spx(10, scale);
@@ -933,143 +1220,200 @@ fn paint_main(
                 tx,
                 ty,
                 tw,
-                i18n::tr("Stream your desktop and games over your local network with hardware encoding."),
+                host_desc,
                 UI_FONT_LPX,
                 scale,
                 FontRole::UiRegular,
                 pal.text,
             );
             ty += spx(4, scale);
-            let sun_st = if !sun.installed {
-                i18n::tr("Status: Not installed").to_string()
-            } else {
-                let src = match sun.source.as_deref() {
-                    Some("flatpak") => " (Flatpak)",
-                    Some("native") => if i18n::is_uk() { " (системний)" } else { " (system)" },
-                    Some("unit") => if i18n::is_uk() { " (служба користувача)" } else { " (user service)" },
-                    _ => "",
-                };
-                let st_word = if sun.running { i18n::tr("Running") } else { i18n::tr("Stopped") };
-                if i18n::is_uk() {
-                    format!("Стан: {st_word}{src}")
-                } else {
-                    format!("Status: {st_word}{src}")
-                }
-            };
             ty += draw_wrapped_text(
                 surf,
                 text,
                 tx,
                 ty,
                 tw,
-                &sun_st,
+                host_st,
                 UI_FONT_LPX,
                 scale,
                 FontRole::UiBold,
-                if sun.running { pal.accent } else { pal.text_dim },
+                if nr.running { pal.accent } else { pal.text_dim },
             );
-            y1 = (y1 + isz).max(ty) + spx(10, scale);
+            y1 = (y1 + isz).max(ty) + spx(8, scale);
 
-            if !sun.installed {
-                let inst_lbl = i18n::tr("Install Sunshine...");
-                let ibw = (text.measure_width(inst_lbl, UI_FONT_LPX, scale, FontRole::UiRegular) + spx(26, scale))
-                    .max(spx(150, scale))
-                    .min((in1.w / 2).max(spx(150, scale)));
-                let h_miss = draw_wrapped_text(
+            if !nr.installed {
+                draw_wrapped_text(
                     surf,
                     text,
                     in1.x,
                     y1,
-                    in1.w - ibw - spx(10, scale),
-                    i18n::tr("Not installed. No streaming ports are open by default."),
+                    in1.w,
+                    miss_txt,
                     UI_FONT_LPX,
                     scale,
                     FontRole::UiRegular,
                     pal.text_dim,
                 );
-                let rh = h_miss.max(bh);
-                hits.btn_sun_install = Rect::new(in1.x + in1.w - ibw, y1 + (rh - bh) / 2, ibw, bh);
-                draw_button(surf, text, icons, hits.btn_sun_install, inst_lbl, scale, pal, tools.installer, false, state.hovered_id == Some("sun_inst"), false, false);
             } else {
-                let tlbl = if sun.running { i18n::tr("Stop Sunshine") } else { i18n::tr("Start Sunshine") };
+                // Anchor the two control rows cleanly within the card interior.
+                let row2_y = (in1.y + in1.h - bh).max(y1 + bh + spx(6, scale));
+                let row1_y = (row2_y - bh - spx(8, scale)).max(y1);
+                let tlbl = if nr.running { i18n::tr("Stop Host") } else { i18n::tr("Start Host") };
                 let tbw = (text.measure_width(tlbl, UI_FONT_LPX, scale, FontRole::UiRegular) + spx(26, scale))
-                    .max(spx(132, scale))
-                    .min((in1.w / 2).max(spx(132, scale)));
+                    .max(spx(116, scale))
+                    .min((in1.w / 2).max(spx(116, scale)));
                 let en = state.gate.is_none();
-                hits.chk_sun_auto = draw_checkbox(surf, text, in1.x, y1 + spx(4, scale), in1.w - tbw - spx(10, scale), i18n::tr("Start at login"), sun.autostart, en, state.hovered_id == Some("sun_auto"), scale, pal);
-                hits.btn_sun_toggle = Rect::new(in1.x + in1.w - tbw, y1, tbw, bh);
-                draw_button(surf, text, icons, hits.btn_sun_toggle, tlbl, scale, pal, en, false, state.hovered_id == Some("sun_tog"), false, false);
-                y1 += bh + spx(8, scale);
-                let web_lbl = i18n::tr("Open Pairing Web UI...");
+                hits.chk_remote_auto = draw_checkbox(
+                    surf,
+                    text,
+                    in1.x,
+                    row1_y + spx(4, scale),
+                    in1.w - tbw - spx(10, scale),
+                    i18n::tr("Start at login"),
+                    nr.autostart,
+                    en,
+                    state.hovered_id == Some("rem_auto"),
+                    scale,
+                    pal,
+                );
+                hits.btn_remote_toggle = Rect::new(in1.x + in1.w - tbw, row1_y, tbw, bh);
+                draw_button(
+                    surf,
+                    text,
+                    icons,
+                    hits.btn_remote_toggle,
+                    tlbl,
+                    scale,
+                    pal,
+                    en,
+                    false,
+                    state.hovered_id == Some("rem_tog"),
+                    false,
+                    false,
+                );
+
+                let open_lbl = i18n::tr("Open NFUA Remote...");
                 let fw_lbl = i18n::tr("Private Firewall...");
-                let fbw = (text.measure_width(fw_lbl, UI_FONT_LPX, scale, FontRole::UiRegular) + spx(24, scale))
-                    .max(spx(146, scale))
-                    .min(in1.w / 2);
-                let wbw = (text.measure_width(web_lbl, UI_FONT_LPX, scale, FontRole::UiRegular) + spx(24, scale))
-                    .max(spx(172, scale))
-                    .min((in1.w - fbw - spx(10, scale)).max(spx(120, scale)));
-                hits.btn_sun_webui = Rect::new(in1.x, y1, wbw, bh);
-                hits.btn_sun_fw = Rect::new(in1.x + in1.w - fbw, y1, fbw, bh);
-                draw_button(surf, text, icons, hits.btn_sun_webui, web_lbl, scale, pal, tools.xdg_open, false, state.hovered_id == Some("sun_web"), false, false);
-                draw_button(surf, text, icons, hits.btn_sun_fw, fw_lbl, scale, pal, tools.firewall, false, state.hovered_id == Some("sun_fw"), false, false);
-            }
-
-            cy += g1_h + gap_c;
-            let g2_h = spx(106, scale);
-            let in2 = draw_section_card(surf, text, Rect::new(x, cy, pw, g2_h), i18n::tr("Connect to Another PC (Moonlight)"), None, scale, pal, true);
-            let moon = &state.remote_st.moonlight;
-            let (m_txt, m_btn_lbl, m_en) = if moon.installed {
-                let src = match moon.source.as_deref() {
-                    Some("flatpak") => " (Flatpak)",
-                    Some("native") => if i18n::is_uk() { " (системний)" } else { " (system)" },
-                    _ => "",
-                };
-                let body = if i18n::is_uk() {
-                    format!("Підключіться до іншого ПК із Sunshine або сумісним сервером.\nСтан: встановлено{src}")
+                let fbw_nat = (text.measure_width(fw_lbl, UI_FONT_LPX, scale, FontRole::UiRegular) + spx(24, scale))
+                    .max(spx(136, scale));
+                let obw_nat = (text.measure_width(open_lbl, UI_FONT_LPX, scale, FontRole::UiRegular) + spx(24, scale))
+                    .max(spx(160, scale));
+                let btn_gap = spx(10, scale);
+                let (obw, fbw) = if obw_nat + btn_gap + fbw_nat <= in1.w {
+                    (obw_nat, fbw_nat)
                 } else {
-                    format!("Connect to another PC running Sunshine or a compatible host.\nStatus: Installed{src}")
+                    let fbw = fbw_nat.min((in1.w - btn_gap) / 2);
+                    let obw = (in1.w - btn_gap - fbw).max(spx(110, scale));
+                    (obw, fbw)
                 };
-                (
-                    body,
-                    i18n::tr("Open Moonlight"),
-                    moon.launch_argv.is_some(),
-                )
-            } else {
-                (
-                    i18n::tr("Connect to another PC running Sunshine or a compatible host.\nStatus: Not installed").into(),
-                    i18n::tr("Install Moonlight..."),
-                    tools.installer,
-                )
-            };
-            let mbw = (text.measure_width(m_btn_lbl, UI_FONT_LPX, scale, FontRole::UiRegular) + spx(26, scale))
-                .max(spx(150, scale))
-                .min((in2.w / 2).max(spx(150, scale)));
-            draw_wrapped_text(surf, text, in2.x, in2.y, in2.w - mbw - spx(10, scale), &m_txt, UI_FONT_LPX, scale, FontRole::UiRegular, pal.text);
-            hits.btn_moonlight = Rect::new(in2.x + in2.w - mbw, in2.y + in2.h - bh, mbw, bh);
-            draw_button(surf, text, icons, hits.btn_moonlight, m_btn_lbl, scale, pal, m_en, false, state.hovered_id == Some("moon"), false, false);
-
-            cy += g2_h + gap_c;
-            let head_off = spx(22, scale);
-            let mut lay = remote_ssh::ssh_box_layout(x, cy + head_off, pw, bh, scale);
-            let sb = remote_ssh::ssh_button(&state.remote_st.ssh, tools.installer, state.gate.as_deref());
-            let sb_lbl = i18n::tr_dyn(sb.label);
-            let pb = remote_ssh::port_button(&state.remote_st.ssh_port, tools.firewall);
-            let pb_lbl = i18n::tr_dyn(pb.label);
-            let svc_lbl = i18n::tr("Services...");
-            let ssh_need = (text.measure_width(&sb_lbl, UI_FONT_LPX, scale, FontRole::UiRegular) + spx(22, scale)).max(lay.btn_ssh.w);
-            let port_need = (text.measure_width(&pb_lbl, UI_FONT_LPX, scale, FontRole::UiRegular) + spx(22, scale)).max(lay.btn_port.w);
-            let svc_need = (text.measure_width(svc_lbl, UI_FONT_LPX, scale, FontRole::UiRegular) + spx(22, scale)).max(lay.btn_services.w);
-            let row_avail = lay.text_w;
-            let gap = spx(6, scale);
-            if ssh_need + port_need + svc_need + gap * 2 <= row_avail {
-                lay.btn_ssh.w = ssh_need;
-                lay.btn_port.x = lay.btn_ssh.x + lay.btn_ssh.w + gap;
-                lay.btn_port.w = port_need;
-                lay.btn_services.x = x + pw - spx(10, scale) - svc_need;
-                lay.btn_services.w = svc_need;
+                hits.btn_remote_open_host = Rect::new(in1.x, row2_y, obw, bh);
+                hits.btn_remote_fw = Rect::new(in1.x + in1.w - fbw, row2_y, fbw, bh);
+                draw_button(
+                    surf,
+                    text,
+                    icons,
+                    hits.btn_remote_open_host,
+                    open_lbl,
+                    scale,
+                    pal,
+                    nr.launch_argv.is_some(),
+                    false,
+                    state.hovered_id == Some("rem_open_host"),
+                    false,
+                    false,
+                );
+                draw_button(
+                    surf,
+                    text,
+                    icons,
+                    hits.btn_remote_fw,
+                    fw_lbl,
+                    scale,
+                    pal,
+                    tools.firewall,
+                    false,
+                    state.hovered_id == Some("rem_fw"),
+                    false,
+                    false,
+                );
             }
-            let card3 = Rect::new(x, cy, pw, lay.group.h + head_off);
-            let _ = draw_section_card(surf, text, card3, i18n::tr("Remote Desktop & SSH"), None, scale, pal, true);
+
+            cy += g1_h + card_gap;
+            let in2 = draw_section_card(
+                surf,
+                text,
+                Rect::new(x, cy, pw, g2_h),
+                i18n::tr("NFUA Remote — Connect to Another PC"),
+                None,
+                scale,
+                pal,
+                true,
+            );
+            let c_en = nr.installed && nr.launch_argv.is_some();
+            draw_wrapped_text(
+                surf,
+                text,
+                in2.x,
+                in2.y,
+                in2.w - cbw - spx(10, scale),
+                c_txt,
+                UI_FONT_LPX,
+                scale,
+                FontRole::UiRegular,
+                pal.text,
+            );
+            hits.btn_remote_open_client = Rect::new(in2.x + in2.w - cbw, in2.y + in2.h - bh, cbw, bh);
+            draw_button(
+                surf,
+                text,
+                icons,
+                hits.btn_remote_open_client,
+                c_btn_lbl,
+                scale,
+                pal,
+                c_en,
+                false,
+                state.hovered_id == Some("rem_open_client"),
+                false,
+                false,
+            );
+
+            cy += g2_h + card_gap;
+            let in3 = draw_section_card(surf, text, Rect::new(x, cy, pw, card3_h), i18n::tr("Remote Desktop & SSH"), None, scale, pal, true);
+            let svc_lbl = i18n::tr("Services...");
+            let btn_w = |text: &mut TextEngine, labels: &[&str]| {
+                labels
+                    .iter()
+                    .map(|l| text.measure_width(l, UI_FONT_LPX, scale, FontRole::UiRegular))
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(spx(24, scale))
+                    .max(spx(86, scale))
+            };
+            let svc_w = btn_w(text, &[svc_lbl]);
+            let copy_w = btn_w(text, &[i18n::tr("Copy"), i18n::tr("Copied")]);
+            let lay = remote_ssh::ssh_card_layout(in3, bh, line_h, ssh_rows, svc_w, copy_w, scale);
+
+            let busy = state.ssh_job.as_ref().map(|j| j.action());
+            let cb = remote_ssh::ssh_checkbox(&state.remote_st.ssh, tools.pkg_helper, state.gate.as_deref(), busy);
+            hits.chk_ssh = draw_checkbox(
+                surf,
+                text,
+                lay.chk_x,
+                lay.chk_y,
+                lay.chk_w,
+                i18n::tr("Enable SSH access (port 22)"),
+                cb.checked,
+                cb.enabled,
+                state.hovered_id == Some("ssh_chk"),
+                scale,
+                pal,
+            );
+            let svc_en = (state.remote_st.ssh.installed || state.remote_st.xrdp.installed) && tools.services;
+            hits.btn_rem_services = lay.btn_services;
+            draw_button(surf, text, icons, hits.btn_rem_services, svc_lbl, scale, pal, svc_en, false, state.hovered_id == Some("rem_svc"), false, false);
+
+            // Status lines: server + xrdp, then the job's progress, its (wrapped) note, or the port.
             let ssh_w = match state.remote_st.ssh.state.as_str() {
                 "running" => i18n::tr("Running"),
                 "listening" => i18n::tr("Listening (socket)"),
@@ -1081,31 +1425,38 @@ fn paint_main(
                 "stopped" => i18n::tr("Stopped"),
                 _ => i18n::tr("Not installed"),
             };
-            let port_w = i18n::tr_dyn(remote_ssh::port_status_text(&state.remote_st.ssh_port));
-            let ssh_lines = if i18n::is_uk() {
-                format!("Сервер OpenSSH: {ssh_w}\nxrdp: {xrdp_w}\n{port_w}")
-            } else {
-                format!("OpenSSH server: {ssh_w}\nxrdp: {xrdp_w}\n{port_w}")
-            };
-            draw_wrapped_text(
-                surf,
-                text,
-                lay.text_x + spx(4, scale),
-                lay.text_y,
-                lay.text_w - spx(8, scale),
-                &ssh_lines,
-                UI_FONT_LPX,
-                scale,
-                FontRole::UiRegular,
-                pal.text,
-            );
-            hits.btn_ssh = lay.btn_ssh;
-            draw_button(surf, text, icons, hits.btn_ssh, &sb_lbl, scale, pal, sb.enabled, false, state.hovered_id == Some("ssh_btn"), false, false);
-            hits.btn_ssh_port = lay.btn_port;
-            draw_button(surf, text, icons, hits.btn_ssh_port, &pb_lbl, scale, pal, pb.enabled, false, state.hovered_id == Some("ssh_port"), false, false);
-            let svc_en = (state.remote_st.ssh.installed || state.remote_st.xrdp.installed) && tools.services;
-            hits.btn_rem_services = lay.btn_services;
-            draw_button(surf, text, icons, hits.btn_rem_services, svc_lbl, scale, pal, svc_en, false, state.hovered_id == Some("rem_svc"), false, false);
+            let line1 = i18n::tr("OpenSSH server: {0}  ·  xrdp: {1}").replace("{0}", ssh_w).replace("{1}", xrdp_w);
+            let (asc, desc, _) = text.line_metrics(UI_FONT_LPX, scale, FontRole::UiRegular);
+            let base_off = (line_h - (asc + desc)) / 2 + asc;
+            let line2_col = if ssh_stage.is_some() { pal.accent } else { pal.text_dim };
+            let rows = std::iter::once((line1.as_str(), pal.text)).chain(ssh_line2.iter().map(|l| (l.as_str(), line2_col)));
+            for (i, (line, col)) in rows.enumerate() {
+                let shown = crate::widgets::ellipsize(text, line, lay.text_w, UI_FONT_LPX, scale, FontRole::UiRegular);
+                surf.draw_text(text, lay.text_x, lay.text_y + line_h * i as i32 + base_off, lay.text_x + lay.text_w, &shown, UI_FONT_LPX, scale, FontRole::UiRegular, col);
+            }
+
+            // Connect row (while SSH access is on).
+            if busy.is_none() && remote_ssh::access_on(&state.remote_st.ssh) {
+                let row_base = lay.cmd.y + (lay.cmd.h - (asc + desc)) / 2 + asc;
+                match state.ssh_connect.as_deref() {
+                    Some(cmd) => {
+                        let lbl = i18n::tr("Connect:");
+                        let lw = text.measure_width(lbl, UI_FONT_LPX, scale, FontRole::UiRegular);
+                        surf.draw_text(text, lay.cmd.x, row_base, lay.cmd.x + lay.cmd.w, lbl, UI_FONT_LPX, scale, FontRole::UiRegular, pal.text_dim);
+                        let cx = lay.cmd.x + lw + spx(6, scale);
+                        let cw = (lay.cmd.x + lay.cmd.w - cx).max(1);
+                        let shown = crate::widgets::ellipsize(text, cmd, cw, UI_FONT_LPX, scale, FontRole::UiBold);
+                        surf.draw_text(text, cx, row_base, cx + cw, &shown, UI_FONT_LPX, scale, FontRole::UiBold, pal.text);
+                        hits.btn_ssh_copy = lay.btn_copy;
+                        let copy_lbl = if state.ssh_copied { i18n::tr("Copied") } else { i18n::tr("Copy") };
+                        draw_button(surf, text, icons, hits.btn_ssh_copy, copy_lbl, scale, pal, true, false, state.hovered_id == Some("ssh_copy"), false, false);
+                    }
+                    None => {
+                        let msg = i18n::tr("No network address found.");
+                        surf.draw_text(text, lay.cmd.x, row_base, lay.cmd.x + lay.cmd.w, msg, UI_FONT_LPX, scale, FontRole::UiRegular, pal.text_dim);
+                    }
+                }
+            }
         }
     }
 
@@ -1149,7 +1500,14 @@ pub fn run_gui(
     crate::i18n::reload();
     let (conn, screen_num) = RustConnection::connect(None).map_err(|e| format!("X11 connect: {e}"))?;
     let depth = conn.setup().roots[screen_num].root_depth;
-    let scale = detect_scale_strict(Some(&conn), screen_num);
+    let geom_store = WindowGeomStore::for_app("sysprop").unwrap_or_else(|_| {
+        WindowGeomStore::from_path(settings_path().with_file_name("windows.json"))
+    });
+    let fallback_scale = detect_scale_strict(Some(&conn), screen_num);
+    let place_hint = geom_store
+        .load("main", fallback_scale)
+        .map(|g| (g.x + g.w as i32 / 2, g.y + g.h as i32 / 2));
+    let mut scale = WindowScale::guess(&conn, screen_num, place_hint);
 
     let mut theme_cache = ThemeCache::new();
     let cfg_init = config::read(&settings_path());
@@ -1164,9 +1522,6 @@ pub fn run_gui(
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
     let keys = PhysicalKeys::from_connection(&conn);
     crate::keymap::init(&conn);
-    let geom_store = WindowGeomStore::for_app("sysprop").unwrap_or_else(|_| {
-        WindowGeomStore::from_path(settings_path().with_file_name("windows.json"))
-    });
 
     // Standalone sub-dialog direct launch (--env / --startup / --performance / --profiles)
     if let LaunchTarget::Dialog(ref kind) = target {
@@ -1213,7 +1568,7 @@ pub fn run_gui(
             (scr.height_in_pixels as i32 - phys_h as i32) / 2,
         )
     };
-    let (x, y, w, h) = window_geom::clamp_to_workarea(&conn, screen_num, dx, dy, phys_w, phys_h, phys_w, phys_h);
+    let (x, y, mut w, mut h) = window_geom::clamp_to_workarea(&conn, screen_num, dx, dy, phys_w, phys_h, phys_w, phys_h);
 
     let mask = EventMask::EXPOSURE
         | EventMask::STRUCTURE_NOTIFY
@@ -1236,6 +1591,7 @@ pub fn run_gui(
     )?;
     window_geom::set_window_title(&conn, created.window, i18n::tr("System Properties"));
     window_geom::set_wm_class(&conn, created.window, "nfua-sysprop", "nfua-sysprop");
+    let mut win_scale = WindowScale::attach(&conn, created.root, created.window, scale);
 
     let mut surf = ShmSurface::new(&conn);
     surf.ensure_size(&conn, w, h);
@@ -1285,7 +1641,9 @@ pub fn run_gui(
             }
         }
         let timeout = crate::idle::loop_poll_ms(stashed.is_some(), watcher.is_some());
-        let mut fds = [x11_fd, ipc_fd, watch_fd, sig_fd]
+        let job_fd = state.ssh_job.as_ref().map(|j| j.wake_fd()).unwrap_or(-1);
+        let remote_fd = state.remote_refresh.as_ref().map(RemoteRefresh::wake_fd).unwrap_or(-1);
+        let mut fds = [x11_fd, ipc_fd, watch_fd, sig_fd, job_fd, remote_fd]
             .into_iter()
             .filter(|fd| *fd >= 0)
             .map(|fd| libc::pollfd {
@@ -1449,8 +1807,58 @@ pub fn run_gui(
             }
         }
 
+        // SSH access job progress / result (the worker pokes `job_fd`).
+        let mut job_dirty = false;
+        if let Some(job) = state.ssh_job.as_mut() {
+            job.drain();
+            job_dirty = true;
+            let action = job.action();
+            if let Some(result) = job.take_result() {
+                state.ssh_job = None;
+                state.refresh_remote();
+                let (note, dialog) = ssh_job_report(action, &result);
+                state.ssh_note = note;
+                if let Some((body, detail, icon)) = dialog {
+                    paint_main(&mut surf, &mut text, &mut icons, &state, w as i32, h as i32, scale, &pal, &mut hits);
+                    let _ = surf.present(&conn, created.window, created.gc, depth);
+                    let mut ctx = UiCtx {
+                        conn: &conn,
+                        screen_num,
+                        depth,
+                        scale,
+                        text: &mut text,
+                        icons: &mut icons,
+                        clip: &mut clip,
+                        cursors: &mut cursors,
+                        keys: &keys,
+                        pal,
+                        geom_store: &geom_store,
+                    };
+                    let mut repaint_host = |c: &RustConnection| {
+                        let _ = surf.present(c, created.window, created.gc, depth);
+                    };
+                    show_message_dialog(
+                        &mut ctx,
+                        Some(created.window),
+                        i18n::tr("System Properties"),
+                        &body,
+                        detail.as_deref(),
+                        icon,
+                        &[("ok", i18n::tr("OK"))],
+                        "ok",
+                        &mut repaint_host,
+                    );
+                }
+            }
+        }
+
+        // The Remote tab readout finished on its worker.
+        if state.take_remote() {
+            job_dirty = true;
+        }
+
         // Drain all pending X11 events (coalescing motion!)
-        let mut dirty = false;
+        let mut dirty = job_dirty;
         let mut last_motion: Option<(i32, i32)> = None;
         loop {
             let ev = match stashed.take() {
@@ -1465,13 +1873,47 @@ pub fn run_gui(
                 },
             };
             crate::keymap::observe(&conn, &ev);
+            if let Some(ch) = win_scale.on_event(&conn, &ev) {
+                scale = ch.new;
+                w = spx(500, scale).max(1) as u32;
+                h = spx(568, scale).max(1) as u32;
+                let mut hints = [0u32; 18];
+                hints[0] = (1 << 4) | (1 << 5); // PMinSize | PMaxSize (fixed dialog)
+                hints[5] = w;
+                hints[6] = h;
+                hints[7] = w;
+                hints[8] = h;
+                let _ = conn.change_property32(
+                    PropMode::REPLACE,
+                    created.window,
+                    AtomEnum::WM_NORMAL_HINTS,
+                    AtomEnum::WM_SIZE_HINTS,
+                    &hints,
+                );
+                let _ = conn.configure_window(
+                    created.window,
+                    &ConfigureWindowAux::new().width(w).height(h),
+                );
+                surf.ensure_size(&conn, w, h);
+                icons.clear();
+                cursors.release(&conn);
+                cursors = CursorManager::new(&conn, screen_num, scale);
+                state.hovered_tab = None;
+                state.hovered_id = None;
+                state.prot_tbl.sb_drag = None;
+                dirty = true;
+            }
             match ev {
                 Event::ClientMessage(cm)
                     if cm.window == created.window
                         && cm.format == 32
                         && cm.data.as_data32()[0] == created.wm_delete_window =>
                 {
-                    running = false;
+                    if state.ssh_job.is_none()
+                        || confirm_close_during_install(&conn, screen_num, depth, scale, &mut text, &mut icons, &mut clip, &mut cursors, &keys, pal, &geom_store, created.window, &surf, created.gc)
+                    {
+                        running = false;
+                    }
                 }
                 Event::Expose(ex) if ex.window == created.window && ex.count == 0 => {
                     dirty = true;
@@ -1732,11 +2174,8 @@ pub fn run_gui(
                                 dirty = true;
                             } else if state.info.tidy && hits.link_tidy.contains(mx, my) && state.gate.is_none() && state.helper_installed {
                                 if let Err(e) = HelperClient.tidy_hosts() {
-                                    let body = if i18n::is_uk() {
-                                        format!("/etc/hosts не змінено.\n\n{}", e.message)
-                                    } else {
-                                        format!("/etc/hosts was not changed.\n\n{}", e.message)
-                                    };
+                                    let body = i18n::tr("/etc/hosts was not changed.\n\n{0}")
+                                        .replace("{0}", &e.message);
                                     show_message_dialog(&mut ctx, Some(created.window), i18n::tr("System Properties"), &body, None, MsgIcon::Error, &[("ok", i18n::tr("OK"))], "ok", &mut repaint_host);
                                 }
                                 state.refresh_name();
@@ -1789,30 +2228,24 @@ pub fn run_gui(
                                     Some(ProtRow::Backup(b)) => {
                                         let sz = b.size_path.as_deref().and_then(sysinfo::du_bytes).map(i18n::format_size).unwrap_or_else(|| {
                                             if b.size_hint.is_empty() {
-                                                if i18n::is_uk() { "невідомо".into() } else { "not known".into() }
+                                                i18n::tr("not known").into()
                                             } else {
                                                 b.size_hint.clone()
                                             }
                                         });
-                                        let scope_w = if i18n::is_uk() {
-                                            if b.user { "користувацький" } else { "системний" }
-                                        } else if b.user {
-                                            "user"
-                                        } else {
-                                            "system"
-                                        };
                                         let en_s = b.enabled.as_deref().unwrap_or("?");
-                                        let det = if i18n::is_uk() {
-                                            format!(
-                                                "Що: {}\n\nКуди: {}\n\nВідновлення: {}\n\nРозклад: {} таймер {} ({}). Розмір: {sz}\n\nЩоб увімкнути або вимкнути його, відкрийте Планувальник завдань.",
-                                                b.what, b.where_str, b.restore, scope_w, b.timer, en_s
-                                            )
+                                        let det_tpl = if b.user {
+                                            i18n::tr("What: {0}\n\nWhere: {1}\n\nRestore: {2}\n\nSchedule: user timer {3} ({4}). Size: {5}\n\nTo turn it on or off, use the Task Scheduler.")
                                         } else {
-                                            format!(
-                                                "What: {}\n\nWhere: {}\n\nRestore: {}\n\nSchedule: {scope_w} timer {} ({en_s}). Size: {sz}\n\nTo turn it on or off, use the Task Scheduler.",
-                                                b.what, b.where_str, b.restore, b.timer
-                                            )
+                                            i18n::tr("What: {0}\n\nWhere: {1}\n\nRestore: {2}\n\nSchedule: system timer {3} ({4}). Size: {5}\n\nTo turn it on or off, use the Task Scheduler.")
                                         };
+                                        let det = det_tpl
+                                            .replace("{0}", &b.what)
+                                            .replace("{1}", &b.where_str)
+                                            .replace("{2}", &b.restore)
+                                            .replace("{3}", &b.timer)
+                                            .replace("{4}", en_s)
+                                            .replace("{5}", &sz);
                                         show_message_dialog(&mut ctx, Some(created.window), i18n::tr("System Protection"), &b.title, Some(&det), MsgIcon::Info, &[("ok", i18n::tr("OK"))], "ok", &mut repaint_host);
                                         dirty = true;
                                     }
@@ -1827,25 +2260,15 @@ pub fn run_gui(
                                     }
                                     Some(ProtRow::Backup(b)) if state.gate.is_none() && b.installed != Some(false) && !b.running => {
                                         let go = if !b.user {
-                                            let head = if i18n::is_uk() {
-                                                format!("Запустити резервне копіювання «{}» зараз?", b.title)
-                                            } else {
-                                                format!("Run the backup \"{}\" now?", b.title)
-                                            };
+                                            let head = i18n::tr("Run the backup \"{0}\" now?")
+                                                .replace("{0}", &b.title);
                                             let body = if b.run_note.is_empty() {
-                                                if i18n::is_uk() {
-                                                    "Це запустить системний модуль копіювання просто зараз."
-                                                } else {
-                                                    "It runs the backup's system unit now."
-                                                }
+                                                i18n::tr("It runs the backup's system unit now.")
                                             } else {
                                                 &b.run_note
                                             };
-                                            let pt = if i18n::is_uk() {
-                                                format!("Запуск відбувається як системний модуль {}; система запитає пароль.", b.service)
-                                            } else {
-                                                format!("It runs as the system unit {}; you are asked for your password.", b.service)
-                                            };
+                                            let pt = i18n::tr("It runs as the system unit {0}; you are asked for your password.")
+                                                .replace("{0}", &b.service);
                                             show_red_warning_dialog(
                                                 &mut ctx,
                                                 Some(created.window),
@@ -1863,11 +2286,8 @@ pub fn run_gui(
                                         };
                                         if go {
                                             if let Err(e) = SystemdClient::new(b.user).start(&b.service) {
-                                                let body = if i18n::is_uk() {
-                                                    format!("Резервне копіювання не запустилося.\n\n{}", e.message)
-                                                } else {
-                                                    format!("The backup did not start.\n\n{}", e.message)
-                                                };
+                                                let body = i18n::tr("The backup did not start.\n\n{0}")
+                                                    .replace("{0}", &e.message);
                                                 show_message_dialog(&mut ctx, Some(created.window), i18n::tr("System Protection"), &body, None, MsgIcon::Error, &[("ok", i18n::tr("OK"))], "ok", &mut repaint_host);
                                             }
                                             state.refresh_protection();
@@ -1880,153 +2300,137 @@ pub fn run_gui(
                         }
                         _ => {
                             // Remote tab clicks
-                            let sun = state.remote_st.sunshine.clone();
-                            let moon = state.remote_st.moonlight.clone();
+                            let nr = state.remote_st.nfua_remote.clone();
                             let tools = state.remote_st.tools.clone();
-                            if !sun.installed && hits.btn_sun_install.contains(mx, my) && tools.installer {
-                                if let Some(p) = sysinfo::tool("nfua-install") {
-                                    let _ = sysinfo::launch_detached(&p, &["--page".into(), "browse".into(), "--entry".into(), "sunshine".into()]);
-                                }
-                            } else if sun.installed && state.gate.is_none() && hits.chk_sun_auto.contains(mx, my) {
-                                let want = !sun.autostart;
-                                let res = if sun.autostart_mode.as_deref() == Some("systemd") {
-                                    let sd = SystemdClient::new(true);
-                                    if want { sd.enable(&sun.unit) } else { sd.disable(&sun.unit) }.map_err(|e| e.message)
+                            if nr.installed && state.gate.is_none() && hits.chk_remote_auto.contains(mx, my) {
+                                let res = if let Some(ref bin) = nr.binary {
+                                    sysinfo::set_nfua_remote_autostart(bin, nr.unit_loaded, !nr.autostart)
                                 } else {
-                                    let exec = if sun.flatpak {
-                                        format!("flatpak run {}", sysinfo::SUNSHINE_FLATPAK)
-                                    } else {
-                                        sun.binary.as_deref().map(sysinfo::desktop_exec_arg).unwrap_or_else(|| "sunshine".into())
-                                    };
-                                    sysinfo::set_sunshine_autostart_desktop(want, &exec)
+                                    Err(i18n::tr("No command found to start NFUA Remote.").into())
                                 };
                                 if let Err(msg) = res {
-                                    let body = if i18n::is_uk() {
-                                        format!("Не вдалося змінити автозапуск Sunshine.\n\n{msg}")
-                                    } else {
-                                        format!("Could not change Sunshine startup setting.\n\n{msg}")
-                                    };
+                                    let body = i18n::tr("Could not change NFUA Remote startup setting.\n\n{0}")
+                                        .replace("{0}", &msg);
                                     show_message_dialog(&mut ctx, Some(created.window), i18n::tr("System Properties"), &body, None, MsgIcon::Error, &[("ok", i18n::tr("OK"))], "ok", &mut repaint_host);
                                 }
                                 state.refresh_remote();
                                 dirty = true;
-                            } else if sun.installed && state.gate.is_none() && hits.btn_sun_toggle.contains(mx, my) {
-                                let sd = SystemdClient::new(true);
-                                let res = if sun.running {
-                                    if sun.unit_loaded {
-                                        sd.stop(&sun.unit).map_err(|e| e.message)
-                                    } else if sun.flatpak {
-                                        if let Some(fp) = sysinfo::tool("flatpak") {
-                                            let _ = sysinfo::run_cmd(&fp, &["kill", sysinfo::SUNSHINE_FLATPAK]);
-                                        }
-                                        Ok(())
-                                    } else {
-                                        Ok(())
-                                    }
-                                } else if sun.unit_loaded {
-                                    sd.start(&sun.unit).map_err(|e| e.message)
-                                } else if let Some(ref argv) = sun.launch_argv {
-                                    sysinfo::launch_detached(Path::new(&argv[0]), &argv[1..])
+                            } else if nr.installed && state.gate.is_none() && hits.btn_remote_toggle.contains(mx, my) {
+                                let res = if let Some(ref bin) = nr.binary {
+                                    sysinfo::set_nfua_remote_running(
+                                        bin,
+                                        nr.unit_loaded,
+                                        nr.running_via_service,
+                                        !nr.running,
+                                    )
                                 } else {
-                                    Err(i18n::tr("No command found to start Sunshine.").into())
+                                    Err(i18n::tr("No command found to start NFUA Remote.").into())
                                 };
                                 if let Err(msg) = res {
-                                    let body = if i18n::is_uk() {
-                                        format!("Не вдалося перемкнути стан Sunshine.\n\n{msg}")
-                                    } else {
-                                        format!("Could not toggle Sunshine.\n\n{msg}")
-                                    };
+                                    let body = i18n::tr("Could not toggle NFUA Remote host.\n\n{0}")
+                                        .replace("{0}", &msg);
                                     show_message_dialog(&mut ctx, Some(created.window), i18n::tr("System Properties"), &body, None, MsgIcon::Error, &[("ok", i18n::tr("OK"))], "ok", &mut repaint_host);
                                 }
                                 state.refresh_remote();
                                 dirty = true;
-                            } else if sun.installed && hits.btn_sun_webui.contains(mx, my) && tools.xdg_open {
-                                if let Some(p) = sysinfo::tool("xdg-open") {
-                                    let _ = sysinfo::launch_detached(&p, &[sysinfo::SUNSHINE_WEBUI_URL.into()]);
+                            } else if nr.installed
+                                && (hits.btn_remote_open_host.contains(mx, my)
+                                    || hits.btn_remote_open_client.contains(mx, my))
+                            {
+                                if let Some(ref argv) = nr.launch_argv {
+                                    let _ = sysinfo::launch_detached(Path::new(&argv[0]), &argv[1..]);
                                 }
-                            } else if sun.installed && hits.btn_sun_fw.contains(mx, my) && tools.firewall {
+                            } else if nr.installed && hits.btn_remote_fw.contains(mx, my) && tools.firewall {
                                 if let Some(p) = sysinfo::tool("nfua-firewall") {
-                                    let _ = sysinfo::launch_detached(&p, &["--page".into(), "apps".into(), "--allow-port".into(), sysinfo::SUNSHINE_FIREWALL_PORTS.into(), "--name".into(), "Sunshine".into()]);
+                                    let _ = sysinfo::launch_detached(
+                                        &p,
+                                        &[
+                                            "--page".into(),
+                                            "apps".into(),
+                                            "--allow-port".into(),
+                                            sysinfo::NFUA_REMOTE_FIREWALL_PORTS.into(),
+                                            "--name".into(),
+                                            sysinfo::NFUA_REMOTE_FIREWALL_NAME.into(),
+                                        ],
+                                    );
                                 }
-                            } else if hits.btn_moonlight.contains(mx, my) {
-                                if moon.installed {
-                                    if let Some(ref argv) = moon.launch_argv {
-                                        let _ = sysinfo::launch_detached(Path::new(&argv[0]), &argv[1..]);
-                                    }
-                                } else if tools.installer {
-                                    if let Some(p) = sysinfo::tool("nfua-install") {
-                                        let _ = sysinfo::launch_detached(&p, &["--page".into(), "browse".into(), "--entry".into(), "moonlight".into()]);
-                                    }
-                                }
-                            } else if hits.btn_ssh.contains(mx, my) {
+                            } else if hits.chk_ssh.contains(mx, my) {
                                 let ssh = state.remote_st.ssh.clone();
-                                let sb = remote_ssh::ssh_button(&ssh, tools.installer, state.gate.as_deref());
-                                if sb.enabled {
-                                    match sb.action {
-                                        remote_ssh::SshAction::Install => {
-                                            if let Some(p) = sysinfo::tool("nfua-install") {
-                                                let _ = sysinfo::launch_detached(&p, &remote_ssh::install_argv());
+                                let busy = state.ssh_job.as_ref().map(|j| j.action());
+                                let cb = remote_ssh::ssh_checkbox(&ssh, tools.pkg_helper, state.gate.as_deref(), busy);
+                                // Never act on a readout that is being replaced.
+                                if cb.enabled && state.remote_refresh.is_none() {
+                                    let action = remote_ssh::click_action(&ssh);
+                                    let fw_pt = i18n::tr("If the firewall is on, port 22/tcp is opened on Private networks, for local addresses only. Your own firewall rules are not changed.").to_string();
+                                    let remote_pt = i18n::tr("Remote users will be able to sign in over port 22/tcp whenever the firewall or network permits it.").to_string();
+                                    let pw_pt = i18n::tr("Make sure local accounts use strong passwords or SSH keys; you will be asked for your administrator password.").to_string();
+                                    let confirmed = match action {
+                                        remote_ssh::AccessAction::Enable if !ssh.installed => show_red_warning_dialog(
+                                            &mut ctx,
+                                            Some(created.window),
+                                            i18n::tr("System Properties"),
+                                            i18n::tr("Install the SSH server?"),
+                                            i18n::tr("This installs OpenSSH, then enables and starts ssh.service and configures it to start at boot."),
+                                            &[
+                                                i18n::tr("The openssh-server package is downloaded and installed, with a restore point first.").to_string(),
+                                                remote_pt,
+                                                fw_pt,
+                                                pw_pt,
+                                            ],
+                                            None,
+                                            None,
+                                            i18n::tr("Install"),
+                                            &mut repaint_host,
+                                        ),
+                                        remote_ssh::AccessAction::Enable => show_red_warning_dialog(
+                                            &mut ctx,
+                                            Some(created.window),
+                                            i18n::tr("System Properties"),
+                                            i18n::tr("Enable remote SSH access?"),
+                                            i18n::tr("This enables and starts ssh.service (OpenSSH) and configures it to start at boot."),
+                                            &[remote_pt, fw_pt, pw_pt],
+                                            None,
+                                            None,
+                                            i18n::tr("Enable SSH"),
+                                            &mut repaint_host,
+                                        ),
+                                        remote_ssh::AccessAction::Disable => show_message_dialog(
+                                            &mut ctx,
+                                            Some(created.window),
+                                            i18n::tr("Turn off SSH access?"),
+                                            i18n::tr("This stops and disables the SSH server (ssh.service and ssh.socket) and removes the port 22/tcp rule that System Properties added. Other firewall rules are not changed."),
+                                            Some(i18n::tr("New SSH connections to this computer will be refused; you will be asked for your administrator password.")),
+                                            MsgIcon::Warning,
+                                            &[("off", i18n::tr("Turn off")), ("cancel", i18n::tr("Cancel"))],
+                                            "cancel",
+                                            &mut repaint_host,
+                                        )
+                                        .as_deref()
+                                            == Some("off"),
+                                    };
+                                    if confirmed {
+                                        match crate::ssh_install::SshAccessJob::start(state.gate.clone(), action, ssh_access_work(action)) {
+                                            Ok(job) => {
+                                                state.ssh_note = None;
+                                                state.ssh_job = Some(job);
                                             }
-                                        }
-                                        action => {
-                                            let confirmed = if action == remote_ssh::SshAction::Start {
-                                                let uk = i18n::is_uk();
-                                                let heading = if uk {
-                                                    "Увімкнути віддалений доступ SSH?"
-                                                } else {
-                                                    "Enable remote SSH access?"
+                                            Err(e) => {
+                                                let head = match action {
+                                                    remote_ssh::AccessAction::Enable => i18n::tr("Could not turn on SSH access.\n\n{0}"),
+                                                    remote_ssh::AccessAction::Disable => i18n::tr("Could not turn off SSH access.\n\n{0}"),
                                                 };
-                                                let body = if uk {
-                                                    "Це увімкне та запустить ssh.service (OpenSSH) і налаштує його запуск під час ввімкнення ПК."
-                                                } else {
-                                                    "This enables and starts ssh.service (OpenSSH) and configures it to start at boot."
-                                                };
-                                                let pts = if uk {
-                                                    vec![
-                                                        "Віддалені користувачі зможуть підключатися до порту 22/tcp, якщо це дозволяє брандмауер або мережа.".to_string(),
-                                                        "Переконайтеся, що облікові записи мають надійні паролі або ключі SSH; система запитає пароль адміністратора.".to_string(),
-                                                    ]
-                                                } else {
-                                                    vec![
-                                                        "Remote users will be able to sign in over port 22/tcp whenever the firewall or network permits it.".to_string(),
-                                                        "Make sure local accounts use strong passwords or SSH keys; you will be asked for your administrator password.".to_string(),
-                                                    ]
-                                                };
-                                                let go_lbl = if uk { "Увімкнути SSH" } else { "Enable SSH" };
-                                                show_red_warning_dialog(
-                                                    &mut ctx,
-                                                    Some(created.window),
-                                                    i18n::tr("System Properties"),
-                                                    heading,
-                                                    body,
-                                                    &pts,
-                                                    None,
-                                                    None,
-                                                    go_lbl,
-                                                    &mut repaint_host,
-                                                )
-                                            } else {
-                                                true
-                                            };
-                                            if confirmed {
-                                                if let Err(msg) = remote_ssh::toggle_ssh(&ssh, state.gate.as_deref(), confirmed, &SystemSshOps) {
-                                                    let body = if i18n::is_uk() {
-                                                        format!("Не вдалося змінити стан сервера SSH.\n\n{}", i18n::tr_dyn(&msg))
-                                                    } else {
-                                                        format!("Could not change the SSH server.\n\n{msg}")
-                                                    };
-                                                    show_message_dialog(&mut ctx, Some(created.window), i18n::tr("System Properties"), &body, None, MsgIcon::Error, &[("ok", i18n::tr("OK"))], "ok", &mut repaint_host);
-                                                }
-                                                state.refresh_remote();
+                                                let body = head.replace("{0}", &e.to_string());
+                                                show_message_dialog(&mut ctx, Some(created.window), i18n::tr("System Properties"), &body, None, MsgIcon::Error, &[("ok", i18n::tr("OK"))], "ok", &mut repaint_host);
                                             }
-                                            dirty = true;
                                         }
                                     }
+                                    dirty = true;
                                 }
-                            } else if hits.btn_ssh_port.contains(mx, my) && tools.firewall {
-                                let pb = remote_ssh::port_button(&state.remote_st.ssh_port, tools.firewall);
-                                if let Some(p) = sysinfo::tool("nfua-firewall") {
-                                    let _ = sysinfo::launch_detached(&p, &remote_ssh::firewall_argv(pb.action));
+                            } else if hits.btn_ssh_copy.contains(mx, my) {
+                                if let Some(cmd) = state.ssh_connect.clone() {
+                                    ctx.clip.set_text(ctx.conn, created.window, cmd);
+                                    state.ssh_copied = true;
+                                    dirty = true;
                                 }
                             } else if hits.btn_rem_services.contains(mx, my) && tools.services {
                                 if let Some(p) = sysinfo::tool("nfua-services") {
@@ -2083,24 +2487,22 @@ pub fn run_gui(
                 Some("cfg")
             } else if hits.btn_create.contains(mx, my) {
                 Some("cre")
-            } else if hits.btn_sun_install.contains(mx, my) {
-                Some("sun_inst")
-            } else if hits.chk_sun_auto.contains(mx, my) {
-                Some("sun_auto")
-            } else if hits.btn_sun_toggle.contains(mx, my) {
-                Some("sun_tog")
-            } else if hits.btn_sun_webui.contains(mx, my) {
-                Some("sun_web")
-            } else if hits.btn_sun_fw.contains(mx, my) {
-                Some("sun_fw")
-            } else if hits.btn_moonlight.contains(mx, my) {
-                Some("moon")
+            } else if hits.chk_remote_auto.contains(mx, my) {
+                Some("rem_auto")
+            } else if hits.btn_remote_toggle.contains(mx, my) {
+                Some("rem_tog")
+            } else if hits.btn_remote_open_host.contains(mx, my) {
+                Some("rem_open_host")
+            } else if hits.btn_remote_fw.contains(mx, my) {
+                Some("rem_fw")
+            } else if hits.btn_remote_open_client.contains(mx, my) {
+                Some("rem_open_client")
             } else if hits.btn_rem_services.contains(mx, my) {
                 Some("rem_svc")
-            } else if hits.btn_ssh.contains(mx, my) {
-                Some("ssh_btn")
-            } else if hits.btn_ssh_port.contains(mx, my) {
-                Some("ssh_port")
+            } else if hits.chk_ssh.contains(mx, my) {
+                Some("ssh_chk")
+            } else if hits.btn_ssh_copy.contains(mx, my) {
+                Some("ssh_copy")
             } else {
                 None
             };
@@ -2219,10 +2621,9 @@ fn apply_description(
             };
             let msg = if e.kind == "Dismissed" {
                 i18n::tr("The computer description was not changed.\n\nThe password window was closed, so nothing was changed.").into()
-            } else if i18n::is_uk() {
-                format!("Опис комп'ютера не змінено.\n\n{}", e.message)
             } else {
-                format!("The computer description was not changed.\n\n{}", e.message)
+                i18n::tr("The computer description was not changed.\n\n{0}")
+                    .replace("{0}", &e.message)
             };
             show_message_dialog(&mut ctx, Some(win), i18n::tr("System Properties"), &msg, None, if e.kind == "Dismissed" { MsgIcon::Info } else { MsgIcon::Error }, &[("ok", i18n::tr("OK"))], "ok", &mut repaint);
             false
@@ -2234,7 +2635,7 @@ fn apply_description(
 mod tests {
     use super::*;
 
-    static LOCALE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use crate::i18n::TEST_LOCALE_LOCK as LOCALE_LOCK;
 
     struct LocaleReset(String);
     impl Drop for LocaleReset {
@@ -2281,6 +2682,12 @@ mod tests {
                 ..TableState::default()
             },
             remote_st: RemoteState::default(),
+            ssh_job: None,
+            ssh_note: None,
+            ssh_connect: None,
+            ssh_copied: false,
+            remote_refresh: None,
+            remote_again: false,
             hovered_tab: None,
             hovered_id: None,
             restart_needed: false,
@@ -2328,5 +2735,276 @@ mod tests {
             "used_bytes": 2048u64,
             "helper": { "installed": true },
         })).contains("точки відновлення"));
+    }
+
+    /// The SSH card of the Remote tab in English and Ukrainian at 100-200 %: the checkbox text
+    /// ends before "Services...", every status line the card can show fits its row in full, and
+    /// "Connect:" leaves room for the command.
+    #[test]
+    fn ssh_card_texts_fit_at_every_scale_in_both_languages() {
+        use remote_ssh::{AccessStage, FirewallMode, SshPortState};
+        let _guard = LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = LocaleReset(nfua_common_rs::i18n::active_locale());
+        let mut text = TextEngine::new(None).expect("TextEngine");
+        let mut icons = IconLoader::new();
+        let pal = Palette::for_mode(ThemeMode::Dark, "#0078d7");
+        let mut over = Vec::new();
+        for &scale in &[1.0f32, 1.25, 1.5, 1.75, 2.0] {
+            let (w, h) = (spx(500, scale), spx(568, scale));
+            for loc in ["en", "uk"] {
+                let _ = nfua_common_rs::i18n::set_active_locale(loc);
+                let mut st = fake_state(4);
+                st.remote_st.tools.services = true;
+                st.remote_st.tools.pkg_helper = true;
+                // The streaming host card at its tallest.
+                st.remote_st.nfua_remote = sysinfo::NfuaRemoteState {
+                    installed: true,
+                    binary: Some("/usr/bin/nfua-remote".into()),
+                    unit: sysinfo::NFUA_REMOTE_UNIT.into(),
+                    unit_loaded: true,
+                    active_state: "active".into(),
+                    unit_file_state: "enabled".into(),
+                    running: true,
+                    running_via_service: true,
+                    autostart: true,
+                    socket_live: true,
+                    launch_argv: Some(vec!["/usr/bin/nfua-remote".into()]),
+                };
+                st.remote_st.ssh = sysinfo::ClassicRemoteState {
+                    installed: true,
+                    state: "running".into(),
+                    unit: "ssh.service".into(),
+                    service_enabled: true,
+                    ..Default::default()
+                };
+                st.ssh_connect = Some("ssh user@192.168.1.20".into());
+                let mut surf = ShmSurface::new_offscreen(w as u32, h as u32);
+                let mut hits = MainHits::default();
+                paint_main(&mut surf, &mut text, &mut icons, &st, w, h, scale, &pal, &mut hits);
+                let ctx = format!("{loc} {scale}");
+                assert!(hits.chk_ssh.w > 0 && hits.btn_rem_services.w > 0 && hits.btn_ssh_copy.w > 0, "{ctx}: SSH card not painted");
+                let m = |text: &mut TextEngine, s: &str| text.measure_width(s, UI_FONT_LPX, scale, FontRole::UiRegular);
+
+                // Checkbox: box + gap + text, up to the gap before "Services...".
+                let chk_room = hits.btn_rem_services.x - spx(10, scale) - hits.chk_ssh.x;
+                let need = spx(15, scale) + spx(7, scale) + m(&mut text, i18n::tr("Enable SSH access (port 22)"));
+                if need > chk_room {
+                    over.push(format!("{ctx}: checkbox {need} > {chk_room}"));
+                }
+
+                // Status lines span the card's content width.
+                let text_w = hits.btn_rem_services.x + hits.btn_rem_services.w - hits.chk_ssh.x;
+                let mut lines: Vec<String> = Vec::new();
+                for ssh in ["Running", "Listening (socket)", "Stopped", "Not installed"] {
+                    for xrdp in ["Running", "Stopped", "Not installed"] {
+                        lines.push(i18n::tr("OpenSSH server: {0}  ·  xrdp: {1}").replace("{0}", i18n::tr(ssh)).replace("{1}", i18n::tr(xrdp)));
+                    }
+                }
+                for stage in [
+                    AccessStage::Authorizing,
+                    AccessStage::Checking,
+                    AccessStage::Refreshing,
+                    AccessStage::Downloading(100.0),
+                    AccessStage::Installing(100.0),
+                    AccessStage::StartingService,
+                    AccessStage::OpeningPort,
+                    AccessStage::StoppingService,
+                    AccessStage::ClosingPort,
+                ] {
+                    lines.push(i18n::ssh_access_status(&stage));
+                }
+                for (firewall, allowed) in [(FirewallMode::On, true), (FirewallMode::On, false), (FirewallMode::Off, false), (FirewallMode::Unknown, false)] {
+                    let p = SshPortState { firewall, allowed };
+                    lines.push(i18n::tr_dyn(remote_ssh::port_status_text(&p)).into_owned());
+                }
+                for l in &lines {
+                    let lw = m(&mut text, l);
+                    if lw > text_w {
+                        over.push(format!("{ctx}: \"{l}\" {lw} > {text_w}"));
+                    }
+                }
+
+                // Connect row: the label, its gap and at least 120 logical px for the command.
+                let cmd_w = hits.btn_ssh_copy.x - spx(10, scale) - hits.chk_ssh.x;
+                let need = m(&mut text, i18n::tr("Connect:")) + spx(6, scale) + spx(120, scale);
+                if need > cmd_w {
+                    over.push(format!("{ctx}: connect row {need} > {cmd_w}"));
+                }
+
+                // Notes after a job wrap: every one fits its rows, and the card (with the
+                // connect row) still ends above the footer.
+                let notes = [
+                    remote_ssh::ENABLE_INTERRUPTED,
+                    remote_ssh::DISABLE_INTERRUPTED,
+                    "SSH is on; port 22/tcp was not opened in the firewall (password window closed).",
+                    "SSH is off; the firewall rule for port 22/tcp was kept (password window closed).",
+                    "SSH is off; other firewall rules still allow port 22/tcp.",
+                    "SSH is on. This network is Public, so the firewall still blocks SSH here; set it to Private in the firewall to allow it.",
+                ];
+                for n in notes {
+                    // As `ssh_job_report` translates them: its own texts by key, job messages
+                    // as they come.
+                    let note = match i18n::tr(n) {
+                        same if same == n => i18n::tr_dyn(n).into_owned(),
+                        t => t.to_string(),
+                    };
+                    assert_ne!(loc == "uk", note == n, "note not translated: {n}");
+                    let rows = crate::widgets::wrap_lines(&mut text, &note, text_w, UI_FONT_LPX, scale, FontRole::UiRegular);
+                    if rows.len() > SSH_NOTE_ROWS || rows.iter().any(|r| m(&mut text, r) > text_w) {
+                        over.push(format!("{ctx}: note needs {} rows: {note}", rows.len()));
+                    }
+                    st.ssh_note = Some(note);
+                    let mut surf = ShmSurface::new_offscreen(w as u32, h as u32);
+                    let mut nh = MainHits::default();
+                    paint_main(&mut surf, &mut text, &mut icons, &st, w, h, scale, &pal, &mut nh);
+                    assert!(nh.btn_ssh_copy.w > 0, "{ctx}: no connect row under a note");
+                    assert!(
+                        nh.btn_remote_open_client.y + nh.btn_remote_open_client.h < nh.chk_ssh.y,
+                        "{ctx}: the card above overlaps the SSH card with a note"
+                    );
+                    assert!(
+                        nh.btn_ssh_copy.y + nh.btn_ssh_copy.h <= h - spx(48, scale),
+                        "{ctx}: the card runs into the footer with a note"
+                    );
+                }
+            }
+        }
+        assert!(over.is_empty(), "{over:#?}");
+    }
+
+    #[test]
+    fn remote_tab_nfua_remote_layout_clean_across_all_scales_and_locales() {
+        let _guard = LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = nfua_common_rs::i18n::active_locale();
+        let _reset = LocaleReset(prev);
+
+        let mut text = TextEngine::new(None).expect("TextEngine");
+        let mut icons = IconLoader::new();
+        let pal = Palette::for_mode(ThemeMode::Dark, "#0078d7");
+
+        for &scale in &[1.0f32, 1.25, 1.5, 1.75, 2.0] {
+            let w = spx(500, scale);
+            let h = spx(568, scale);
+            let body_bottom = h - spx(48, scale);
+
+            for loc in ["en", "uk"] {
+                let _ = nfua_common_rs::i18n::set_active_locale(loc);
+
+                for &(installed, running, via_svc) in &[
+                    (false, false, false),
+                    (true, false, false),
+                    (true, true, true),
+                ] {
+                    let mut st = fake_state(4);
+                    st.remote_st.nfua_remote = sysinfo::NfuaRemoteState {
+                        installed,
+                        binary: installed.then(|| "/usr/bin/nfua-remote".into()),
+                        unit: sysinfo::NFUA_REMOTE_UNIT.into(),
+                        unit_loaded: via_svc,
+                        active_state: if via_svc { "active".into() } else { "inactive".into() },
+                        unit_file_state: if via_svc { "enabled".into() } else { "disabled".into() },
+                        running,
+                        running_via_service: via_svc,
+                        autostart: via_svc,
+                        socket_live: running,
+                        launch_argv: installed.then(|| vec!["/usr/bin/nfua-remote".into()]),
+                    };
+                    st.remote_st.tools.firewall = true;
+                    st.remote_st.tools.services = true;
+                    st.remote_st.tools.installer = true;
+                    st.remote_st.tools.pkg_helper = true;
+
+                    let mut surf = ShmSurface::new_offscreen(w as u32, h as u32);
+                    let mut hits = MainHits::default();
+                    paint_main(&mut surf, &mut text, &mut icons, &st, w, h, scale, &pal, &mut hits);
+
+                    if installed {
+                        // Row 1: Start at login checkbox & Start/Stop Host button do not overlap
+                        assert!(
+                            hits.chk_remote_auto.x + hits.chk_remote_auto.w <= hits.btn_remote_toggle.x,
+                            "checkbox overlapped toggle at scale={scale} loc={loc}"
+                        );
+                        // Row 2: Open NFUA Remote... & Private Firewall... do not overlap
+                        assert!(
+                            hits.btn_remote_open_host.x + hits.btn_remote_open_host.w <= hits.btn_remote_fw.x,
+                            "host buttons overlapped at scale={scale} loc={loc}"
+                        );
+                        // Row 1 sits above Row 2
+                        assert!(
+                            hits.btn_remote_toggle.y + hits.btn_remote_toggle.h <= hits.btn_remote_open_host.y,
+                            "row1 overlapped row2 at scale={scale} loc={loc}"
+                        );
+                        // Card 1 sits above Card 2's client button
+                        assert!(
+                            hits.btn_remote_open_host.y + hits.btn_remote_open_host.h < hits.btn_remote_open_client.y,
+                            "card1 overlapped card2 at scale={scale} loc={loc}"
+                        );
+                    }
+                    // Card 2 sits above Card 3's SSH checkbox, and Card 3 fits above footer bar
+                    assert!(
+                        hits.btn_remote_open_client.y + hits.btn_remote_open_client.h < hits.chk_ssh.y,
+                        "card2 overlapped card3 at scale={scale} loc={loc}"
+                    );
+                    assert!(
+                        hits.chk_ssh.y + hits.chk_ssh.h <= body_bottom,
+                        "card3 overflowed footer at scale={scale} loc={loc}"
+                    );
+
+                    // SSH access on: the checkbox, then the `ssh user@address` row with Copy, all
+                    // inside the body and the window.
+                    st.remote_st.ssh = sysinfo::ClassicRemoteState {
+                        installed: true,
+                        state: "running".into(),
+                        unit: "ssh.service".into(),
+                        service_enabled: true,
+                        ..Default::default()
+                    };
+                    st.ssh_connect = Some("ssh someone-with-a-long-name@192.168.100.200".into());
+                    let mut surf = ShmSurface::new_offscreen(w as u32, h as u32);
+                    let mut hits = MainHits::default();
+                    paint_main(&mut surf, &mut text, &mut icons, &st, w, h, scale, &pal, &mut hits);
+                    assert!(hits.chk_ssh.w > 0 && hits.btn_ssh_copy.w > 0, "no SSH row at scale={scale} loc={loc}");
+                    assert!(
+                        hits.chk_ssh.y + hits.chk_ssh.h <= hits.btn_ssh_copy.y,
+                        "copy row overlapped the checkbox at scale={scale} loc={loc}"
+                    );
+                    assert!(
+                        hits.btn_ssh_copy.y + hits.btn_ssh_copy.h <= body_bottom
+                            && hits.btn_ssh_copy.x + hits.btn_ssh_copy.w <= w,
+                        "copy row overflowed at scale={scale} loc={loc}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scale_change_renders_crisp_and_preserves_tab_state() {
+        use nfua_common_rs::monitor_scale::{WindowScale, WindowScaleValue};
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut icons = IconLoader::new();
+        let pal = Palette::for_mode(ThemeMode::Light, "#0067c0");
+        let state = AppState::load(2);
+        let mut hits = MainHits::default();
+        let mut ws = WindowScale::detached(1, 2.0);
+        for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+            let ch = ws
+                .apply(WindowScaleValue { pct, gen: 1, monitor: 1 })
+                .expect("scale change");
+            assert!((ch.new - want).abs() < 1e-4);
+            icons.clear();
+            let w = spx(500, ch.new).max(1) as u32;
+            let h = spx(568, ch.new).max(1) as u32;
+            let mut surf = ShmSurface::new_offscreen(w, h);
+            paint_main(&mut surf, &mut text, &mut icons, &state, w as i32, h as i32, ch.new, &pal, &mut hits);
+            assert!(surf.pixels().iter().any(|&b| b != 0));
+            assert_eq!(state.active_tab, 2);
+        }
+        let src = include_str!("ui_main.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        assert!(code.contains("WindowScale::attach(&conn, created.root, created.window, scale)"));
+        assert!(code.contains("win_scale.on_event(&conn, &ev)"));
     }
 }

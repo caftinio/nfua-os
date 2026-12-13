@@ -15,7 +15,7 @@
 use crate::settings::{self, APP};
 use crate::x11_util::{self, SignalPipe};
 use nfua_common_rs::i18n;
-use nfua_common_rs::ipc::InstanceLock;
+use nfua_common_rs::ipc::{self, InstanceLock};
 use nfua_common_rs::paths;
 use nfua_common_rs::text;
 use serde_json::{json, Map, Value};
@@ -29,14 +29,20 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const XSECURELOCK: &str = "/usr/bin/xsecurelock";
 pub const HELPERS: &str = "/usr/libexec/xsecurelock";
-pub const PAM_SERVICE_LOCAL: &str = "xfce4-screensaver";
 pub const PAM_SERVICE_PACKAGED: &str = "nfua-lockscreen";
+pub const PAM_SERVICE_FALLBACKS: &[&str] = &["login", "system-auth"];
 pub const PAM_DIR: &str = "/etc/pam.d";
 pub const UI_GRACE_MS: u64 = 10_000;
 pub const ANNOUNCE_EVERY_SECS: f64 = 2.0;
 pub const FORCE_TRIES: u32 = 2;
 
-const SCRUB_PREFIXES: &[&str] = &["XSECURELOCK_", "NFUA_LOCK_", "LD_", "PAM_WRAPPER"];
+const SCRUB_PREFIXES: &[&str] = &[
+    "XSECURELOCK_",
+    "NFUA_LOCK_",
+    "NFUA_LOCKSCREEN_",
+    "LD_",
+    "PAM_WRAPPER",
+];
 const TEST_KEEP: &[&str] = &[
     "LD_PRELOAD",
     "PAM_WRAPPER",
@@ -44,12 +50,20 @@ const TEST_KEEP: &[&str] = &[
     "PAM_WRAPPER_DEBUGLEVEL",
 ];
 
-pub fn pam_service() -> &'static str {
-    if settings::is_packaged_path(None) && Path::new(PAM_DIR).join(PAM_SERVICE_PACKAGED).exists() {
-        PAM_SERVICE_PACKAGED
-    } else {
-        PAM_SERVICE_LOCAL
+/// Resolve the active PAM service file under `pam_dir`: prefer `nfua-lockscreen` regardless
+/// of install prefix, falling back to `login` / `system-auth` only when present on disk.
+pub fn pam_service_in(pam_dir: &Path) -> Option<&'static str> {
+    if pam_dir.join(PAM_SERVICE_PACKAGED).is_file() {
+        return Some(PAM_SERVICE_PACKAGED);
     }
+    PAM_SERVICE_FALLBACKS
+        .iter()
+        .copied()
+        .find(|&cand| pam_dir.join(cand).is_file())
+}
+
+pub fn pam_service() -> &'static str {
+    pam_service_in(Path::new(PAM_DIR)).unwrap_or(PAM_SERVICE_PACKAGED)
 }
 
 fn is_executable(p: &Path) -> bool {
@@ -58,17 +72,46 @@ fn is_executable(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Returns `None` when xsecurelock & required helpers exist, else an error message.
-pub fn check_core() -> Option<String> {
-    if !is_executable(Path::new(XSECURELOCK)) {
+pub fn check_core_in(xsecurelock: &Path, helpers: &Path, pam_dir: &Path) -> Option<String> {
+    if !is_executable(xsecurelock) {
         return Some("xsecurelock is not installed (sudo apt install xsecurelock)".to_string());
     }
     for h in ["authproto_pam", "auth_x11", "saver_multiplex"] {
-        if !is_executable(&Path::new(HELPERS).join(h)) {
+        if !is_executable(&helpers.join(h)) {
             return Some(format!("xsecurelock helper {h} is missing"));
         }
     }
+    if pam_service_in(pam_dir).is_none() {
+        return Some(format!(
+            "PAM service configuration is missing in {} (expected {} or login)",
+            pam_dir.display(),
+            PAM_SERVICE_PACKAGED
+        ));
+    }
     None
+}
+
+/// Returns `None` when xsecurelock, required helpers, and a valid PAM service exist.
+pub fn check_core() -> Option<String> {
+    check_core_in(Path::new(XSECURELOCK), Path::new(HELPERS), Path::new(PAM_DIR))
+}
+
+/// Native replacement for `touch <ready_file>`: creates/opens the marker with
+/// `O_NOFOLLOW | O_CLOEXEC` and updates its mtime/atime via `futimens(2)`.
+pub fn touch_ready_file(path: &Path) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let rc = unsafe { libc::futimens(file.as_raw_fd(), std::ptr::null()) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Core diagnostic JSON object matching `lockscreen/main.py:core_info()`.
@@ -135,15 +178,37 @@ pub fn ensure_xsecurelock_wrappers() -> std::io::Result<(PathBuf, PathBuf)> {
 }
 
 fn write_exec_wrapper(path: &Path, content: &str) -> std::io::Result<()> {
-    if let Ok(existing) = fs::read_to_string(path) {
-        if existing == content && is_executable(path) {
-            return Ok(());
+    if let Ok(md) = fs::symlink_metadata(path) {
+        if md.is_file() && (md.permissions().mode() & 0o777) == 0o700 {
+            if let Ok(existing) = fs::read_to_string(path) {
+                if existing == content {
+                    return Ok(());
+                }
+            }
         }
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    fs::write(&tmp, content)?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700))?;
-    fs::rename(&tmp, path)?;
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&tmp)?;
+    if let Err(e) = file.write_all(content.as_bytes()).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(file);
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -230,6 +295,14 @@ pub fn marker_path(pid: u32) -> PathBuf {
     settings::runtime_dir().join(format!("locked-{pid}"))
 }
 
+pub fn locking_marker_path(pid: u32) -> PathBuf {
+    settings::runtime_dir().join(format!("locking-{pid}"))
+}
+
+fn ready_marker_path(pid: u32, attempt: u64) -> PathBuf {
+    settings::runtime_dir().join(format!("ready-{pid}-{attempt}"))
+}
+
 pub fn until_locked_flag() -> PathBuf {
     settings::runtime_dir().join("until-locked")
 }
@@ -271,14 +344,14 @@ fn set_locked_hint(value: bool) {
     if settings::lock_env_var("NO_LOGIND").is_some() {
         return;
     }
-    let Ok(sid) = env::var("XDG_SESSION_ID") else {
-        return;
+    let obj = session_object_path();
+    let bus = match settings::lock_env_var("LOGIND_BUS") {
+        Some(ref addr) => zbus::blocking::connection::Builder::address(addr.as_str())
+            .and_then(|b| b.build())
+            .ok(),
+        None => zbus::blocking::Connection::system().ok(),
     };
-    if sid.is_empty() {
-        return;
-    }
-    let obj = x11_util::logind_session_object_path(&sid);
-    if let Ok(bus) = zbus::blocking::Connection::system() {
+    if let Some(bus) = bus {
         let _ = bus.call_method(
             Some("org.freedesktop.login1"),
             obj.as_str(),
@@ -322,15 +395,24 @@ fn finish_unlocked(by: &str) -> i32 {
     patch.insert("last_unlock_by".into(), json!(by));
     patch.insert("xsecurelock_pid".into(), Value::Null);
     settings::write_state_patch(patch);
-    if by == "password" {
+    if by == "password" || by == "logind Unlock" {
         settings::clear_was_locked();
     }
     set_locked_hint(false);
+    let _ = ipc::ask(
+        &settings::daemon_socket_path(),
+        "UNLOCKED",
+        Duration::from_millis(150),
+    );
     0
 }
 
 /// Run the fail-closed lock runner (`--run-locker`).
 pub fn run_locker(test_mode: bool, max_wait_secs: f64) -> i32 {
+    if cfg!(test) {
+        eprintln!("{APP}: unit tests never start the locker");
+        return 1;
+    }
     let _ = i18n::reload_active_locale();
     let sig_pipe = match SignalPipe::install(false, true) {
         Ok(p) => p,
@@ -370,7 +452,7 @@ pub fn run_locker(test_mode: bool, max_wait_secs: f64) -> i32 {
         }
     };
 
-    let xsl = if test_mode {
+    let xsl = if test_mode && !settings::is_packaged_path(None) {
         env::var("NFUA_LOCK_TEST_XSECURELOCK")
             .ok()
             .filter(|s| !s.is_empty())
@@ -381,6 +463,9 @@ pub fn run_locker(test_mode: bool, max_wait_secs: f64) -> i32 {
 
     let my_pid = std::process::id();
     let up_file = marker_path(my_pid);
+    let locking_file = locking_marker_path(my_pid);
+    // Write pre-lock marker BEFORE spawning xsecurelock so all grab-holders drop grabs immediately.
+    let _ = fs::write(&locking_file, format!("{my_pid}\n"));
     let start = Instant::now();
     let start_wall = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -390,6 +475,7 @@ pub fn run_locker(test_mode: bool, max_wait_secs: f64) -> i32 {
     let mut slept = false;
     let mut quick_crashes: u32 = 0;
     let mut ever_locked = false;
+    let mut attempt: u64 = 0;
     let mut fails: u32 = 0;
     let mut forced: u32 = 0;
     let mut told = false;
@@ -408,7 +494,12 @@ pub fn run_locker(test_mode: bool, max_wait_secs: f64) -> i32 {
         if sig_pipe.take_usr2() {
             break finish_unlocked("logind Unlock");
         }
-        let _ = fs::remove_file(&up_file);
+        attempt = attempt.saturating_add(1);
+        let ready_file = ready_marker_path(my_pid, attempt);
+        let _ = fs::remove_file(&ready_file);
+        if !ever_locked {
+            let _ = fs::remove_file(&up_file);
+        }
         let off = x11_util::sleep_offset_secs();
         if off - slept_at > 1.0 {
             slept_at = off;
@@ -428,8 +519,11 @@ pub fn run_locker(test_mode: bool, max_wait_secs: f64) -> i32 {
 
         let t0 = Instant::now();
         let mut cmd = Command::new(&xsl);
-        cmd.args(["--", "touch"])
-            .arg(&up_file)
+        let self_argv = paths::self_exec_argv(APP);
+        cmd.arg("--")
+            .args(&self_argv)
+            .arg("--touch-ready")
+            .arg(&ready_file)
             .env_clear()
             .envs(&run_env)
             .stdin(Stdio::null());
@@ -442,6 +536,7 @@ pub fn run_locker(test_mode: bool, max_wait_secs: f64) -> i32 {
                     json!(format!("{} cannot spawn xsecurelock: {e}", settings::now_text())),
                 );
                 settings::write_state_patch(patch);
+                let _ = fs::remove_file(&ready_file);
                 break 1;
             }
         };
@@ -464,10 +559,12 @@ pub fn run_locker(test_mode: bool, max_wait_secs: f64) -> i32 {
             match child.try_wait() {
                 Ok(Some(st)) => break st,
                 Ok(None) => {
-                    if !notified && up_file.exists() {
+                    if !notified && ready_file.exists() {
                         notified = true;
+                        let _ = fs::write(&up_file, format!("{my_pid}\n"));
                         if !ever_locked {
                             ever_locked = true;
+                            settings::mark_was_locked();
                             let mut patch = Map::new();
                             patch.insert("locked".into(), json!(true));
                             patch.insert("last_lock".into(), json!(settings::now_text()));
@@ -491,7 +588,16 @@ pub fn run_locker(test_mode: bool, max_wait_secs: f64) -> i32 {
             }
         };
 
-        let was_up = up_file.exists() || notified;
+        let was_up = ready_file.exists() || notified;
+        if was_up && !up_file.exists() {
+            let _ = fs::write(&up_file, format!("{my_pid}\n"));
+        }
+        if was_up && !ever_locked {
+            ever_locked = true;
+            settings::mark_was_locked();
+            set_locked_hint(true);
+        }
+        let _ = fs::remove_file(&ready_file);
         if exit_status.success() {
             break finish_unlocked("password");
         }
@@ -570,6 +676,7 @@ pub fn run_locker(test_mode: bool, max_wait_secs: f64) -> i32 {
         break 1;
     };
 
+    let _ = fs::remove_file(&locking_file);
     let _ = fs::remove_file(&up_file);
     if must_lock_active(start_wall) {
         let _ = fs::remove_file(until_locked_flag());
@@ -608,5 +715,84 @@ mod tests {
             auth_quote,
             "#!/bin/sh\nexec '/tmp/a'\\''b/nfua-lockscreen' --auth \"$@\"\n"
         );
+    }
+
+    #[test]
+    fn test_write_exec_wrapper_creates_mode_0700_atomically() {
+        let dir = env::temp_dir().join(format!("nfua-lock-wrap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("auth_nfua");
+        let body = "#!/bin/sh\nexec /bin/true\n";
+        write_exec_wrapper(&target, body).unwrap();
+        let md = fs::symlink_metadata(&target).unwrap();
+        assert!(md.is_file());
+        assert_eq!(md.permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::read_to_string(&target).unwrap(), body);
+        // Re-writing identical content is a clean no-op.
+        write_exec_wrapper(&target, body).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_pam_service_resolution_and_check_core_fail_closed() {
+        let dir = env::temp_dir().join(format!("nfua-lock-pam-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let bin = dir.join("xsecurelock");
+        let helpers = dir.join("helpers");
+        let pam = dir.join("pam.d");
+        fs::create_dir_all(&helpers).unwrap();
+        fs::create_dir_all(&pam).unwrap();
+        for p in [
+            bin.clone(),
+            helpers.join("authproto_pam"),
+            helpers.join("auth_x11"),
+            helpers.join("saver_multiplex"),
+        ] {
+            fs::write(&p, b"#!/bin/sh\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // Empty pam.d fails closed (never falls back to missing xfce4-screensaver).
+        assert_eq!(pam_service_in(&pam), None);
+        assert!(check_core_in(&bin, &helpers, &pam).is_some());
+
+        // Fallback to login when nfua-lockscreen is absent.
+        fs::write(pam.join("login"), b"@include common-auth\n").unwrap();
+        assert_eq!(pam_service_in(&pam), Some("login"));
+        assert_eq!(check_core_in(&bin, &helpers, &pam), None);
+
+        // Dedicated nfua-lockscreen always takes precedence.
+        fs::write(pam.join("nfua-lockscreen"), b"@include common-auth\n").unwrap();
+        assert_eq!(pam_service_in(&pam), Some("nfua-lockscreen"));
+        assert_eq!(check_core_in(&bin, &helpers, &pam), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_env_scrubs_nfua_lockscreen_prefix_and_native_touch_rejects_symlink() {
+        let mut base = BTreeMap::new();
+        base.insert("DISPLAY".into(), ":105".into());
+        base.insert("HOME".into(), "/tmp".into());
+        base.insert("NFUA_LOCKSCREEN_EXTRA".into(), "evil".into());
+        base.insert("NFUA_LOCK_OVERRIDE".into(), "evil2".into());
+        let env = build_lock_env(&base, Path::new("/tmp/a"), Path::new("/tmp/s"), true).unwrap();
+        assert!(!env.contains_key("NFUA_LOCKSCREEN_EXTRA"));
+        assert!(!env.contains_key("NFUA_LOCK_OVERRIDE"));
+
+        let dir = env::temp_dir().join(format!("nfua-lock-touch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("ready");
+        touch_ready_file(&marker).unwrap();
+        assert!(marker.is_file());
+        assert_eq!(fs::symlink_metadata(&marker).unwrap().permissions().mode() & 0o777, 0o600);
+        // Symlink target MUST be refused (O_NOFOLLOW).
+        let target = dir.join("victim");
+        let link = dir.join("symlink_ready");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(touch_ready_file(&link).is_err());
+        assert!(!target.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

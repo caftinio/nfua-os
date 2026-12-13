@@ -742,7 +742,10 @@ static void gc_source_video_tick(void *data, float seconds)
     } else {
         deactivate_current_vulkan_locked(ctx);
 
-        if (target_win && ctx->allow_xcomposite) {
+        // A minimized (Iconic / _NET_WM_STATE_HIDDEN) window has no pixmap to
+        // composite: keep it as the target (it stays listed and selected) but
+        // only attach Tier 2 once it is mapped again.
+        if (target_win && ctx->allow_xcomposite && !target_win->is_minimized) {
             int64_t now = clock_ns();
             if (!(ctx->xcomp_source && ctx->xcomp_winid == target_win->winid)) {
                 if (ctx->pending_xcomp_winid != target_win->winid) {
@@ -998,6 +1001,10 @@ static obs_properties_t *gc_source_get_properties(void *data)
     bool cur_found = false;
     const char *cur_spec = ctx ? ctx->window_spec : "";
 
+    // Clients already shown through their game window must not get a second,
+    // window-less "[exe] (Vulkan)" entry below.
+    bool client_listed[GC_MAX_CLIENTS] = {0};
+
     pthread_mutex_lock(&server.mutex);
     refresh_x11_snapshot_if_needed(true);
     if (server.has_snap) {
@@ -1006,6 +1013,10 @@ static obs_properties_t *gc_source_get_properties(void *data)
             if (w->is_ignored) continue;
 
             gc_client_t *vkc = find_vulkan_client_for_window_locked(w, &server.snap);
+            if (vkc) {
+                size_t idx = (size_t)(vkc - server.clients.array);
+                if (idx < GC_MAX_CLIENTS) client_listed[idx] = true;
+            }
             const char *exe_label = (w->exe[0] ? w->exe : (vkc ? vkc->cdata.exe : "unknown"));
             const char *title_label = (w->title[0] ? w->title : w->wm_class);
             const char *tag = vkc ? "Vulkan" : "X11/OpenGL";
@@ -1024,6 +1035,7 @@ static obs_properties_t *gc_source_get_properties(void *data)
     for (size_t i = 0; i < server.clients.num; ++i) {
         gc_client_t *c = &server.clients.array[i];
         if (!c->cdata.exe[0]) continue;
+        if (i < GC_MAX_CLIENTS && client_listed[i]) continue;
         char value[512];
         snprintf(value, sizeof(value), "\r\n\r\n%s", c->cdata.exe);
         bool dup = false;
@@ -1168,29 +1180,13 @@ static void server_cleanup_client_locked(size_t idx)
     da_erase(server.clients, idx);
 }
 
-static void *server_thread_run(void *arg)
+// Filesystem listener: $XDG_RUNTIME_DIR/gamecapture.sock, mode 0600.
+static int create_fs_listener(const char *sockpath)
 {
-    (void)arg;
-    int bufid = 0;
-    int clientid = 0;
-
-    da_init(server.fds);
-    da_init(server.clients);
-
-    char sockpath[sizeof(((struct sockaddr_un *)0)->sun_path)];
-    if (!gc_get_socket_path(sockpath, sizeof(sockpath))) {
-        blog(LOG_ERROR, "[linux-gamecapture] Missing or unsafe XDG_RUNTIME_DIR; IPC socket disabled");
-        da_free(server.clients);
-        da_free(server.fds);
-        return NULL;
-    }
-
     int sockfd = socket(PF_LOCAL, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (sockfd < 0) {
         blog(LOG_ERROR, "[linux-gamecapture] Cannot create unix socket: %s", strerror(errno));
-        da_free(server.clients);
-        da_free(server.fds);
-        return NULL;
+        return -1;
     }
 
     struct stat sock_st;
@@ -1198,23 +1194,17 @@ static void *server_thread_run(void *arg)
         if (!S_ISSOCK(sock_st.st_mode)) {
             blog(LOG_ERROR, "[linux-gamecapture] Refusing to unlink non-socket path %s", sockpath);
             close(sockfd);
-            da_free(server.clients);
-            da_free(server.fds);
-            return NULL;
+            return -1;
         }
         if (unlink(sockpath) != 0) {
             blog(LOG_ERROR, "[linux-gamecapture] Cannot unlink stale unix socket %s: %s", sockpath, strerror(errno));
             close(sockfd);
-            da_free(server.clients);
-            da_free(server.fds);
-            return NULL;
+            return -1;
         }
     } else if (errno != ENOENT) {
         blog(LOG_ERROR, "[linux-gamecapture] Cannot stat unix socket %s: %s", sockpath, strerror(errno));
         close(sockfd);
-        da_free(server.clients);
-        da_free(server.fds);
-        return NULL;
+        return -1;
     }
 
     struct sockaddr_un addr;
@@ -1228,31 +1218,132 @@ static void *server_thread_run(void *arg)
     int bind_errno = errno;
     umask(old_umask);
     if (bind_rc < 0) {
-        errno = bind_errno;
-        blog(LOG_ERROR, "[linux-gamecapture] Cannot bind unix socket %s: %s", sockpath, strerror(errno));
+        blog(LOG_ERROR, "[linux-gamecapture] Cannot bind unix socket %s: %s", sockpath, strerror(bind_errno));
         close(sockfd);
-        da_free(server.clients);
-        da_free(server.fds);
-        return NULL;
+        return -1;
     }
     if (chmod(sockpath, 0600) < 0) {
         blog(LOG_ERROR, "[linux-gamecapture] Cannot chmod unix socket %s: %s", sockpath, strerror(errno));
         close(sockfd);
         unlink(sockpath);
-        da_free(server.clients);
-        da_free(server.fds);
-        return NULL;
+        return -1;
     }
     if (listen(sockfd, 64) < 0) {
         blog(LOG_ERROR, "[linux-gamecapture] Cannot listen on unix socket %s: %s", sockpath, strerror(errno));
         close(sockfd);
         unlink(sockpath);
+        return -1;
+    }
+    return sockfd;
+}
+
+// Abstract listener (@linux-gamecapture-<uid>): reachable from sandboxes that
+// share the host network namespace but mount a private $XDG_RUNTIME_DIR.  It has
+// no file mode, so access control is the SO_PEERCRED check in accept_clients().
+static int create_abstract_listener(const char *name)
+{
+    int sockfd = socket(PF_LOCAL, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (sockfd < 0) {
+        blog(LOG_WARNING, "[linux-gamecapture] Cannot create abstract socket: %s", strerror(errno));
+        return -1;
+    }
+    struct sockaddr_un addr;
+    socklen_t addrlen = gc_abstract_sockaddr(name, &addr);
+    if (bind(sockfd, (const struct sockaddr *)&addr, addrlen) < 0) {
+        blog(LOG_WARNING, "[linux-gamecapture] Cannot bind abstract socket @%s: %s "
+             "(another OBS instance or a foreign process owns it); sandboxed games may not connect",
+             name, strerror(errno));
+        close(sockfd);
+        return -1;
+    }
+    if (listen(sockfd, 64) < 0) {
+        blog(LOG_WARNING, "[linux-gamecapture] Cannot listen on abstract socket @%s: %s", name, strerror(errno));
+        close(sockfd);
+        return -1;
+    }
+    return sockfd;
+}
+
+static void accept_clients(int listenfd, int *clientid)
+{
+    while (true) {
+        int cfd = accept4(listenfd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+        if (cfd < 0) break;
+
+        pthread_mutex_lock(&server.mutex);
+        bool at_cap = (server.clients.num >= GC_MAX_CLIENTS);
+        pthread_mutex_unlock(&server.mutex);
+        if (at_cap) {
+            blog(LOG_WARNING, "[linux-gamecapture] Client cap (%d) reached; rejecting connection",
+                 GC_MAX_CLIENTS);
+            close(cfd);
+            continue;
+        }
+
+        // Mandatory on every listener (filesystem AND abstract).
+        struct ucred cred = {0};
+        socklen_t cred_len = sizeof(cred);
+        if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) != 0 ||
+            cred_len != sizeof(cred) ||
+            cred.uid != geteuid()) {
+            blog(LOG_WARNING, "[linux-gamecapture] Rejected IPC client (SO_PEERCRED check failed)");
+            close(cfd);
+            continue;
+        }
+
+        gc_client_t client = {0};
+        memset(client.buf_fds, -1, sizeof(client.buf_fds));
+        client.id = ++*clientid;
+        client.sockfd = cfd;
+        client.peer_pid = cred.pid;
+        gc_get_pid_exe(cred.pid, client.cdata.exe, sizeof(client.cdata.exe));
+
+        pthread_mutex_lock(&server.mutex);
+        da_push_back(server.clients, &client);
+        pthread_mutex_unlock(&server.mutex);
+        server_add_fd(cfd, POLLIN);
+
+        blog(LOG_INFO, "[linux-gamecapture] Client %d connected (pid=%d, exe=%s)",
+             client.id, (int)client.peer_pid, client.cdata.exe);
+    }
+}
+
+static void *server_thread_run(void *arg)
+{
+    (void)arg;
+    int bufid = 0;
+    int clientid = 0;
+
+    da_init(server.fds);
+    da_init(server.clients);
+
+    char sockpath[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    int sockfd = -1;
+    if (gc_get_socket_path(sockpath, sizeof(sockpath))) {
+        sockfd = create_fs_listener(sockpath);
+    } else {
+        sockpath[0] = '\0';
+        blog(LOG_WARNING, "[linux-gamecapture] Missing or unsafe XDG_RUNTIME_DIR; filesystem IPC socket disabled");
+    }
+
+    char abs_name[GC_ABSTRACT_NAME_MAX + 1];
+    int absfd = -1;
+    if (gc_get_abstract_name(abs_name, sizeof(abs_name))) {
+        absfd = create_abstract_listener(abs_name);
+        if (absfd >= 0) {
+            blog(LOG_INFO, "[linux-gamecapture] Listening on abstract socket @%s", abs_name);
+        }
+    }
+
+    if (sockfd < 0 && absfd < 0) {
+        blog(LOG_ERROR, "[linux-gamecapture] No IPC listener available; Vulkan capture disabled");
         da_free(server.clients);
         da_free(server.fds);
         return NULL;
     }
 
-    server_add_fd(sockfd, POLLIN);
+    if (sockfd >= 0) server_add_fd(sockfd, POLLIN);
+    if (absfd >= 0) server_add_fd(absfd, POLLIN);
     server_add_fd(server.eventfd, POLLIN);
 
     while (true) {
@@ -1268,46 +1359,11 @@ static void *server_thread_run(void *arg)
             }
         }
 
-        if (server_has_event(sockfd)) {
-            while (true) {
-                int cfd = accept4(sockfd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
-                if (cfd < 0) break;
-
-                pthread_mutex_lock(&server.mutex);
-                bool at_cap = (server.clients.num >= GC_MAX_CLIENTS);
-                pthread_mutex_unlock(&server.mutex);
-                if (at_cap) {
-                    blog(LOG_WARNING, "[linux-gamecapture] Client cap (%d) reached; rejecting connection",
-                         GC_MAX_CLIENTS);
-                    close(cfd);
-                    continue;
-                }
-
-                struct ucred cred = {0};
-                socklen_t cred_len = sizeof(cred);
-                if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) != 0 ||
-                    cred_len != sizeof(cred) ||
-                    cred.uid != geteuid()) {
-                    blog(LOG_WARNING, "[linux-gamecapture] Rejected IPC client (SO_PEERCRED check failed)");
-                    close(cfd);
-                    continue;
-                }
-
-                gc_client_t client = {0};
-                memset(client.buf_fds, -1, sizeof(client.buf_fds));
-                client.id = ++clientid;
-                client.sockfd = cfd;
-                client.peer_pid = cred.pid;
-                gc_get_pid_exe(cred.pid, client.cdata.exe, sizeof(client.cdata.exe));
-
-                pthread_mutex_lock(&server.mutex);
-                da_push_back(server.clients, &client);
-                pthread_mutex_unlock(&server.mutex);
-                server_add_fd(cfd, POLLIN);
-
-                blog(LOG_INFO, "[linux-gamecapture] Client %d connected (pid=%d, exe=%s)",
-                     client.id, (int)client.peer_pid, client.cdata.exe);
-            }
+        if (sockfd >= 0 && server_has_event(sockfd)) {
+            accept_clients(sockfd, &clientid);
+        }
+        if (absfd >= 0 && server_has_event(absfd)) {
+            accept_clients(absfd, &clientid);
         }
 
         for (size_t i = 0; i < server.clients.num; ++i) {
@@ -1410,8 +1466,13 @@ static void *server_thread_run(void *arg)
     }
     pthread_mutex_unlock(&server.mutex);
 
-    close(sockfd);
-    unlink(sockpath);
+    if (sockfd >= 0) {
+        close(sockfd);
+        unlink(sockpath);
+    }
+    if (absfd >= 0) {
+        close(absfd);
+    }
     da_free(server.clients);
     da_free(server.fds);
     return NULL;

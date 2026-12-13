@@ -1306,9 +1306,7 @@ pub fn run_panel(tab: &str) -> i32 {
                 pkeys = PhysicalKeys::from_connection(&conn);
                 tkeys = xkb::CoreKeymap::from_connection(&conn);
             }
-            Event::Unknown(ref raw)
-                if xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) =>
-            {
+            ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
                 pkeys = PhysicalKeys::from_connection(&conn);
                 tkeys = xkb::CoreKeymap::from_connection(&conn);
             }

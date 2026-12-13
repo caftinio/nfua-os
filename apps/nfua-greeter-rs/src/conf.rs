@@ -1,14 +1,17 @@
 //! Configuration, installation status, self-check, and user selection logic.
 //!
 //! Matches `nfua-greeter/greeter/conf.py` and `greeter.py` 1:1:
-//! - Reads INI `[greeter]` from `$NFUA_GREETER_CONF` (in harness mode),
-//!   `/usr/local/share/nfua-greeter/nfua-greeter.conf`, or `/etc/xdg/nfua/greeter/nfua-greeter.conf`.
+//! - Reads INI `[greeter]` from `$NFUA_GREETER_CONF` (in harness mode), then
+//!   `/etc/xdg/nfua/greeter/nfua-greeter.conf` for a binary installed under `/usr` (outside
+//!   `/usr/local`), or `/usr/local/share/nfua-greeter/nfua-greeter.conf` first for a local install.
 //! - Never fails on missing or malformed config files (always falls back to defaults).
 //! - Provides `--status` and `--check` JSON reports without requiring an X11 display or LightDM.
 
 use std::collections::HashMap;
 use std::env;
 use std::fs;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use nfua_common_rs::config;
@@ -80,7 +83,8 @@ impl Default for GreeterConfig {
             signin_picture: true,
             clock_24h: true,
             show_date: true,
-            smooth_text: true,
+            // Hard pixels by default; smoothing stays an opt-in accessibility toggle.
+            smooth_text: false,
             scale: ScaleSetting::Auto,
             show_power: true,
             show_network: false,
@@ -145,15 +149,30 @@ pub fn default_conf_path() -> PathBuf {
             }
         }
     }
-    if here == Path::new(PACKAGE_DIR) {
-        PathBuf::from(PACKAGE_CONF)
+    settings_conf_order(&here)
+        .into_iter()
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from(PACKAGE_CONF))
+}
+
+/// True for a greeter binary installed by the system (`/usr/bin`, `/usr/lib/nfua/...`), as
+/// opposed to a local install in `/usr/local` or a build tree.
+fn is_packaged_exe(here: &Path) -> bool {
+    here.starts_with("/usr/") && !here.starts_with("/usr/local/")
+}
+
+/// Settings files to try, in order, for a greeter binary living in `here`.
+///
+/// A system binary reads only the packaged conf: a leftover local-install conf in
+/// `/usr/local/share/nfua-greeter` (e.g. from an old trial install) must never override it.
+fn settings_conf_order(here: &Path) -> Vec<PathBuf> {
+    if is_packaged_exe(here) {
+        vec![PathBuf::from(PACKAGE_CONF)]
     } else {
-        let local = PathBuf::from(INSTALL_DIR).join("nfua-greeter.conf");
-        if local.is_file() {
-            local
-        } else {
-            PathBuf::from(PACKAGE_CONF)
-        }
+        vec![
+            PathBuf::from(INSTALL_DIR).join("nfua-greeter.conf"),
+            PathBuf::from(PACKAGE_CONF),
+        ]
     }
 }
 
@@ -307,7 +326,8 @@ pub fn status_report() -> Value {
     let here_str = here.to_string_lossy().to_string();
     let packaged = Path::new(PACKAGE_DIR).is_dir()
         || here_str.starts_with("/usr/lib/nfua")
-        || here_str.ends_with(PACKAGE_DIR);
+        || here_str.ends_with(PACKAGE_DIR)
+        || is_packaged_exe(&here);
     let mode = if packaged { "packaged" } else { "local" };
     let installed = Path::new(PACKAGE_DIR).join("greeter.py").is_file()
         || Path::new(INSTALL_DIR).join("greeter.py").is_file()
@@ -315,13 +335,14 @@ pub fn status_report() -> Value {
         || Path::new(PACKAGE_DIR).join("nfua-greeter-rs").is_file();
 
     let seat_conf = [
+        "/etc/nfua-dm/nfua-dm.conf",
+        "/etc/nfua-dm/nfua-dm.conf.d/60-nfua-greeter.conf",
         "/etc/lightdm/lightdm.conf.d/60-nfua-greeter.conf",
         "/usr/share/lightdm/lightdm.conf.d/60-nfua-greeter.conf",
     ]
     .into_iter()
     .find(|p| Path::new(p).is_file());
 
-    let local_conf = format!("{INSTALL_DIR}/nfua-greeter.conf");
     let mut conf_order: Vec<String> = Vec::new();
     if in_test_harness() && !here.starts_with("/usr/") {
         if let Ok(p) = env::var("NFUA_GREETER_CONF") {
@@ -330,15 +351,18 @@ pub fn status_report() -> Value {
             }
         }
     }
-    if packaged {
-        conf_order.push(PACKAGE_CONF.to_string());
-        conf_order.push(local_conf);
-    } else {
-        conf_order.push(local_conf);
-        conf_order.push(PACKAGE_CONF.to_string());
-    }
+    conf_order.extend(
+        settings_conf_order(&here)
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned()),
+    );
     let settings_conf = conf_order.into_iter().find(|p| Path::new(p).is_file());
-    let log_path = "/var/log/lightdm/seat0-greeter.log";
+    let greeter_log = [
+        "/var/log/nfua-dm/greeter.log",
+        "/var/log/lightdm/seat0-greeter.log",
+    ]
+    .into_iter()
+    .find(|p| Path::new(p).is_file());
 
     json!({
         "app": APP,
@@ -349,17 +373,27 @@ pub fn status_report() -> Value {
         "xgreeter": Path::new("/usr/share/xgreeters/nfua-greeter.desktop").is_file(),
         "seat_conf": seat_conf,
         "settings_conf": settings_conf,
-        "greeter_log": if Path::new(log_path).is_file() { Some(log_path) } else { None::<&str> },
+        "greeter_log": greeter_log,
     })
 }
 
 /// Self-check JSON without a display (`--check`), matching `greeter.py --check`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn self_check(cfg: &GreeterConfig, liblightdm_ok: bool) -> (Value, bool) {
+    self_check_with_dm(cfg, liblightdm_ok, false)
+}
+
+/// Self-check JSON supporting both native `nfua-dm` IPC and legacy `liblightdm-gobject-1.so.0`.
+pub fn self_check_with_dm(
+    cfg: &GreeterConfig,
+    liblightdm_ok: bool,
+    nfua_dm_ok: bool,
+) -> (Value, bool) {
     let mut errors: Vec<String> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
 
-    if !liblightdm_ok {
-        errors.push("liblightdm-gobject-1.so.0 not loadable".to_string());
+    if !nfua_dm_ok && !liblightdm_ok {
+        errors.push("neither nfua-dm nor liblightdm-gobject-1.so.0 available".to_string());
     }
 
     let conf_path = default_conf_path();
@@ -389,6 +423,7 @@ pub fn self_check(cfg: &GreeterConfig, liblightdm_ok: bool) -> (Value, bool) {
         "backend": "rust",
         "version": env!("CARGO_PKG_VERSION"),
         "config": conf_label,
+        "nfua_dm": nfua_dm_ok,
         "liblightdm": if liblightdm_ok { "liblightdm-gobject-1.so.0" } else { "" },
         "font_family": cfg.font_family,
         "picture": pic_label,
@@ -409,8 +444,9 @@ pub fn cache_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             env::var_os("HOME")
+                .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("/tmp"))
+                .unwrap_or_else(|| PathBuf::from("/nonexistent"))
                 .join(".cache")
         });
     let dir = base.join(APP);
@@ -435,10 +471,23 @@ pub fn save_last_user(name: &str) {
         return;
     }
     let dir = cache_dir();
-    let tmp = dir.join("state.json.tmp");
+    let tmp = dir.join(format!("state.json.tmp.{}", std::process::id()));
     let dst = dir.join("state.json");
-    if fs::write(&tmp, json!({ "last_user": name }).to_string()).is_ok() {
-        let _ = fs::rename(&tmp, &dst);
+    let _ = fs::remove_file(&tmp);
+    let write_ok = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(json!({ "last_user": name }).to_string().as_bytes()))
+        .is_ok();
+    if write_ok {
+        if fs::rename(&tmp, &dst).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
     }
 }
 
@@ -736,8 +785,9 @@ fn raw_cache_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             env::var_os("HOME")
+                .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("/tmp"))
+                .unwrap_or_else(|| PathBuf::from("/nonexistent"))
                 .join(".cache")
         });
     base.join(APP)
@@ -800,4 +850,24 @@ pub fn persist_locale_safe(code: &str, preview_mode: bool) -> bool {
         wrote = true;
     }
     wrote
+}
+
+#[cfg(test)]
+mod conf_order_tests {
+    use super::*;
+
+    #[test]
+    fn system_binaries_ignore_a_leftover_local_conf() {
+        let pkg = vec![PathBuf::from(PACKAGE_CONF)];
+        assert_eq!(settings_conf_order(Path::new("/usr/bin")), pkg);
+        assert_eq!(settings_conf_order(Path::new(PACKAGE_DIR)), pkg);
+        assert_eq!(settings_conf_order(Path::new("/usr/libexec/nfua")), pkg);
+        let local = PathBuf::from(INSTALL_DIR).join("nfua-greeter.conf");
+        assert_eq!(
+            settings_conf_order(Path::new(INSTALL_DIR)),
+            vec![local.clone(), PathBuf::from(PACKAGE_CONF)]
+        );
+        assert_eq!(settings_conf_order(Path::new("/usr/local/bin"))[0], local);
+        assert_eq!(settings_conf_order(Path::new("/home/u/src/target/debug"))[0], local);
+    }
 }

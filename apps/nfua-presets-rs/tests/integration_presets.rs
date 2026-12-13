@@ -145,7 +145,7 @@ impl HiddenXvfb {
     fn spawn_daemon(&mut self) {
         let child = self
             .cmd()
-            .arg("--daemon")
+            .args(["--daemon", "--force"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -433,7 +433,7 @@ fn test_configurator_live_xtest_interactions_and_geom_save() {
     let (_ed_win, gx, gy, gw, gh) =
         find_mapped_window(&conn, root, 1500, 1000).expect("Configurator window must be mapped");
     assert_eq!(gw, 2280, "Default 200% HiDPI width = 1140 * 2");
-    assert_eq!(gh, 1160, "Default 200% HiDPI height = 580 * 2");
+    assert_eq!(gh, 1480, "Default 200% HiDPI height = 740 * 2");
 
     if let Ok(dir) = std::env::var("NFUA_PRESETS_CFG_PREVIEW_DIR") {
         if !dir.is_empty() {
@@ -553,6 +553,16 @@ fn test_cli_contract_safety_gate_and_apply_restore() {
     let help_txt = String::from_utf8_lossy(&help.stdout);
     assert!(help_txt.contains("--edit") && help_txt.contains("--configure"), "{help_txt}");
 
+    // 0b. --daemon without --force exits 0 immediately when no presets config exists yet
+    let t0 = Instant::now();
+    let idle = env.cmd().arg("--daemon").output().unwrap();
+    assert!(idle.status.success(), "--daemon without config must idle-exit 0");
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "--daemon idle-exit took too long: {:?}",
+        t0.elapsed()
+    );
+
     // 1. --list --json contract
     let out = env.cmd().args(["--list", "--json"]).output().unwrap();
     assert!(out.status.success());
@@ -615,30 +625,83 @@ fn test_cli_contract_safety_gate_and_apply_restore() {
     assert!(rest.status.success());
     assert!(!mh.exists(), "created MangoHud.conf removed on restore");
 
-    // 3b. Max smoothness on a fixed 160 Hz screen (VRR off) caps at Hz - 3 = 157
-    //     in MangoHud and in Proton's user_settings.py (never "no cap").
+    // 3b. Max smoothness always caps at monitor Hz - 3 (160 -> 157) via a single authoritative
+    //     limiter (never double-capping both MangoHud/NFUA HUD and DXVK/VKD3D_FRAME_RATE).
     let proton_dir = env.home.join(".local/share/Steam/compatibilitytools.d/test-proton");
     fs::create_dir_all(&proton_dir).unwrap();
     let py = proton_dir.join("user_settings.py");
     fs::write(&py, "user_settings = {\n    \"DXVK_FRAME_RATE\": \"60\",\n}\n").unwrap();
-    let smooth = env.cmd().args(["--apply", "smooth", "--quiet"]).output().unwrap();
+    let smooth_fixed = env.cmd().args(["--apply", "smooth", "--quiet"]).output().unwrap();
     assert!(
-        smooth.status.success(),
-        "fenced --apply smooth failed: {}",
-        String::from_utf8_lossy(&smooth.stderr)
+        smooth_fixed.status.success(),
+        "fenced --apply smooth (VRR off) failed: {}",
+        String::from_utf8_lossy(&smooth_fixed.stderr)
     );
-    let mh_txt = fs::read_to_string(&mh).unwrap();
-    assert!(mh_txt.contains("fps_limit=157"), "{mh_txt}");
-    assert!(mh_txt.contains("vsync=3"), "{mh_txt}");
-    assert!(mh_txt.contains("gl_vsync=1"), "{mh_txt}");
+    let mh_txt = fs::read_to_string(&mh).unwrap_or_default();
     let py_txt = fs::read_to_string(&py).unwrap();
-    assert!(py_txt.contains("\"DXVK_FRAME_RATE\": \"157\""), "{py_txt}");
-    assert!(py_txt.contains("\"VKD3D_FRAME_RATE\": \"157\""), "{py_txt}");
+    let mh_caps_157 = mh_txt.contains("fps_limit=157");
+    let py_caps_157 =
+        py_txt.contains("\"DXVK_FRAME_RATE\": \"157\"") && py_txt.contains("\"VKD3D_FRAME_RATE\": \"157\"");
+    assert!(
+        mh_caps_157 ^ py_caps_157,
+        "exactly one authoritative limiter must cap at 157 (mh={mh_caps_157}, py={py_caps_157})\nmh:\n{mh_txt}\npy:\n{py_txt}"
+    );
+    let rest = env.cmd().args(["--restore", "--quiet"]).output().unwrap();
+    assert!(rest.status.success());
+    let py_txt = fs::read_to_string(&py).unwrap();
+    assert!(py_txt.contains("\"DXVK_FRAME_RATE\": \"60\""), "{py_txt}");
+
+    // 3c. Native NFUA HUD authoritative: writes nfua/hud/config.conf (157 FPS, vsync=on),
+    //     disarms Proton to 0, invokes `nfua-hud-ctl reload`, and --restore puts everything back.
+    let hud_dir = env.cfg.join("nfua/hud");
+    fs::create_dir_all(&hud_dir).unwrap();
+    let hud_conf = hud_dir.join("config.conf");
+    fs::write(&hud_conf, "# NFUA HUD\npreset=minimalist\nfps_limit=0\nvsync=off\n").unwrap();
+    let fake_bin = env.root.join("fake-bin");
+    fs::create_dir_all(&fake_bin).unwrap();
+    let reload_log = env.root.join("hud-reload.log");
+    let fake_ctl = fake_bin.join("nfua-hud-ctl");
+    fs::write(
+        &fake_ctl,
+        format!("#!/bin/sh\necho \"$@\" >> \"{}\"\n", reload_log.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_ctl, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let smooth_hud = env
+        .cmd()
+        .env("PATH", format!("{}:/usr/bin:/bin", fake_bin.display()))
+        .args(["--apply", "smooth", "--quiet"])
+        .output()
+        .unwrap();
+    assert!(
+        smooth_hud.status.success(),
+        "fenced --apply smooth (NFUA HUD) failed: {}",
+        String::from_utf8_lossy(&smooth_hud.stderr)
+    );
+    let hud_txt = fs::read_to_string(&hud_conf).unwrap();
+    assert!(hud_txt.contains("fps_limit=157\n"), "hud conf:\n{hud_txt}");
+    assert!(hud_txt.contains("vsync=on\n"), "hud conf:\n{hud_txt}");
+    assert!(hud_txt.contains("preset=minimalist\n"), "hud conf preserved:\n{hud_txt}");
+    let py_txt = fs::read_to_string(&py).unwrap();
+    assert!(py_txt.contains("\"DXVK_FRAME_RATE\": \"0\""), "Proton disarmed:\n{py_txt}");
+    assert!(py_txt.contains("\"VKD3D_FRAME_RATE\": \"0\""), "Proton disarmed:\n{py_txt}");
+    let rlog = fs::read_to_string(&reload_log).unwrap_or_default();
+    assert!(rlog.lines().any(|l| l == "reload"), "nfua-hud-ctl reload not called: {rlog:?}");
+
     let st_out = env.cmd().args(["--status"]).output().unwrap();
     let st_json: Value = serde_json::from_slice(&st_out.stdout).unwrap_or(Value::Null);
     assert_eq!(st_json["active"], json!("smooth"), "{st_json}");
-    let rest = env.cmd().args(["--restore", "--quiet"]).output().unwrap();
+    let rest = env
+        .cmd()
+        .env("PATH", format!("{}:/usr/bin:/bin", fake_bin.display()))
+        .args(["--restore", "--quiet"])
+        .output()
+        .unwrap();
     assert!(rest.status.success());
+    let hud_restored = fs::read_to_string(&hud_conf).unwrap();
+    assert!(hud_restored.contains("fps_limit=0\n"), "restored hud conf:\n{hud_restored}");
+    assert!(hud_restored.contains("vsync=off\n"), "restored hud conf:\n{hud_restored}");
     let py_txt = fs::read_to_string(&py).unwrap();
     assert!(py_txt.contains("\"DXVK_FRAME_RATE\": \"60\""), "{py_txt}");
 

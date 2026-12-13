@@ -2,8 +2,10 @@
 //! full Linux DRM sysfs/hwmon/fdinfo reader for AMD (`amdgpu`/`radeon`),
 //! Intel (`i915`/`xe` integrated & Arc), and multi-GPU laptops (`GPU 0`, `GPU 1`, ...).
 //!
-//! NVML is loaded ONLY while the Task Manager window is visible, and unloaded via
-//! `nvmlShutdown` + `dlclose` on hide so hidden tray RSS stays `<= 4–6 MB`!
+//! NVML is loaded while the Task Manager window is visible. On hide it is unloaded via
+//! `nvmlShutdown` + `dlclose`, unless an NVIDIA card is the primary display GPU (`boot_vga`)
+//! and no NVIDIA card is runtime-suspended: such a desktop GPU never autosuspends, so the tray
+//! keeps polling it and its history stays continuous.
 //! Sleeping dGPUs (`runtime_status == suspended|suspending|error`) are NEVER woken.
 
 use std::collections::{HashMap, HashSet};
@@ -21,7 +23,11 @@ pub const GPU_HAS_FAN: u32 = 1 << 6;
 pub const GPU_HAS_CLOCK_GFX: u32 = 1 << 7;
 pub const GPU_HAS_CLOCK_MEM: u32 = 1 << 8;
 pub const GPU_HAS_PCIE: u32 = 1 << 9;
+#[allow(dead_code)]
 pub const GPU_HAS_ALL: u32 = 0x3ff;
+
+const NVML_SUCCESS: libc::c_int = 0;
+const NVML_ERROR_INSUFFICIENT_SIZE: libc::c_int = 7;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -93,6 +99,8 @@ pub struct GpuSample {
     pub video_unsplit: bool,
     pub clock_idle: bool,
     pub asleep: bool,
+    /// PCI `boot_vga == 1`: the primary display GPU, which stays powered while the desktop runs.
+    pub boot_vga: bool,
     pub has: u32,
     pub util_3d: f32,
     pub util_copy: f32,
@@ -127,6 +135,7 @@ impl Default for GpuSample {
             video_unsplit: false,
             clock_idle: false,
             asleep: false,
+            boot_vga: false,
             has: 0,
             util_3d: 0.0,
             util_copy: 0.0,
@@ -173,7 +182,127 @@ pub struct NvmlReader {
     fn_pcie_gen: Option<unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_uint) -> libc::c_int>,
     fn_pcie_width: Option<unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_uint) -> libc::c_int>,
     fn_gfx_procs: Option<unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_uint, *mut NvmlProcInfo) -> libc::c_int>,
+    fn_compute_procs: Option<unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_uint, *mut NvmlProcInfo) -> libc::c_int>,
     fn_proc_util: Option<unsafe extern "C" fn(*mut libc::c_void, *mut NvmlProcUtil, *mut libc::c_uint, libc::c_ulonglong) -> libc::c_int>,
+}
+
+fn query_nvml_vec<T: Default + Clone, F>(initial_cap: usize, max_cap: usize, mut call: F) -> Vec<T>
+where
+    F: FnMut(&mut [T], &mut libc::c_uint) -> libc::c_int,
+{
+    let mut cap = initial_cap.clamp(1, max_cap);
+    let mut buf = vec![T::default(); cap];
+    for _ in 0..4 {
+        let mut n = buf.len() as libc::c_uint;
+        let rc = call(&mut buf, &mut n);
+        if rc == NVML_SUCCESS {
+            buf.truncate((n as usize).min(buf.len()));
+            return buf;
+        }
+        if rc == NVML_ERROR_INSUFFICIENT_SIZE {
+            let needed = (n as usize).saturating_add(16).min(max_cap);
+            if needed <= buf.len() {
+                if buf.len() >= max_cap {
+                    break;
+                }
+                cap = buf.len().saturating_mul(2).min(max_cap);
+            } else {
+                cap = needed;
+            }
+            buf.resize(cap, T::default());
+            continue;
+        }
+        return Vec::new();
+    }
+    Vec::new()
+}
+
+fn strip_gpu_prefix(eng: &str) -> &str {
+    if let Some(rest) = eng.strip_prefix("GPU ") {
+        if let Some((num, tail)) = rest.split_once(" - ") {
+            if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+                return tail;
+            }
+        }
+    }
+    eng
+}
+
+fn apply_nvml_proc_samples(
+    idx: usize,
+    procs: &mut HashMap<u32, GpuProcStat>,
+    gfx: &[NvmlProcInfo],
+    compute: &[NvmlProcInfo],
+    utils: &[NvmlProcUtil],
+    last_ts: &mut u64,
+) {
+    for info in gfx {
+        let vkb = if info.used_gpu_memory == u64::MAX {
+            0
+        } else {
+            info.used_gpu_memory / 1024
+        };
+        let ent = procs.entry(info.pid).or_insert_with(|| GpuProcStat {
+            sm_pct: 0,
+            vram_kb: vkb,
+            shared_kb: 0,
+            engine: "3D".into(),
+        });
+        ent.vram_kb = ent.vram_kb.max(vkb);
+        if ent.engine.is_empty() {
+            ent.engine = "3D".into();
+        }
+    }
+    for info in compute {
+        let vkb = if info.used_gpu_memory == u64::MAX {
+            0
+        } else {
+            info.used_gpu_memory / 1024
+        };
+        let ent = procs.entry(info.pid).or_insert_with(|| GpuProcStat {
+            sm_pct: 0,
+            vram_kb: vkb,
+            shared_kb: 0,
+            engine: "Compute".into(),
+        });
+        ent.vram_kb = ent.vram_kb.max(vkb);
+        if ent.engine.is_empty() {
+            ent.engine = "Compute".into();
+        }
+    }
+    let mut max_ts = *last_ts;
+    for u in utils {
+        max_ts = max_ts.max(u.time_stamp);
+        let pct = u.sm_util.max(u.enc_util).max(u.dec_util).min(100);
+        let eng = if u.enc_util > u.sm_util && u.enc_util >= u.dec_util {
+            "Video Encode"
+        } else if u.dec_util > u.sm_util {
+            "Video Decode"
+        } else {
+            "3D"
+        };
+        let ent = procs.entry(u.pid).or_insert_with(|| GpuProcStat {
+            sm_pct: 0,
+            vram_kb: 0,
+            shared_kb: 0,
+            engine: eng.into(),
+        });
+        if pct > ent.sm_pct || (pct > 0 && pct >= ent.sm_pct) {
+            ent.sm_pct = pct;
+            if !(eng == "3D" && ent.engine == "Compute") {
+                ent.engine = eng.into();
+            }
+        } else if ent.engine.is_empty() {
+            ent.engine = eng.into();
+        }
+    }
+    *last_ts = max_ts;
+    for ent in procs.values_mut() {
+        if !ent.engine.is_empty() {
+            let suf = strip_gpu_prefix(&ent.engine).to_string();
+            ent.engine = format!("GPU {idx} - {suf}");
+        }
+    }
 }
 
 fn normalize_pci_slot(raw: &str) -> String {
@@ -366,6 +495,10 @@ impl NvmlReader {
                     c"nvmlDeviceGetGraphicsRunningProcesses_v3",
                     unsafe extern "C" fn(*mut libc::c_void, *mut u32, *mut NvmlProcInfo) -> libc::c_int
                 ),
+                fn_compute_procs: opt_sym!(
+                    c"nvmlDeviceGetComputeRunningProcesses_v3",
+                    unsafe extern "C" fn(*mut libc::c_void, *mut u32, *mut NvmlProcInfo) -> libc::c_int
+                ),
                 fn_proc_util: opt_sym!(
                     c"nvmlDeviceGetProcessUtilization",
                     unsafe extern "C" fn(*mut libc::c_void, *mut NvmlProcUtil, *mut u32, u64) -> libc::c_int
@@ -387,7 +520,7 @@ impl NvmlReader {
                 driver: drv.clone(),
                 is_nvml: true,
                 is_igpu: false,
-                has: GPU_HAS_ALL & !GPU_HAS_SHARED,
+                has: 0,
                 fan_pct: -1,
                 ..Default::default()
             };
@@ -397,6 +530,7 @@ impl NvmlReader {
                     if f(d.dev, &mut u) == 0 {
                         s.util_3d = (u.gpu as f32).min(100.0);
                         s.util_copy = (u.memory as f32).min(100.0);
+                        s.has |= GPU_HAS_ENGINES;
                     }
                 }
                 if let Some(f) = self.fn_mem {
@@ -404,120 +538,99 @@ impl NvmlReader {
                     if f(d.dev, &mut m) == 0 {
                         s.vram_used_kb = m.used / 1024;
                         s.vram_total_kb = m.total / 1024;
+                        s.has |= GPU_HAS_VRAM;
                     }
                 }
                 if let Some(f) = self.fn_enc {
                     let (mut u, mut sp) = (0u32, 0u32);
                     if f(d.dev, &mut u, &mut sp) == 0 {
                         s.util_enc = (u as f32).min(100.0);
+                        s.has |= GPU_HAS_ENGINES;
                     }
                 }
                 if let Some(f) = self.fn_dec {
                     let (mut u, mut sp) = (0u32, 0u32);
                     if f(d.dev, &mut u, &mut sp) == 0 {
                         s.util_dec = (u as f32).min(100.0);
+                        s.has |= GPU_HAS_ENGINES;
                     }
                 }
                 if let Some(f) = self.fn_temp {
                     let mut t = 0u32;
                     if f(d.dev, 0, &mut t) == 0 {
                         s.temp_c = t as i32;
+                        s.has |= GPU_HAS_TEMP;
                     }
                 }
                 if let Some(f) = self.fn_power {
                     let mut mw = 0u32;
                     if f(d.dev, &mut mw) == 0 {
                         s.power_w = mw as f32 / 1000.0;
+                        s.has |= GPU_HAS_POWER;
                     }
                 }
                 if let Some(f) = self.fn_plimit {
                     let mut mw = 0u32;
                     if f(d.dev, &mut mw) == 0 {
                         s.power_limit_w = mw as f32 / 1000.0;
+                        s.has |= GPU_HAS_POWER_LIMIT;
                     }
                 }
                 if let Some(f) = self.fn_fan {
                     let mut fp = 0u32;
                     if f(d.dev, &mut fp) == 0 {
                         s.fan_pct = fp as i32;
+                        s.has |= GPU_HAS_FAN;
                     }
                 }
                 if let Some(f) = self.fn_clock {
                     let mut c = 0u32;
                     if f(d.dev, 0, &mut c) == 0 {
                         s.clock_gfx_mhz = c;
+                        s.has |= GPU_HAS_CLOCK_GFX;
                     }
                     let mut mc = 0u32;
                     if f(d.dev, 2, &mut mc) == 0 {
                         s.clock_mem_mhz = mc;
+                        s.has |= GPU_HAS_CLOCK_MEM;
                     }
                 }
+                let mut pcie_ok = false;
                 if let Some(f) = self.fn_pcie_gen {
                     let mut g = 0u32;
-                    if f(d.dev, &mut g) == 0 {
+                    if f(d.dev, &mut g) == 0 && g > 0 {
                         s.pcie_gen = g;
+                        pcie_ok = true;
                     }
                 }
                 if let Some(f) = self.fn_pcie_width {
                     let mut w = 0u32;
-                    if f(d.dev, &mut w) == 0 {
+                    if f(d.dev, &mut w) == 0 && w > 0 {
                         s.pcie_width = w;
+                        pcie_ok = true;
                     }
                 }
+                if pcie_ok {
+                    s.has |= GPU_HAS_PCIE;
+                }
                 if want_procs {
-                    if let Some(f) = self.fn_gfx_procs {
-                        let mut n: libc::c_uint = 64;
-                        let mut infos = vec![NvmlProcInfo::default(); n as usize];
-                        let rc = f(d.dev, &mut n, infos.as_mut_ptr());
-                        if rc == 0 || rc == 7 {
-                            for info in infos.into_iter().take((n as usize).min(64)) {
-                                let vkb = if info.used_gpu_memory == u64::MAX {
-                                    0
-                                } else {
-                                    info.used_gpu_memory / 1024
-                                };
-                                s.procs.insert(
-                                    info.pid,
-                                    GpuProcStat {
-                                        sm_pct: 0,
-                                        vram_kb: vkb,
-                                        shared_kb: 0,
-                                        engine: format!("GPU {idx} - 3D"),
-                                    },
-                                );
-                            }
-                        }
-                    }
-                    if let Some(f) = self.fn_proc_util {
-                        let mut n: libc::c_uint = 64;
-                        let mut utils = vec![NvmlProcUtil::default(); n as usize];
-                        let rc = f(d.dev, utils.as_mut_ptr(), &mut n, d.last_ts);
-                        if rc == 0 {
-                            let mut max_ts = d.last_ts;
-                            for u in utils.into_iter().take((n as usize).min(64)) {
-                                max_ts = max_ts.max(u.time_stamp);
-                                let pct = u.sm_util.max(u.enc_util).max(u.dec_util).min(100);
-                                let eng = if u.enc_util > u.sm_util {
-                                    format!("GPU {idx} - Video Encode")
-                                } else if u.dec_util > u.sm_util {
-                                    format!("GPU {idx} - Video Decode")
-                                } else {
-                                    format!("GPU {idx} - 3D")
-                                };
-                                let ent = s.procs.entry(u.pid).or_insert_with(|| GpuProcStat {
-                                    sm_pct: 0,
-                                    vram_kb: 0,
-                                    shared_kb: 0,
-                                    engine: eng.clone(),
-                                });
-                                ent.sm_pct = ent.sm_pct.max(pct);
-                                if ent.engine.is_empty() {
-                                    ent.engine = eng;
-                                }
-                            }
-                            d.last_ts = max_ts;
-                        }
-                    }
+                    let gfx = if let Some(f) = self.fn_gfx_procs {
+                        query_nvml_vec(64, 4096, |buf, n| f(d.dev, n, buf.as_mut_ptr()))
+                    } else {
+                        Vec::new()
+                    };
+                    let compute = if let Some(f) = self.fn_compute_procs {
+                        query_nvml_vec(64, 4096, |buf, n| f(d.dev, n, buf.as_mut_ptr()))
+                    } else {
+                        Vec::new()
+                    };
+                    let utils = if let Some(f) = self.fn_proc_util {
+                        let ts = d.last_ts;
+                        query_nvml_vec(64, 8192, |buf, n| f(d.dev, buf.as_mut_ptr(), n, ts))
+                    } else {
+                        Vec::new()
+                    };
+                    apply_nvml_proc_samples(idx, &mut s.procs, &gfx, &compute, &utils, &mut d.last_ts);
                 }
             }
             out.push(s);
@@ -546,6 +659,10 @@ pub(crate) fn is_card_entry(name: &str) -> bool {
     !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
 }
 
+pub(crate) fn is_nvidia_driver(driver: &str) -> bool {
+    matches!(driver, "nvidia" | "nvidia_rs" | "nvidia-drm")
+}
+
 fn drm_usable(vendor: u32, driver: &str) -> bool {
     const SKIP: &[&str] = &[
         "simpledrm",
@@ -571,7 +688,7 @@ fn drm_usable(vendor: u32, driver: &str) -> bool {
     matches!(vendor, 0x10de | 0x1002 | 0x8086)
         || matches!(
             driver,
-            "amdgpu" | "radeon" | "i915" | "xe" | "nvidia" | "nouveau" | "panfrost" | "msm" | "v3d" | "vc4"
+            "amdgpu" | "radeon" | "i915" | "xe" | "nvidia" | "nvidia_rs" | "nouveau" | "panfrost" | "msm" | "v3d" | "vc4"
         )
 }
 
@@ -739,7 +856,7 @@ fn fallback_gpu_name(vendor: u32, driver: &str) -> String {
         0x1002 => "AMD Radeon Graphics".into(),
         0x8086 => "Intel Graphics".into(),
         0x10de => {
-            if driver == "nvidia" {
+            if is_nvidia_driver(driver) {
                 "NVIDIA GPU".into()
             } else {
                 format!("NVIDIA Graphics ({driver})")
@@ -849,6 +966,18 @@ impl DrmScanner {
     /// Scan all usable DRM GPUs under `<sysroot>/sys/class/drm/card[0-9]*`,
     /// ordered `boot_vga == 1` FIRST then ascending card index (matching C++ `drm.cpp`).
     pub fn sample_drm_cards(&mut self, now_sec: f64, want_fdinfo: bool, mem_total_kb: u64) -> Vec<GpuSample> {
+        self.scan_cards(now_sec, want_fdinfo, mem_total_kb, false)
+    }
+
+    /// Tray-tick scan. Only the primary display GPU (`boot_vga == 1`, `runtime_status` awake)
+    /// gets its telemetry read. Every other card gets an empty placeholder built from cached PCI
+    /// identity and `runtime_status` alone, so a laptop dGPU (Radeon / Optimus) is never woken
+    /// and its autosuspend timer is never reset, even while it is momentarily awake.
+    pub fn sample_drm_cards_tray(&mut self, now_sec: f64, mem_total_kb: u64) -> Vec<GpuSample> {
+        self.scan_cards(now_sec, false, mem_total_kb, true)
+    }
+
+    fn scan_cards(&mut self, now_sec: f64, want_fdinfo: bool, mem_total_kb: u64, tray: bool) -> Vec<GpuSample> {
         let drm_dir = self.sysroot.join("sys/class/drm");
         let Ok(rd) = fs::read_dir(&drm_dir) else {
             return Vec::new();
@@ -895,8 +1024,11 @@ impl DrmScanner {
                 .trim()
                 .to_string();
             let asleep = matches!(power_status.as_str(), "suspended" | "suspending" | "error");
+            // Tray: anything but the awake primary display GPU stays a placeholder (name filled
+            // in from the previous full sample by the caller).
+            let tray_placeholder = tray && (asleep || !boot_vga);
 
-            let product_name = if asleep {
+            let product_name = if asleep || tray_placeholder {
                 String::new()
             } else {
                 fs::read_to_string(dev.join("product_name"))
@@ -906,6 +1038,8 @@ impl DrmScanner {
             };
             let name = if !product_name.is_empty() {
                 product_name
+            } else if tray_placeholder {
+                String::new()
             } else {
                 self.resolve_name(vendor, device_id, rev, &driver)
             };
@@ -920,26 +1054,31 @@ impl DrmScanner {
                 is_igpu: false,
                 video_unsplit,
                 asleep,
+                boot_vga,
                 fan_pct: -1,
                 ..Default::default()
             };
 
-            if asleep || driver == "nvidia" {
-                cards.push(RawCard { card_num, boot_vga, sample: s });
-                continue;
+            // PCIe link speed/width. Also read for NVIDIA cards: `merge_gpus` prefers it over NVML,
+            // whose width query answers 0 under the `nvidia_rs` kernel driver. A sleeping card is
+            // left alone.
+            if !asleep && !tray_placeholder {
+                if let (Some(spd), Some(wid)) = (
+                    fs::read_to_string(dev.join("current_link_speed")).ok().and_then(|t| parse_f64_prefix(&t)),
+                    fs::read_to_string(dev.join("current_link_width")).ok().and_then(|t| parse_f64_prefix(&t)),
+                ) {
+                    let gen = pcie_gen_from_gt(spd);
+                    if gen > 0 && wid > 0.0 {
+                        s.pcie_gen = gen;
+                        s.pcie_width = wid.round() as u32;
+                        s.has |= GPU_HAS_PCIE;
+                    }
+                }
             }
 
-            // PCIe link speed/width
-            if let (Some(spd), Some(wid)) = (
-                fs::read_to_string(dev.join("current_link_speed")).ok().and_then(|t| parse_f64_prefix(&t)),
-                fs::read_to_string(dev.join("current_link_width")).ok().and_then(|t| parse_f64_prefix(&t)),
-            ) {
-                let gen = pcie_gen_from_gt(spd);
-                if gen > 0 && wid > 0.0 {
-                    s.pcie_gen = gen;
-                    s.pcie_width = wid.round() as u32;
-                    s.has |= GPU_HAS_PCIE;
-                }
+            if asleep || tray_placeholder || is_nvidia_driver(&driver) {
+                cards.push(RawCard { card_num, boot_vga, sample: s });
+                continue;
             }
 
             let is_amd = matches!(driver.as_str(), "amdgpu" | "radeon");
@@ -1121,7 +1260,7 @@ impl DrmScanner {
         let mut out: Vec<GpuSample> = cards.into_iter().map(|c| c.sample).collect();
 
         // Optional fdinfo engine & shared memory enrichment for non-NVIDIA cards
-        if want_fdinfo && out.iter().any(|g| !g.asleep && g.driver != "nvidia") {
+        if want_fdinfo && out.iter().any(|g| !g.asleep && !is_nvidia_driver(&g.driver)) {
             self.enrich_fdinfo(&mut out, now_sec);
         }
 
@@ -1168,7 +1307,7 @@ impl DrmScanner {
         let non_nv: Vec<usize> = cards
             .iter()
             .enumerate()
-            .filter(|(_, c)| c.driver != "nvidia" && !c.asleep)
+            .filter(|(_, c)| !is_nvidia_driver(&c.driver) && !c.asleep)
             .map(|(i, _)| i)
             .collect();
         let only_non_nv = if non_nv.len() == 1 { Some(non_nv[0]) } else { None };
@@ -1243,7 +1382,7 @@ impl DrmScanner {
                     .position(|c| !pdev.is_empty() && c.slot == pdev)
                     .or(only_non_nv);
                 let Some(ci) = ci else { continue };
-                if cards[ci].driver == "nvidia" || cards[ci].asleep {
+                if is_nvidia_driver(&cards[ci].driver) || cards[ci].asleep {
                     continue;
                 }
 
@@ -1324,7 +1463,7 @@ impl DrmScanner {
         self.fd_prev.retain(|_, v| v.gen == cur_gen);
 
         for (ci, c) in cards.iter_mut().enumerate() {
-            if c.driver == "nvidia" || c.asleep {
+            if is_nvidia_driver(&c.driver) || c.asleep {
                 continue;
             }
             if card_engines_seen[ci] {
@@ -1354,11 +1493,11 @@ impl DrmScanner {
 /// Merge DRM cards with NVML devices by PCI slot, assigning `GPU 0`, `GPU 1`, ... cleanly!
 pub fn merge_gpus(drm_cards: Vec<GpuSample>, nvml_devs: Vec<GpuSample>) -> Vec<GpuSample> {
     let mut used = vec![false; nvml_devs.len()];
-    let nv_drm_count = drm_cards.iter().filter(|c| c.driver == "nvidia").count();
+    let nv_drm_count = drm_cards.iter().filter(|c| is_nvidia_driver(&c.driver)).count();
     let mut out = Vec::with_capacity(drm_cards.len().max(nvml_devs.len()));
 
     for c in drm_cards {
-        if c.driver != "nvidia" {
+        if !is_nvidia_driver(&c.driver) {
             out.push(c);
             continue;
         }
@@ -1379,6 +1518,12 @@ pub fn merge_gpus(drm_cards: Vec<GpuSample>, nvml_devs: Vec<GpuSample>) -> Vec<G
             if g.slot.is_empty() {
                 g.slot = c.slot;
             }
+            g.boot_vga = c.boot_vga;
+            if (c.has & GPU_HAS_PCIE) != 0 {
+                g.pcie_gen = c.pcie_gen;
+                g.pcie_width = c.pcie_width;
+                g.has |= GPU_HAS_PCIE;
+            }
             out.push(g);
         } else {
             out.push(c);
@@ -1395,6 +1540,185 @@ pub fn merge_gpus(drm_cards: Vec<GpuSample>, nvml_devs: Vec<GpuSample>) -> Vec<G
     for (i, g) in out.iter_mut().enumerate() {
         g.index = i;
         g.id = if i == 0 { "gpu".into() } else { format!("gpu:{i}") };
+        for p in g.procs.values_mut() {
+            if !p.engine.is_empty() {
+                let suf = strip_gpu_prefix(&p.engine).to_string();
+                p.engine = format!("GPU {i} - {suf}");
+            }
+        }
     }
     out
+}
+
+#[cfg(test)]
+mod nvml_tests {
+    #[test]
+    fn test_drm_scan_reads_pcie_link_of_nvidia_rs_card() {
+        let root = std::env::temp_dir().join(format!("nfua-tm-pcie-{}", std::process::id()));
+        let dev = root.join("sys/class/drm/card0/device");
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::write(dev.join("vendor"), "0x10de\n").unwrap();
+        std::fs::write(dev.join("uevent"), "DRIVER=nvidia_rs\nPCI_SLOT_NAME=0000:2b:00.0\n").unwrap();
+        std::fs::write(dev.join("boot_vga"), "1\n").unwrap();
+        std::fs::write(dev.join("current_link_speed"), "16.0 GT/s PCIe\n").unwrap();
+        std::fs::write(dev.join("current_link_width"), "16\n").unwrap();
+        let cards = super::DrmScanner::with_sysroot(root.clone()).sample_drm_cards(1.0, false, 1 << 20);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(cards.len(), 1);
+        assert_eq!((cards[0].pcie_gen, cards[0].pcie_width), (4, 16));
+        assert_ne!(cards[0].has & super::GPU_HAS_PCIE, 0);
+    }
+
+    use super::*;
+
+    #[test]
+    fn test_query_nvml_vec_retries_on_insufficient_size() {
+        let mut calls = 0usize;
+        let out: Vec<u32> = query_nvml_vec(2, 256, |buf, n| {
+            calls += 1;
+            if buf.len() < 10 {
+                *n = 10;
+                return NVML_ERROR_INSUFFICIENT_SIZE;
+            }
+            for (i, slot) in buf.iter_mut().take(10).enumerate() {
+                *slot = (i as u32) + 100;
+            }
+            *n = 10;
+            NVML_SUCCESS
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(out.len(), 10);
+        assert_eq!(out[0], 100);
+        assert_eq!(out[9], 109);
+    }
+
+    #[test]
+    fn test_nvml_compute_procs_and_nvenc_engine_overwrite_and_merge_reprefix() {
+        let mut procs = HashMap::new();
+        let gfx = vec![NvmlProcInfo {
+            pid: 100,
+            used_gpu_memory: 512 * 1024 * 1024,
+            ..Default::default()
+        }];
+        let compute = vec![NvmlProcInfo {
+            pid: 200,
+            used_gpu_memory: 2048 * 1024 * 1024,
+            ..Default::default()
+        }];
+        let utils = vec![
+            NvmlProcUtil {
+                pid: 100,
+                time_stamp: 1000,
+                sm_util: 3,
+                enc_util: 42,
+                dec_util: 0,
+                mem_util: 10,
+            },
+            // Subsequent idle sample in same batch must NOT clobber active Video Encode
+            NvmlProcUtil {
+                pid: 100,
+                time_stamp: 2000,
+                sm_util: 0,
+                enc_util: 0,
+                dec_util: 0,
+                mem_util: 0,
+            },
+            NvmlProcUtil {
+                pid: 200,
+                time_stamp: 2000,
+                sm_util: 77,
+                enc_util: 0,
+                dec_util: 0,
+                mem_util: 40,
+            },
+            NvmlProcUtil {
+                pid: 300,
+                time_stamp: 2500,
+                sm_util: 1,
+                enc_util: 0,
+                dec_util: 25,
+                mem_util: 5,
+            },
+        ];
+        let mut last_ts = 0;
+        apply_nvml_proc_samples(0, &mut procs, &gfx, &compute, &utils, &mut last_ts);
+        assert_eq!(last_ts, 2500);
+        assert_eq!(procs[&100].sm_pct, 42);
+        assert_eq!(procs[&100].engine, "GPU 0 - Video Encode");
+        assert_eq!(procs[&200].sm_pct, 77);
+        assert_eq!(procs[&200].vram_kb, 2048 * 1024);
+        assert_eq!(procs[&200].engine, "GPU 0 - Compute");
+        assert_eq!(procs[&300].sm_pct, 25);
+        assert_eq!(procs[&300].engine, "GPU 0 - Video Decode");
+
+        // Hybrid laptop: Intel iGPU = GPU 0, NVIDIA dGPU = GPU 1 -> merge_gpus re-prefixes dGPU procs!
+        let igpu = GpuSample {
+            available: true,
+            driver: "i915".into(),
+            slot: "0000:00:02.0".into(),
+            is_igpu: true,
+            ..Default::default()
+        };
+        let nv_drm = GpuSample {
+            available: true,
+            driver: "nvidia".into(),
+            slot: "0000:01:00.0".into(),
+            ..Default::default()
+        };
+        let nv_nvml = GpuSample {
+            available: true,
+            driver: "595.0".into(),
+            slot: "0000:01:00.0".into(),
+            is_nvml: true,
+            procs,
+            ..Default::default()
+        };
+        let merged = merge_gpus(vec![igpu, nv_drm], vec![nv_nvml]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[1].index, 1);
+        assert_eq!(merged[1].procs[&100].engine, "GPU 1 - Video Encode");
+
+        // Rust GPU kernel driver (`nvidia_rs`) must merge with NVML by PCI slot into 1 GPU.
+        let nv_rs_drm = GpuSample {
+            available: true,
+            driver: "nvidia_rs".into(),
+            slot: "0000:2b:00.0".into(),
+            boot_vga: true,
+            ..Default::default()
+        };
+        let nv_rs_nvml = GpuSample {
+            available: true,
+            driver: "620.73.04".into(),
+            slot: "0000:2b:00.0".into(),
+            name: "NVIDIA GeForce RTX 4070 Ti".into(),
+            is_nvml: true,
+            ..Default::default()
+        };
+        let merged_rs = merge_gpus(vec![nv_rs_drm], vec![nv_rs_nvml]);
+        assert_eq!(merged_rs.len(), 1);
+        assert_eq!(merged_rs[0].index, 0);
+        assert!(merged_rs[0].is_nvml);
+        assert!(merged_rs[0].boot_vga);
+
+        // The sysfs link wins over NVML, which reports width 0 under `nvidia_rs`.
+        let link_drm = GpuSample {
+            driver: "nvidia_rs".into(),
+            slot: "0000:2b:00.0".into(),
+            pcie_gen: 4,
+            pcie_width: 16,
+            has: GPU_HAS_PCIE,
+            ..Default::default()
+        };
+        let link_nvml = GpuSample {
+            slot: "0000:2b:00.0".into(),
+            is_nvml: true,
+            pcie_gen: 4,
+            has: GPU_HAS_PCIE,
+            ..Default::default()
+        };
+        let linked = merge_gpus(vec![link_drm], vec![link_nvml]);
+        assert_eq!((linked[0].pcie_gen, linked[0].pcie_width), (4, 16));
+        assert_eq!(merged[1].procs[&200].engine, "GPU 1 - Compute");
+        assert_eq!(merged[1].procs[&300].engine, "GPU 1 - Video Decode");
+    }
 }

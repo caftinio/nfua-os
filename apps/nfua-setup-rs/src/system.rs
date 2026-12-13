@@ -566,9 +566,22 @@ pub fn timezone_well_formed(tz: &str) -> bool {
         && tz != "Europe/Moscow"
 }
 
+/// True when `path` is a regular file beginning with the 4-byte `TZif` magic header
+/// (rejecting metadata files such as `leapseconds`, `tzdata.zi`, `zone.tab`, or `iso3166.tab`).
+pub fn is_valid_tzif_file(path: &std::path::Path) -> bool {
+    use std::io::Read as _;
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let Ok(md) = f.metadata() else { return false };
+    if !md.is_file() {
+        return false;
+    }
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && magic == *b"TZif"
+}
+
 pub fn timezone_allowed(tz: &str) -> bool {
     TIMEZONES.contains(&tz)
-        || (timezone_well_formed(tz) && std::path::Path::new("/usr/share/zoneinfo").join(tz).is_file())
+        || (timezone_well_formed(tz) && is_valid_tzif_file(&std::path::Path::new("/usr/share/zoneinfo").join(tz)))
 }
 
 /// A user name from a full name: first word, ASCII lower case (`"Олена Петренко"` gives nothing
@@ -750,9 +763,20 @@ mod tests {
         assert!(!keyboard_allowed("US"));
         assert!(!keyboard_allowed("us;rm -rf"));
         assert!(timezone_allowed("Europe/Kyiv"));
+        assert!(timezone_allowed("Etc/UTC"));
+        assert!(!timezone_allowed("leapseconds"));
+        assert!(!timezone_allowed("tzdata.zi"));
+        assert!(!timezone_allowed("zone.tab"));
         assert!(!timezone_allowed("../../etc/passwd"));
         assert!(!timezone_allowed("/etc/passwd"));
         assert!(!timezone_allowed("Europe/Moscow"));
+        let td = crate::testutil::TempDir::new("tzif-check");
+        let fake_tz = td.path().join("valid");
+        let fake_not_tz = td.path().join("leapseconds");
+        std::fs::write(&fake_tz, b"TZif2\0\0\0rest").unwrap();
+        std::fs::write(&fake_not_tz, b"# leap seconds data\n").unwrap();
+        assert!(is_valid_tzif_file(&fake_tz));
+        assert!(!is_valid_tzif_file(&fake_not_tz));
     }
 
     #[test]

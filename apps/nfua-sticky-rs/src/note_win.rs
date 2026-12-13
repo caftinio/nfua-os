@@ -1217,8 +1217,9 @@ impl NoteWindow {
                         return (true, act);
                     }
                     StripBtn::Close => {
-                        self.pressed_strip = None;
-                        return (true, NoteAction::CloseSelf);
+                        // Arm on mousedown; close only fires on mouseup inside the Close button.
+                        self.pressed_strip = Some(StripBtn::Close);
+                        return (true, NoteAction::None);
                     }
                 }
             }
@@ -1365,9 +1366,18 @@ impl NoteWindow {
         true
     }
 
-    pub fn on_button_release(&mut self) {
+    pub fn clear_pressed_strip(&mut self) -> bool {
+        self.pressed_strip.take().is_some()
+    }
+
+    pub fn on_button_release(&mut self, px: i32, py: i32, button: u8) -> (bool, NoteAction) {
+        let had_drag = !matches!(self.drag, DragMode::None);
         self.drag = DragMode::None;
-        self.pressed_strip = None;
+        let armed = self.pressed_strip.take();
+        if finish_strip_close_release(armed, button, self.strip_btn_rect(StripBtn::Close), px, py) {
+            return (true, NoteAction::CloseSelf);
+        }
+        (had_drag || armed.is_some(), NoteAction::None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1898,4 +1908,38 @@ impl NoteWindow {
 
 fn scale_clamp(s: f32) -> f32 {
     s.clamp(0.5, 4.0)
+}
+
+fn finish_strip_close_release(
+    armed: Option<StripBtn>,
+    button: u8,
+    close_rect: (i32, i32, i32, i32),
+    px: i32,
+    py: i32,
+) -> bool {
+    button == 1
+        && armed == Some(StripBtn::Close)
+        && px >= close_rect.0
+        && px < close_rect.0 + close_rect.2
+        && py >= close_rect.1
+        && py < close_rect.1 + close_rect.3
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_close_fires_only_on_matching_mouseup() {
+        let r = (240, 8, 28, 28);
+        assert!(finish_strip_close_release(Some(StripBtn::Close), 1, r, 250, 18));
+        // Released outside Close rect -> cancelled
+        assert!(!finish_strip_close_release(Some(StripBtn::Close), 1, r, 100, 18));
+        // Released on Close without arming -> ignored
+        assert!(!finish_strip_close_release(None, 1, r, 250, 18));
+        // Different strip button armed -> ignored
+        assert!(!finish_strip_close_release(Some(StripBtn::Pin), 1, r, 250, 18));
+        // Non-left button release -> ignored
+        assert!(!finish_strip_close_release(Some(StripBtn::Close), 3, r, 250, 18));
+    }
 }

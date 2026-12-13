@@ -811,7 +811,7 @@ mod tests {
     }
 
     #[test]
-    fn test_write_gate_blocks_under_claude_on_real_conf() {
+    fn test_write_gate_blocks_in_agent_session_on_real_conf() {
         let _g = ENV_LOCK.lock().unwrap();
         let old_smb = env::var_os("NFUA_SHARING_SMBCONF");
         let old_cl = env::var_os("CLAUDE_CODE_TEST");
@@ -819,7 +819,7 @@ mod tests {
         env::set_var("CLAUDE_CODE_TEST", "1");
 
         let gate = shares::write_gate();
-        assert!(gate.is_some(), "real smb.conf MUST be gated under CLAUDE*");
+        assert!(gate.is_some(), "real smb.conf MUST be gated in an agent session");
 
         // Private smb.conf is writable for isolated test sandboxes
         let dir = make_temp_dir("gate");
@@ -869,13 +869,28 @@ mod tests {
             protected: false,
         };
         let steps = build_save_plan(want, init, Some(false));
-        assert_eq!(steps.len(), 6);
+        assert_eq!(steps.len(), 7);
         assert!(matches!(steps[0], SaveStep::RootBool("SetPasswordProtected", false)));
         assert!(matches!(steps[1], SaveStep::UserGuests(true)));
         assert!(matches!(steps[2], SaveStep::UserPublic(true)));
         assert!(matches!(steps[3], SaveStep::RootBool("SetFileSharing", true)));
-        assert!(matches!(steps[4], SaveStep::RootBool("SetDiscovery", true)));
-        assert!(matches!(steps[5], SaveStep::Firewall(true)));
+        assert!(matches!(steps[4], SaveStep::FirewallFileSharing(true)));
+        assert!(matches!(steps[5], SaveStep::RootBool("SetDiscovery", true)));
+        assert!(matches!(steps[6], SaveStep::FirewallDiscovery(true)));
+
+        // Turning on Discovery ONLY must NOT schedule FirewallFileSharing (SMB 445).
+        let disc_only = build_save_plan(
+            SwitchState { discovery: true, ..init },
+            init,
+            Some(false),
+        );
+        assert_eq!(
+            disc_only,
+            vec![
+                SaveStep::RootBool("SetDiscovery", true),
+                SaveStep::FirewallDiscovery(true),
+            ]
+        );
 
         // Turning password protection ON reverses guests -> root order
         let steps_on = build_save_plan(
@@ -886,6 +901,41 @@ mod tests {
         assert_eq!(steps_on.len(), 2);
         assert!(matches!(steps_on[0], SaveStep::UserGuests(false)));
         assert!(matches!(steps_on[1], SaveStep::RootBool("SetPasswordProtected", true)));
+
+        // Preflight blocks Sharing1 when no Private network exists.
+        let mut sharing_calls: Vec<(String, bool)> = Vec::new();
+        let out_no_priv = dbus_client::run_save_steps_with(
+            vec![SaveStep::RootBool("SetFileSharing", true), SaveStep::FirewallFileSharing(true)],
+            || Ok(false),
+            |m, v| {
+                sharing_calls.push((m.into(), v));
+                Ok(())
+            },
+            |_, _| Ok(()),
+            |_| Ok(()),
+        );
+        assert!(!out_no_priv.errors.is_empty());
+        assert!(sharing_calls.is_empty(), "Sharing1 must not be enabled without a Private network");
+
+        // Rollback disables Sharing1 when Firewall1 fails.
+        let mut rb_calls: Vec<(String, bool)> = Vec::new();
+        let out_rb = dbus_client::run_save_steps_with(
+            vec![SaveStep::RootBool("SetFileSharing", true), SaveStep::FirewallFileSharing(true)],
+            || Ok(true),
+            |m, v| {
+                rb_calls.push((m.into(), v));
+                Ok(())
+            },
+            |_, _| Err("The firewall change was cancelled.".into()),
+            |_| Ok(()),
+        );
+        assert!(out_rb.errors.is_empty());
+        assert_eq!(out_rb.fw_errors.len(), 1);
+        assert_eq!(
+            rb_calls,
+            vec![("SetFileSharing".into(), true), ("SetFileSharing".into(), false)],
+            "Sharing1 must roll back when Firewall1 fails"
+        );
     }
 
     #[test]
@@ -1367,5 +1417,59 @@ mod tests {
         let row = &hit.share_rows[0];
         assert!(row.copy_btn.right() <= row.adv_btn.x);
         assert!(row.adv_btn.right() <= row.stop_btn.x);
+    }
+
+    #[test]
+    fn scale_change_renders_crisp_and_preserves_cpl_state() {
+        use nfua_common_rs::icon_loader::IconLoader;
+        use nfua_common_rs::monitor_scale::{WindowScale, WindowScaleValue};
+        use nfua_common_rs::shm_surface::ShmSurface;
+        use nfua_common_rs::text::TextEngine;
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut icons = IconLoader::new();
+        let pal = theme_pal::Palette::for_mode(true, "#0067c0");
+        let st = cpl::CplState {
+            wanted: Some(SwitchState {
+                discovery: true,
+                filesharing: true,
+                protected: true,
+                public: false,
+            }),
+            ..Default::default()
+        };
+        let mut scroll_y = 0i32;
+        let mut ws = WindowScale::detached(1, 2.0);
+        for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+            let ch = ws
+                .apply(WindowScaleValue { pct, gen: 1, monitor: 1 })
+                .expect("scale change");
+            assert!((ch.new - want).abs() < 1e-4);
+            icons.clear();
+            let w = (820.0 * ch.new).round() as i32;
+            let h = (660.0 * ch.new).round() as i32;
+            let mut surf = ShmSurface::new_offscreen(w as u32, h as u32);
+            let hit = cpl::render_cpl_frame(
+                &mut surf,
+                &mut text,
+                &mut icons,
+                &st,
+                w,
+                h,
+                &mut scroll_y,
+                -1,
+                -1,
+                ch.new,
+                &pal,
+            );
+            assert!(surf.pixels().iter().any(|&b| b != 0));
+            assert!(hit.add_share_btn.w > 0);
+            let w_st = st.wanted.as_ref().unwrap();
+            assert!(w_st.discovery && w_st.filesharing);
+        }
+        let csrc = include_str!("cpl.rs");
+        assert!(csrc.contains("WindowScale::attach(conn, win.root, win.window, scale)"));
+        assert!(csrc.contains("win_scale.on_event(conn, &ev)"));
     }
 }

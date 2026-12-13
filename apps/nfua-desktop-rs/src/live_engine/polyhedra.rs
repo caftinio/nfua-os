@@ -81,7 +81,7 @@ pub const PHI: f64 = std::f64::consts::GOLDEN_RATIO;
 /// Phase units per full morph cycle. The desktop advances `live_phase` by 0.45 / s ×
 /// `wallpaper.live_speed` and wraps it at 1000, so one cycle lasts ≈ 89 s at speed 1 (≈ 178 s at
 /// the default 0.5) and 40 divides the wrap: the loop is seamless.
-const CYCLE: f64 = 40.0;
+const CYCLE: f64 = 50.0;
 /// The wrap period of `live_phase`; rotation speeds are whole turns per period.
 const PHASE_WRAP: f64 = 1000.0;
 /// Radius of the cage sphere (object units). Every shape is normalised to a circumradius ≤ 1.4.
@@ -510,8 +510,6 @@ fn mat_apply(m: &[[f64; 3]; 3], p: V3) -> V3 {
 const TILE: usize = 32;
 /// Tile columns are tracked as bits of one `u128` per tile row.
 const MAX_TILE_COLS: usize = 128;
-/// Spare depth entries after a tile's buffer (see the line kernel).
-const Z_PAD: usize = 4;
 /// Empty depth. Depth is quantised distance: 0 = nearest, `Z_EMPTY - 1` = farthest.
 const Z_EMPTY: u16 = u16::MAX;
 /// Render threads at most: 4 stay within one core complex's shared L3 on large multi-die parts
@@ -547,8 +545,6 @@ struct RLine {
     y0: f32,
     x1: f32,
     y1: f32,
-    iz0: f32,
-    iz1: f32,
     /// Core colour × strength (0..255 scale).
     core: [f32; 3],
     /// Glow colour × strength.
@@ -557,6 +553,8 @@ struct RLine {
     reach: f32,
     /// Multiplier when the segment is hidden behind a facet (0 = invisible).
     hidden: f32,
+    /// Whether `glow` has any non-zero channel.
+    has_glow: bool,
     /// Polyline piece: pixels past the end point belong to the next piece (no double-lit joints).
     open_end: bool,
 }
@@ -566,27 +564,51 @@ struct LineK {
     dx: f32,
     dy: f32,
     inv_len2: f32,
+    dt_dx: f32,
     reach2: f32,
-    /// Row span: centre `x0 + (yc - y0) · dx_dy`, half-width `half` (`None` when near-horizontal).
+    /// Row span for full `reach`: centre `x0 + (yc - y0) · dx_dy`, half-width `half` (`None` when near-horizontal).
     slope: Option<(f32, f32)>,
-    diz: f32,
+    /// Row span for core-only (`core_r`): used when the line has no glow or is fully hidden in a tile.
+    slope_core: Option<(f32, f32)>,
+    /// Linearised z-buffer visibility threshold `zt(t) = zt0 + dzt · t`:
+    /// pixel is visible iff `zq == Z_EMPTY || f32::from(zq) >= zt(t)`.
+    zt0: f32,
+    dzt: f32,
+    zt_lo: f32,
+    zt_hi: f32,
 }
 
 impl LineK {
-    fn new(l: &RLine) -> Option<Self> {
+    fn new(l: &RLine, iz0: f32, iz1: f32, core_r: f32, iz_hi: f32, qscale: f32) -> Option<Self> {
         let (dx, dy) = (l.x1 - l.x0, l.y1 - l.y0);
         let len2 = dx * dx + dy * dy;
         if len2 < 1e-6 {
             return None;
         }
-        let slope = (dy.abs() > 1e-3).then(|| (dx / dy, l.reach * len2.sqrt() / dy.abs()));
+        let inv_len2 = 1.0 / len2;
+        let (slope, slope_core) = if dy.abs() > 1e-3 {
+            let len = len2.sqrt();
+            let dx_dy = dx / dy;
+            let inv_ady = len / dy.abs();
+            (Some((dx_dy, l.reach * inv_ady)), Some((dx_dy, (core_r + 0.5) * inv_ady)))
+        } else {
+            (None, None)
+        };
+        const INV_BIAS: f32 = 1.0 / 0.993;
+        let zt0 = (iz_hi - iz0 * INV_BIAS) * qscale;
+        let zt1 = (iz_hi - iz1 * INV_BIAS) * qscale;
         Some(Self {
             dx,
             dy,
-            inv_len2: 1.0 / len2,
+            inv_len2,
+            dt_dx: dx * inv_len2,
             reach2: l.reach * l.reach,
             slope,
-            diz: l.iz1 - l.iz0,
+            slope_core,
+            zt0,
+            dzt: zt1 - zt0,
+            zt_lo: zt0.min(zt1),
+            zt_hi: zt0.max(zt1),
         })
     }
 }
@@ -599,10 +621,6 @@ struct Frame {
     glow_r: f32,
     /// Row-kernel constants of `lines` (`None` = degenerate, draws nothing).
     line_k: Vec<Option<LineK>>,
-    /// Depth quantisation over this frame's crystal: `q = (iz_hi - iz) · scale`, so
-    /// `iz = iz_hi - q · inv_scale` (`iz = CAM_DIST / z`, bigger = nearer).
-    iz_hi: f32,
-    inv_scale: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -809,6 +827,9 @@ pub struct PolyhedraEngine {
     /// Indices of the facets / lines touching each tile (row-major), in drawing order.
     tri_bins: Vec<Vec<u32>>,
     line_bins: Vec<Vec<u32>>,
+    /// Reusable DP tables for `plan_dirty` (zero per-frame heap allocations).
+    dp_best: Vec<[u64; MAX_RECTS + 1]>,
+    dp_from: Vec<[usize; MAX_RECTS + 1]>,
     verts: Vec<V3>,
     color: LiveColor,
     accent: [u8; 3],
@@ -883,6 +904,8 @@ impl PolyhedraEngine {
             draw_tiles: Vec::new(),
             tri_bins: Vec::new(),
             line_bins: Vec::new(),
+            dp_best: Vec::new(),
+            dp_from: Vec::new(),
             verts: Vec::new(),
             color: LiveColor::Default,
             accent: [0, 120, 215],
@@ -935,6 +958,8 @@ impl PolyhedraEngine {
         self.draw_tiles = vec![0; ty];
         self.tri_bins = vec![Vec::new(); tx * ty];
         self.line_bins = vec![Vec::new(); tx * ty];
+        self.dp_best = vec![[u64::MAX; MAX_RECTS + 1]; ty + 1];
+        self.dp_from = vec![[0usize; MAX_RECTS + 1]; ty + 1];
         self.prev_region = None;
     }
 
@@ -1008,7 +1033,7 @@ impl PolyhedraEngine {
         let mut verts = std::mem::take(&mut self.verts);
         let mesh = build_shape(shape, radius, &mut verts);
         let ph = f64::from(phase);
-        let rot = rotation(ph, [47.0, 29.0, 11.0], [0.35, 0.55, 0.2]);
+        let rot = rotation(ph, [31.0, 19.0, 7.0], [0.35, 0.55, 0.2]);
         let vv: Vec<V3> = verts.iter().map(|p| mat_apply(&rot, *p)).collect();
         let proj: Vec<(f64, f64, f64)> = vv.iter().map(|p| view.project(*p)).collect();
         debug_assert_eq!(vv.len(), mesh.nverts);
@@ -1041,8 +1066,21 @@ impl PolyhedraEngine {
         let fill = normalize([0.75, -0.25, -0.45]);
         let back = normalize([0.25, 0.45, 1.0]);
         let mut tris = Vec::with_capacity(mesh.tris.len());
-        for (t, n) in mesh.tris.iter().zip(&normals) {
+        let mut front = vec![false; mesh.tris.len()];
+        let mut vert_front = vec![false; mesh.nverts];
+        for (fi, (t, n)) in mesh.tris.iter().zip(&normals).enumerate() {
             let Some(n) = *n else { continue };
+            let centre = mul(add(add(vv[t[0] as usize], vv[t[1] as usize]), vv[t[2] as usize]), 1.0 / 3.0);
+            let v = normalize(sub(cam, centre));
+            // Back faces: both meshes are closed, so whatever a back face covers, a nearer front
+            // face covers too (planar facet: the sign holds over the whole triangle).
+            if dot(n, v) < 0.0 {
+                continue;
+            }
+            front[fi] = true;
+            vert_front[t[0] as usize] = true;
+            vert_front[t[1] as usize] = true;
+            vert_front[t[2] as usize] = true;
             let (pa, pb, pc) = (proj[t[0] as usize], proj[t[1] as usize], proj[t[2] as usize]);
             let (x0, y0, z0) = pa;
             let (x1, y1, z1) = pb;
@@ -1054,13 +1092,6 @@ impl PolyhedraEngine {
             let a = ((z1 - z0) * (y2 - y0) - (z2 - z0) * (y1 - y0)) / den;
             let b = ((x1 - x0) * (z2 - z0) - (x2 - x0) * (z1 - z0)) / den;
             let c = z0 - a * x0 - b * y0;
-            let centre = mul(add(add(vv[t[0] as usize], vv[t[1] as usize]), vv[t[2] as usize]), 1.0 / 3.0);
-            let v = normalize(sub(cam, centre));
-            // Back faces: both meshes are closed, so whatever a back face covers, a nearer front
-            // face covers too (planar facet: the sign holds over the whole triangle).
-            if dot(n, v) < 0.0 {
-                continue;
-            }
             let col = shade(&pal, n, v, key, fill, back);
             tris.push(RTri {
                 p: [[x0 as f32, y0 as f32], [x1 as f32, y1 as f32], [x2 as f32, y2 as f32]],
@@ -1074,12 +1105,14 @@ impl PolyhedraEngine {
         }
 
         let hw = (0.6 * view.px) as f32;
+        let core_r = hw + 0.5;
         let glow_r = view.glow_r() as f32;
-        let reach_of = |glow: &[f32; 3]| {
-            let has_glow = glow.iter().any(|c| *c > 0.0);
-            if has_glow { glow_r.max(hw + 1.0) } else { hw + 1.0 }
-        };
+        let core_reach = hw + 1.0;
+        let glow_reach = glow_r.max(core_reach);
+        let iz_hi_f = iz_hi as f32;
+        let qscale_f = qscale as f32;
         let mut lines = Vec::with_capacity(mesh.edges.len() + 200);
+        let mut line_k = Vec::with_capacity(mesh.edges.len() + 200);
         // Cage first (drawn beneath the crystal's own edges): two great circles turning on their
         // own slow axes, like the rings of an armillary sphere.
         let cage_rot = rotation(ph, [-13.0, 7.0, 5.0], [1.1, 0.4, 0.0]);
@@ -1095,21 +1128,20 @@ impl PolyhedraEngine {
             let mut prev = pt(0);
             for i in 1..=segs {
                 let cur = pt(i);
-                let glow = [0.0; 3];
-                let reach = reach_of(&glow);
-                lines.push(RLine {
+                let rl = RLine {
                     x0: prev.0 as f32,
                     y0: prev.1 as f32,
                     x1: cur.0 as f32,
                     y1: cur.1 as f32,
-                    iz0: prev.2 as f32,
-                    iz1: cur.2 as f32,
                     core: pal.cage,
-                    glow,
-                    reach,
+                    glow: [0.0; 3],
+                    reach: core_reach,
                     hidden: 0.25,
+                    has_glow: false,
                     open_end: true,
-                });
+                };
+                line_k.push(LineK::new(&rl, prev.2 as f32, cur.2 as f32, core_r, iz_hi_f, qscale_f));
+                lines.push(rl);
                 prev = cur;
             }
         }
@@ -1132,33 +1164,34 @@ impl PolyhedraEngine {
             if (pa.0 - pb.0).abs() + (pa.1 - pb.1).abs() < 0.05 {
                 continue;
             }
-            let glow = accent.map(|c| c * 0.42 * crease);
-            let reach = reach_of(&glow);
-            lines.push(RLine {
+            // Strictly back-hemisphere edges (both adjacent faces and both endpoints belong only
+            // to back-facing triangles of the closed manifold) are always occluded by front faces
+            // so their glow is never visible: shrink their reach from `glow_r` to `core_reach`.
+            let strictly_back = e.f1 != u16::MAX
+                && !front[e.f0 as usize]
+                && !front[e.f1 as usize]
+                && !vert_front[e.a as usize]
+                && !vert_front[e.b as usize];
+            let glow = if strictly_back { [0.0; 3] } else { accent.map(|c| c * 0.42 * crease) };
+            let has_glow = !strictly_back && (glow[0] > 0.0 || glow[1] > 0.0 || glow[2] > 0.0);
+            let reach = if has_glow { glow_reach } else { core_reach };
+            let rl = RLine {
                 x0: pa.0 as f32,
                 y0: pa.1 as f32,
                 x1: pb.0 as f32,
                 y1: pb.1 as f32,
-                iz0: pa.2 as f32,
-                iz1: pb.2 as f32,
                 core: core_col.map(|c| c * 0.95 * crease),
                 glow,
                 reach,
                 hidden: 0.13,
+                has_glow,
                 open_end: false,
-            });
+            };
+            line_k.push(LineK::new(&rl, pa.2 as f32, pb.2 as f32, core_r, iz_hi_f, qscale_f));
+            lines.push(rl);
         }
         self.verts = verts;
-        let line_k = lines.iter().map(LineK::new).collect();
-        Frame {
-            tris,
-            lines,
-            hw,
-            glow_r,
-            line_k,
-            iz_hi: iz_hi as f32,
-            inv_scale: (1.0 / qscale) as f32,
-        }
+        Frame { tris, lines, hw, glow_r, line_k }
     }
 
     /// Bin every facet and line into the tiles it can touch (conservatively: per tile row, its
@@ -1169,8 +1202,16 @@ impl PolyhedraEngine {
         let r = self.region;
         let (rx0, ry0, ry1) = (r.x0 as f32, r.y0 as f32, r.y1 as f32);
         let ts = tile as f32;
-        for b in self.tri_bins.iter_mut().chain(self.line_bins.iter_mut()) {
-            b.clear();
+        // Clear only bins populated on the previous frame instead of scanning the entire grid.
+        for j in 0..ty {
+            let mut m = self.cur_tiles[j] | self.prev_tiles[j];
+            while m != 0 {
+                let c = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let idx = j * tx + c;
+                self.tri_bins[idx].clear();
+                self.line_bins[idx].clear();
+            }
         }
         self.cur_tiles.fill(0);
         if tx == 0 || ty == 0 {
@@ -1228,8 +1269,10 @@ impl PolyhedraEngine {
         let runs = |m: u128| (m & !(m << 1)).count_ones() as usize;
         const NONE: u64 = u64::MAX;
         // best[j][k]: least cost covering rows `0..j` with exactly `k` rectangles.
-        let mut best = vec![[NONE; MAX_RECTS + 1]; ty + 1];
-        let mut from = vec![[0usize; MAX_RECTS + 1]; ty + 1];
+        self.dp_best.fill([NONE; MAX_RECTS + 1]);
+        self.dp_from.fill([0usize; MAX_RECTS + 1]);
+        let best = &mut self.dp_best;
+        let from = &mut self.dp_from;
         best[0][0] = 0;
         for j in 1..=ty {
             let mut m = 0u128;
@@ -1286,18 +1329,17 @@ impl PolyhedraEngine {
     }
 
     /// Draw every tile of `draw_tiles`: restore its backdrop, the cage silhouette ring and (when it
-    /// holds any this frame) its binned facets and lines. Tile rows run on the scene pool.
+    /// holds any this frame) its binned facets and lines. Tile rows are grouped into balanced bands
+    /// on the scene pool to minimise synchronisation overhead and reuse per-band scratch buffers.
     fn raster(&mut self, dst: &mut [u8], stride: usize, frame: &Frame) {
         let r = self.region;
         let tile = self.tile;
         let (ry0, ry1) = (r.y0 as usize, r.y1 as usize);
-        let rows: Vec<usize> = (0..self.tiles_y).filter(|&j| self.draw_tiles[j] != 0).collect();
-        if rows.is_empty() {
+        let Some(first_j) = (0..self.tiles_y).find(|&j| self.draw_tiles[j] != 0) else {
             return;
-        }
-        let spans: Vec<(usize, usize)> = rows.iter().map(|&j| (ry0 + j * tile, (ry0 + (j + 1) * tile).min(ry1))).collect();
-        let ntiles: u32 = rows.iter().map(|&j| self.draw_tiles[j].count_ones()).sum();
-        let bands = split_rows(&mut dst[..ry1 * stride], stride, &spans);
+        };
+        let last_j = (0..self.tiles_y).rfind(|&j| self.draw_tiles[j] != 0).unwrap_or(first_j);
+        let ntiles: u32 = (first_j..=last_j).map(|j| self.draw_tiles[j].count_ones()).sum();
         let ctx = TileCtx {
             frame,
             bg: &self.bg_region,
@@ -1309,14 +1351,40 @@ impl PolyhedraEngine {
             cur: &self.cur_tiles,
             tri_bins: &self.tri_bins,
             line_bins: &self.line_bins,
-        };
-        let job = |i: usize| {
-            let mut g = lock(&bands[i]);
-            let (y0, y1, ref mut chunk) = *g;
-            ctx.draw_row(rows[i], y0, y1, chunk);
+            avx2: has_avx2_fma(),
         };
         if ntiles < SERIAL_TILES {
-            (0..bands.len()).for_each(job);
+            let y0 = ry0 + first_j * tile;
+            let y1 = (ry0 + (last_j + 1) * tile).min(ry1);
+            ctx.draw_band(first_j, last_j + 1, y0, &mut dst[y0 * stride..y1 * stride]);
+            return;
+        }
+        // Group active tile rows into small contiguous chunks (~3 tile rows each) so 4 workers
+        // get smooth dynamic work-stealing load balance with ~3x fewer mutex operations than 1-row jobs.
+        let active_rows = last_j - first_j + 1;
+        let chunk_rows = if active_rows > 16 { 3 } else if active_rows > 8 { 2 } else { 1 };
+        let mut groups: Vec<(usize, usize)> = Vec::with_capacity(active_rows.div_ceil(chunk_rows));
+        let mut j = first_j;
+        while j <= last_j {
+            let je = (j + chunk_rows).min(last_j + 1);
+            if (j..je).any(|r_idx| self.draw_tiles[r_idx] != 0) {
+                groups.push((j, je));
+            }
+            j = je;
+        }
+        let spans: Vec<(usize, usize)> = groups
+            .iter()
+            .map(|&(ja, jb)| (ry0 + ja * tile, (ry0 + jb * tile).min(ry1)))
+            .collect();
+        let bands = split_rows(&mut dst[..ry1 * stride], stride, &spans);
+        let job = |i: usize| {
+            let mut g = lock(&bands[i]);
+            let (y0, _, ref mut chunk) = *g;
+            let (ja, jb) = groups[i];
+            ctx.draw_band(ja, jb, y0, chunk);
+        };
+        if bands.len() == 1 {
+            job(0);
         } else {
             poly_pool().run(bands.len(), &job);
         }
@@ -1380,6 +1448,20 @@ fn shade(pal: &PolyPalette, n: V3, v: V3, key: V3, fill: V3, back: V3) -> u32 {
     0xFF00_0000 | (ch(c[0]) << 16) | (ch(c[1]) << 8) | ch(c[2])
 }
 
+/// Runtime check for x86-64 AVX2 + FMA (cached once; zero cost per frame).
+#[inline]
+fn has_avx2_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static HAS: OnceLock<bool> = OnceLock::new();
+        *HAS.get_or_init(|| std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma"))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 /// Read-only state shared by the tile-row jobs of one frame.
 struct TileCtx<'a> {
     frame: &'a Frame,
@@ -1392,6 +1474,7 @@ struct TileCtx<'a> {
     cur: &'a [u128],
     tri_bins: &'a [Vec<u32>],
     line_bins: &'a [Vec<u32>],
+    avx2: bool,
 }
 
 /// One tile `[x0, x1) × [y0, y1)` of a tile-row band whose surface rows (full stride) start at
@@ -1414,56 +1497,713 @@ impl TilePx<'_> {
     }
 }
 
+/// Per-tile visibility classification of a line against the tile's facet depth range.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TileVis {
+    /// Every pixel in the tile is guaranteed visible (no facets, or line nearer than tile's min z).
+    AllVisible,
+    /// Every pixel in the tile is guaranteed occluded by a nearer front facet.
+    AllHidden,
+    /// Per-pixel z-test required.
+    Mixed,
+}
+
+/// Half-diagonal of a standard 32 × 32 tile (`sqrt(16^2 + 16^2)`).
+const TILE_HALF_DIAG: f32 = 22.627_417;
+
+/// Quick tile-centre distance reject: if the tile's bounding circle `(cx, cy, r_tile)` is
+/// farther than `reach` from segment `l`, no pixel in the tile can be hit.
+#[inline(always)]
+fn tile_reject_line(b: &TilePx<'_>, l: &RLine, k: &LineK, reach: f32) -> bool {
+    let tw = b.x1 - b.x0;
+    let th = b.y1 - b.y0;
+    let cx = b.x0 as f32 + 0.5 * tw as f32;
+    let cy = b.y0 as f32 + 0.5 * th as f32;
+    let px = cx - l.x0;
+    let py = cy - l.y0;
+    let t = ((px * k.dx + py * k.dy) * k.inv_len2).clamp(0.0, 1.0);
+    let ex = px - k.dx * t;
+    let ey = py - k.dy * t;
+    let r_tile = if tw <= TILE && th <= TILE {
+        TILE_HALF_DIAG
+    } else {
+        let hw = 0.5 * tw as f32;
+        let hh = 0.5 * th as f32;
+        (hw * hw + hh * hh).sqrt()
+    };
+    let lim = r_tile + reach + 0.5;
+    ex * ex + ey * ey > lim * lim
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn tile_z_bounds_avx2(z: &[u16], tw: usize, zw: usize, rows: usize) -> (u16, u16) {
+    use std::arch::x86_64::*;
+    if tw == TILE && zw == TILE && z.len() >= rows * TILE {
+        let mut vmin = _mm256_set1_epi16(Z_EMPTY as i16);
+        let mut vmax = _mm256_setzero_si256();
+        let ptr = z.as_ptr() as *const __m256i;
+        for i in 0..rows * 2 {
+            // SAFETY: `z.len() >= rows * 32`, so `i < rows * 2` reads 16 `u16`s in bounds.
+            let v = unsafe { _mm256_loadu_si256(ptr.add(i)) };
+            vmin = _mm256_min_epu16(vmin, v);
+            vmax = _mm256_max_epu16(vmax, v);
+        }
+        let mut lo_arr = [0u16; 16];
+        let mut hi_arr = [0u16; 16];
+        // SAFETY: stack arrays hold 16 `u16`s = 32 bytes.
+        unsafe {
+            _mm256_storeu_si256(lo_arr.as_mut_ptr() as *mut __m256i, vmin);
+            _mm256_storeu_si256(hi_arr.as_mut_ptr() as *mut __m256i, vmax);
+        }
+        let mut z_min = Z_EMPTY;
+        let mut z_max = 0u16;
+        for i in 0..16 {
+            z_min = z_min.min(lo_arr[i]);
+            z_max = z_max.max(hi_arr[i]);
+        }
+        return (z_min, z_max);
+    }
+    let mut z_min = Z_EMPTY;
+    let mut z_max = 0u16;
+    for r in 0..rows {
+        for &zv in &z[r * zw..r * zw + tw] {
+            z_min = z_min.min(zv);
+            z_max = z_max.max(zv);
+        }
+    }
+    (z_min, z_max)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn facet_unchecked_avx2(b: &mut TilePx<'_>, t: &RTri, spans: &[[i32; 2]]) {
+    use std::arch::x86_64::*;
+    let qa_v = _mm256_set1_ps(t.qa);
+    let zero = _mm256_setzero_ps();
+    let zmax_v = _mm256_set1_ps(f32::from(Z_EMPTY - 1));
+    let lane8 = _mm256_setr_ps(0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5);
+    let col_v = _mm256_set1_epi32(t.col as i32);
+
+    for (r, &[sa, sb]) in spans.iter().enumerate() {
+        let y = b.y0 + r;
+        let xa = sa.max(b.x0 as i32) as usize;
+        let xb = sb.min(b.x1 as i32).max(0) as usize;
+        if xa >= xb {
+            continue;
+        }
+        let yc = y as f32 + 0.5;
+        let qy = t.qb * yc + t.qc;
+        let qy_v = _mm256_set1_ps(qy);
+        let zrow = b.zi(xa, y);
+        let prow = (y - b.y0) * b.stride;
+        let n = xb - xa;
+        let mut i = 0usize;
+        while i + 8 <= n {
+            let x_v = _mm256_add_ps(_mm256_set1_ps((xa + i) as f32), lane8);
+            let qf = _mm256_min_ps(_mm256_max_ps(_mm256_fmadd_ps(qa_v, x_v, qy_v), zero), zmax_v);
+            let qi = _mm256_cvttps_epi32(qf);
+            let q16 = _mm_packus_epi32(_mm256_castsi256_si128(qi), _mm256_extracti128_si256::<1>(qi));
+            // SAFETY: `i + 8 <= n`, so both `z` (8 u16s) and `rows` (32 bytes) are in bounds.
+            unsafe {
+                _mm_storeu_si128(b.z.as_mut_ptr().add(zrow + i) as *mut __m128i, q16);
+                _mm256_storeu_si256(b.rows.as_mut_ptr().add(prow + (xa + i) * 4) as *mut __m256i, col_v);
+            }
+            i += 8;
+        }
+        if i < n {
+            let bytes = t.col.to_le_bytes();
+            while i < n {
+                let x = xa + i;
+                b.z[zrow + i] = to_i32_in_range((t.qa * (x as f32 + 0.5) + qy).max(0.0).min(f32::from(Z_EMPTY - 1))) as u16;
+                let o = prow + x * 4;
+                b.rows[o..o + 4].copy_from_slice(&bytes);
+                i += 1;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn facet_avx2(b: &mut TilePx<'_>, t: &RTri, spans: &[[i32; 2]]) {
+    use std::arch::x86_64::*;
+    let qa_v = _mm256_set1_ps(t.qa);
+    let zero = _mm256_setzero_ps();
+    let zmax_v = _mm256_set1_ps(f32::from(Z_EMPTY - 1));
+    let lane8 = _mm256_setr_ps(0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5);
+    let col_v = _mm256_set1_epi32(t.col as i32);
+
+    for (r, &[sa, sb]) in spans.iter().enumerate() {
+        let y = b.y0 + r;
+        let xa = sa.max(b.x0 as i32) as usize;
+        let xb = sb.min(b.x1 as i32).max(0) as usize;
+        if xa >= xb {
+            continue;
+        }
+        let yc = y as f32 + 0.5;
+        let qy = t.qb * yc + t.qc;
+        let qy_v = _mm256_set1_ps(qy);
+        let zrow = b.zi(xa, y);
+        let prow = (y - b.y0) * b.stride;
+        let n = xb - xa;
+        let mut i = 0usize;
+        while i + 8 <= n {
+            let x_v = _mm256_add_ps(_mm256_set1_ps((xa + i) as f32), lane8);
+            let qf = _mm256_min_ps(_mm256_max_ps(_mm256_fmadd_ps(qa_v, x_v, qy_v), zero), zmax_v);
+            let qi = _mm256_cvttps_epi32(qf);
+            let q16 = _mm_packus_epi32(_mm256_castsi256_si128(qi), _mm256_extracti128_si256::<1>(qi));
+            // SAFETY: `i + 8 <= n`, so `z` (8 u16s) and `rows` (32 bytes) are in bounds.
+            unsafe {
+                let zptr = b.z.as_mut_ptr().add(zrow + i) as *mut __m128i;
+                let zp16 = _mm_loadu_si128(zptr);
+                let zp32 = _mm256_cvtepu16_epi32(zp16);
+                let mask = _mm256_cmpgt_epi32(zp32, qi);
+                if _mm256_movemask_epi8(mask) != 0 {
+                    _mm_storeu_si128(zptr, _mm_min_epu16(zp16, q16));
+                    let pptr = b.rows.as_mut_ptr().add(prow + (xa + i) * 4) as *mut __m256i;
+                    let old_px = _mm256_loadu_si256(pptr);
+                    _mm256_storeu_si256(pptr, _mm256_blendv_epi8(old_px, col_v, mask));
+                }
+            }
+            i += 8;
+        }
+        if i < n {
+            let bytes = t.col.to_le_bytes();
+            while i < n {
+                let x = xa + i;
+                let qi = to_i32_in_range((t.qa * (x as f32 + 0.5) + qy).max(0.0).min(f32::from(Z_EMPTY - 1)));
+                if qi < i32::from(b.z[zrow + i]) {
+                    b.z[zrow + i] = qi as u16;
+                    let o = prow + x * 4;
+                    b.rows[o..o + 4].copy_from_slice(&bytes);
+                }
+                i += 1;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn line_core_only_avx2(b: &mut TilePx<'_>, l: &RLine, k: &LineK, core_r: f32, vis: TileVis) {
+    use std::arch::x86_64::*;
+    if vis == TileVis::AllHidden && l.hidden <= 0.0 {
+        return;
+    }
+    let reach = core_r + 0.5;
+    let (minx, maxx) = (l.x0.min(l.x1) - reach, l.x0.max(l.x1) + reach);
+    let (miny, maxy) = (l.y0.min(l.y1) - reach, l.y0.max(l.y1) + reach);
+    if maxy < b.y0 as f32 || miny >= b.y1 as f32 || maxx < b.x0 as f32 || minx >= b.x1 as f32 {
+        return;
+    }
+    if tile_reject_line(b, l, k, reach) {
+        return;
+    }
+    if b.x1 - b.x0 < 8 {
+        line_core_only(b, l, k, core_r, vis);
+        return;
+    }
+    let ya = floor_i(miny - 0.5).max(b.y0 as i32) as usize;
+    let yb = ceil_i(maxy + 0.5).min(b.y1 as i32).max(0) as usize;
+    let c_scale = if vis == TileVis::AllHidden { l.hidden } else { 1.0 };
+
+    let zero = _mm256_setzero_ps();
+    let one = _mm256_set1_ps(1.0);
+    let eps = _mm256_set1_ps(1e-12);
+    let c255 = _mm256_set1_ps(255.0);
+    let lane8 = _mm256_setr_ps(0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5);
+    let lane8_i = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    let dx_v = _mm256_set1_ps(k.dx);
+    let dy_v = _mm256_set1_ps(k.dy);
+    let inv_len2_v = _mm256_set1_ps(k.inv_len2);
+    let core_r_v = _mm256_set1_ps(core_r);
+    let core_r2_v = _mm256_set1_ps(core_r * core_r);
+    let c0_v = _mm256_set1_ps(l.core[0] * c_scale);
+    let c1_v = _mm256_set1_ps(l.core[1] * c_scale);
+    let c2_v = _mm256_set1_ps(l.core[2] * c_scale);
+    let hidden_v = _mm256_set1_ps(l.hidden);
+    let zt0_v = _mm256_set1_ps(k.zt0);
+    let dzt_v = _mm256_set1_ps(k.dzt);
+    let z_empty_v = _mm256_set1_epi32(i32::from(Z_EMPTY));
+
+    for y in ya..yb.max(ya) {
+        let yc = y as f32 + 0.5;
+        let (mut lo, mut hi) = (minx, maxx);
+        if let Some((dx_dy, half)) = k.slope_core {
+            let xl = l.x0 + (yc - l.y0) * dx_dy;
+            lo = lo.max(xl - half);
+            hi = hi.min(xl + half);
+        }
+        let xa = floor_i(lo - 0.5).max(b.x0 as i32) as usize;
+        let xb = ceil_i(hi + 0.5).min(b.x1 as i32).max(0) as usize;
+        if xa >= xb {
+            continue;
+        }
+        let ey0 = yc - l.y0;
+        let ey0_v = _mm256_set1_ps(ey0);
+        let ty_v = _mm256_set1_ps(ey0 * k.dy);
+        let prow = (y - b.y0) * b.stride;
+        let xb_v = _mm256_set1_epi32(xb as i32);
+
+        let mut x = xa;
+        loop {
+            let xw = x.min(b.x1 - 8);
+            let x_v = _mm256_set1_epi32(x as i32);
+            let x_idx = _mm256_add_epi32(_mm256_set1_epi32(xw as i32), lane8_i);
+            let in_span = _mm256_castsi256_ps(_mm256_andnot_si256(
+                _mm256_cmpgt_epi32(x_v, x_idx),
+                _mm256_cmpgt_epi32(xb_v, x_idx),
+            ));
+            let exl = _mm256_add_ps(_mm256_set1_ps(xw as f32 - l.x0), lane8);
+            let t_raw = _mm256_mul_ps(_mm256_fmadd_ps(exl, dx_v, ty_v), inv_len2_v);
+            let t = _mm256_min_ps(_mm256_max_ps(t_raw, zero), one);
+            let ex = _mm256_fnmadd_ps(dx_v, t, exl);
+            let ey = _mm256_fnmadd_ps(dy_v, t, ey0_v);
+            let d2 = _mm256_fmadd_ps(ex, ex, _mm256_mul_ps(ey, ey));
+            let mut inside = _mm256_and_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(d2, core_r2_v), in_span);
+            if l.open_end {
+                inside = _mm256_and_ps(inside, _mm256_cmp_ps::<_CMP_LT_OQ>(t_raw, one));
+            }
+            if _mm256_movemask_ps(inside) != 0 {
+                let d = _mm256_mul_ps(d2, _mm256_rsqrt_ps(_mm256_max_ps(d2, eps)));
+                let core_in = _mm256_and_ps(_mm256_min_ps(_mm256_max_ps(_mm256_sub_ps(core_r_v, d), zero), one), inside);
+                let wc = if vis != TileVis::Mixed {
+                    core_in
+                } else {
+                    // SAFETY: `xw + 8 <= b.x1`, so 8 `u16`s from `b.z` are in bounds.
+                    let zq16 = unsafe { _mm_loadu_si128(b.z.as_ptr().add(b.zi(xw, y)) as *const __m128i) };
+                    let zq32 = _mm256_cvtepu16_epi32(zq16);
+                    let is_empty = _mm256_castsi256_ps(_mm256_cmpeq_epi32(zq32, z_empty_v));
+                    let zq_f = _mm256_cvtepi32_ps(zq32);
+                    let z_th = _mm256_fmadd_ps(dzt_v, t, zt0_v);
+                    let vis_m = _mm256_or_ps(is_empty, _mm256_cmp_ps::<_CMP_GE_OQ>(zq_f, z_th));
+                    _mm256_blendv_ps(_mm256_mul_ps(core_in, hidden_v), core_in, vis_m)
+                };
+                let ar = _mm256_min_ps(_mm256_mul_ps(c0_v, wc), c255);
+                let ag = _mm256_min_ps(_mm256_mul_ps(c1_v, wc), c255);
+                let ab = _mm256_min_ps(_mm256_mul_ps(c2_v, wc), c255);
+                let add_v = _mm256_or_si256(
+                    _mm256_or_si256(_mm256_slli_epi32::<16>(_mm256_cvttps_epi32(ar)), _mm256_slli_epi32::<8>(_mm256_cvttps_epi32(ag))),
+                    _mm256_cvttps_epi32(ab),
+                );
+                // SAFETY: `xw + 8 <= b.x1`, so 32 bytes at `prow + xw * 4` are in bounds.
+                unsafe {
+                    let ptr = b.rows.as_mut_ptr().add(prow + xw * 4) as *mut __m256i;
+                    _mm256_storeu_si256(ptr, _mm256_adds_epu8(_mm256_loadu_si256(ptr), add_v));
+                }
+            }
+            if x + 8 >= xb {
+                break;
+            }
+            x += 8;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn line_glow_avx2(b: &mut TilePx<'_>, l: &RLine, k: &LineK, frame: &Frame, vis: TileVis) {
+    use std::arch::x86_64::*;
+    let reach = l.reach;
+    let (minx, maxx) = (l.x0.min(l.x1) - reach, l.x0.max(l.x1) + reach);
+    let (miny, maxy) = (l.y0.min(l.y1) - reach, l.y0.max(l.y1) + reach);
+    if maxy < b.y0 as f32 || miny >= b.y1 as f32 || maxx < b.x0 as f32 || minx >= b.x1 as f32 {
+        return;
+    }
+    if tile_reject_line(b, l, k, reach) {
+        return;
+    }
+    if b.x1 - b.x0 < 8 {
+        line_scalar_glow(b, l, k, frame, vis);
+        return;
+    }
+    let core_r = frame.hw + 0.5;
+    let inv_glow = 1.0 / frame.glow_r;
+    let ya = floor_i(miny - 0.5).max(b.y0 as i32) as usize;
+    let yb = ceil_i(maxy + 0.5).min(b.y1 as i32).max(0) as usize;
+
+    let zero = _mm256_setzero_ps();
+    let one = _mm256_set1_ps(1.0);
+    let eps = _mm256_set1_ps(1e-12);
+    let c255 = _mm256_set1_ps(255.0);
+    let lane8 = _mm256_setr_ps(0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5);
+    let lane8_i = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    let dx_v = _mm256_set1_ps(k.dx);
+    let dy_v = _mm256_set1_ps(k.dy);
+    let inv_len2_v = _mm256_set1_ps(k.inv_len2);
+    let reach2_v = _mm256_set1_ps(k.reach2);
+    let core_r_v = _mm256_set1_ps(core_r);
+    let core_r2_v = _mm256_set1_ps(core_r * core_r);
+    let inv_glow_v = _mm256_set1_ps(inv_glow);
+    let c0_v = _mm256_set1_ps(l.core[0]);
+    let c1_v = _mm256_set1_ps(l.core[1]);
+    let c2_v = _mm256_set1_ps(l.core[2]);
+    let g0_v = _mm256_set1_ps(l.glow[0]);
+    let g1_v = _mm256_set1_ps(l.glow[1]);
+    let g2_v = _mm256_set1_ps(l.glow[2]);
+    let hidden_v = _mm256_set1_ps(l.hidden);
+    let zt0_v = _mm256_set1_ps(k.zt0);
+    let dzt_v = _mm256_set1_ps(k.dzt);
+    let z_empty_v = _mm256_set1_epi32(i32::from(Z_EMPTY));
+
+    for y in ya..yb.max(ya) {
+        let yc = y as f32 + 0.5;
+        let (mut lo, mut hi) = (minx, maxx);
+        if let Some((dx_dy, half)) = k.slope {
+            let xl = l.x0 + (yc - l.y0) * dx_dy;
+            lo = lo.max(xl - half);
+            hi = hi.min(xl + half);
+        }
+        let xa = floor_i(lo - 0.5).max(b.x0 as i32) as usize;
+        let xb = ceil_i(hi + 0.5).min(b.x1 as i32).max(0) as usize;
+        if xa >= xb {
+            continue;
+        }
+        let ey0 = yc - l.y0;
+        let ey0_v = _mm256_set1_ps(ey0);
+        let ty_v = _mm256_set1_ps(ey0 * k.dy);
+        let prow = (y - b.y0) * b.stride;
+        let xb_v = _mm256_set1_epi32(xb as i32);
+        let mut x = xa;
+
+        if vis == TileVis::AllVisible {
+            loop {
+                let is_tail = x + 8 > xb;
+                let xw = if is_tail { x.min(b.x1 - 8) } else { x };
+                let exl = _mm256_add_ps(_mm256_set1_ps(xw as f32 - l.x0), lane8);
+                let t_raw = _mm256_mul_ps(_mm256_fmadd_ps(exl, dx_v, ty_v), inv_len2_v);
+                let t = _mm256_min_ps(_mm256_max_ps(t_raw, zero), one);
+                let ex = _mm256_fnmadd_ps(dx_v, t, exl);
+                let ey = _mm256_fnmadd_ps(dy_v, t, ey0_v);
+                let d2 = _mm256_fmadd_ps(ex, ex, _mm256_mul_ps(ey, ey));
+                let mut inside = _mm256_cmp_ps::<_CMP_LT_OQ>(d2, reach2_v);
+                if l.open_end {
+                    inside = _mm256_and_ps(inside, _mm256_cmp_ps::<_CMP_LT_OQ>(t_raw, one));
+                }
+                if is_tail {
+                    let x_v = _mm256_set1_epi32(x as i32);
+                    let x_idx = _mm256_add_epi32(_mm256_set1_epi32(xw as i32), lane8_i);
+                    let in_span = _mm256_castsi256_ps(_mm256_andnot_si256(
+                        _mm256_cmpgt_epi32(x_v, x_idx),
+                        _mm256_cmpgt_epi32(xb_v, x_idx),
+                    ));
+                    inside = _mm256_and_ps(inside, in_span);
+                }
+                if _mm256_movemask_ps(inside) != 0 {
+                    let d = _mm256_mul_ps(d2, _mm256_rsqrt_ps(_mm256_max_ps(d2, eps)));
+                    let core = _mm256_min_ps(_mm256_max_ps(_mm256_sub_ps(core_r_v, d), zero), one);
+                    let g = _mm256_max_ps(_mm256_fnmadd_ps(d, inv_glow_v, one), zero);
+                    let wc = _mm256_and_ps(core, inside);
+                    let wg = _mm256_and_ps(_mm256_mul_ps(g, g), inside);
+                    let ar = _mm256_min_ps(_mm256_fmadd_ps(c0_v, wc, _mm256_mul_ps(g0_v, wg)), c255);
+                    let ag = _mm256_min_ps(_mm256_fmadd_ps(c1_v, wc, _mm256_mul_ps(g1_v, wg)), c255);
+                    let ab = _mm256_min_ps(_mm256_fmadd_ps(c2_v, wc, _mm256_mul_ps(g2_v, wg)), c255);
+                    let add_v = _mm256_or_si256(
+                        _mm256_or_si256(_mm256_slli_epi32::<16>(_mm256_cvttps_epi32(ar)), _mm256_slli_epi32::<8>(_mm256_cvttps_epi32(ag))),
+                        _mm256_cvttps_epi32(ab),
+                    );
+                    // SAFETY: `xw + 8 <= b.x1`, so 32 bytes at `prow + xw * 4` are in bounds.
+                    unsafe {
+                        let ptr = b.rows.as_mut_ptr().add(prow + xw * 4) as *mut __m256i;
+                        _mm256_storeu_si256(ptr, _mm256_adds_epu8(_mm256_loadu_si256(ptr), add_v));
+                    }
+                }
+                if x + 8 >= xb {
+                    break;
+                }
+                x += 8;
+            }
+        } else {
+            loop {
+                let is_tail = x + 8 > xb;
+                let xw = if is_tail { x.min(b.x1 - 8) } else { x };
+                let exl = _mm256_add_ps(_mm256_set1_ps(xw as f32 - l.x0), lane8);
+                let t_raw = _mm256_mul_ps(_mm256_fmadd_ps(exl, dx_v, ty_v), inv_len2_v);
+                let t = _mm256_min_ps(_mm256_max_ps(t_raw, zero), one);
+                let ex = _mm256_fnmadd_ps(dx_v, t, exl);
+                let ey = _mm256_fnmadd_ps(dy_v, t, ey0_v);
+                let d2 = _mm256_fmadd_ps(ex, ex, _mm256_mul_ps(ey, ey));
+                let mut inside = _mm256_cmp_ps::<_CMP_LT_OQ>(d2, reach2_v);
+                if l.open_end {
+                    inside = _mm256_and_ps(inside, _mm256_cmp_ps::<_CMP_LT_OQ>(t_raw, one));
+                }
+                if is_tail {
+                    let x_v = _mm256_set1_epi32(x as i32);
+                    let x_idx = _mm256_add_epi32(_mm256_set1_epi32(xw as i32), lane8_i);
+                    let in_span = _mm256_castsi256_ps(_mm256_andnot_si256(
+                        _mm256_cmpgt_epi32(x_v, x_idx),
+                        _mm256_cmpgt_epi32(xb_v, x_idx),
+                    ));
+                    inside = _mm256_and_ps(inside, in_span);
+                }
+                if _mm256_movemask_ps(inside) != 0 {
+                    // SAFETY: `xw + 8 <= b.x1`, so 8 `u16`s from `b.z` are in bounds.
+                    let zq16 = unsafe { _mm_loadu_si128(b.z.as_ptr().add(b.zi(xw, y)) as *const __m128i) };
+                    let zq32 = _mm256_cvtepu16_epi32(zq16);
+                    let is_empty = _mm256_castsi256_ps(_mm256_cmpeq_epi32(zq32, z_empty_v));
+                    let zq_f = _mm256_cvtepi32_ps(zq32);
+                    let z_th = _mm256_fmadd_ps(dzt_v, t, zt0_v);
+                    let vis_m = _mm256_or_ps(is_empty, _mm256_cmp_ps::<_CMP_GE_OQ>(zq_f, z_th));
+                    let any_active = _mm256_and_ps(inside, _mm256_or_ps(vis_m, _mm256_cmp_ps::<_CMP_LT_OQ>(d2, core_r2_v)));
+                    if _mm256_movemask_ps(any_active) != 0 {
+                        let d = _mm256_mul_ps(d2, _mm256_rsqrt_ps(_mm256_max_ps(d2, eps)));
+                        let core_in = _mm256_and_ps(_mm256_min_ps(_mm256_max_ps(_mm256_sub_ps(core_r_v, d), zero), one), inside);
+                        let wc = _mm256_blendv_ps(_mm256_mul_ps(core_in, hidden_v), core_in, vis_m);
+                        let g = _mm256_max_ps(_mm256_fnmadd_ps(d, inv_glow_v, one), zero);
+                        let wg = _mm256_and_ps(_mm256_and_ps(_mm256_mul_ps(g, g), inside), vis_m);
+                        let ar = _mm256_min_ps(_mm256_fmadd_ps(c0_v, wc, _mm256_mul_ps(g0_v, wg)), c255);
+                        let ag = _mm256_min_ps(_mm256_fmadd_ps(c1_v, wc, _mm256_mul_ps(g1_v, wg)), c255);
+                        let ab = _mm256_min_ps(_mm256_fmadd_ps(c2_v, wc, _mm256_mul_ps(g2_v, wg)), c255);
+                        let add_v = _mm256_or_si256(
+                            _mm256_or_si256(_mm256_slli_epi32::<16>(_mm256_cvttps_epi32(ar)), _mm256_slli_epi32::<8>(_mm256_cvttps_epi32(ag))),
+                            _mm256_cvttps_epi32(ab),
+                        );
+                        // SAFETY: `xw + 8 <= b.x1`, so 32 bytes at `prow + xw * 4` are in bounds.
+                        unsafe {
+                            let ptr = b.rows.as_mut_ptr().add(prow + xw * 4) as *mut __m256i;
+                            _mm256_storeu_si256(ptr, _mm256_adds_epu8(_mm256_loadu_si256(ptr), add_v));
+                        }
+                    }
+                }
+                if x + 8 >= xb {
+                    break;
+                }
+                x += 8;
+            }
+        }
+    }
+}
+
 impl TileCtx<'_> {
-    fn draw_row(&self, j: usize, y0: usize, y1: usize, chunk: &mut [u8]) {
-        // `Z_PAD` spare entries: the line kernel reads up to 3 lanes past a row's end (masked).
-        let mut z_stack = [Z_EMPTY; TILE * TILE + Z_PAD];
+    fn draw_band(&self, ja: usize, jb: usize, band_y0: usize, chunk: &mut [u8]) {
+        let mut z_stack = [Z_EMPTY; TILE * TILE];
         let mut z_heap = Vec::new();
         let z: &mut [u16] = if self.tile == TILE {
             &mut z_stack
         } else {
-            z_heap.resize(self.tile * self.tile + Z_PAD, Z_EMPTY);
+            z_heap.resize(self.tile * self.tile, Z_EMPTY);
             &mut z_heap
         };
-        let (rx0, rx1, ry0) = (self.region.x0 as usize, self.region.x1 as usize, self.region.y0 as usize);
+        let (rx0, rx1, ry0, ry1) = (
+            self.region.x0 as usize,
+            self.region.x1 as usize,
+            self.region.y0 as usize,
+            self.region.y1 as usize,
+        );
         let rw = rx1 - rx0;
-        // Row spans of the facets met in this tile row, computed once and shared by its tiles.
-        let rows = y1 - y0;
         let mut span_slot = vec![u32::MAX; self.frame.tris.len()];
         let mut spans: Vec<[i32; 2]> = Vec::new();
-        let mut m = self.draw[j];
-        while m != 0 {
-            let c = m.trailing_zeros() as usize;
-            m &= m - 1;
-            let x0 = rx0 + c * self.tile;
-            let x1 = (x0 + self.tile).min(rx1);
-            if x0 >= x1 {
+        let avx2 = self.avx2;
+
+        for j in ja..jb {
+            let draw_mask = self.draw[j];
+            if draw_mask == 0 {
                 continue;
             }
-            // 1. Backdrop (+ the static cage silhouette ring) restore.
-            for y in y0..y1 {
-                let d = (y - y0) * self.stride + x0 * 4;
-                let s = ((y - ry0) * rw + (x0 - rx0)) * 4;
-                chunk[d..d + (x1 - x0) * 4].copy_from_slice(&self.bg[s..s + (x1 - x0) * 4]);
-            }
-            let mut t = TilePx { x0, x1, y0, y1, stride: self.stride, rows: chunk, z, zw: self.tile };
-            if self.cur[j] & (1u128 << c) != 0 {
-                // 2. Depth clear (this tile only) + facets, 3. lines.
-                t.z.fill(Z_EMPTY);
-                let bin = j * self.tiles_x + c;
-                for &i in &self.tri_bins[bin] {
-                    let tri = &self.frame.tris[i as usize];
-                    let slot = &mut span_slot[i as usize];
-                    if *slot == u32::MAX {
-                        *slot = (spans.len() / rows) as u32;
-                        spans.extend((y0..y1).map(|y| facet_span(tri, y)));
+            let y0 = ry0 + j * self.tile;
+            let y1 = (y0 + self.tile).min(ry1);
+            let rows = y1 - y0;
+            let row_chunk = &mut chunk[(y0 - band_y0) * self.stride..(y1 - band_y0) * self.stride];
+            let active = draw_mask & self.cur[j];
+
+            span_slot.fill(u32::MAX);
+            spans.clear();
+
+            // Pre-classify tiles that are 100% covered by a single convex front facet so we can
+            // skip both backdrop memcpy and z-buffer clear on interior crystal tiles.
+            let mut covered_mask = 0u128;
+            let mut cover_tri = [u32::MAX; MAX_TILE_COLS];
+            if active != 0 {
+                let mut m = active;
+                while m != 0 {
+                    let c = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let bin = j * self.tiles_x + c;
+                    let tris = &self.tri_bins[bin];
+                    if tris.is_empty() {
+                        continue;
                     }
-                    let at = *slot as usize * rows;
-                    facet(&mut t, tri, &spans[at..at + rows]);
+                    let x0i = (rx0 + c * self.tile) as i32;
+                    let x1i = ((rx0 + (c + 1) * self.tile).min(rx1)) as i32;
+                    for &ti in tris {
+                        let tri = &self.frame.tris[ti as usize];
+                        let slot = &mut span_slot[ti as usize];
+                        if *slot == u32::MAX {
+                            *slot = (spans.len() / rows) as u32;
+                            spans.extend((y0..y1).map(|y| facet_span(tri, y)));
+                        }
+                        let at = *slot as usize * rows;
+                        let s_top = spans[at];
+                        let s_bot = spans[at + rows - 1];
+                        if s_top[0] <= x0i && s_top[1] >= x1i && s_bot[0] <= x0i && s_bot[1] >= x1i {
+                            covered_mask |= 1u128 << c;
+                            cover_tri[c] = ti;
+                            break;
+                        }
+                    }
                 }
-                for &i in &self.line_bins[bin] {
+            }
+
+            // 1. Wide contiguous backdrop (+ static cage silhouette ring) restore for uncovered tiles.
+            let mut rest = draw_mask & !covered_mask;
+            while rest != 0 {
+                let c0 = rest.trailing_zeros() as usize;
+                let run_len = (!(rest >> c0)).trailing_zeros().min(128 - c0 as u32) as usize;
+                let c1 = c0 + run_len;
+                rest &= !(low_bits(c1) & !low_bits(c0));
+                let x0 = rx0 + c0 * self.tile;
+                let x1 = (rx0 + c1 * self.tile).min(rx1);
+                if x0 >= x1 {
+                    continue;
+                }
+                let bytes = (x1 - x0) * 4;
+                for y in y0..y1 {
+                    let d = (y - y0) * self.stride + x0 * 4;
+                    let s = ((y - ry0) * rw + (x0 - rx0)) * 4;
+                    row_chunk[d..d + bytes].copy_from_slice(&self.bg[s..s + bytes]);
+                }
+            }
+
+            if active == 0 {
+                continue;
+            }
+
+            let mut m = active;
+            while m != 0 {
+                let c = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let x0 = rx0 + c * self.tile;
+                let x1 = (x0 + self.tile).min(rx1);
+                if x0 >= x1 {
+                    continue;
+                }
+                let bin = j * self.tiles_x + c;
+                let tris = &self.tri_bins[bin];
+                let lines = &self.line_bins[bin];
+                let mut t = TilePx { x0, x1, y0, y1, stride: self.stride, rows: row_chunk, z, zw: self.tile };
+
+                if tris.is_empty() {
+                    // Facet-free tile (cage arcs / silhouette glow): skip 2 KB z-clear and z-tests!
+                    for &i in lines {
+                        if let Some(k) = &self.frame.line_k[i as usize] {
+                            line(&mut t, &self.frame.lines[i as usize], k, self.frame, TileVis::AllVisible, avx2);
+                        }
+                    }
+                    continue;
+                }
+
+                // 2. Depth clear (skipped when a single covering facet overwrites the whole tile) + facets.
+                let z_len = rows * self.tile;
+                let cov_ti = cover_tri[c];
+                if cov_ti != u32::MAX {
+                    let at = span_slot[cov_ti as usize] as usize * rows;
+                    let cov_tri = &self.frame.tris[cov_ti as usize];
+                    #[cfg(target_arch = "x86_64")]
+                    if avx2 {
+                        // SAFETY: `avx2` verified AVX2 + FMA support at runtime.
+                        unsafe { facet_unchecked_avx2(&mut t, cov_tri, &spans[at..at + rows]) };
+                    } else {
+                        facet_unchecked(&mut t, cov_tri, &spans[at..at + rows]);
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    facet_unchecked(&mut t, cov_tri, &spans[at..at + rows]);
+
+                    for &i in tris {
+                        if i == cov_ti {
+                            continue;
+                        }
+                        let tri = &self.frame.tris[i as usize];
+                        let slot = &mut span_slot[i as usize];
+                        if *slot == u32::MAX {
+                            *slot = (spans.len() / rows) as u32;
+                            spans.extend((y0..y1).map(|y| facet_span(tri, y)));
+                        }
+                        let at = *slot as usize * rows;
+                        #[cfg(target_arch = "x86_64")]
+                        if avx2 {
+                            unsafe { facet_avx2(&mut t, tri, &spans[at..at + rows]) };
+                        } else {
+                            facet(&mut t, tri, &spans[at..at + rows]);
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        facet(&mut t, tri, &spans[at..at + rows]);
+                    }
+                } else {
+                    t.z[..z_len].fill(Z_EMPTY);
+                    let single_tri = tris.len() == 1;
+                    for &i in tris {
+                        let tri = &self.frame.tris[i as usize];
+                        let slot = &mut span_slot[i as usize];
+                        if *slot == u32::MAX {
+                            *slot = (spans.len() / rows) as u32;
+                            spans.extend((y0..y1).map(|y| facet_span(tri, y)));
+                        }
+                        let at = *slot as usize * rows;
+                        #[cfg(target_arch = "x86_64")]
+                        if avx2 {
+                            if single_tri {
+                                unsafe { facet_unchecked_avx2(&mut t, tri, &spans[at..at + rows]) };
+                            } else {
+                                unsafe { facet_avx2(&mut t, tri, &spans[at..at + rows]) };
+                            }
+                        } else if single_tri {
+                            facet_unchecked(&mut t, tri, &spans[at..at + rows]);
+                        } else {
+                            facet(&mut t, tri, &spans[at..at + rows]);
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        if single_tri {
+                            facet_unchecked(&mut t, tri, &spans[at..at + rows]);
+                        } else {
+                            facet(&mut t, tri, &spans[at..at + rows]);
+                        }
+                    }
+                }
+                if lines.is_empty() {
+                    continue;
+                }
+
+                // 3. Tile depth bounds for fast AllVisible / AllHidden line classification.
+                let tw = x1 - x0;
+                #[cfg(target_arch = "x86_64")]
+                let (z_min, z_max) = if avx2 {
+                    unsafe { tile_z_bounds_avx2(t.z, tw, self.tile, rows) }
+                } else {
+                    let (mut mn, mut mx) = (Z_EMPTY, 0u16);
+                    for r in 0..rows {
+                        for &zv in &t.z[r * self.tile..r * self.tile + tw] {
+                            mn = mn.min(zv);
+                            mx = mx.max(zv);
+                        }
+                    }
+                    (mn, mx)
+                };
+                #[cfg(not(target_arch = "x86_64"))]
+                let (z_min, z_max) = {
+                    let (mut mn, mut mx) = (Z_EMPTY, 0u16);
+                    for r in 0..rows {
+                        for &zv in &t.z[r * self.tile..r * self.tile + tw] {
+                            mn = mn.min(zv);
+                            mx = mx.max(zv);
+                        }
+                    }
+                    (mn, mx)
+                };
+                let z_min_f = f32::from(z_min);
+                let z_max_f = f32::from(z_max);
+                let tile_full = cov_ti != u32::MAX || z_max < Z_EMPTY;
+
+                for &i in lines {
                     if let Some(k) = &self.frame.line_k[i as usize] {
-                        line(&mut t, &self.frame.lines[i as usize], k, self.frame);
+                        let vis = if z_min_f >= k.zt_hi + 0.5 {
+                            TileVis::AllVisible
+                        } else if tile_full && z_max_f < k.zt_lo - 0.5 {
+                            TileVis::AllHidden
+                        } else {
+                            TileVis::Mixed
+                        };
+                        line(&mut t, &self.frame.lines[i as usize], k, self.frame, vis, avx2);
                     }
                 }
             }
@@ -1575,6 +2315,43 @@ fn facet_span(t: &RTri, y: usize) -> [i32; 2] {
     [ceil_i(xl - 0.5), ceil_i(xr - 0.5)]
 }
 
+/// Fast path when a tile contains only one facet: z is guaranteed `Z_EMPTY`, so no z-read/compare.
+fn facet_unchecked(b: &mut TilePx<'_>, t: &RTri, spans: &[[i32; 2]]) {
+    for (r, &[sa, sb]) in spans.iter().enumerate() {
+        let y = b.y0 + r;
+        let yc = y as f32 + 0.5;
+        let xa = sa.max(b.x0 as i32) as usize;
+        let xb = sb.min(b.x1 as i32).max(0) as usize;
+        if xa >= xb {
+            continue;
+        }
+        let n = xb - xa;
+        let zrow = b.zi(xa, y);
+        let prow = (y - b.y0) * b.stride;
+        let qy = t.qb * yc + t.qc;
+        let xaf = xa as f32;
+        let zs = &mut b.z[zrow..zrow + n];
+        let ps = &mut b.rows[prow + xa * 4..prow + xb * 4];
+        if n <= TILE {
+            for (zp, &lx) in zs.iter_mut().zip(&LANE_X) {
+                *zp = to_i32_in_range((t.qa * (xaf + lx) + qy).max(0.0).min(f32::from(Z_EMPTY - 1))) as u16;
+            }
+        } else {
+            for (i, zp) in zs.iter_mut().enumerate() {
+                *zp = to_i32_in_range((t.qa * ((xa + i) as f32 + 0.5) + qy).max(0.0).min(f32::from(Z_EMPTY - 1))) as u16;
+            }
+        }
+        if let Some(ps) = super::row_px(ps) {
+            ps.fill(t.col);
+        } else {
+            let bytes = t.col.to_le_bytes();
+            for p in ps.as_chunks_mut::<4>().0 {
+                p.copy_from_slice(&bytes);
+            }
+        }
+    }
+}
+
 /// Fill facet `t` into the tile from its row spans (`spans[r]` = row `b.y0 + r`), depth-tested in
 /// quantised depth (branch-free lanes).
 fn facet(b: &mut TilePx<'_>, t: &RTri, spans: &[[i32; 2]]) {
@@ -1625,90 +2402,147 @@ fn facet(b: &mut TilePx<'_>, t: &RTri, spans: &[[i32; 2]]) {
     }
 }
 
-/// Saturating additive blend of `add` (per channel, `[r, g, b]` planes) into packed BGRA pixels.
-#[inline]
-fn add_planes(px: &mut [u8], add: &[[f32; TILE]; 3]) {
-    let ch = |v: u32, a: f32| to_i32_in_range(((v & 0xFF) as i32 as f32 + a).clamp(0.0, 255.0)) as u32;
-    if let Some(px) = super::row_px(px) {
-        for (i, p) in px.iter_mut().enumerate() {
-            let v = *p;
-            let (r, g, bl) = (ch(v >> 16, add[0][i]), ch(v >> 8, add[1][i]), ch(v, add[2][i]));
-            *p = (v & 0xFF00_0000) | (r << 16) | (g << 8) | bl;
-        }
-    } else {
-        for (i, p) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            p[0] = ch(u32::from(p[0]), add[2][i]) as u8;
-            p[1] = ch(u32::from(p[1]), add[1][i]) as u8;
-            p[2] = ch(u32::from(p[2]), add[0][i]) as u8;
-        }
+/// Saturating additive blend of non-negative `[r, g, b]` into a single BGRA pixel slice.
+/// Since `p[ch]` is an integer and `a >= 0`, `trunc(min(255, p + a)) == p.saturating_add(trunc(min(255, a)))`.
+/// `max(0.0).min(255.0)` on purpose: it maps NaN to 0, where `clamp` would keep NaN.
+#[allow(clippy::manual_clamp)]
+#[inline(always)]
+fn add_px_rgb(p: &mut [u8], ar: f32, ag: f32, ab: f32) {
+    p[0] = p[0].saturating_add(to_i32_in_range(ab.max(0.0).min(255.0)) as u8);
+    p[1] = p[1].saturating_add(to_i32_in_range(ag.max(0.0).min(255.0)) as u8);
+    p[2] = p[2].saturating_add(to_i32_in_range(ar.max(0.0).min(255.0)) as u8);
+}
+
+/// Fast core-only line rasteriser (used for all cage rings, strictly back-facing edges, and any
+/// crystal edge proven fully occluded in this tile). Uses tile-centre distance reject and skips
+/// `sqrt` inside the 100%-coverage core interior.
+fn line_core_only(b: &mut TilePx<'_>, l: &RLine, k: &LineK, core_r: f32, vis: TileVis) {
+    if vis == TileVis::AllHidden && l.hidden <= 0.0 {
+        return;
     }
-}
+    let reach = core_r + 0.5;
+    let core_r2 = core_r * core_r;
+    let solid_r = (core_r - 1.0).max(0.0);
+    let solid_r2 = solid_r * solid_r;
+    let (minx, maxx) = (l.x0.min(l.x1) - reach, l.x0.max(l.x1) + reach);
+    let (miny, maxy) = (l.y0.min(l.y1) - reach, l.y0.max(l.y1) + reach);
+    if maxy < b.y0 as f32 || miny >= b.y1 as f32 || maxx < b.x0 as f32 || minx >= b.x1 as f32 {
+        return;
+    }
+    if tile_reject_line(b, l, k, reach) {
+        return;
+    }
+    let t_end = if l.open_end { 1.0 } else { f32::INFINITY };
+    let ya = floor_i(miny - 0.5).max(b.y0 as i32) as usize;
+    let yb = ceil_i(maxy + 0.5).min(b.y1 as i32).max(0) as usize;
+    let c_scale = if vis == TileVis::AllHidden { l.hidden } else { 1.0 };
+    let cr = l.core[0] * c_scale;
+    let cg = l.core[1] * c_scale;
+    let cb = l.core[2] * c_scale;
 
-/// Shared per-line state of the row kernel.
-struct LineRow<'a> {
-    l: &'a RLine,
-    k: &'a LineK,
-    core_r: f32,
-    inv_glow: f32,
-    iz_hi: f32,
-    inv_scale: f32,
-    /// `t_raw` never reaches this bound when the end is closed.
-    t_end: f32,
-}
-
-impl LineRow<'_> {
-    /// Contributions of lanes `0..m` (`n` <= `m` = lanes inside the row segment) into `add`.
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    fn lanes(&self, ex0: f32, ey0: f32, ty: f32, zs: &[u16], m: usize, n: usize, add: &mut [[f32; TILE]; 3]) {
-        let (l, k) = (self.l, self.k);
-        for i in 0..m {
-            let exl = ex0 + LANE_X[i];
-            let t_raw = (exl * k.dx + ty) * k.inv_len2;
-            let t = t_raw.clamp(0.0, 1.0);
-            let (ex, ey) = (exl - k.dx * t, ey0 - k.dy * t);
-            let d2 = ex * ex + ey * ey;
-            let d = d2.sqrt();
-            let core = (self.core_r - d).clamp(0.0, 1.0);
-            let g = 1.0 - d * self.inv_glow;
-            let glow = g * g;
-            let iz = l.iz0 + k.diz * t;
-            let zq = zs[i];
-            let visible = (zq == Z_EMPTY) | (iz >= (self.iz_hi - f32::from(zq) * self.inv_scale) * 0.993);
-            let inside = (d2 < k.reach2) & (t_raw < self.t_end) & (i < n);
-            // Visible: core + glow; behind a facet: the dimmed core only. Lines without glow have
-            // a zero glow colour (and `reach` < the glow radius, so `glow` stays finite).
-            let w = if inside { 1.0 } else { 0.0 };
-            let (wc, wg) = if visible { (core * w, glow * w) } else { (core * w * l.hidden, 0.0) };
-            for c in 0..3 {
-                add[c][i] = l.core[c] * wc + l.glow[c] * wg;
+    for y in ya..yb.max(ya) {
+        let yc = y as f32 + 0.5;
+        let (mut lo, mut hi) = (minx, maxx);
+        if let Some((dx_dy, half)) = k.slope_core {
+            let xl = l.x0 + (yc - l.y0) * dx_dy;
+            lo = lo.max(xl - half);
+            hi = hi.min(xl + half);
+        }
+        let xa = floor_i(lo - 0.5).max(b.x0 as i32) as usize;
+        let xb = ceil_i(hi + 0.5).min(b.x1 as i32).max(0) as usize;
+        if xa >= xb {
+            continue;
+        }
+        let ey0 = yc - l.y0;
+        let mut exl = xa as f32 + 0.5 - l.x0;
+        let mut t_raw = (exl * k.dx + ey0 * k.dy) * k.inv_len2;
+        let prow = (y - b.y0) * b.stride;
+        if vis != TileVis::Mixed {
+            for x in xa..xb {
+                if t_raw < t_end {
+                    let t = t_raw.clamp(0.0, 1.0);
+                    let ex = exl - k.dx * t;
+                    let ey = ey0 - k.dy * t;
+                    let d2 = ex * ex + ey * ey;
+                    if d2 < core_r2 {
+                        let off = prow + x * 4;
+                        if d2 <= solid_r2 {
+                            add_px_rgb(&mut b.rows[off..off + 3], cr, cg, cb);
+                        } else {
+                            let wc = core_r - d2.sqrt();
+                            add_px_rgb(&mut b.rows[off..off + 3], cr * wc, cg * wc, cb * wc);
+                        }
+                    }
+                }
+                exl += 1.0;
+                t_raw += k.dt_dx;
+            }
+        } else {
+            let zrow = b.zi(xa, y);
+            for (i, x) in (xa..xb).enumerate() {
+                if t_raw < t_end {
+                    let t = t_raw.clamp(0.0, 1.0);
+                    let ex = exl - k.dx * t;
+                    let ey = ey0 - k.dy * t;
+                    let d2 = ex * ex + ey * ey;
+                    if d2 < core_r2 {
+                        let zq = b.z[zrow + i];
+                        let visible = zq == Z_EMPTY || f32::from(zq) >= k.zt0 + k.dzt * t;
+                        let cov = if d2 <= solid_r2 { 1.0 } else { core_r - d2.sqrt() };
+                        let wc = cov * if visible { 1.0 } else { l.hidden };
+                        if wc > 0.0 {
+                            let off = prow + x * 4;
+                            add_px_rgb(&mut b.rows[off..off + 3], l.core[0] * wc, l.core[1] * wc, l.core[2] * wc);
+                        }
+                    }
+                }
+                exl += 1.0;
+                t_raw += k.dt_dx;
             }
         }
     }
 }
 
-/// Anti-aliased core + soft glow, z-tested against the facets. Each row chunk (at most a tile's
-/// width) is one branch-free pass over its lanes rounded up to 4 (vectorised: every lane runs the
-/// same arithmetic, lanes outside the line weigh 0), then one saturating add into the surface.
-fn line(b: &mut TilePx<'_>, l: &RLine, k: &LineK, frame: &Frame) {
+/// Anti-aliased core + soft glow, z-tested against the facets.
+fn line(b: &mut TilePx<'_>, l: &RLine, k: &LineK, frame: &Frame, vis: TileVis, avx2: bool) {
+    let core_r = frame.hw + 0.5;
+    if !l.has_glow || vis == TileVis::AllHidden {
+        #[cfg(target_arch = "x86_64")]
+        if avx2 {
+            // SAFETY: `avx2` verified AVX2 + FMA support at runtime.
+            unsafe { line_core_only_avx2(b, l, k, core_r, vis) };
+            return;
+        }
+        line_core_only(b, l, k, core_r, vis);
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if avx2 {
+        // SAFETY: `avx2` verified AVX2 + FMA support at runtime.
+        unsafe { line_glow_avx2(b, l, k, frame, vis) };
+        return;
+    }
+    let _ = avx2;
+    line_scalar_glow(b, l, k, frame, vis);
+}
+
+fn line_scalar_glow(b: &mut TilePx<'_>, l: &RLine, k: &LineK, frame: &Frame, vis: TileVis) {
+    let core_r = frame.hw + 0.5;
     let reach = l.reach;
     let (minx, maxx) = (l.x0.min(l.x1) - reach, l.x0.max(l.x1) + reach);
     let (miny, maxy) = (l.y0.min(l.y1) - reach, l.y0.max(l.y1) + reach);
     if maxy < b.y0 as f32 || miny >= b.y1 as f32 || maxx < b.x0 as f32 || minx >= b.x1 as f32 {
         return;
     }
-    let lr = LineRow {
-        l,
-        k,
-        core_r: frame.hw + 0.5,
-        inv_glow: 1.0 / frame.glow_r,
-        iz_hi: frame.iz_hi,
-        inv_scale: frame.inv_scale,
-        t_end: if l.open_end { 1.0 } else { f32::INFINITY },
-    };
+    if tile_reject_line(b, l, k, reach) {
+        return;
+    }
+    let inv_glow = 1.0 / frame.glow_r;
+    let core_r2 = core_r * core_r;
+    let t_end = if l.open_end { 1.0 } else { f32::INFINITY };
     let ya = floor_i(miny - 0.5).max(b.y0 as i32) as usize;
     let yb = ceil_i(maxy + 0.5).min(b.y1 as i32).max(0) as usize;
-    let mut add = [[0f32; TILE]; 3];
+
     for y in ya..yb.max(ya) {
         let yc = y as f32 + 0.5;
         let (mut lo, mut hi) = (minx, maxx);
@@ -1719,18 +2553,80 @@ fn line(b: &mut TilePx<'_>, l: &RLine, k: &LineK, frame: &Frame) {
         }
         let xa = floor_i(lo - 0.5).max(b.x0 as i32) as usize;
         let xb = ceil_i(hi + 0.5).min(b.x1 as i32).max(0) as usize;
+        if xa >= xb {
+            continue;
+        }
         let ey0 = yc - l.y0;
-        let ty = ey0 * k.dy;
-        let mut x = xa;
-        while x < xb {
-            let n = (xb - x).min(TILE);
-            let m = (n + 3) & !3;
-            let zrow = b.zi(x, y);
-            let zs = &b.z[zrow..zrow + m];
-            lr.lanes(x as f32 - l.x0, ey0, ty, zs, m, n, &mut add);
-            let off = (y - b.y0) * b.stride + x * 4;
-            add_planes(&mut b.rows[off..off + n * 4], &add);
-            x += n;
+        let mut exl = xa as f32 + 0.5 - l.x0;
+        let mut t_raw = (exl * k.dx + ey0 * k.dy) * k.inv_len2;
+        let prow = (y - b.y0) * b.stride;
+        if vis == TileVis::AllVisible {
+            for x in xa..xb {
+                if t_raw < t_end {
+                    let t = t_raw.clamp(0.0, 1.0);
+                    let ex = exl - k.dx * t;
+                    let ey = ey0 - k.dy * t;
+                    let d2 = ex * ex + ey * ey;
+                    if d2 < k.reach2 {
+                        let d = d2.sqrt();
+                        let g = 1.0 - d * inv_glow;
+                        let wg = g * g;
+                        let off = prow + x * 4;
+                        if d < core_r {
+                            let wc = (core_r - d).min(1.0);
+                            add_px_rgb(
+                                &mut b.rows[off..off + 3],
+                                l.core[0] * wc + l.glow[0] * wg,
+                                l.core[1] * wc + l.glow[1] * wg,
+                                l.core[2] * wc + l.glow[2] * wg,
+                            );
+                        } else {
+                            add_px_rgb(&mut b.rows[off..off + 3], l.glow[0] * wg, l.glow[1] * wg, l.glow[2] * wg);
+                        }
+                    }
+                }
+                exl += 1.0;
+                t_raw += k.dt_dx;
+            }
+        } else {
+            let zrow = b.zi(xa, y);
+            for (i, x) in (xa..xb).enumerate() {
+                if t_raw < t_end {
+                    let t = t_raw.clamp(0.0, 1.0);
+                    let ex = exl - k.dx * t;
+                    let ey = ey0 - k.dy * t;
+                    let d2 = ex * ex + ey * ey;
+                    if d2 < k.reach2 {
+                        let zq = b.z[zrow + i];
+                        let visible = zq == Z_EMPTY || f32::from(zq) >= k.zt0 + k.dzt * t;
+                        if visible {
+                            let d = d2.sqrt();
+                            let g = 1.0 - d * inv_glow;
+                            let wg = g * g;
+                            let off = prow + x * 4;
+                            if d < core_r {
+                                let wc = (core_r - d).min(1.0);
+                                add_px_rgb(
+                                    &mut b.rows[off..off + 3],
+                                    l.core[0] * wc + l.glow[0] * wg,
+                                    l.core[1] * wc + l.glow[1] * wg,
+                                    l.core[2] * wc + l.glow[2] * wg,
+                                );
+                            } else {
+                                add_px_rgb(&mut b.rows[off..off + 3], l.glow[0] * wg, l.glow[1] * wg, l.glow[2] * wg);
+                            }
+                        } else if d2 < core_r2 {
+                            let wc = (core_r - d2.sqrt()).min(1.0) * l.hidden;
+                            if wc > 0.0 {
+                                let off = prow + x * 4;
+                                add_px_rgb(&mut b.rows[off..off + 3], l.core[0] * wc, l.core[1] * wc, l.core[2] * wc);
+                            }
+                        }
+                    }
+                }
+                exl += 1.0;
+                t_raw += k.dt_dx;
+            }
         }
     }
 }
@@ -2064,7 +2960,7 @@ mod tests {
         let mut e = PolyhedraEngine::new();
         e.set_color(LiveColor::HueShift, [0; 3]);
         // A third of a turn apart (same geometry: the dwell is long), the tint has moved on.
-        let step = 120.0 / (360.0 * 86.0 / 1000.0);
+        let step = 120.0 / (360.0 * 12.0 / 1000.0);
         let a = crystal_tint(&mut e, w, h, ph);
         let b = crystal_tint(&mut e, w, h, ph + step * 0.02);
         let c = crystal_tint(&mut e, w, h, ph + step);

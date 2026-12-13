@@ -34,6 +34,8 @@ impl TestEnv {
         fs::create_dir_all(tmp.join("home/.local/share/icons/hicolor/48x48/apps")).unwrap();
         fs::create_dir_all(tmp.join("home/Documents")).unwrap();
         fs::create_dir_all(tmp.join("rt")).unwrap();
+        // Private, so the app never falls back to the shared runtime dir.
+        fs::set_permissions(tmp.join("rt"), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
 
         fs::write(
             tmp.join("home/.config/nfua/shell/theme.json"),
@@ -242,10 +244,11 @@ fn keycode_for_sym(conn: &RustConnection, sym: u32) -> u8 {
     panic!("keysym {sym:#x} not found in Xvfb keymap");
 }
 
-fn read_rss_mb(pid: u32) -> f64 {
+/// One `/proc/<pid>/status` memory line (`VmRSS`, `RssAnon`, `RssShmem`, ...) in MB.
+fn status_mb(pid: u32, key: &str) -> f64 {
     let raw = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
     for ln in raw.lines() {
-        if let Some(rest) = ln.strip_prefix("VmRSS:") {
+        if let Some(rest) = ln.strip_prefix(key).and_then(|r| r.strip_prefix(':')) {
             let kb: f64 = rest
                 .split_whitespace()
                 .next()
@@ -254,7 +257,22 @@ fn read_rss_mb(pid: u32) -> f64 {
             return kb / 1024.0;
         }
     }
-    0.0
+    panic!("{key} missing from /proc/{pid}/status");
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Mem {
+    rss: f64,
+    anon: f64,
+    shmem: f64,
+}
+
+fn read_mem(pid: u32) -> Mem {
+    Mem {
+        rss: status_mb(pid, "VmRSS"),
+        anon: status_mb(pid, "RssAnon"),
+        shmem: status_mb(pid, "RssShmem"),
+    }
 }
 
 #[test]
@@ -280,6 +298,14 @@ fn test_startmenu_classic_modern_r17_xtest_folders_search_and_raii_ungrab() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(ask_sock(&env.sock(), "PING"), "PONG");
+
+    // Warm baseline: one open + hide loads the text engine, cursors and the Classic icons
+    // that stay resident by design, so later growth is measured against a hidden, warmed menu.
+    assert_eq!(ask_sock(&env.sock(), "SHOW"), "OK");
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(ask_sock(&env.sock(), "HIDE"), "OK");
+    std::thread::sleep(Duration::from_millis(120));
+    let warm = read_mem(daemon_pid);
 
     // 1. R17 Zero-Delay App & Icon Reload while hidden!
     write_tiny_png(&env.tmp.join("home/.local/share/icons/hicolor/48x48/apps/fresh-app.png"));
@@ -441,7 +467,7 @@ fn test_startmenu_classic_modern_r17_xtest_folders_search_and_raii_ungrab() {
     conn.flush().unwrap();
     std::thread::sleep(Duration::from_millis(40));
 
-    let open_rss = read_rss_mb(daemon_pid);
+    let open = read_mem(daemon_pid);
 
     // 7. Hide & prove RAII keyboard + pointer ungrab + SHM buffer dropped on hide!
     assert_eq!(ask_sock(&env.sock(), "HIDE"), "OK");
@@ -479,16 +505,29 @@ fn test_startmenu_classic_modern_r17_xtest_folders_search_and_raii_ungrab() {
     let _ = conn.ungrab_pointer(x11rb::CURRENT_TIME);
     let _ = conn.flush();
 
-    let idle_rss = read_rss_mb(daemon_pid);
+    let idle = read_mem(daemon_pid);
+    eprintln!("startmenu memory MB: warm={warm:?} open={open:?} idle={idle:?}");
+    // The menu's pixels live in MIT-SHM (SysV) segments, counted in RssShmem: hiding must
+    // detach them all, back to the warmed hidden level.
     assert!(
-        idle_rss < open_rss,
-        "ShmSurface::release did not reclaim RSS on hide (open={open_rss:.2} MB, idle={idle_rss:.2} MB)"
+        idle.rss < open.rss && idle.shmem < open.shmem,
+        "ShmSurface::release did not reclaim memory on hide (open={open:?}, idle={idle:?})"
     );
-    // Baseline debug ELF (.text/.rodata/.data.rel.ro incl. shared i18n tables) + loaded
-    // FreeType/HarfBuzz/fontconfig caches sits around ~23 MB after SHM & idle workers drop.
     assert!(
-        idle_rss < 26.0,
-        "debug-build hidden idle RSS unexpectedly high: {idle_rss:.2} MB"
+        idle.shmem <= warm.shmem + 0.5,
+        "SHM still attached after hide (warm={:.2} MB, idle={:.2} MB)",
+        warm.shmem,
+        idle.shmem
+    );
+    // Heap growth across the whole session (Modern layout with its larger icon set at 2x,
+    // folders, search, a catalog reload) after hide trims the heap. Code pages of the debug
+    // binary and mapped fonts are file-backed and excluded, so this does not creep as features
+    // are added. Measured ~0.3 MB; one 2x menu frame is ~6 MB of pixels, so 4 MB still catches
+    // a frame buffer kept on the heap after hide.
+    let grown = idle.anon - warm.anon;
+    assert!(
+        grown < 4.0,
+        "hidden heap grew {grown:.2} MB over the warmed baseline (warm={warm:?}, idle={idle:?})"
     );
 
     // 8. Standalone --shot check
@@ -968,6 +1007,7 @@ fn test_classic_menu_sits_above_the_start_button_over_fullscreen() {
 
         let mut child = env
             .base_cmd(env!("CARGO_BIN_EXE_nfua-startmenu-rs"))
+            .env("NFUA_TASKBAR_GEOMETRY_FILE", dir.join("geometry.json"))
             .args(["--standalone", "--dry-run"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())

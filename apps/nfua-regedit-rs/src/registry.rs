@@ -195,13 +195,10 @@ pub fn read_import_file(path: &Path) -> Result<String, RegError> {
         .map_err(|_| RegError::Bad(BadValue(format!("{}: not valid UTF-8.", path.display()))))
 }
 
+/// Built-in agent-session, vendor-credential and tool-family prefixes (hashed, see `agent_gate`).
 fn is_builtin_agent_key(k: &str) -> bool {
-    k.starts_with("CLAUDE")
-        || k.starts_with("ANTIGRAVITY")
-        || k.starts_with("AGY_")
-        || k.starts_with("CODEX")
-        || k.starts_with("ANTHROPIC_")
-        || k == "GEMINI_CLI"
+    nfua_common_rs::agent_gate::is_secret_env_key(k.as_bytes())
+        || nfua_common_rs::agent_gate::is_family_env_key(k.as_bytes())
 }
 
 fn automation_prefixes() -> Vec<String> {
@@ -236,7 +233,9 @@ where
         if v.is_empty() {
             continue;
         }
-        if k == "NFUA_AUTOMATION" && v != "0" {
+        if (k == "NFUA_AUTOMATION" && v != "0")
+            || nfua_common_rs::agent_gate::is_agent_env_pair(k.as_bytes(), v.as_bytes())
+        {
             return true;
         }
         if is_builtin_agent_key(k) || extra_prefixes.iter().any(|p| k.starts_with(p.as_str())) {

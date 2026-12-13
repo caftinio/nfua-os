@@ -13,8 +13,9 @@ use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::theme::{self as shell_theme, UiStyle};
 use serde_json::{Map, Value};
 
-use crate::doc::{char_to_byte, Document, Pos};
+use crate::doc::{Document, Pos};
 use crate::fonts::EditorFont;
+use crate::linelayout::{self, ColSpan, LineRef, LONG_LINE_BYTES};
 use crate::markdown::render_markdown_preview;
 use crate::menus::TOP_MENUS;
 use crate::settings::NotepadSettings;
@@ -434,42 +435,14 @@ pub fn editor_row_height(ed_font: &mut EditorFont, st: &NotepadSettings, scale: 
     (asc, row_h)
 }
 
-/// Compute exact physical x-offset for every character boundary `0..=chars.len()` on a line,
-/// expanding `\t` to 8-space tab stops so caret, selection, and click hit-testing match 100%.
-pub fn line_char_xs(
-    ed_font: &mut EditorFont,
-    line: &str,
-    lpx: f32,
-    scale: f32,
-) -> Vec<i32> {
-    let space_w = ed_font.measure_width(" ", lpx, scale).max(1);
-    let tab_w = space_w * 8;
-    let mut xs = Vec::with_capacity(line.chars().count() + 1);
-    xs.push(0);
-    let mut x = 0i32;
-
-    let mut seg_start = 0usize;
-    for (bidx, ch) in line.char_indices() {
-        if ch == '\t' {
-            if bidx > seg_start {
-                for adv in ed_font.char_advances(&line[seg_start..bidx], lpx, scale) {
-                    x += adv;
-                    xs.push(x);
-                }
-            }
-            let next_stop = ((x / tab_w) + 1) * tab_w;
-            x = next_stop;
-            xs.push(x);
-            seg_start = bidx + 1;
-        }
+/// Status bar caret position, 1-based ("Ln 3, Col 7"; Ukrainian "Рядок 3, стовпець 7").
+pub fn status_position_text(cur: Pos) -> String {
+    let (line, col) = (cur.line + 1, cur.col + 1);
+    if i18n::current_locale() == "uk" {
+        format!("Рядок {line}, стовпець {col}")
+    } else {
+        format!("Ln {line}, Col {col}")
     }
-    if seg_start < line.len() {
-        for adv in ed_font.char_advances(&line[seg_start..], lpx, scale) {
-            x += adv;
-            xs.push(x);
-        }
-    }
-    xs
 }
 
 /// Build the list of visual rows (1:1 with logical lines when wrap is off; wrapped at viewport
@@ -487,68 +460,26 @@ pub fn build_visual_rows(
 
     if !st.wrap || wrap_width_px <= 32 {
         for (l, s) in doc.lines.iter().enumerate() {
-            let char_len = s.chars().count();
+            let lr = LineRef::new(doc, l, lpx, scale);
             rows.push(VisualRow {
                 line: l,
                 col_start: 0,
-                col_end: char_len,
+                col_end: linelayout::char_len(ed_font, &lr),
             });
-            if !s.is_empty() && doc.lines.len() <= 4000 {
-                let xs = line_char_xs(ed_font, s, lpx, scale);
-                max_w = max_w.max(*xs.last().unwrap_or(&0));
+            // Long lines are measured once per edit (cached), so they always count.
+            if !s.is_empty() && (doc.lines.len() <= 4000 || s.len() > LONG_LINE_BYTES) {
+                max_w = max_w.max(linelayout::line_width(ed_font, &lr));
             }
         }
         return (rows, max_w);
     }
 
-    for (l, s) in doc.lines.iter().enumerate() {
-        let chars: Vec<char> = s.chars().collect();
-        if chars.is_empty() {
-            rows.push(VisualRow {
-                line: l,
-                col_start: 0,
-                col_end: 0,
-            });
-            continue;
-        }
-        let xs = line_char_xs(ed_font, s, lpx, scale);
-        let mut start = 0usize;
-        while start < chars.len() {
-            let base_x = xs[start];
-            let mut end = start + 1;
-            let mut last_space: Option<usize> = None;
-            while end <= chars.len() {
-                let w = xs[end] - base_x;
-                if w > wrap_width_px && end > start + 1 {
-                    break;
-                }
-                if chars[end - 1].is_whitespace() {
-                    last_space = Some(end);
-                }
-                end += 1;
-            }
-            let break_at = if end > chars.len() {
-                chars.len()
-            } else {
-                let fit_end = (end - 1).max(start + 1);
-                if let Some(sp) = last_space {
-                    if sp > start && sp <= fit_end {
-                        sp
-                    } else {
-                        fit_end
-                    }
-                } else {
-                    fit_end
-                }
-            };
-            max_w = max_w.max(xs[break_at] - base_x);
-            rows.push(VisualRow {
-                line: l,
-                col_start: start,
-                col_end: break_at,
-            });
-            start = break_at;
-        }
+    for l in 0..doc.lines.len() {
+        let lr = LineRef::new(doc, l, lpx, scale);
+        let w = linelayout::wrap_rows(ed_font, &lr, wrap_width_px, |col_start, col_end| {
+            rows.push(VisualRow { line: l, col_start, col_end });
+        });
+        max_w = max_w.max(w);
     }
     (rows, max_w)
 }
@@ -606,31 +537,44 @@ pub fn hit_test_editor(
     let Some(&vrow) = layout.visual_rows.get(ridx) else {
         return Pos::new(0, 0);
     };
-    let Some(line_str) = doc.lines.get(vrow.line) else {
+    if vrow.line >= doc.lines.len() {
         return doc.doc_end();
-    };
-    let lpx = editor_logical_px(st);
-    let xs = line_char_xs(ed_font, line_str, lpx, scale);
-    let max_col = xs.len().saturating_sub(1);
-    let c0 = vrow.col_start.min(max_col);
-    let c1 = vrow.col_end.min(max_col).max(c0);
-    let row_base_x = xs[c0];
+    }
+    let lr = LineRef::new(doc, vrow.line, editor_logical_px(st), scale);
+    let row_base_x = linelayout::col_x(ed_font, &lr, vrow.col_start);
     let target_x = if px < layout.gutter_w {
         row_base_x
     } else {
-        (px - layout.text_x0 + ui.scroll_x).max(0) + row_base_x
+        (px - layout.text_x0 + ui.scroll_x).max(0).saturating_add(row_base_x)
     };
+    let best_col = linelayout::col_at_x(ed_font, &lr, vrow.col_start, vrow.col_end, target_x)
+        .min(row_caret_end(&layout.visual_rows, ridx));
+    Pos::new(vrow.line, best_col.min(doc.line_char_len(vrow.line)))
+}
 
-    let mut best_col = c1;
-    for c in c0..c1 {
-        let mid = (xs[c] + xs[c + 1]) / 2;
-        if target_x < mid {
-            best_col = c;
-            break;
-        }
+/// Caret column on visual row `ridx` nearest to window x `want_x` (Up / Down keep the column
+/// they started from by pixel, like a click on that row).
+#[allow(clippy::too_many_arguments)]
+pub fn row_col_at_window_x(
+    ed_font: &mut EditorFont,
+    doc: &Document,
+    st: &NotepadSettings,
+    ui: &UiState,
+    layout: &FrameLayout,
+    scale: f32,
+    ridx: usize,
+    want_x: i32,
+) -> Option<Pos> {
+    let vr = *layout.visual_rows.get(ridx)?;
+    if vr.line >= doc.lines.len() {
+        return None;
     }
-    best_col = best_col.min(row_caret_end(&layout.visual_rows, ridx));
-    Pos::new(vrow.line, best_col.min(line_str.chars().count()))
+    let lr = LineRef::new(doc, vr.line, editor_logical_px(st), scale);
+    let base = linelayout::col_x(ed_font, &lr, vr.col_start);
+    let rel_x = (want_x - layout.text_x0 + ui.scroll_x).max(0).saturating_add(base);
+    let col = linelayout::col_at_x(ed_font, &lr, vr.col_start, vr.col_end, rel_x)
+        .min(row_caret_end(&layout.visual_rows, ridx));
+    Some(Pos::new(vr.line, col))
 }
 
 /// Physical pixel `(x, y)` center of character boundary `pos` inside the window (for live tests & caret).
@@ -650,13 +594,10 @@ pub fn pos_to_xy(
     let Some(&vrow) = layout.visual_rows.get(ridx) else {
         return (layout.text_x0 - ui.scroll_x, layout.editor_rect.y);
     };
-    let line_str = doc.lines.get(vrow.line).map(String::as_str).unwrap_or("");
-    let lpx = editor_logical_px(st);
-    let xs = line_char_xs(ed_font, line_str, lpx, scale);
-    let max_col = xs.len().saturating_sub(1);
-    let c0 = vrow.col_start.min(max_col);
-    let c = pos.col.min(max_col);
-    let x = layout.text_x0 - ui.scroll_x + (xs[c] - xs[c0]);
+    let lr = LineRef::new(doc, vrow.line, editor_logical_px(st), scale);
+    let x0 = linelayout::col_x(ed_font, &lr, vrow.col_start);
+    let xc = linelayout::col_x(ed_font, &lr, pos.col);
+    let x = layout.text_x0 - ui.scroll_x + (xc - x0);
     let y = layout.editor_rect.y + ((ridx as i32 - ui.scroll_row as i32) * layout.row_h);
     (x, y)
 }
@@ -698,10 +639,8 @@ pub fn ensure_caret_visible(
     if st.wrap {
         ui.scroll_x = 0;
     } else {
-        let lpx = editor_logical_px(st);
-        let line_str = doc.lines.get(doc.cur.line).map(String::as_str).unwrap_or("");
-        let xs = line_char_xs(ed_font, line_str, lpx, scale);
-        let cx = xs[doc.cur.col.min(xs.len().saturating_sub(1))];
+        let lr = LineRef::new(doc, doc.cur.line, editor_logical_px(st), scale);
+        let cx = linelayout::col_x(ed_font, &lr, doc.cur.col);
         let view_w = (layout.editor_rect.w - (layout.text_x0 - layout.editor_rect.x) - (4.0 * scale).round() as i32).max(20);
         ui.scroll_x = caret_scroll_x(cx, ui.scroll_x, view_w, scale);
     }
@@ -721,6 +660,8 @@ pub fn caret_scroll_x(cx: i32, scroll_x: i32, view_w: i32, scale: f32) -> i32 {
     }
 }
 
+/// Draw columns `c0..c1` of `line` (inside `span`), each tab-free run at its exact x, so tabs
+/// land on their stops. `base_x` is the line x drawn at `x_origin`.
 #[allow(clippy::too_many_arguments)]
 fn draw_text_run_with_tabs(
     surf: &mut ShmSurface,
@@ -729,56 +670,38 @@ fn draw_text_run_with_tabs(
     baseline_y: i32,
     clip_min_x: i32,
     clip_max_x: i32,
-    slice: &str,
-    xs: &[i32],
-    col_offset: usize,
-    base_col_x: i32,
+    line: &str,
+    span: &ColSpan,
+    (c0, c1): (usize, usize),
+    base_x: i32,
     lpx: f32,
     scale: f32,
     color: (u8, u8, u8),
 ) {
-    if slice.is_empty() || clip_max_x <= clip_min_x {
+    if c0 >= c1 || clip_max_x <= clip_min_x {
         return;
     }
+    let b0 = span.byte(c0);
+    let slice = &line[b0..span.byte(c1)];
     let mut run_start_b = 0usize;
-    let mut run_start_c = 0usize;
+    let mut run_start_c = c0;
+    let mut draw_run = |ed_font: &mut EditorFont, run: &str, col: usize| {
+        let rx = x_origin + (span.x(col) - base_x);
+        if rx < clip_max_x {
+            ed_font.draw_line(surf, rx, baseline_y, clip_min_x, clip_max_x, run, lpx, scale, color);
+        }
+    };
     for (c_idx, (bidx, ch)) in slice.char_indices().enumerate() {
         if ch == '\t' {
             if bidx > run_start_b {
-                let rx = x_origin + (xs[col_offset + run_start_c] - base_col_x);
-                if rx < clip_max_x {
-                    ed_font.draw_line(
-                        surf,
-                        rx,
-                        baseline_y,
-                        clip_min_x,
-                        clip_max_x,
-                        &slice[run_start_b..bidx],
-                        lpx,
-                        scale,
-                        color,
-                    );
-                }
+                draw_run(ed_font, &slice[run_start_b..bidx], run_start_c);
             }
             run_start_b = bidx + 1;
-            run_start_c = c_idx + 1;
+            run_start_c = c0 + c_idx + 1;
         }
     }
     if run_start_b < slice.len() {
-        let rx = x_origin + (xs[col_offset + run_start_c] - base_col_x);
-        if rx < clip_max_x {
-            ed_font.draw_line(
-                surf,
-                rx,
-                baseline_y,
-                clip_min_x,
-                clip_max_x,
-                &slice[run_start_b..],
-                lpx,
-                scale,
-                color,
-            );
-        }
+        draw_run(ed_font, &slice[run_start_b..], run_start_c);
     }
 }
 
@@ -867,7 +790,13 @@ fn compute_editor_geometry(
     let need_v_est = doc.lines.len() > approx_vis;
     let est_vp_w = pane_total_w - if need_v_est { sb_size } else { 0 };
     let wrap_w = (est_vp_w - gutter_w - left_pad - right_pad).max(64);
-    let (visual_rows, max_line_w) = build_visual_rows(ed_font, doc, st, scale, wrap_w);
+    let (mut visual_rows, mut max_line_w) = build_visual_rows(ed_font, doc, st, scale, wrap_w);
+    if st.wrap && !need_v_est && visual_rows.len() > approx_vis {
+        // Few logical lines but wrapping into more rows than fit: the vertical scrollbar takes
+        // its width from the rows, so wrap again inside it instead of under it.
+        (visual_rows, max_line_w) =
+            build_visual_rows(ed_font, doc, st, scale, (wrap_w - sb_size).max(64));
+    }
 
     let need_v = visual_rows.len() > approx_vis;
     let vp_w_after_v = pane_total_w - if need_v { sb_size } else { 0 };
@@ -1580,6 +1509,9 @@ pub fn render_frame(
     let clip_right = ed_w;
     let mut tok_buf: Vec<TokenSpan> = Vec::new();
     let mut last_tok_line: Option<usize> = None;
+    // Find hits of the line being drawn, limited to its on-screen columns.
+    let mut find_buf: Vec<(usize, usize)> = Vec::new();
+    let mut find_line: Option<usize> = None;
 
     for (vis_i, ridx) in (start_row..end_row).enumerate() {
         let vrow = visual_rows[ridx];
@@ -1614,18 +1546,26 @@ pub fn render_frame(
             );
         }
 
-        let xs = line_char_xs(ed_font, line_str, ed_lpx, scale);
-        let base_col_x = xs[vrow.col_start];
+        let lr = LineRef::new(doc, vrow.line, ed_lpx, scale);
+        let base_col_x = linelayout::col_x(ed_font, &lr, vrow.col_start);
         let x_origin = text_x0 - ui.scroll_x;
+        // Lay out only the columns that reach the screen (plus about an em either side for glyph
+        // overhang): a multi-megabyte line costs the same as a short one here.
+        let slack = (ed_lpx * scale).round() as i32 + 1;
+        let lo_x = base_col_x.saturating_add(gutter_w - x_origin - slack);
+        let hi_x = base_col_x.saturating_add(clip_right - x_origin + slack);
+        let span = linelayout::visible_span(ed_font, &lr, vrow.col_start, vrow.col_end, lo_x, hi_x);
+        // Window x of a column; columns outside `span` clamp to its edges, which are off screen.
+        let sx = |col: usize| x_origin + (span.x(col) - base_col_x);
 
         // Indent guides in Code Mode
         if code_mode && vrow.col_start == 0 {
-            let leading_spaces = line_str.chars().take_while(|&c| c == ' ').count();
+            let leading_spaces = line_str.bytes().take_while(|&c| c == b' ').count();
             if leading_spaces >= 4 {
                 let step = 4usize;
-                let mut col = step;
-                while col <= leading_spaces {
-                    let gx = x_origin + xs[col];
+                let mut col = span.first().max(step).div_ceil(step) * step;
+                while col <= leading_spaces.min(span.last()) {
+                    let gx = sx(col);
                     if gx >= gutter_w && gx < clip_right {
                         surf.fill_rect(gx, ry, 1, draw_h, pal.guide);
                     }
@@ -1636,12 +1576,32 @@ pub fn render_frame(
 
         // Find match soft highlights (behind selection)
         if show_find_hi {
-            for (m0, m1) in doc.find_matches_in_line(vrow.line, &ui.find_query, ui.match_case) {
+            if find_line != Some(vrow.line) {
+                // Gather once per line, from the first visible row to the last visible column:
+                // a wrapped line would otherwise rescan from its start for every row.
+                let last_row = (ridx..end_row)
+                    .take_while(|&r| visual_rows[r].line == vrow.line)
+                    .last()
+                    .unwrap_or(ridx);
+                let line_hi = if last_row == ridx { span.last() } else { visual_rows[last_row].col_end };
+                find_buf.clear();
+                doc.for_each_match_in_line(vrow.line, &ui.find_query, ui.match_case, |m0, m1| {
+                    if m0 >= line_hi {
+                        return false;
+                    }
+                    if m1 > vrow.col_start {
+                        find_buf.push((m0, m1));
+                    }
+                    true
+                });
+                find_line = Some(vrow.line);
+            }
+            for &(m0, m1) in &find_buf {
                 let c0 = m0.max(vrow.col_start);
                 let c1 = m1.min(vrow.col_end);
-                if c0 < c1 {
-                    let hx0 = (x_origin + (xs[c0] - base_col_x)).max(gutter_w);
-                    let hx1 = (x_origin + (xs[c1] - base_col_x)).min(clip_right);
+                if let Some((c0, c1)) = span.clip(c0, c1) {
+                    let hx0 = sx(c0).max(gutter_w);
+                    let hx1 = sx(c1).min(clip_right);
                     if hx1 > hx0 {
                         surf.fill_rect(hx0, ry, hx1 - hx0, draw_h, pal.find_match_bg);
                     }
@@ -1671,8 +1631,8 @@ pub fn render_frame(
         };
 
         if let Some((sc0, sc1)) = sel_cols {
-            let sx0 = (x_origin + (xs[sc0] - base_col_x)).max(gutter_w);
-            let mut sx1 = (x_origin + (xs[sc1] - base_col_x)).min(clip_right);
+            let sx0 = sx(sc0).max(gutter_w);
+            let mut sx1 = sx(sc1).min(clip_right);
             // Trailing newline selection bar (classic Notepad shows a small block after EOL)
             if vrow.line < sel_b.line && sc1 == vrow.col_end {
                 sx1 = (sx1 + s(6)).min(clip_right);
@@ -1683,12 +1643,19 @@ pub fn render_frame(
         }
 
         // Draw text (with 9-language syntax coloring in Code Mode, and white text over selection)
-        let row_b0 = char_to_byte(line_str, vrow.col_start);
-        let row_b1 = char_to_byte(line_str, vrow.col_end);
-        let row_slice = &line_str[row_b0..row_b1];
-
-        if !row_slice.is_empty() {
-            if code_mode && active_lang.is_code() {
+        if let Some(row_cols) = span.clip(vrow.col_start, vrow.col_end) {
+            let baseline = ry + ed_asc;
+            let run = |surf: &mut ShmSurface, ed_font: &mut EditorFont, a: usize, b: usize, color| {
+                if let Some(cols) = span.clip(a, b) {
+                    draw_text_run_with_tabs(
+                        surf, ed_font, x_origin, baseline, gutter_w, clip_right, line_str, &span,
+                        cols, base_col_x, ed_lpx, scale, color,
+                    );
+                }
+            };
+            // Very long lines are drawn plain: tokenizing megabytes per frame is not worth colors
+            // nobody can take in on one line.
+            if code_mode && active_lang.is_code() && line_str.len() <= LONG_LINE_BYTES {
                 if last_tok_line != Some(vrow.line) {
                     tokenize_line_into(line_str, active_lang, &mut tok_buf);
                     last_tok_line = Some(vrow.line);
@@ -1701,47 +1668,21 @@ pub fn render_frame(
                         continue;
                     }
                     if s0 > cur_c {
-                        let b0 = char_to_byte(line_str, cur_c);
-                        let b1 = char_to_byte(line_str, s0);
-                        draw_text_run_with_tabs(
-                            surf, ed_font, x_origin, ry + ed_asc, gutter_w, clip_right,
-                            &line_str[b0..b1], &xs, cur_c, base_col_x, ed_lpx, scale, pal.ed_fg,
-                        );
+                        run(surf, ed_font, cur_c, s0, pal.ed_fg);
                     }
-                    let b0 = char_to_byte(line_str, s0);
-                    let b1 = char_to_byte(line_str, s1);
-                    let tcol = pal.token_color(sp.kind);
-                    draw_text_run_with_tabs(
-                        surf, ed_font, x_origin, ry + ed_asc, gutter_w, clip_right,
-                        &line_str[b0..b1], &xs, s0, base_col_x, ed_lpx, scale, tcol,
-                    );
+                    run(surf, ed_font, s0, s1, pal.token_color(sp.kind));
                     cur_c = s1;
                 }
                 if cur_c < vrow.col_end {
-                    let b0 = char_to_byte(line_str, cur_c);
-                    let b1 = char_to_byte(line_str, vrow.col_end);
-                    draw_text_run_with_tabs(
-                        surf, ed_font, x_origin, ry + ed_asc, gutter_w, clip_right,
-                        &line_str[b0..b1], &xs, cur_c, base_col_x, ed_lpx, scale, pal.ed_fg,
-                    );
+                    run(surf, ed_font, cur_c, vrow.col_end, pal.ed_fg);
                 }
             } else {
-                draw_text_run_with_tabs(
-                    surf, ed_font, x_origin, ry + ed_asc, gutter_w, clip_right,
-                    row_slice, &xs, vrow.col_start, base_col_x, ed_lpx, scale, pal.ed_fg,
-                );
+                run(surf, ed_font, row_cols.0, row_cols.1, pal.ed_fg);
             }
 
             // Overdraw selected text cleanly in white (`pal.sel_fg`)
             if let Some((sc0, sc1)) = sel_cols {
-                if sc0 < sc1 {
-                    let b0 = char_to_byte(line_str, sc0);
-                    let b1 = char_to_byte(line_str, sc1);
-                    draw_text_run_with_tabs(
-                        surf, ed_font, x_origin, ry + ed_asc, gutter_w, clip_right,
-                        &line_str[b0..b1], &xs, sc0, base_col_x, ed_lpx, scale, pal.sel_fg,
-                    );
-                }
+                run(surf, ed_font, sc0, sc1, pal.sel_fg);
             }
         }
 
@@ -1751,10 +1692,13 @@ pub fn render_frame(
             if doc.cur.col >= vrow.col_start
                 && (doc.cur.col < vrow.col_end || (is_last_of_line && doc.cur.col <= vrow.col_end))
             {
-                let cx = x_origin + (xs[doc.cur.col] - base_col_x);
-                let caret_w = s(1).max(1);
-                if cx >= gutter_w && cx < clip_right {
-                    surf.fill_rect(cx, ry, caret_w, draw_h, pal.caret);
+                // A caret outside the laid-out span is off screen.
+                if let Some(cx_line) = span.exact_x(doc.cur.col) {
+                    let cx = x_origin + (cx_line - base_col_x);
+                    let caret_w = s(1).max(1);
+                    if cx >= gutter_w && cx < clip_right {
+                        surf.fill_rect(cx, ry, caret_w, draw_h, pal.caret);
+                    }
                 }
             }
         }
@@ -1844,7 +1788,7 @@ pub fn render_frame(
         surf.fill_rect(sr.x, sr.y, sr.w, sr.h, pal.status_bg);
         surf.fill_rect(sr.x, sr.y, sr.w, bdr_px, pal.status_line);
 
-        let pos_txt = format!("Ln {}, Col {}", doc.cur.line + 1, doc.cur.col + 1);
+        let pos_txt = status_position_text(doc.cur);
         let zoom_txt = format!("{}%", st.zoom);
         let eol_txt = if doc.mixed_eol {
             format!("{} mixed", doc.default_eol.display_name())
@@ -1955,6 +1899,58 @@ mod tests {
 
     fn row(line: usize, col_start: usize, col_end: usize) -> VisualRow {
         VisualRow { line, col_start, col_end }
+    }
+
+    /// A newline-free multi-megabyte file used to lay out every character of the line on every
+    /// frame (x per char, plus a cloned glyph bitmap per char while drawing) and ran the editor
+    /// out of memory. Layout now follows the viewport; the per-line index stays a fraction of
+    /// the text.
+    #[test]
+    fn multi_megabyte_single_line_renders_and_navigates_within_bounds() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let Some(mut ed_font) = EditorFont::new(None, "Regular", text.mode()) else {
+            return;
+        };
+        let n = 8 * 1024 * 1024;
+        let body = format!("{}Київ\t{}", "A".repeat(n / 2), "A".repeat(n / 2));
+        let total = n + 5;
+        let mut doc = Document::from_str(&body, None);
+        let scale = 2.0;
+        for wrap in [false, true] {
+            let st = NotepadSettings { wrap, statusbar: true, ..Default::default() };
+            let mut ui = UiState {
+                bar_mode: BarMode::Find,
+                find_query: "київ".into(),
+                ..Default::default()
+            };
+            let mut surf = ShmSurface::new_offscreen(3200, 1800);
+            let mut layout =
+                render_frame(&mut surf, &mut text, &mut ed_font, &doc, &st, &ui, scale, false, (0, 120, 215));
+            for target in [Pos::new(0, total), Pos::new(0, n / 2 + 2), Pos::new(0, 0)] {
+                doc.set_cursor(target, false);
+                ensure_caret_visible(&mut ed_font, &doc, &st, &mut ui, &layout, scale);
+                layout =
+                    render_frame(&mut surf, &mut text, &mut ed_font, &doc, &st, &ui, scale, false, (0, 120, 215));
+                let (x, y) = pos_to_xy(&mut ed_font, &doc, &st, &ui, &layout, scale, target);
+                assert!(x >= layout.text_x0 && x < layout.editor_rect.w, "caret off screen: {x} ({wrap})");
+                let back = hit_test_editor(&mut ed_font, &doc, &st, &ui, &layout, scale, (x, y + 2));
+                assert_eq!(back, target, "wrap={wrap}");
+            }
+            if wrap {
+                assert!(layout.total_rows > 1000);
+                assert!(layout.visual_rows.iter().all(|r| r.line == 0));
+            } else {
+                assert_eq!(layout.total_rows, 1);
+                assert!(layout.max_line_w > 0);
+            }
+            let (lines, cps, rows) = ed_font.line_cache.footprint();
+            assert_eq!(lines, 1);
+            assert!(cps <= total / linelayout::CHECKPOINT_STRIDE + 1, "{cps}");
+            assert!(rows <= 2 * layout.total_rows, "{rows}");
+        }
+        assert_eq!(doc.lines, vec![body]);
     }
 
     /// Scrollbar thumbs used `.clamp(s(24), track.h)`, which panics once the track is shorter

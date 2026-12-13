@@ -7,22 +7,23 @@
 
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use nfua_common_rs::config;
-use nfua_common_rs::dialogs::{self, AboutInfo};
+use nfua_common_rs::dialogs::{self, AboutInfo, ConfirmOpts};
 use nfua_common_rs::i18n;
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::{
-    self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DOWN, XK_ESCAPE, XK_LEFT, XK_RETURN,
+    self, PhysicalKeys, ShmSurface, XK_DOWN, XK_ESCAPE, XK_LEFT, XK_RETURN,
     XK_RIGHT, XK_UP,
 };
 use nfua_common_rs::text::{FontRole, TextEngine, TextMode};
 use nfua_common_rs::theme;
-use nfua_common_rs::window_geom;
+use nfua_common_rs::{window_geom, x11};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     AtomEnum, ConfigureWindowAux, ConnectionExt, EventMask, InputFocus, PropMode, Window,
@@ -47,6 +48,10 @@ pub(crate) const XK_BACKSPACE: u32 = 0xff08;
 pub(crate) const XK_TAB: u32 = 0xff09;
 #[allow(dead_code)]
 pub(crate) const XK_ISO_LEFT_TAB: u32 = 0xfe20;
+const XK_HOME: u32 = 0xff50;
+const XK_END: u32 = 0xff57;
+const XK_KP_ENTER: u32 = 0xff8d;
+const XK_SPACE: u32 = 0x0020;
 
 pub(crate) fn sp(logical: i32, scale: f32) -> i32 {
     ((logical as f32) * scale).round() as i32
@@ -206,10 +211,83 @@ impl<'a> ModalWin<'a> {
                 | EventMask::BUTTON_PRESS
                 | EventMask::BUTTON_RELEASE
                 | EventMask::POINTER_MOTION
+                | EventMask::LEAVE_WINDOW
                 | EventMask::STRUCTURE_NOTIFY,
         )?;
         window_geom::set_window_title(conn, zfw.window, title);
         window_geom::set_wm_class(conn, zfw.window, wm_instance, wm_class);
+        if parent != 0 {
+            let _ = conn.change_property32(
+                PropMode::REPLACE,
+                zfw.window,
+                AtomEnum::WM_TRANSIENT_FOR,
+                AtomEnum::WINDOW,
+                &[parent],
+            );
+        }
+        let mut surf = ShmSurface::new(conn);
+        surf.ensure_size(conn, cw, ch);
+        Ok(Self {
+            conn,
+            parent,
+            win: zfw.window,
+            gc: zfw.gc,
+            depth: zfw.depth,
+            wm_delete: zfw.wm_delete_window,
+            surf,
+            x,
+            y,
+            w: cw as i32,
+            h: ch as i32,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_placed(
+        conn: &'a RustConnection,
+        screen_num: usize,
+        parent: Window,
+        title: &str,
+        x: i32,
+        y: i32,
+        cw: u32,
+        ch: u32,
+        wm_instance: &str,
+        wm_class: &str,
+    ) -> Result<Self, String> {
+        let zfw = window_geom::create_zero_flicker_window(
+            conn,
+            screen_num,
+            x,
+            y,
+            cw,
+            ch,
+            cw,
+            ch,
+            Some((cw, ch)),
+            EventMask::EXPOSURE
+                | EventMask::KEY_PRESS
+                | EventMask::BUTTON_PRESS
+                | EventMask::BUTTON_RELEASE
+                | EventMask::POINTER_MOTION
+                | EventMask::LEAVE_WINDOW
+                | EventMask::STRUCTURE_NOTIFY,
+        )?;
+        window_geom::set_window_title(conn, zfw.window, title);
+        window_geom::set_wm_class(conn, zfw.window, wm_instance, wm_class);
+        if let (Ok(Ok(wt)), Ok(Ok(wd))) = (
+            conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE").map(|c| c.reply()),
+            conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE_DIALOG")
+                .map(|c| c.reply()),
+        ) {
+            let _ = conn.change_property32(
+                PropMode::REPLACE,
+                zfw.window,
+                wt.atom,
+                AtomEnum::ATOM,
+                &[wd.atom],
+            );
+        }
         if parent != 0 {
             let _ = conn.change_property32(
                 PropMode::REPLACE,
@@ -353,7 +431,7 @@ pub fn show_about(
         version: env!("CARGO_PKG_VERSION"),
         summary,
         bullets: &[
-            "Tabbed browsing, Quick Access pins, clickable breadcrumb bar, and My PC drive bars",
+            "Tabbed browsing, Fast Access pins, clickable breadcrumb bar, and My PC drive bars",
             "Background copy and move operations with pause, speed graph, and Ctrl+Z undo",
             "Create and extract ZIP, 7z, and TAR archives; R8 DaVinci Resolve converter",
             "R10 BitLocker & LUKS encrypted drive unlock and AppImage Allow & Run",
@@ -660,6 +738,81 @@ fn sample_speed_smooth(samples: &[f64], u: f64) -> f64 {
     (samples[i0] * (1.0 - smooth) + samples[i1] * smooth).max(0.0)
 }
 
+/// Format the speed caption for the Copy Progress Dialog, checking `paused` BEFORE `spd > 0`.
+pub(crate) fn copy_dialog_speed_caption(paused: bool, spd: u64) -> String {
+    if paused {
+        i18n::tr("Speed: Paused").to_string()
+    } else if spd > 0 {
+        format!("{} {}/s", i18n::tr("Speed:"), fs_ops::fmt_size(spd))
+    } else {
+        i18n::tr("Speed: Calculating...").to_string()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn confirm_cancel_active_transfer(
+    conn: &RustConnection,
+    screen_num: usize,
+    dlg: &mut ModalWin<'_>,
+    text: &mut TextEngine,
+    pal: &ExplorerPalette,
+    scale: f32,
+    job: &Arc<FileJobHandle>,
+    repaint_parent: &mut dyn FnMut(),
+) -> bool {
+    if !job.active.load(Ordering::Relaxed) || job.cancelled.load(Ordering::Relaxed) {
+        return true;
+    }
+    let was_paused = job.paused.load(Ordering::Relaxed);
+    if !was_paused {
+        job.set_paused(true);
+    }
+    let is_en = i18n::current_locale() == "en";
+    let dlg_win = dlg.win;
+    let mut repaint_both = || {
+        repaint_parent();
+        dlg.present();
+    };
+    let confirmed = dialogs::show_confirm_dialog(
+        conn,
+        screen_num,
+        dlg_win,
+        text,
+        scale,
+        pal.light,
+        &ConfirmOpts {
+            title: if is_en { "Cancel operation" } else { "Скасувати операцію" },
+            heading: if is_en {
+                "Cancel this file operation?"
+            } else {
+                "Скасувати операцію з файлами?"
+            },
+            body: if is_en {
+                "The transfer is still in progress. Stop it now?"
+            } else {
+                "Передачу ще не завершено. Зупинити її зараз?"
+            },
+            confirm_label: if is_en { "Cancel transfer" } else { "Скасувати" },
+            cancel_label: if is_en { "Continue" } else { "Продовжити" },
+            danger: true,
+        },
+        &mut repaint_both,
+    );
+    if confirmed {
+        job.cancelled.store(true, Ordering::SeqCst);
+        job.paused.store(false, Ordering::SeqCst);
+        job.speed_bps.store(0, Ordering::Relaxed);
+        let _ = conn.unmap_window(dlg.win);
+        let _ = conn.flush();
+        true
+    } else {
+        if !was_paused {
+            job.set_paused(false);
+        }
+        false
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_copy_progress_dialog(
     conn: &RustConnection,
@@ -696,6 +849,7 @@ fn run_copy_progress_dialog(
     };
     let pkeys = PhysicalKeys::from_connection(conn);
     let mut hover_btn = 0u8;
+    let mut armed_btn = 0u8;
     let mut mapped = false;
     let mut last_draw = Instant::now() - Duration::from_secs(1);
     let mut last_title = init_title;
@@ -710,13 +864,17 @@ fn run_copy_progress_dialog(
         let btn_sz = sp(30, scale);
         let btn_y = sp(40, scale);
         let r_cancel = (w - pad - btn_sz, btn_y, btn_sz, btn_sz);
-        let r_pause = (r_cancel.0 - sp(6, scale) - btn_sz, btn_y, btn_sz, btn_sz);
+        let r_pause = (r_cancel.0 - sp(14, scale) - btn_sz, btn_y, btn_sz, btn_sz);
         let r_more = (pad - sp(4, scale), h - sp(34, scale), more_w, sp(24, scale));
         (r_pause, r_cancel, r_more)
     };
 
-    while job.active.load(Ordering::SeqCst) {
+    'dlg_loop: while job.active.load(Ordering::SeqCst) {
         let mut need_draw = last_draw.elapsed() >= Duration::from_millis(60);
+        if job.pending_question().is_some() {
+            answer_archive_question(conn, screen_num, dlg.win, text, pal, scale, job, repaint_parent);
+            need_draw = true;
+        }
         let mut need_parent = false;
         while let Ok(Some(ev)) = conn.poll_for_event() {
             match ev {
@@ -727,16 +885,49 @@ fn run_copy_progress_dialog(
                         need_draw = true;
                     }
                 }
+                Event::LeaveNotify(l) if l.event == dlg.win => {
+                    if hover_btn != 0 {
+                        hover_btn = 0;
+                        need_draw = true;
+                    }
+                }
                 Event::ClientMessage(cm) => {
                     if cm.window == dlg.win && cm.data.as_data32()[0] == dlg.wm_delete {
-                        job.cancelled.store(true, Ordering::SeqCst);
-                        break;
+                        if confirm_cancel_active_transfer(
+                            conn,
+                            screen_num,
+                            &mut dlg,
+                            text,
+                            pal,
+                            scale,
+                            job,
+                            repaint_parent,
+                        ) {
+                            break 'dlg_loop;
+                        }
+                        need_draw = true;
                     }
                 }
                 Event::KeyPress(kp) => {
-                    if pkeys.group0_keysym(kp.detail) == XK_ESCAPE {
-                        job.cancelled.store(true, Ordering::SeqCst);
-                        break;
+                    let ks = pkeys.group0_keysym(kp.detail);
+                    if ks == XK_ESCAPE {
+                        if confirm_cancel_active_transfer(
+                            conn,
+                            screen_num,
+                            &mut dlg,
+                            text,
+                            pal,
+                            scale,
+                            job,
+                            repaint_parent,
+                        ) {
+                            break 'dlg_loop;
+                        }
+                        need_draw = true;
+                    } else if matches!(ks, XK_SPACE | 0x0070 | 0x0050 | 0x06da | 0x06fa) {
+                        let prev = job.paused.load(Ordering::Relaxed);
+                        job.set_paused(!prev);
+                        need_draw = true;
                     }
                 }
                 Event::MotionNotify(m) if m.event == dlg.win => {
@@ -761,17 +952,62 @@ fn run_copy_progress_dialog(
                     let mx = bp.event_x as i32;
                     let my = bp.event_y as i32;
                     let (r_pause, r_cancel, r_more) = action_rects(dlg.w, dlg.h);
-                    if hit_rect(mx, my, r_pause) {
-                        let prev = job.paused.load(Ordering::Relaxed);
-                        job.paused.store(!prev, Ordering::SeqCst);
-                        need_draw = true;
+                    armed_btn = if hit_rect(mx, my, r_pause) {
+                        1
                     } else if hit_rect(mx, my, r_cancel) {
-                        job.cancelled.store(true, Ordering::SeqCst);
-                        break;
+                        2
                     } else if !prefs.classic && hit_rect(mx, my, r_more) {
-                        more_details = !more_details;
-                        CopyDialogPrefs::save_more_details(more_details);
-                        dlg.resize(W_LOG, if more_details { H_DETAILS } else { H_COMPACT }, scale);
+                        3
+                    } else {
+                        0
+                    };
+                    need_draw = true;
+                }
+                Event::ButtonRelease(br) if br.event == dlg.win && br.detail == 1 => {
+                    let armed = std::mem::replace(&mut armed_btn, 0);
+                    let mx = br.event_x as i32;
+                    let my = br.event_y as i32;
+                    let (r_pause, r_cancel, r_more) = action_rects(dlg.w, dlg.h);
+                    let rel = if hit_rect(mx, my, r_pause) {
+                        1
+                    } else if hit_rect(mx, my, r_cancel) {
+                        2
+                    } else if !prefs.classic && hit_rect(mx, my, r_more) {
+                        3
+                    } else {
+                        0
+                    };
+                    if armed != 0 && armed == rel {
+                        match armed {
+                            1 => {
+                                let prev = job.paused.load(Ordering::Relaxed);
+                                job.set_paused(!prev);
+                                need_draw = true;
+                            }
+                            2 => {
+                                if confirm_cancel_active_transfer(
+                                    conn,
+                                    screen_num,
+                                    &mut dlg,
+                                    text,
+                                    pal,
+                                    scale,
+                                    job,
+                                    repaint_parent,
+                                ) {
+                                    break 'dlg_loop;
+                                }
+                                need_draw = true;
+                            }
+                            3 => {
+                                more_details = !more_details;
+                                CopyDialogPrefs::save_more_details(more_details);
+                                dlg.resize(W_LOG, if more_details { H_DETAILS } else { H_COMPACT }, scale);
+                                need_draw = true;
+                            }
+                            _ => {}
+                        }
+                    } else if armed != 0 {
                         need_draw = true;
                     }
                 }
@@ -789,9 +1025,12 @@ fn run_copy_progress_dialog(
             let frac = job.progress_frac();
             let pct = (frac * 100.0).round() as u32;
             let paused = job.paused.load(Ordering::Relaxed);
+            let cancelling = job.cancelled.load(Ordering::Relaxed);
             let is_en = i18n::current_locale() == "en";
             let verb = i18n::tr(job.kind.verb());
-            let next_title = if paused {
+            let next_title = if cancelling {
+                if is_en { "Cancelling...".to_string() } else { "Скасування...".to_string() }
+            } else if paused {
                 if is_en {
                     format!("{pct}% complete (Paused)")
                 } else {
@@ -820,7 +1059,9 @@ fn run_copy_progress_dialog(
             draw_text_top(&mut dlg.surf, text, &head, pad, sp(14, scale), w - pad, 11.5, scale, FontRole::UiRegular, pal.dim);
 
             // Bold percentage headline + sleek vector Pause/Play & Cancel buttons
-            let pct_txt = if paused {
+            let pct_txt = if cancelling {
+                if is_en { "Cancelling...".to_string() } else { "Скасування...".to_string() }
+            } else if paused {
                 if is_en {
                     format!("{pct}% complete (Paused)")
                 } else {
@@ -846,8 +1087,8 @@ fn run_copy_progress_dialog(
                 pal.text,
             );
 
-            draw_copy_icon_btn(&mut dlg.surf, pal, r_pause, if paused { 1 } else { 0 }, hover_btn == 1, scale);
-            draw_copy_icon_btn(&mut dlg.surf, pal, r_cancel, 2, hover_btn == 2, scale);
+            draw_copy_icon_btn(&mut dlg.surf, pal, r_pause, if paused { 1 } else { 0 }, hover_btn == 1 || armed_btn == 1, scale);
+            draw_copy_icon_btn(&mut dlg.surf, pal, r_cancel, 2, hover_btn == 2 || armed_btn == 2, scale);
 
             let bar_y = sp(84, scale);
             let bar_w = w - pad * 2;
@@ -963,13 +1204,7 @@ fn run_copy_progress_dialog(
                 }
 
                 // 4. Clean Speed caption at top-left of graph
-                let spd_txt = if spd > 0 {
-                    format!("{} {}/s", i18n::tr("Speed:"), fs_ops::fmt_size(spd))
-                } else if paused {
-                    i18n::tr("Speed: Paused").to_string()
-                } else {
-                    i18n::tr("Speed: Calculating...").to_string()
-                };
+                let spd_txt = copy_dialog_speed_caption(paused, spd);
                 draw_text_top(
                     &mut dlg.surf,
                     text,
@@ -1043,7 +1278,7 @@ fn run_copy_progress_dialog(
                 let items_elided = text.elide_right(&items_line, w - pad * 2, 11.0, scale, FontRole::UiRegular);
                 draw_text_top(&mut dlg.surf, text, &items_elided, pad, detail_y, w - pad, 11.0, scale, FontRole::UiRegular, pal.dim);
             } else {
-                let summary_line = if spd > 0 {
+                let summary_line = if !paused && spd > 0 {
                     format!("{}/s  \u{00b7}  {eta_str}  ({done_f}/{tot_f})", fs_ops::fmt_size(spd))
                 } else {
                     format!("{eta_str}  ({done_f}/{tot_f})")
@@ -1069,6 +1304,32 @@ fn run_copy_progress_dialog(
     }
     drop(dlg);
     repaint_parent();
+}
+
+/// Show the red zip-bomb warning an archive job is waiting on and pass the answer back. In
+/// automated sessions the answer is "no" and the reason goes to the job's errors.
+#[allow(clippy::too_many_arguments)]
+pub fn answer_archive_question(
+    conn: &RustConnection,
+    screen_num: usize,
+    parent: Window,
+    text: &mut TextEngine,
+    pal: &ExplorerPalette,
+    scale: f32,
+    job: &Arc<FileJobHandle>,
+    repaint_parent: &mut dyn FnMut(),
+) {
+    let Some(q) = job.pending_question() else { return };
+    let yes = if crate::fs_ops::is_automated_session() {
+        if let Ok(mut e) = job.errors.lock() {
+            e.push(q.clone());
+        }
+        false
+    } else {
+        let name = job.sources.first().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        crate::archive_dialogs::show_archive_budget_warning(conn, screen_num, parent, text, pal, scale, &name, &q, repaint_parent)
+    };
+    job.answer_question(yes);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1126,7 +1387,7 @@ pub fn show_standalone_copy_progress_dialog(job: &Arc<FileJobHandle>) {
     let Ok((conn, screen_num)) = RustConnection::connect(None) else {
         return;
     };
-    let scale = detect_scale_strict(Some(&conn), screen_num);
+    let scale = nfua_common_rs::monitor_scale::WindowScale::guess(&conn, screen_num, None);
     let Some(mut text) = TextEngine::new(None) else {
         return;
     };
@@ -2794,7 +3055,7 @@ fn show_path_properties_modal(
                 if !desired.is_empty() && desired != orig_name && !desired.contains('/') {
                     if let Some(par) = target_path.parent() {
                         let dst = par.join(&desired);
-                        if !dst.exists() && !fs_ops::fenced_out(&dst) && fs::rename(&target_path, &dst).is_ok() {
+                        if !fs_ops::fenced_out(&dst) && crate::fs_robust::rename_no_clobber(&target_path, &dst).is_ok() {
                             outcome.renamed = Some((target_path.clone(), dst.clone()));
                             target_path = dst;
                         }
@@ -3561,11 +3822,183 @@ pub(crate) fn draw_checkbox(surf: &mut ShmSurface, pal: &ExplorerPalette, x: i32
 // ---------------------------------------------------------------------------
 
 /// Outcome of the interactive Menu Arranger modal dialog.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuArrangerOutcome {
     pub order: Vec<String>,
     pub hidden: Vec<String>,
     pub reset_default: bool,
+}
+
+/// Build the persisted outcome for the Menu Arranger dialog.
+///
+/// When the user only toggled visibility without changing order (or moved rows back
+/// to match `default_keys`), `order` stays empty so the default menu order and every
+/// natural separator remain completely untouched.
+pub(crate) fn build_arranger_outcome(
+    rows: &[(String, bool)],
+    default_keys: &[String],
+    is_reset: bool,
+) -> MenuArrangerOutcome {
+    if is_reset {
+        return MenuArrangerOutcome {
+            order: Vec::new(),
+            hidden: Vec::new(),
+            reset_default: true,
+        };
+    }
+    let current_order: Vec<String> = rows.iter().map(|(k, _)| k.clone()).collect();
+    let hidden: Vec<String> = rows
+        .iter()
+        .filter(|(_, visible)| !*visible)
+        .map(|(k, _)| k.clone())
+        .collect();
+    let order = if current_order == default_keys {
+        Vec::new()
+    } else {
+        current_order
+    };
+    MenuArrangerOutcome {
+        order,
+        hidden,
+        reset_default: false,
+    }
+}
+
+pub(crate) fn reorder_arranger_row(
+    rows: &mut Vec<(String, bool)>,
+    src_idx: usize,
+    drop_idx: usize,
+) -> Option<usize> {
+    if src_idx >= rows.len() || rows.len() <= 1 {
+        return None;
+    }
+    let clamped_drop = drop_idx.min(rows.len());
+    let target = if clamped_drop > src_idx {
+        clamped_drop - 1
+    } else {
+        clamped_drop
+    }
+    .min(rows.len() - 1);
+    if target == src_idx {
+        return None;
+    }
+    let item = rows.remove(src_idx);
+    rows.insert(target, item);
+    Some(target)
+}
+
+fn intersect_workarea_rect(a: x11::Rect, b: x11::Rect) -> Option<x11::Rect> {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.width).min(b.x + b.width);
+    let y1 = (a.y + a.height).min(b.y + b.height);
+    if x1 > x0 && y1 > y0 {
+        Some(x11::Rect {
+            x: x0,
+            y: y0,
+            width: x1 - x0,
+            height: y1 - y0,
+        })
+    } else {
+        None
+    }
+}
+
+/// Strictly clamp a candidate outer origin `(x, y)` and client size `(cw, ch)` with WM frame
+/// margins `(frame_w, frame_h)` inside `wa` so the dialog can never clip off-screen or cover the taskbar.
+pub(crate) fn clamp_arranger_outer_to_workarea(
+    wa: x11::Rect,
+    x: i32,
+    y: i32,
+    cw: u32,
+    ch: u32,
+    frame_w: i32,
+    frame_h: i32,
+) -> (i32, i32, u32, u32) {
+    let wa_w = wa.width.max(1);
+    let wa_h = wa.height.max(1);
+    let fw = frame_w.max(0);
+    let fh = frame_h.max(0);
+    let max_x = wa.x + (wa_w - cw as i32 - fw).max(0);
+    let max_y = wa.y + (wa_h - ch as i32 - fh).max(0);
+    let clamped_x = x.clamp(wa.x, max_x);
+    let clamped_y = y.clamp(wa.y, max_y);
+    (clamped_x, clamped_y, cw, ch)
+}
+
+/// Compute workarea-clamped initial client geometry `(x, y, cw, ch)` for Explorer's
+/// Menu Arranger dialog at `scale`, reserving scaled WM frame margins so neither titlebar
+/// nor borders can ever clip off-screen or overlap the taskbar at 100% or 200% HiDPI.
+pub(crate) fn compute_arranger_placement(
+    wa: x11::Rect,
+    parent_outer: Option<(i32, i32, u32, u32)>,
+    w_log: i32,
+    h_log: i32,
+    scale: f32,
+) -> (i32, i32, u32, u32) {
+    let eff_scale = if scale.is_finite() && scale >= 0.5 {
+        scale
+    } else {
+        1.0
+    };
+    let w_req = sp(w_log, eff_scale).max(1) as u32;
+    let h_req = sp(h_log, eff_scale).max(1) as u32;
+    let wa_w = wa.width.max(1);
+    let wa_h = wa.height.max(1);
+    let raw_fw = sp(16, eff_scale).max(window_geom::WM_FRAME_MARGIN_W);
+    let raw_fh = sp(36, eff_scale).max(window_geom::WM_FRAME_MARGIN_H);
+    let frame_w = if wa_w > raw_fw + 64 { raw_fw } else { 0 };
+    let frame_h = if wa_h > raw_fh + 64 { raw_fh } else { 0 };
+    let avail_w = (wa_w - frame_w).max(1) as u32;
+    let avail_h = (wa_h - frame_h).max(1) as u32;
+    let cw = w_req.min(avail_w).max(1);
+    let ch = h_req.min(avail_h).max(1);
+    let (cx, cy) = if let Some((px, py, pw, ph)) = parent_outer {
+        (
+            px + (pw as i32 - cw as i32 - frame_w) / 2,
+            py + (ph as i32 - ch as i32 - frame_h) / 2,
+        )
+    } else {
+        (
+            wa.x + (wa_w - cw as i32 - frame_w) / 2,
+            wa.y + (wa_h - ch as i32 - frame_h) / 2,
+        )
+    };
+    clamp_arranger_outer_to_workarea(wa, cx, cy, cw, ch, frame_w, frame_h)
+}
+
+fn arranger_visible_workarea(conn: &RustConnection, screen_num: usize) -> x11::Rect {
+    let screen = &conn.setup().roots[screen_num];
+    let root = screen.root;
+    let root_rect = conn
+        .get_geometry(root)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .filter(|g| g.width > 0 && g.height > 0)
+        .map(|g| x11::Rect {
+            x: 0,
+            y: 0,
+            width: i32::from(g.width),
+            height: i32::from(g.height),
+        })
+        .unwrap_or(x11::Rect {
+            x: 0,
+            y: 0,
+            width: i32::from(screen.width_in_pixels),
+            height: i32::from(screen.height_in_pixels),
+        });
+    let (mon, _) = x11::primary_monitor(conn, root, root_rect);
+    let wa = x11::workarea(conn, root, mon);
+    intersect_workarea_rect(wa, mon).unwrap_or(mon)
+}
+
+fn wait_x11_event(conn: &RustConnection, timeout_ms: i32) {
+    let mut pfd = libc::pollfd {
+        fd: conn.stream().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let _ = unsafe { libc::poll(&mut pfd, 1, timeout_ms.max(0)) };
 }
 
 fn draw_rounded_pill(
@@ -3764,7 +4197,7 @@ fn draw_arranger_row_content(
     } else {
         pal.text
     };
-    let disp_label = i18n::tr_dyn(label);
+    let disp_label = crate::archive_text::tr_dyn(label);
     let disp = text.elide_right(&disp_label, avail_w, 12.0, scale, FontRole::UiRegular);
     let (asc, desc, _) = text.line_metrics(12.0, scale, FontRole::UiRegular);
     let by = ry + (row_h + asc - desc) / 2;
@@ -3811,14 +4244,41 @@ pub fn show_menu_arranger_dialog(
         .max()
         .unwrap_or_else(|| sp(114, scale));
     let extra_log_w = ((side_btn_w - sp(114, scale)) as f32 / scale.max(1.0)).ceil().max(0.0) as i32;
-    let Ok(mut dlg) = ModalWin::open(conn, screen_num, parent, &title, 520 + extra_log_w, 536, scale) else {
+    let screen = &conn.setup().roots[screen_num];
+    let root = screen.root;
+    let wa = arranger_visible_workarea(conn, screen_num);
+    let parent_outer = if parent != 0 && parent != root {
+        window_geom::query_outer_geometry(conn, root, parent)
+    } else {
+        None
+    };
+    let (init_x, init_y, init_w, init_h) =
+        compute_arranger_placement(wa, parent_outer, 520 + extra_log_w, 536, scale);
+    let Ok(mut dlg) = ModalWin::open_placed(
+        conn,
+        screen_num,
+        parent,
+        &title,
+        init_x,
+        init_y,
+        init_w,
+        init_h,
+        "nfua-explorer",
+        "NfuaExplorerDialog",
+    ) else {
         return None;
     };
     let pkeys = PhysicalKeys::from_connection(conn);
 
     let mut rows: Vec<(String, bool)> = initial_keys
         .iter()
-        .map(|k| (k.clone(), !initial_hidden.iter().any(|h| h == k)))
+        .map(|k| {
+            let tr_k = i18n::tr_dyn(k);
+            let hidden = initial_hidden.iter().any(|h| {
+                h == k || h.as_str() == tr_k.as_ref() || i18n::tr_dyn(h).as_ref() == tr_k.as_ref()
+            });
+            (k.clone(), !hidden)
+        })
         .collect();
     if rows.is_empty() {
         rows = default_keys.iter().map(|k| (k.clone(), true)).collect();
@@ -3827,14 +4287,19 @@ pub fn show_menu_arranger_dialog(
     let mut scroll: usize = 0;
     let mut is_reset = false;
     let mut hover_id: u8 = 0;
+    let mut pressed_btn: u8 = 0;
+    let mut pressed_sw: Option<usize> = None;
     let mut hover_row: Option<usize> = None;
     let mut need_draw = true;
     let mut mapped = false;
+    let mut mapped_at: Option<Instant> = None;
+    let mut user_interacted = false;
     type Rect4 = (i32, i32, i32, i32);
     let mut row_rects: Vec<(usize, Rect4, Rect4)> = Vec::new();
 
     // Live pointer drag-and-drop reorder state
     let mut drag_src: Option<usize> = None;
+    let mut drag_start_x: i32 = 0;
     let mut drag_start_y: i32 = 0;
     let mut drag_y: i32 = 0;
     let mut drag_offset_y: i32 = 0;
@@ -3902,21 +4367,54 @@ pub fn show_menu_arranger_dialog(
         let cancel_r = (w - pad - cancel_w, bbtn_y, cancel_w, bbtn_h);
         let ok_r = (cancel_r.0 - sp(8, scale) - ok_w, bbtn_y, ok_w, bbtn_h);
 
+        let can_up = !rows.is_empty() && sel > 0;
+        let can_down = !rows.is_empty() && sel + 1 < rows.len();
+        let can_toggle = !rows.is_empty();
+        let button_at = |mx: i32, my: i32| -> u8 {
+            if hit_rect(mx, my, up_r) {
+                1
+            } else if hit_rect(mx, my, down_r) {
+                2
+            } else if hit_rect(mx, my, toggle_r) {
+                3
+            } else if hit_rect(mx, my, reset_r) {
+                4
+            } else if hit_rect(mx, my, ok_r) {
+                5
+            } else if hit_rect(mx, my, cancel_r) {
+                6
+            } else {
+                0
+            }
+        };
+        let button_enabled = |bid: u8| -> bool {
+            match bid {
+                1 => can_up,
+                2 => can_down,
+                3 => can_toggle,
+                4..=6 => true,
+                _ => false,
+            }
+        };
+        let drop_slot_for_y = |my: i32, cur_scroll: usize, n_rows: usize| -> usize {
+            let rel_y = my - (list_y + t1);
+            let slot_vis = (rel_y + row_h / 2)
+                .div_euclid(row_h)
+                .clamp(0, vis_rows as i32) as usize;
+            (cur_scroll + slot_vis).min(n_rows)
+        };
+
         // Edge auto-scroll while actively dragging near top/bottom of list
         if drag_active && max_scroll > 0 && last_auto_scroll.elapsed() >= Duration::from_millis(90) {
-            let edge = sp(16, scale);
+            let edge = sp(16, scale).max(row_h / 2);
             if drag_y < list_y + edge && scroll > 0 {
                 scroll -= 1;
-                let rel_y = drag_y - (list_y + t1);
-                let slot_vis = (rel_y + row_h / 2).div_euclid(row_h).clamp(0, vis_rows as i32) as usize;
-                drag_insert_idx = (scroll + slot_vis).min(rows.len());
+                drag_insert_idx = drop_slot_for_y(drag_y, scroll, rows.len());
                 last_auto_scroll = Instant::now();
                 need_draw = true;
             } else if drag_y > list_y + list_h - edge && scroll < max_scroll {
                 scroll += 1;
-                let rel_y = drag_y - (list_y + t1);
-                let slot_vis = (rel_y + row_h / 2).div_euclid(row_h).clamp(0, vis_rows as i32) as usize;
-                drag_insert_idx = (scroll + slot_vis).min(rows.len());
+                drag_insert_idx = drop_slot_for_y(drag_y, scroll, rows.len());
                 last_auto_scroll = Instant::now();
                 need_draw = true;
             }
@@ -4011,7 +4509,7 @@ pub fn show_menu_arranger_dialog(
                         if drag_insert_idx >= scroll && drag_insert_idx <= scroll + vis_rows {
                             let bar_h = sp(2, scale).max(2);
                             let raw_bar_y = list_y + t1 + ((drag_insert_idx - scroll) as i32) * row_h - bar_h / 2;
-                            let bar_y = raw_bar_y.clamp(list_y + t1, list_y + list_h - t1 - bar_h);
+                            let bar_y = raw_bar_y.min(list_y + list_h - t1 - bar_h).max(list_y + t1);
                             let bar_x = rx + sp(4, scale);
                             let bar_w = (inner_w - sp(8, scale)).max(sp(16, scale));
                             dlg.surf.fill_rect(bar_x, bar_y, bar_w, bar_h, pal.accent);
@@ -4021,8 +4519,9 @@ pub fn show_menu_arranger_dialog(
                         }
 
                         // Elevated floating row card following pointer_y
-                        let card_y = (drag_y - drag_offset_y)
-                            .clamp(list_y - row_h / 3, list_y + list_h - (row_h * 2) / 3);
+                        let card_min_y = list_y - row_h / 3;
+                        let card_max_y = (list_y + list_h - (row_h * 2) / 3).max(card_min_y);
+                        let card_y = (drag_y - drag_offset_y).min(card_max_y).max(card_min_y);
                         let card_x = rx + sp(2, scale);
                         let card_w = (inner_w - sp(4, scale)).max(sp(40, scale));
                         dlg.surf.blend_rect(
@@ -4079,22 +4578,23 @@ pub fn show_menu_arranger_dialog(
             }
 
             // Side buttons
-            let can_up = !rows.is_empty() && sel > 0;
-            let can_down = !rows.is_empty() && sel + 1 < rows.len();
             let toggle_lbl = if rows.get(sel).is_some_and(|r| r.1) { hide_lbl } else { show_lbl };
-            draw_button(&mut dlg.surf, text, pal, up_r.0, up_r.1, up_r.2, up_r.3, up_lbl, hover_id == 1, false, can_up, scale);
-            draw_button(&mut dlg.surf, text, pal, down_r.0, down_r.1, down_r.2, down_r.3, down_lbl, hover_id == 2, false, can_down, scale);
-            draw_button(&mut dlg.surf, text, pal, toggle_r.0, toggle_r.1, toggle_r.2, toggle_r.3, toggle_lbl, hover_id == 3, false, !rows.is_empty(), scale);
-            draw_button(&mut dlg.surf, text, pal, reset_r.0, reset_r.1, reset_r.2, reset_r.3, reset_lbl, hover_id == 4, false, true, scale);
+            let btn_hov = |bid: u8| hover_id == bid && (pressed_btn == 0 || pressed_btn == bid);
+            let btn_pri = |bid: u8, base: bool, en: bool| base || (pressed_btn == bid && hover_id == bid && en);
+            draw_button(&mut dlg.surf, text, pal, up_r.0, up_r.1, up_r.2, up_r.3, up_lbl, btn_hov(1), btn_pri(1, false, can_up), can_up, scale);
+            draw_button(&mut dlg.surf, text, pal, down_r.0, down_r.1, down_r.2, down_r.3, down_lbl, btn_hov(2), btn_pri(2, false, can_down), can_down, scale);
+            draw_button(&mut dlg.surf, text, pal, toggle_r.0, toggle_r.1, toggle_r.2, toggle_r.3, toggle_lbl, btn_hov(3), btn_pri(3, false, can_toggle), can_toggle, scale);
+            draw_button(&mut dlg.surf, text, pal, reset_r.0, reset_r.1, reset_r.2, reset_r.3, reset_lbl, btn_hov(4), btn_pri(4, false, true), true, scale);
 
             // Bottom separator + OK/Cancel
             dlg.surf.fill_rect(pad, bbtn_y - sp(10, scale), w - pad * 2, t1, pal.rule);
-            draw_button(&mut dlg.surf, text, pal, ok_r.0, ok_r.1, ok_r.2, ok_r.3, ok_lbl, hover_id == 5, true, true, scale);
-            draw_button(&mut dlg.surf, text, pal, cancel_r.0, cancel_r.1, cancel_r.2, cancel_r.3, cancel_lbl, hover_id == 6, false, true, scale);
+            draw_button(&mut dlg.surf, text, pal, ok_r.0, ok_r.1, ok_r.2, ok_r.3, ok_lbl, btn_hov(5), btn_pri(5, true, true), true, scale);
+            draw_button(&mut dlg.surf, text, pal, cancel_r.0, cancel_r.1, cancel_r.2, cancel_r.3, cancel_lbl, btn_hov(6), btn_pri(6, false, true), true, scale);
 
             if !mapped {
                 dlg.show();
                 mapped = true;
+                mapped_at = Some(Instant::now());
             } else {
                 dlg.present();
             }
@@ -4103,6 +4603,40 @@ pub fn show_menu_arranger_dialog(
         let mut moved = false;
         while let Ok(Some(ev)) = conn.poll_for_event() {
             match ev {
+                Event::MapNotify(mn) if mn.window == dlg.win => {
+                    if !user_interacted {
+                        if let Some((ox, oy, ow, oh)) = window_geom::query_outer_geometry(conn, root, dlg.win) {
+                            let (fl, fr, ft, fb) = window_geom::read_frame_extents(conn, dlg.win);
+                            let (fx, fy, _, _) =
+                                clamp_arranger_outer_to_workarea(wa, ox, oy, ow, oh, fl + fr, ft + fb);
+                            if fx != ox || fy != oy {
+                                let _ = conn.configure_window(
+                                    dlg.win,
+                                    &ConfigureWindowAux::new().x(fx).y(fy),
+                                );
+                                let _ = conn.flush();
+                            }
+                        }
+                    }
+                }
+                Event::ConfigureNotify(cn) if cn.window == dlg.win => {
+                    if !user_interacted
+                        && mapped_at.is_some_and(|t| t.elapsed() < Duration::from_millis(300))
+                    {
+                        if let Some((ox, oy, ow, oh)) = window_geom::query_outer_geometry(conn, root, dlg.win) {
+                            let (fl, fr, ft, fb) = window_geom::read_frame_extents(conn, dlg.win);
+                            let (fx, fy, _, _) =
+                                clamp_arranger_outer_to_workarea(wa, ox, oy, ow, oh, fl + fr, ft + fb);
+                            if fx != ox || fy != oy {
+                                let _ = conn.configure_window(
+                                    dlg.win,
+                                    &ConfigureWindowAux::new().x(fx).y(fy),
+                                );
+                                let _ = conn.flush();
+                            }
+                        }
+                    }
+                }
                 Event::Expose(ex) => {
                     if ex.window == dlg.win {
                         dlg.present();
@@ -4127,35 +4661,21 @@ pub fn show_menu_arranger_dialog(
                         }
                     } else if drag_src.is_some() {
                         drag_y = my;
-                        if !drag_active && (my - drag_start_y).abs() >= sp(4, scale) {
+                        let thresh = sp(4, scale).max(4);
+                        if !drag_active
+                            && ((mx - drag_start_x).abs() >= thresh || (my - drag_start_y).abs() >= thresh)
+                        {
                             drag_active = true;
+                            last_auto_scroll = Instant::now();
                         }
                         if drag_active {
-                            let rel_y = my - (list_y + t1);
-                            let slot_vis = (rel_y + row_h / 2)
-                                .div_euclid(row_h)
-                                .clamp(0, vis_rows as i32) as usize;
-                            drag_insert_idx = (scroll + slot_vis).min(rows.len());
+                            drag_insert_idx = drop_slot_for_y(my, scroll, rows.len());
                             need_draw = true;
                         }
                     } else {
-                        let nsb = list_sb.is_some_and(|sb| sb.hit_track(mx, my));
-                        let nh = if hit_rect(mx, my, up_r) {
-                            1
-                        } else if hit_rect(mx, my, down_r) {
-                            2
-                        } else if hit_rect(mx, my, toggle_r) {
-                            3
-                        } else if hit_rect(mx, my, reset_r) {
-                            4
-                        } else if hit_rect(mx, my, ok_r) {
-                            5
-                        } else if hit_rect(mx, my, cancel_r) {
-                            6
-                        } else {
-                            0
-                        };
-                        let nrow = if nsb {
+                        let nsb = pressed_btn == 0 && list_sb.is_some_and(|sb| sb.hit_track(mx, my));
+                        let nh = button_at(mx, my);
+                        let nrow = if nsb || pressed_btn != 0 {
                             None
                         } else {
                             row_rects
@@ -4172,19 +4692,72 @@ pub fn show_menu_arranger_dialog(
                     }
                 }
                 Event::ButtonRelease(br) if br.event == dlg.win && br.detail == 1 => {
+                    let (mx, my) = (br.event_x as i32, br.event_y as i32);
                     if sb_drag_grab.take().is_some() {
                         need_draw = true;
                     }
+                    if pressed_btn != 0 {
+                        let bid = pressed_btn;
+                        pressed_btn = 0;
+                        hover_id = button_at(mx, my);
+                        need_draw = true;
+                        if hover_id == bid && button_enabled(bid) {
+                            match bid {
+                                1 if sel > 0 && sel < rows.len() => {
+                                    rows.swap(sel - 1, sel);
+                                    sel -= 1;
+                                    is_reset = false;
+                                    moved = true;
+                                }
+                                2 if sel + 1 < rows.len() => {
+                                    rows.swap(sel, sel + 1);
+                                    sel += 1;
+                                    is_reset = false;
+                                    moved = true;
+                                }
+                                3 if sel < rows.len() => {
+                                    rows[sel].1 = !rows[sel].1;
+                                    is_reset = false;
+                                }
+                                4 => {
+                                    rows = default_keys.iter().map(|k| (k.clone(), true)).collect();
+                                    sel = 0;
+                                    scroll = 0;
+                                    is_reset = true;
+                                    drag_src = None;
+                                    drag_active = false;
+                                }
+                                5 => {
+                                    let out = build_arranger_outcome(&rows, default_keys, is_reset);
+                                    drop(dlg);
+                                    repaint_parent();
+                                    return Some(out);
+                                }
+                                6 => {
+                                    drop(dlg);
+                                    repaint_parent();
+                                    return None;
+                                }
+                                _ => {}
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some(sw_idx) = pressed_sw.take() {
+                        if row_rects
+                            .iter()
+                            .any(|&(idx, _, swrect)| idx == sw_idx && hit_rect(mx, my, swrect))
+                            && sw_idx < rows.len()
+                        {
+                            rows[sw_idx].1 = !rows[sw_idx].1;
+                            is_reset = false;
+                        }
+                        need_draw = true;
+                        continue;
+                    }
                     if let Some(src) = drag_src.take() {
                         if drag_active {
-                            let mut target = drag_insert_idx.min(rows.len());
-                            if src < rows.len() && target != src && target != src + 1 {
-                                let item = rows.remove(src);
-                                if target > src {
-                                    target -= 1;
-                                }
-                                let target = target.min(rows.len());
-                                rows.insert(target, item);
+                            if let Some(target) = reorder_arranger_row(&mut rows, src, drag_insert_idx) {
                                 sel = target;
                                 is_reset = false;
                                 moved = true;
@@ -4195,12 +4768,16 @@ pub fn show_menu_arranger_dialog(
                     }
                 }
                 Event::ButtonPress(bp) if bp.event == dlg.win => {
+                    user_interacted = true;
                     // 1 row per event: the 3x wheel driver sends 3 events per notch
                     if matches!(bp.detail, 4..=7) {
                         match bp.detail {
                             4 => scroll = scroll.saturating_sub(1),
                             5 => scroll = (scroll + 1).min(max_scroll),
                             _ => {}
+                        }
+                        if drag_active {
+                            drag_insert_idx = drop_slot_for_y(drag_y, scroll, rows.len());
                         }
                         need_draw = true;
                         continue;
@@ -4220,61 +4797,23 @@ pub fn show_menu_arranger_dialog(
                             continue;
                         }
                     }
-                    if hit_rect(mx, my, ok_r) {
-                        let out = if is_reset {
-                            MenuArrangerOutcome {
-                                order: Vec::new(),
-                                hidden: Vec::new(),
-                                reset_default: true,
-                            }
-                        } else {
-                            MenuArrangerOutcome {
-                                order: rows.iter().map(|(k, _)| k.clone()).collect(),
-                                hidden: rows.iter().filter(|(_, v)| !*v).map(|(k, _)| k.clone()).collect(),
-                                reset_default: false,
-                            }
-                        };
-                        drop(dlg);
-                        repaint_parent();
-                        return Some(out);
-                    } else if hit_rect(mx, my, cancel_r) {
-                        drop(dlg);
-                        repaint_parent();
-                        return None;
-                    } else if hit_rect(mx, my, up_r) && sel > 0 && sel < rows.len() {
-                        rows.swap(sel - 1, sel);
-                        sel -= 1;
-                        is_reset = false;
-                        moved = true;
-                        need_draw = true;
-                    } else if hit_rect(mx, my, down_r) && sel + 1 < rows.len() {
-                        rows.swap(sel, sel + 1);
-                        sel += 1;
-                        is_reset = false;
-                        moved = true;
-                        need_draw = true;
-                    } else if hit_rect(mx, my, toggle_r) && sel < rows.len() {
-                        rows[sel].1 = !rows[sel].1;
-                        is_reset = false;
-                        need_draw = true;
-                    } else if hit_rect(mx, my, reset_r) {
-                        rows = default_keys.iter().map(|k| (k.clone(), true)).collect();
-                        sel = 0;
-                        scroll = 0;
-                        is_reset = true;
+                    let bid = button_at(mx, my);
+                    if bid != 0 && button_enabled(bid) {
+                        pressed_btn = bid;
+                        hover_id = bid;
                         need_draw = true;
                     } else {
                         for &(idx, rrect, swrect) in &row_rects {
                             if hit_rect(mx, my, rrect) {
                                 sel = idx;
                                 if hit_rect(mx, my, swrect) {
-                                    rows[idx].1 = !rows[idx].1;
-                                    is_reset = false;
+                                    pressed_sw = Some(idx);
                                 } else {
                                     drag_src = Some(idx);
+                                    drag_start_x = mx;
                                     drag_start_y = my;
                                     drag_y = my;
-                                    drag_offset_y = my - rrect.1;
+                                    drag_offset_y = (my - rrect.1).clamp(0, row_h);
                                     drag_active = false;
                                     drag_insert_idx = idx;
                                 }
@@ -4285,32 +4824,22 @@ pub fn show_menu_arranger_dialog(
                     }
                 }
                 Event::KeyPress(kp) if kp.event == dlg.win => {
+                    user_interacted = true;
                     let ks = pkeys.group0_keysym(kp.detail);
                     let alt = (u16::from(kp.state) & 8) != 0;
                     if ks == XK_ESCAPE {
-                        if drag_active || drag_src.is_some() {
+                        if drag_active || drag_src.is_some() || pressed_btn != 0 || pressed_sw.take().is_some() {
                             drag_src = None;
                             drag_active = false;
+                            pressed_btn = 0;
                             need_draw = true;
                         } else {
                             drop(dlg);
                             repaint_parent();
                             return None;
                         }
-                    } else if ks == XK_RETURN {
-                        let out = if is_reset {
-                            MenuArrangerOutcome {
-                                order: Vec::new(),
-                                hidden: Vec::new(),
-                                reset_default: true,
-                            }
-                        } else {
-                            MenuArrangerOutcome {
-                                order: rows.iter().map(|(k, _)| k.clone()).collect(),
-                                hidden: rows.iter().filter(|(_, v)| !*v).map(|(k, _)| k.clone()).collect(),
-                                reset_default: false,
-                            }
-                        };
+                    } else if ks == XK_RETURN || ks == XK_KP_ENTER {
+                        let out = build_arranger_outcome(&rows, default_keys, is_reset);
                         drop(dlg);
                         repaint_parent();
                         return Some(out);
@@ -4334,6 +4863,14 @@ pub fn show_menu_arranger_dialog(
                         }
                         moved = true;
                         need_draw = true;
+                    } else if ks == XK_HOME && !rows.is_empty() {
+                        sel = 0;
+                        moved = true;
+                        need_draw = true;
+                    } else if ks == XK_END && !rows.is_empty() {
+                        sel = rows.len() - 1;
+                        moved = true;
+                        need_draw = true;
                     } else if ks == 0x20 && sel < rows.len() {
                         rows[sel].1 = !rows[sel].1;
                         is_reset = false;
@@ -4350,7 +4887,10 @@ pub fn show_menu_arranger_dialog(
                 scroll = sel + 1 - vis_rows;
             }
         }
-        std::thread::sleep(Duration::from_millis(10));
+        if !need_draw {
+            let auto_scroll_tick = drag_active && max_scroll > 0;
+            wait_x11_event(conn, if auto_scroll_tick { 45 } else { 50 });
+        }
     }
 }
 
@@ -6858,6 +7398,9 @@ pub fn show_conflict_dialog_ext(
     let pkeys = PhysicalKeys::from_connection(conn);
     let mut apply_all = false;
     let mut hover_id: u8 = 0;
+    let mut armed_id: u8 = 0;
+    // Default keyboard focus starts on safe non-destructive Skip (2), never Replace (1).
+    let mut focused_id: u8 = 2;
     let mut need_draw = true;
     let mut mapped = false;
 
@@ -6911,7 +7454,7 @@ pub fn show_conflict_dialog_ext(
                 let lbl = if i18n::current_locale() == "en" {
                     format!("Do this for all remaining conflicts ({remaining_conflicts})")
                 } else {
-                    format!("{} ({remaining_conflicts})", i18n::tr("Replace or Skip Files"))
+                    format!("Застосувати до всіх конфліктів ({remaining_conflicts})")
                 };
                 draw_text_top(
                     &mut dlg.surf,
@@ -6927,10 +7470,10 @@ pub fn show_conflict_dialog_ext(
                 );
             }
 
-            draw_button(&mut dlg.surf, text, pal, r_rep.0, r_rep.1, r_rep.2, r_rep.3, rep_lbl, hover_id == 1, true, true, scale);
-            draw_button(&mut dlg.surf, text, pal, r_skip.0, r_skip.1, r_skip.2, r_skip.3, skip_lbl, hover_id == 2, false, true, scale);
-            draw_button(&mut dlg.surf, text, pal, r_keep.0, r_keep.1, r_keep.2, r_keep.3, keep_lbl, hover_id == 3, false, true, scale);
-            draw_button(&mut dlg.surf, text, pal, r_can.0, r_can.1, r_can.2, r_can.3, can_lbl, hover_id == 4, false, true, scale);
+            draw_button(&mut dlg.surf, text, pal, r_rep.0, r_rep.1, r_rep.2, r_rep.3, rep_lbl, hover_id == 1 || armed_id == 1, focused_id == 1, true, scale);
+            draw_button(&mut dlg.surf, text, pal, r_skip.0, r_skip.1, r_skip.2, r_skip.3, skip_lbl, hover_id == 2 || armed_id == 2, focused_id == 2, true, scale);
+            draw_button(&mut dlg.surf, text, pal, r_keep.0, r_keep.1, r_keep.2, r_keep.3, keep_lbl, hover_id == 3 || armed_id == 3, focused_id == 3, true, scale);
+            draw_button(&mut dlg.surf, text, pal, r_can.0, r_can.1, r_can.2, r_can.3, can_lbl, hover_id == 4 || armed_id == 4, focused_id == 4, true, scale);
 
             if !mapped {
                 dlg.show();
@@ -6948,6 +7491,12 @@ pub fn show_conflict_dialog_ext(
                         dlg.present();
                     } else {
                         need_parent = true;
+                    }
+                }
+                Event::LeaveNotify(l) if l.event == dlg.win => {
+                    if hover_id != 0 {
+                        hover_id = 0;
+                        need_draw = true;
                     }
                 }
                 Event::ClientMessage(cm) if cm.window == dlg.win && cm.data.as_data32()[0] == dlg.wm_delete => {
@@ -6975,37 +7524,97 @@ pub fn show_conflict_dialog_ext(
                 }
                 Event::ButtonPress(bp) if bp.event == dlg.win && bp.detail == 1 => {
                     let (mx, my) = (bp.event_x as i32, bp.event_y as i32);
-                    if remaining_conflicts > 1 && hit_rect(mx, my, chk_r) {
-                        apply_all = !apply_all;
-                        need_draw = true;
+                    armed_id = if remaining_conflicts > 1 && hit_rect(mx, my, chk_r) {
+                        5
                     } else if hit_rect(mx, my, r_rep) {
-                        drop(dlg);
-                        repaint_parent();
-                        return Some((fs_ops::ConflictAction::Replace, apply_all));
+                        1
                     } else if hit_rect(mx, my, r_skip) {
-                        drop(dlg);
-                        repaint_parent();
-                        return Some((fs_ops::ConflictAction::Skip, apply_all));
+                        2
                     } else if hit_rect(mx, my, r_keep) {
-                        drop(dlg);
-                        repaint_parent();
-                        return Some((fs_ops::ConflictAction::KeepBoth, apply_all));
+                        3
                     } else if hit_rect(mx, my, r_can) {
-                        drop(dlg);
-                        repaint_parent();
-                        return None;
+                        4
+                    } else {
+                        0
+                    };
+                    if (1..=4).contains(&armed_id) {
+                        focused_id = armed_id;
+                    }
+                    need_draw = true;
+                }
+                Event::ButtonRelease(br) if br.event == dlg.win && br.detail == 1 => {
+                    let armed = std::mem::replace(&mut armed_id, 0);
+                    let (mx, my) = (br.event_x as i32, br.event_y as i32);
+                    let rel = if remaining_conflicts > 1 && hit_rect(mx, my, chk_r) {
+                        5
+                    } else if hit_rect(mx, my, r_rep) {
+                        1
+                    } else if hit_rect(mx, my, r_skip) {
+                        2
+                    } else if hit_rect(mx, my, r_keep) {
+                        3
+                    } else if hit_rect(mx, my, r_can) {
+                        4
+                    } else {
+                        0
+                    };
+                    if armed != 0 && armed == rel {
+                        match armed {
+                            5 => {
+                                apply_all = !apply_all;
+                                need_draw = true;
+                            }
+                            1 => {
+                                drop(dlg);
+                                repaint_parent();
+                                return Some((fs_ops::ConflictAction::Replace, apply_all));
+                            }
+                            2 => {
+                                drop(dlg);
+                                repaint_parent();
+                                return Some((fs_ops::ConflictAction::Skip, apply_all));
+                            }
+                            3 => {
+                                drop(dlg);
+                                repaint_parent();
+                                return Some((fs_ops::ConflictAction::KeepBoth, apply_all));
+                            }
+                            4 => {
+                                drop(dlg);
+                                repaint_parent();
+                                return None;
+                            }
+                            _ => {}
+                        }
+                    } else if armed != 0 {
+                        need_draw = true;
                     }
                 }
                 Event::KeyPress(kp) if kp.event == dlg.win => {
                     let ks = pkeys.group0_keysym(kp.detail);
+                    let shift = (u16::from(kp.state) & 1) != 0;
                     if ks == XK_ESCAPE {
                         drop(dlg);
                         repaint_parent();
                         return None;
-                    } else if ks == XK_RETURN {
+                    } else if ks == XK_ISO_LEFT_TAB || (ks == XK_TAB && shift) || ks == XK_LEFT {
+                        focused_id = if focused_id <= 1 { 4 } else { focused_id - 1 };
+                        need_draw = true;
+                    } else if ks == XK_TAB || ks == XK_RIGHT {
+                        focused_id = if focused_id >= 4 { 1 } else { focused_id + 1 };
+                        need_draw = true;
+                    } else if ks == XK_SPACE && remaining_conflicts > 1 {
+                        apply_all = !apply_all;
+                        need_draw = true;
+                    } else if ks == XK_RETURN || ks == XK_KP_ENTER {
                         drop(dlg);
                         repaint_parent();
-                        return Some((fs_ops::ConflictAction::Replace, apply_all));
+                        return match focused_id {
+                            1 => Some((fs_ops::ConflictAction::Replace, apply_all)),
+                            2 => Some((fs_ops::ConflictAction::Skip, apply_all)),
+                            3 => Some((fs_ops::ConflictAction::KeepBoth, apply_all)),
+                            _ => None,
+                        };
                     }
                 }
                 _ => {}
@@ -7664,5 +8273,98 @@ mod tests {
         let idx = ((40 * 240 + 180) * 4) as usize;
         let pix = surf.pixels();
         assert_ne!((pix[idx + 2], pix[idx + 1], pix[idx]), pal.dialog);
+    }
+
+    #[test]
+    fn explorer_arranger_placement_clamps_to_workarea_at_100_and_200_scale() {
+        // 100% scale on 1920x1080 with 40px bottom taskbar
+        let wa_100 = x11::Rect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1040,
+        };
+        let (x1, y1, w1, h1) = compute_arranger_placement(wa_100, None, 520, 536, 1.0);
+        assert_eq!((w1, h1), (520, 536));
+        assert!(x1 >= wa_100.x && y1 >= wa_100.y);
+        assert!(x1 + w1 as i32 + 16 <= wa_100.x + wa_100.width);
+        assert!(y1 + h1 as i32 + 36 <= wa_100.y + wa_100.height);
+
+        // 200% HiDPI on 4K 3840x2160 with 80px bottom taskbar, centered over parent
+        let wa_200 = x11::Rect {
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2080,
+        };
+        let parent_200 = Some((400, 200, 2000, 1400));
+        let (x2, y2, w2, h2) = compute_arranger_placement(wa_200, parent_200, 520, 536, 2.0);
+        assert_eq!((w2, h2), (1040, 1072));
+        assert!(x2 >= wa_200.x && y2 >= wa_200.y);
+        assert!(x2 + w2 as i32 + 32 <= wa_200.x + wa_200.width);
+        assert!(y2 + h2 as i32 + 72 <= wa_200.y + wa_200.height);
+
+        // Parent near top-left / negative coordinates must still clamp strictly inside workarea
+        let parent_offscreen = Some((-500, -300, 400, 400));
+        let (xo, yo, wo, ho) = compute_arranger_placement(wa_200, parent_offscreen, 520, 536, 2.0);
+        assert_eq!((xo, yo), (0, 0));
+        assert!(xo + wo as i32 + 32 <= wa_200.width);
+        assert!(yo + ho as i32 + 72 <= wa_200.height);
+
+        // Tight viewport at 200% (900x800 < 1040x1072): shrinks cleanly & never clips taskbar
+        let wa_tight = x11::Rect {
+            x: 0,
+            y: 0,
+            width: 900,
+            height: 800,
+        };
+        let (xt, yt, wt, ht) = compute_arranger_placement(wa_tight, None, 520, 536, 2.0);
+        assert!(xt >= 0 && yt >= 0);
+        assert!(xt + wt as i32 + 32 <= wa_tight.width);
+        assert!(yt + ht as i32 + 72 <= wa_tight.height);
+
+        // Left-docked taskbar workarea at 200%
+        let wa_left = x11::Rect {
+            x: 80,
+            y: 0,
+            width: 3760,
+            height: 2160,
+        };
+        let (xl, yl, wl, hl) = compute_arranger_placement(wa_left, Some((0, 0, 100, 100)), 520, 536, 2.0);
+        assert!(xl >= wa_left.x);
+        assert!(yl >= wa_left.y);
+        assert!(xl + wl as i32 + 32 <= wa_left.x + wa_left.width);
+        assert!(yl + hl as i32 + 72 <= wa_left.y + wa_left.height);
+
+        // Post-map WM drift clamp snaps negative / off-right coordinates back inside workarea
+        let (cx, cy, _, _) = clamp_arranger_outer_to_workarea(wa_200, -64, -40, 1040, 1072, 32, 72);
+        assert_eq!((cx, cy), (0, 0));
+        let (rx, ry, _, _) = clamp_arranger_outer_to_workarea(wa_100, 5000, 5000, 520, 536, 16, 36);
+        assert_eq!(rx, 1920 - 520 - 16);
+        assert_eq!(ry, 1040 - 536 - 36);
+    }
+
+    #[test]
+    fn explorer_arranger_reorder_and_outcome_keep_default_order_empty_when_only_hiding() {
+        let defaults = vec!["Open".to_string(), "Cut".to_string(), "Copy".to_string(), "Delete".to_string()];
+        let mut rows: Vec<(String, bool)> = defaults.iter().map(|k| (k.clone(), k != "Cut")).collect();
+
+        // Hiding only: order stays empty so default order + separators remain untouched
+        let hide_only = build_arranger_outcome(&rows, &defaults, false);
+        assert!(hide_only.order.is_empty());
+        assert_eq!(hide_only.hidden, vec!["Cut".to_string()]);
+        assert!(!hide_only.reset_default);
+
+        // Dragging row 3 ("Delete") to top (slot 0)
+        assert_eq!(reorder_arranger_row(&mut rows, 3, 0), Some(0));
+        let moved = build_arranger_outcome(&rows, &defaults, false);
+        assert_eq!(moved.order, vec!["Delete", "Open", "Cut", "Copy"]);
+        assert_eq!(moved.hidden, vec!["Cut".to_string()]);
+
+        // Reset default clears order & hidden
+        let reset = build_arranger_outcome(&rows, &defaults, true);
+        assert!(reset.reset_default);
+        assert!(reset.order.is_empty());
+        assert!(reset.hidden.is_empty());
     }
 }

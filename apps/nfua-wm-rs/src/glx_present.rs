@@ -14,6 +14,9 @@
 //! copies, and OpenGL is not touched again.
 
 use crate::geom::Rect;
+use nfua_common_rs::glx_dl::consts::*;
+use nfua_common_rs::glx_dl::{listed, Library};
+use nfua_common_rs::glx_functions;
 use libc::{c_char, c_float, c_int, c_uint, c_ulong, c_void};
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -28,78 +31,7 @@ type ErrorHandler = unsafe extern "C" fn(Ptr, Ptr) -> c_int;
 type IoErrorHandler = unsafe extern "C" fn(Ptr) -> c_int;
 type IoExitHandler = unsafe extern "C" fn(Ptr, Ptr);
 
-const GLX_DOUBLEBUFFER: c_int = 5;
-const GLX_RED_SIZE: c_int = 8;
-const GLX_DEPTH_SIZE: c_int = 12;
-const GLX_STENCIL_SIZE: c_int = 13;
-const GLX_CONFIG_CAVEAT: c_int = 0x20;
-const GLX_NONE: c_int = 0x8000;
-const GLX_VISUAL_ID: c_int = 0x800B;
-const GLX_DRAWABLE_TYPE: c_int = 0x8010;
-const GLX_WINDOW_BIT: c_int = 1;
-const GLX_PIXMAP_BIT: c_int = 2;
-const GLX_RENDER_TYPE: c_int = 0x8011;
-const GLX_RGBA_BIT: c_int = 1;
-const GLX_RGBA_TYPE: c_int = 0x8014;
-const GLX_SAMPLES: c_int = 100_001;
-const GLX_BIND_TO_TEXTURE_RGB_EXT: c_int = 0x20D0;
-const GLX_BIND_TO_TEXTURE_RGBA_EXT: c_int = 0x20D1;
-const GLX_BIND_TO_TEXTURE_TARGETS_EXT: c_int = 0x20D3;
-const GLX_TEXTURE_2D_BIT_EXT: c_int = 2;
-const GLX_Y_INVERTED_EXT: c_int = 0x20D4;
-const GLX_TEXTURE_FORMAT_EXT: c_int = 0x20D5;
-const GLX_TEXTURE_TARGET_EXT: c_int = 0x20D6;
-const GLX_TEXTURE_FORMAT_RGB_EXT: c_int = 0x20D9;
-const GLX_TEXTURE_FORMAT_RGBA_EXT: c_int = 0x20DA;
-const GLX_TEXTURE_2D_EXT: c_int = 0x20DC;
-const GLX_FRONT_LEFT_EXT: c_int = 0x20DE;
-
-const GL_QUADS: c_uint = 7;
-const GL_NEAREST: c_int = 0x2600;
-const GL_TEXTURE_2D: c_uint = 0x0DE1;
-const GL_SCISSOR_TEST: c_uint = 0x0C11;
-const GL_DITHER: c_uint = 0x0BD0;
-const GL_UNSIGNED_BYTE: c_uint = 0x1401;
-const GL_RGBA: c_uint = 0x1908;
-const GL_RGBA8: c_int = 0x8058;
-const GL_VERSION: c_uint = 0x1F02;
-const GL_EXTENSIONS: c_uint = 0x1F03;
-const GL_TEXTURE_ENV: c_uint = 0x2300;
-const GL_TEXTURE_ENV_MODE: c_uint = 0x2200;
-const GL_REPLACE: c_int = 0x1E01;
-const GL_MODULATE: c_int = 0x2100;
-const GL_BLEND: c_uint = 0x0BE2;
-const GL_SRC_ALPHA: c_uint = 0x0302;
-const GL_ONE_MINUS_SRC_ALPHA: c_uint = 0x0303;
-const GL_COLOR_BUFFER_BIT: c_uint = 0x4000;
-const GL_TEXTURE_MAG_FILTER: c_uint = 0x2800;
-const GL_TEXTURE_MIN_FILTER: c_uint = 0x2801;
-const GL_TEXTURE_WRAP_S: c_uint = 0x2802;
-const GL_TEXTURE_WRAP_T: c_uint = 0x2803;
-const GL_CLAMP_TO_EDGE: c_int = 0x812F;
-const GL_FRAMEBUFFER: c_uint = 0x8D40;
-const GL_COLOR_ATTACHMENT0: c_uint = 0x8CE0;
-const GL_FRAMEBUFFER_COMPLETE: c_uint = 0x8CD5;
-
-/// A table of C functions, complete or not there at all.
-macro_rules! functions {
-    ($table:ident { $($name:ident = $symbol:literal ($($arg:ty),*) $(-> $ret:ty)?;)+ }) => {
-        struct $table { $($name: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)+ }
-
-        impl $table {
-            /// # Safety
-            /// `find` must return the functions these symbols are documented to be.
-            unsafe fn load(find: impl Fn(&CStr) -> Option<NonNull<c_void>>) -> Option<Self> {
-                // SAFETY: the signatures are those of the public headers; see above for the addresses.
-                Some(Self { $($name: unsafe {
-                    std::mem::transmute::<NonNull<c_void>, unsafe extern "C" fn($($arg),*) $(-> $ret)?>(find($symbol)?)
-                },)+ })
-            }
-        }
-    };
-}
-
-functions!(X11 {
+glx_functions!(X11 {
     open = c"XOpenDisplay" (*const c_char) -> Ptr;
     close = c"XCloseDisplay" (Ptr) -> c_int;
     sync = c"XSync" (Ptr, c_int) -> c_int;
@@ -111,7 +43,7 @@ functions!(X11 {
     set_io_exit_handler = c"XSetIOErrorExitHandler" (Ptr, IoExitHandler, Ptr);
 });
 
-functions!(Gl {
+glx_functions!(Gl {
     query_version = c"glXQueryVersion" (Ptr, *mut c_int, *mut c_int) -> c_int;
     extensions = c"glXQueryExtensionsString" (Ptr, c_int) -> *const c_char;
     proc_address = c"glXGetProcAddressARB" (*const c_char) -> Ptr;
@@ -147,7 +79,7 @@ functions!(Gl {
     blend_func = c"glBlendFunc" (c_uint, c_uint);
 });
 
-functions!(Extra {
+glx_functions!(Extra {
     bind_image = c"glXBindTexImageEXT" (Ptr, Xid, c_int, *const c_int);
     release_image = c"glXReleaseTexImageEXT" (Ptr, Xid, c_int);
     gen_framebuffers = c"glGenFramebuffers" (c_int, *mut c_uint);
@@ -179,11 +111,6 @@ unsafe extern "C" fn note_io_error(_display: Ptr) -> c_int {
 /// Replaces Xlib's `exit(1)`; the failed call returns to its caller instead.
 unsafe extern "C" fn stay(_display: Ptr, _data: Ptr) {
     LOST.store(true, Ordering::Relaxed);
-}
-
-/// `name` is one of the space separated words of `list`.
-fn listed(list: &str, name: &str) -> bool {
-    list.split_ascii_whitespace().any(|e| e == name)
 }
 
 /// What matters about a GLX framebuffer configuration.
@@ -270,18 +197,10 @@ impl Presenter {
         if LOST.load(Ordering::Relaxed) {
             return None;
         }
-        let library = |name: &CStr| {
-            // SAFETY: opening the system's X and GL libraries runs only their own initialisers.
-            NonNull::new(unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) })
-        };
         // Never closed again: drivers leave threads and exit handlers behind.
-        let (x_lib, gl_lib) = (library(c"libX11.so.6")?, library(c"libGL.so.1")?);
-        let symbol = |lib: NonNull<c_void>| {
-            // SAFETY: the handle stays valid, see above.
-            move |name: &CStr| NonNull::new(unsafe { libc::dlsym(lib.as_ptr(), name.as_ptr()) })
-        };
+        let (x_lib, gl_lib) = (Library::x11()?, Library::gl()?);
         // SAFETY: the symbols come from the libraries that define them.
-        let (x, gl) = unsafe { (X11::load(symbol(x_lib))?, Gl::load(symbol(gl_lib))?) };
+        let (x, gl) = unsafe { (X11::load(x_lib.finder())?, Gl::load(gl_lib.finder())?) };
         // SAFETY: null stands for `DISPLAY`, the server the window manager is connected to.
         let dpy = unsafe {
             (x.set_error_handler)(count_error);
@@ -651,7 +570,7 @@ impl Surface {
             }
             (self.p.gl.swap_buffers)(self.p.dpy, self.win);
         }
-        self.p.settled()
+        ERRORS.swap(0, Ordering::Relaxed) == 0 && self.p.alive()
     }
 
     /// Show the frame at `scale` (0.5..=1) and `alpha` (0..=1) from now on. True when that changed what is

@@ -15,6 +15,10 @@ pub fn is_uk() -> bool {
     matches!(nfua_common_rs::i18n::current_locale(), "uk" | "uk_UA" | "uk-UA")
 }
 
+pub fn is_en() -> bool {
+    matches!(nfua_common_rs::i18n::current_locale(), "en" | "en_US" | "en-US" | "en_GB" | "en-GB")
+}
+
 pub fn uk_plural(n: usize, one: &'static str, few: &'static str, many: &'static str) -> &'static str {
     let mod100 = n % 100;
     if (11..=14).contains(&mod100) {
@@ -224,6 +228,148 @@ pub fn tr(key: &'static str) -> &'static str {
         "Headless server" => "Сервер без монітора",
         "Headless" => "Без екрана",
 
+        // ---- Units, plurals, status tails & dynamic multi-language templates ----
+        "GB" => "ГБ",
+        "MB" => "МБ",
+        "s" => "с",
+        "ms" => "мс",
+        "CPU" => "ЦП",
+        "memory" => "пам'яті",
+        "item" => "елемент",
+        "items" => "елементів",
+        "change" => "зміна",
+        "changes" => "змін",
+        "Start at login" => "Запускати під час входу",
+        "Don't start at login" => "Не запускати під час входу",
+        "not in the catalog" => "немає в каталозі",
+        "package (not in the catalog)" => "пакунок (немає в каталозі)",
+        "It is no longer started when you sign in." => {
+            "Більше не запускається під час входу."
+        }
+        "read-only engine" => "Рушій у режимі лише читання",
+        "no profile backup: nothing to undo" => "Немає резервної копії профілю: нічого скасовувати.",
+        "started" => "запущено",
+        "restarted" => "перезапущено",
+        "stopped" => "зупинено",
+        "timer stopped" => "таймер зупинено",
+        "takes effect at next login" => "набуде чинності під час наступного входу",
+        "will start at login" => "запускатиметься під час входу",
+        "won't start at login" => "не запускатиметься під час входу",
+        "unchanged on disk" => "без змін на диску",
+        "already running" => "вже запущено",
+        "no command" => "немає команди",
+
+        "Stopped with: {0}" => "Зупиняється командою: {0}",
+        "{0} is marked essential." => "{0} позначено як обов'язковий елемент.",
+        "refused: read-only in an {0}" => "відхилено: режим лише читання ({0})",
+        "{0} (disabled)" => "{0} (вимкнено)",
+        "Recommended: {0}" => "Рекомендовано: {0}",
+        "Outdated: click {0} to update" => "Застарілий: натисніть «{0}» для оновлення",
+        "Undo → {0}" => "Скасувати → {0}",
+        "ran {0}" => "тривав {0}",
+        "{0} s CPU" => "{0} с ЦП",
+        "up {0} h" => "працює {0} год",
+        "Opened {0} (sandbox)." => "Відкрито {0} (ізольовано).",
+        "Turn off {0}?" => "Вимкнути «{0}»?",
+        "Stop {0} now?" => "Зупинити «{0}» зараз?",
+        "Restart {0} now?" => "Перезапустити «{0}» зараз?",
+        "{0} is already in place: nothing to change." => {
+            "Профіль «{0}» уже активний: змінювати нічого."
+        }
+        "Apply {0}" => "Застосувати «{0}»",
+        "Failed: {0}" => "Помилка: {0}",
+        "Every changed file is backed up first: {0} (first copies in originals/)." => {
+            "Кожен змінений файл спершу копіюється в {0} (оригінали в originals/)."
+        }
+
+        "Custom things that start when you log in  ·  {0} of {1} items start at login  ·  {2} process running now, {3} {4}" => {
+            "Налаштовані програми, що запускаються під час входу  ·  увімкнено {0} з {1}  ·  зараз працює {2} процес, {3} {4}"
+        }
+        "Custom things that start when you log in  ·  {0} of {1} items start at login  ·  {2} processes running now, {3} {4}" => {
+            "Налаштовані програми, що запускаються під час входу  ·  увімкнено {0} з {1}  ·  зараз працює {2} процесів, {3} {4}"
+        }
+        "{0} of {1} on · {2} PSS" => "{0} з {1} увімк. · {2} PSS",
+        "{0} of {1} on" => "{0} з {1} увімк.",
+        "Sorted by RAM ↓ · {0} item" => "Сортування: за ОЗП ↓ · {0} елемент",
+        "Sorted by RAM ↓ · {0} items" => "Сортування: за ОЗП ↓ · {0} елементів",
+        "Sorted by Name · {0} item" => "Сортування: за назвою · {0} елемент",
+        "Sorted by Name · {0} items" => "Сортування: за назвою · {0} елементів",
+        "Search {0} items…" => "Пошук серед {0} елементів…",
+        "{0} only · runs at its login" => "Лише {0} · працює у своєму вході",
+        "{0} only · kept off" => "Лише {0} · тримається вимк.",
+        "{0} only · starts at its login" => "Лише {0} · запускається у своєму вході",
+        "{0} only · off" => "Лише {0} · вимк.",
+        "Running · PID {0} · {1} {2}" => "Працює · PID {0} · {1} {2}",
+        "Running · PID {0}" => "Працює · PID {0}",
+        "Scheduled · next {0}" => "За розкладом · далі {0}",
+        "Ran at login (exit {0})" => "Запускалося при вході (код {0})",
+        "start {0} CPU" => "старт {0} ЦП",
+        "took {0}" => "тривало {0}",
+        "Saved {0} change(s). {1} failed. Backups in {2}." => {
+            "Збережено {0} змін(и). Помилок: {1}. Резервні копії в {2}."
+        }
+        "Saved {0} change(s). Backups in {1}." => {
+            "Збережено {0} змін(и). Резервні копії в {1}."
+        }
+        "Login check ran {0}: all saved choices held." => {
+            "Перевірка входу {0}: усі збережені параметри дотримано."
+        }
+        "Login check ran {0}: re-applied {1} choice(s)." => {
+            "Перевірка входу {0}: повторно застосовано {1} параметр(ів)."
+        }
+        "At login the saved choice won again: {0}" => {
+            "Під час входу збережений вибір відновлено: {0}"
+        }
+        "{0}  (not installed)" => "{0}  (не встановлено)",
+        "Start cost (measured ~30 s after login, {0}): {1}" => {
+            "Вартість запуску (виміряно через ~30 с після входу, {0}): {1}"
+        }
+        "Next run: {0} · last: {1}" => "Наступний запуск: {0} · останній: {1}",
+        "Next run: {0}" => "Наступний запуск: {0}",
+        "system timer {0}" => "системний таймер {0}",
+        "system unit {0}" => "системний юніт {0}",
+        "user timer {0}" => "користувацький таймер {0}",
+        "user unit {0}" => "користувацький юніт {0}",
+        "the startup list ({0} change)" => "список автозавантаження ({0} зміна)",
+        "the startup list ({0} changes)" => "список автозавантаження ({0} змін)",
+        "Switch to {0} (idle shell ~{1} MB PSS{2}). The current choices are backed up first; “Undo profile” goes back to exactly them. Takes effect at the next login." => {
+            "Перемкнути на «{0}» (оболонка в простої ~{1} МБ PSS{2}). Поточні налаштування спершу буде збережено в резервну копію; «Скасувати профіль» поверне саме їх. Набуде чинності під час наступного входу."
+        }
+        "; target under {0} MB: met" => "; ціль до {0} МБ: досягнуто",
+        "; target under {0} MB: not met" => "; ціль до {0} МБ: не досягнуто",
+        "Back to the choices from before {0} ({1}): {2} change(s)." => {
+            "Повернутися до налаштувань до «{0}» ({1}): {2} змін(и)."
+        }
+
+        // ---- Built-in catalog texts with normalized undo paths ----
+        "Xfce logs in without any taskbar (the Xfce panel was taken out of the login start list). Use nfua-taskbar/install.py --undo to get the Xfce panel back." => {
+            "Панель Xfce вилучено зі списку входу, тому без цього елемента Xfce запуститься взагалі без панелі завдань! Для повернення панелі Xfce виконайте install.py --undo."
+        }
+        "Xfce logs in without a desktop (no wallpaper, no icons; xfdesktop was taken out of the login start list). Use nfua-desktop/install.py --undo to get xfdesktop back." => {
+            "xfdesktop вилучено зі списку входу, тому без цього елемента Xfce запуститься без шпалер і значків стільниці! Для повернення xfdesktop виконайте install.py --undo."
+        }
+        "The Xfce panel is no longer in the login start list, so with this off Xfce starts with no taskbar at all. To go back to the Xfce panel instead run: python3 nfua-taskbar/install.py --undo" => {
+            "Xfce запуститься без жодної панелі завдань (панель Xfce вилучено з автозавантаження). Для повернення виконайте `nfua-taskbar/install.py --undo`."
+        }
+        "xfdesktop is no longer in the login start list, so with this off Xfce starts with no wallpaper and no desktop icons at all. To go back to xfdesktop instead run: python3 nfua-desktop/install.py --undo" => {
+            "Xfce запуститься без стільниці (без шпалер і значків; xfdesktop вилучено з автозавантаження). Для повернення виконайте `nfua-desktop/install.py --undo`."
+        }
+        "To get xfwm4's own switcher back run nfua-alttab/install.py --undo instead of only turning this off." => {
+            "Щоб повернути перемикач xfwm4, запустіть `nfua-alttab/install.py --undo` замість звичайного вимкнення тут."
+        }
+        "Turning it off makes the power button POWER OFF AT ONCE (logind's default), unless xfce4-power-manager runs. To go back use nfua-power/install.py --undo instead." => {
+            "Вимкнення цього обробника може змусити кнопку живлення МИТТЄВО ВИМИКАТИ ПК (стандартна дія logind). Краще скористайтеся `install.py --undo`."
+        }
+        "Win+L and the idle lock do nothing: the screen is never locked. To restore the previous locker use nfua-lockscreen/install.py --undo instead." => {
+            "Win+L і блокування за бездіяльності не працюватимуть: екран ніколи не блокуватиметься. Для відновлення попереднього блокувальника скористайтеся `install.py --undo`."
+        }
+        "Replaced by the lock screen: turning it back on while the lock screen runs gives two lockers. To go back use nfua-lockscreen/install.py --undo instead." => {
+            "Замінено на екран блокування NFUA OS: одночасне ввімкнення дасть два блокувальники. Для повернення скористайтеся install.py --undo."
+        }
+        "Power Options' handler owns the power button: with both on, both act on it. To go back use nfua-power/install.py --undo instead." => {
+            "Лишається вимкненим: кнопка живлення може поводитися непередбачувано, якщо працюють два менеджери одночасно."
+        }
+
         _ => key,
     }
 }
@@ -233,20 +379,20 @@ pub fn tr_dyn(s: &str) -> Cow<'_, str> {
     if cat.as_ref() != s {
         return cat;
     }
-    if !is_uk() {
+    if is_en() {
         return Cow::Borrowed(s);
     }
-    let static_hit = tr_extra_uk(s);
+    let static_hit = tr_extra(s);
     if !static_hit.is_empty() {
         return Cow::Borrowed(static_hit);
     }
-    if let Some(dyn_hit) = translate_dyn_uk(s) {
+    if let Some(dyn_hit) = translate_dyn(s) {
         return Cow::Owned(dyn_hit);
     }
     Cow::Borrowed(s)
 }
 
-fn tr_extra_uk(s: &str) -> &'static str {
+fn tr_extra(s: &str) -> &'static str {
     match s {
         "Shell & UI" => tr("Shell & UI"),
         "Tray apps" => tr("Tray apps"),
@@ -261,49 +407,43 @@ fn tr_extra_uk(s: &str) -> &'static str {
         "Xfce (turned off by Power Options)" => tr("Xfce (turned off by Power Options)"),
         "system (turned off)" => tr("system (turned off)"),
         "login cleanup 2026-11-13" => tr("login cleanup 2026-11-13"),
-        "not in the catalog" => "немає в каталозі",
-        "package (not in the catalog)" => "пакунок (немає в каталозі)",
-        "It is no longer started when you sign in." => {
-            "Більше не запускається під час входу."
-        }
+        "not in the catalog" => tr("not in the catalog"),
+        "package (not in the catalog)" => tr("package (not in the catalog)"),
+        "It is no longer started when you sign in." => tr("It is no longer started when you sign in."),
+        "read-only engine" => tr("read-only engine"),
+        "no profile backup: nothing to undo" => tr("no profile backup: nothing to undo"),
         _ => "",
     }
 }
 
-fn translate_dyn_uk(s: &str) -> Option<String> {
+fn translate_dyn(s: &str) -> Option<String> {
     if let Some(rest) = s.strip_prefix("Stopped with: ") {
-        return Some(format!("Зупиняється командою: {rest}"));
+        return Some(tr("Stopped with: {0}").replace("{0}", rest));
     }
-    if s == "read-only engine" {
-        return Some("Рушій у режимі лише читання".into());
+    if let Some(id) = s.strip_suffix(" is marked essential.") {
+        return Some(tr("{0} is marked essential.").replace("{0}", id));
     }
-    if let Some(id) = s
-        .strip_suffix(" is marked essential.")
-    {
-        return Some(format!("{id} позначено як обов'язковий елемент."));
-    }
-    if let Some(rest) = s.strip_prefix("no profile backup: nothing to undo") {
-        let _ = rest;
-        return Some("Немає резервної копії профілю: нічого скасовувати.".into());
+    if s.starts_with("no profile backup: nothing to undo") {
+        return Some(tr("no profile backup: nothing to undo").into());
     }
     if let Some(rest) = s.strip_prefix("refused: read-only in an ") {
-        return Some(format!("відхилено: режим лише читання ({rest})"));
+        return Some(tr("refused: read-only in an {0}").replace("{0}", rest));
     }
     if let Some((who, tail)) = s.split_once(": ") {
-        let tail_uk = match tail {
-            "started" => Some("запущено"),
-            "restarted" => Some("перезапущено"),
-            "stopped" => Some("зупинено"),
-            "timer stopped" => Some("таймер зупинено"),
-            "takes effect at next login" => Some("набуде чинності під час наступного входу"),
-            "will start at login" => Some("запускатиметься під час входу"),
-            "won't start at login" => Some("не запускатиметься під час входу"),
-            "unchanged on disk" => Some("без змін на диску"),
-            "already running" => Some("вже запущено"),
-            "no command" => Some("немає команди"),
+        let tail_tr = match tail {
+            "started" => Some(tr("started")),
+            "restarted" => Some(tr("restarted")),
+            "stopped" => Some(tr("stopped")),
+            "timer stopped" => Some(tr("timer stopped")),
+            "takes effect at next login" => Some(tr("takes effect at next login")),
+            "will start at login" => Some(tr("will start at login")),
+            "won't start at login" => Some(tr("won't start at login")),
+            "unchanged on disk" => Some(tr("unchanged on disk")),
+            "already running" => Some(tr("already running")),
+            "no command" => Some(tr("no command")),
             _ => None,
         };
-        if let Some(t) = tail_uk {
+        if let Some(t) = tail_tr {
             return Some(format!("{who}: {t}"));
         }
     }
@@ -315,13 +455,7 @@ pub fn group_tr(group: &str) -> Cow<'_, str> {
 }
 
 pub fn owner_tr(owner: &str) -> Cow<'_, str> {
-    if !is_uk() {
-        return Cow::Borrowed(owner);
-    }
-    match owner {
-        "Xfce session" => Cow::Borrowed("Сесія Xfce"),
-        other => tr_dyn(other),
-    }
+    tr_dyn(owner)
 }
 
 pub fn profile_pill_tr(id: &str, fallback: &str) -> String {
@@ -355,6 +489,10 @@ pub fn profile_title_tr(id: &str, fallback: &str) -> String {
 }
 
 pub fn profile_note_tr(note: &str) -> Cow<'_, str> {
+    let cat = nfua_common_rs::i18n::tr_dyn(note);
+    if cat.as_ref() != note {
+        return cat;
+    }
     if !is_uk() {
         return Cow::Borrowed(note);
     }
@@ -380,9 +518,8 @@ pub fn profile_note_tr(note: &str) -> Cow<'_, str> {
 
 pub fn item_name<'a>(it: &'a CatalogItem) -> Cow<'a, str> {
     if let Some(stripped) = it.name.strip_suffix(" (disabled)") {
-        if is_uk() {
-            return Cow::Owned(format!("{stripped} (вимкнено)"));
-        }
+        let base = tr_dyn(stripped);
+        return Cow::Owned(tr("{0} (disabled)").replace("{0}", &base));
     }
     let cat = nfua_common_rs::i18n::tr_dyn(&it.name);
     if cat.as_ref() != it.name {
@@ -484,8 +621,24 @@ pub fn item_desc<'a>(it: &'a CatalogItem) -> Cow<'a, str> {
 }
 
 pub fn item_off_means<'a>(it: &'a CatalogItem) -> Cow<'a, str> {
+    if is_en() {
+        return Cow::Borrowed(&it.off_means);
+    }
+    let cat = nfua_common_rs::i18n::tr_dyn(&it.off_means);
+    if cat.as_ref() != it.off_means {
+        return cat;
+    }
+    match it.id.as_str() {
+        "nfua-taskbar" => {
+            return Cow::Borrowed(tr("Xfce logs in without any taskbar (the Xfce panel was taken out of the login start list). Use nfua-taskbar/install.py --undo to get the Xfce panel back."));
+        }
+        "nfua-desktop" => {
+            return Cow::Borrowed(tr("Xfce logs in without a desktop (no wallpaper, no icons; xfdesktop was taken out of the login start list). Use nfua-desktop/install.py --undo to get xfdesktop back."));
+        }
+        _ => {}
+    }
     if !is_uk() {
-        return nfua_common_rs::i18n::tr_dyn(&it.off_means);
+        return tr_dyn(&it.off_means);
     }
     match it.id.as_str() {
         "startmenu" => Cow::Borrowed("Клавіша Win і кнопка панелі працюватимуть і далі: перше натискання запустить меню (холодний старт, кілька сотень мс), після чого воно залишиться завантаженим."),
@@ -532,8 +685,24 @@ pub fn item_off_means<'a>(it: &'a CatalogItem) -> Cow<'a, str> {
 
 pub fn item_confirm<'a>(it: &'a CatalogItem) -> Option<Cow<'a, str>> {
     let raw = it.confirm.as_deref().filter(|s| !s.is_empty())?;
-    if !is_uk() {
+    if is_en() {
         return Some(Cow::Borrowed(raw));
+    }
+    let cat = nfua_common_rs::i18n::tr_dyn(raw);
+    if cat.as_ref() != raw {
+        return Some(cat);
+    }
+    match it.id.as_str() {
+        "nfua-taskbar" => {
+            return Some(Cow::Borrowed(tr("The Xfce panel is no longer in the login start list, so with this off Xfce starts with no taskbar at all. To go back to the Xfce panel instead run: python3 nfua-taskbar/install.py --undo")));
+        }
+        "nfua-desktop" => {
+            return Some(Cow::Borrowed(tr("xfdesktop is no longer in the login start list, so with this off Xfce starts with no wallpaper and no desktop icons at all. To go back to xfdesktop instead run: python3 nfua-desktop/install.py --undo")));
+        }
+        _ => {}
+    }
+    if !is_uk() {
+        return Some(tr_dyn(raw));
     }
     let uk = match it.id.as_str() {
         "nfua-power" => "Вимкнення цього обробника може змусити кнопку живлення МИТТЄВО ВИМИКАТИ ПК (стандартна дія logind). Краще скористайтеся `install.py --undo`.",
@@ -550,8 +719,27 @@ pub fn item_confirm<'a>(it: &'a CatalogItem) -> Option<Cow<'a, str>> {
 
 pub fn item_warn<'a>(it: &'a CatalogItem) -> Option<Cow<'a, str>> {
     let raw = it.warn.as_deref().filter(|s| !s.is_empty())?;
-    if !is_uk() {
+    if is_en() {
         return Some(Cow::Borrowed(raw));
+    }
+    let cat = nfua_common_rs::i18n::tr_dyn(raw);
+    if cat.as_ref() != raw {
+        return Some(cat);
+    }
+    match it.id.as_str() {
+        "alttab" => {
+            return Some(Cow::Borrowed(tr("To get xfwm4's own switcher back run nfua-alttab/install.py --undo instead of only turning this off.")));
+        }
+        "nfua-power" => {
+            return Some(Cow::Borrowed(tr("Turning it off makes the power button POWER OFF AT ONCE (logind's default), unless xfce4-power-manager runs. To go back use nfua-power/install.py --undo instead.")));
+        }
+        "nfua-lockscreen" => {
+            return Some(Cow::Borrowed(tr("Win+L and the idle lock do nothing: the screen is never locked. To restore the previous locker use nfua-lockscreen/install.py --undo instead.")));
+        }
+        _ => {}
+    }
+    if !is_uk() {
+        return Some(tr_dyn(raw));
     }
     let uk = match it.id.as_str() {
         "alttab" => "Щоб повернути перемикач xfwm4, запустіть `nfua-alttab/install.py --undo` замість звичайного вимкнення тут.",
@@ -563,8 +751,24 @@ pub fn item_warn<'a>(it: &'a CatalogItem) -> Option<Cow<'a, str>> {
 
 pub fn item_warn_on<'a>(it: &'a CatalogItem) -> Option<Cow<'a, str>> {
     let raw = it.warn_on.as_deref().filter(|s| !s.is_empty())?;
-    if !is_uk() {
+    if is_en() {
         return Some(Cow::Borrowed(raw));
+    }
+    let cat = nfua_common_rs::i18n::tr_dyn(raw);
+    if cat.as_ref() != raw {
+        return Some(cat);
+    }
+    match it.id.as_str() {
+        "xfce-lock" => {
+            return Some(Cow::Borrowed(tr("Replaced by the lock screen: turning it back on while the lock screen runs gives two lockers. To go back use nfua-lockscreen/install.py --undo instead.")));
+        }
+        "xfce-power-manager" => {
+            return Some(Cow::Borrowed(tr("Power Options' handler owns the power button: with both on, both act on it. To go back use nfua-power/install.py --undo instead.")));
+        }
+        _ => {}
+    }
+    if !is_uk() {
+        return Some(tr_dyn(raw));
     }
     let uk = match it.id.as_str() {
         "xfce-clipman" => "Лишається вимкненим: Історія буфера обміну (Win+V) вже керує буфером обміну.",
@@ -577,21 +781,17 @@ pub fn item_warn_on<'a>(it: &'a CatalogItem) -> Option<Cow<'a, str>> {
 
 pub fn fmt_mem(b: u64) -> String {
     if b >= 1024 * 1024 * 1024 {
-        let unit = if is_uk() { "ГБ" } else { "GB" };
-        format!("{:.1} {unit}", b as f64 / (1024.0 * 1024.0 * 1024.0))
+        format!("{:.1} {}", b as f64 / (1024.0 * 1024.0 * 1024.0), tr("GB"))
     } else {
-        let unit = if is_uk() { "МБ" } else { "MB" };
-        format!("{:.0} {unit}", b as f64 / (1024.0 * 1024.0))
+        format!("{:.0} {}", b as f64 / (1024.0 * 1024.0), tr("MB"))
     }
 }
 
 pub fn fmt_ms(ms: f64) -> String {
     if ms >= 1000.0 {
-        let unit = if is_uk() { "с" } else { "s" };
-        format!("{:.2} {unit}", ms / 1000.0)
+        format!("{:.2} {}", ms / 1000.0, tr("s"))
     } else {
-        let unit = if is_uk() { "мс" } else { "ms" };
-        format!("{ms:.0} {unit}")
+        format!("{ms:.0} {}", tr("ms"))
     }
 }
 
@@ -599,9 +799,9 @@ pub fn plural_items(n: usize) -> &'static str {
     if is_uk() {
         uk_plural(n, "елемент", "елементи", "елементів")
     } else if n == 1 {
-        "item"
+        tr("item")
     } else {
-        "items"
+        tr("items")
     }
 }
 
@@ -609,9 +809,9 @@ pub fn plural_changes(n: usize) -> &'static str {
     if is_uk() {
         uk_plural(n, "зміна", "зміни", "змін")
     } else if n == 1 {
-        "change"
+        tr("change")
     } else {
-        "changes"
+        tr("changes")
     }
 }
 
@@ -637,24 +837,29 @@ pub fn format_summary(on: usize, n: usize, running_cnt: usize, pss: u64, src: &s
             fmt_mem(pss)
         )
     } else {
-        format!(
-            "Custom things that start when you log in  ·  {on} of {n} items start at login  ·  {running_cnt} processes running now, {} {src}",
-            fmt_mem(pss)
-        )
+        let tmpl = if running_cnt == 1 {
+            tr("Custom things that start when you log in  ·  {0} of {1} items start at login  ·  {2} process running now, {3} {4}")
+        } else {
+            tr("Custom things that start when you log in  ·  {0} of {1} items start at login  ·  {2} processes running now, {3} {4}")
+        };
+        tmpl.replace("{0}", &on.to_string())
+            .replace("{1}", &n.to_string())
+            .replace("{2}", &running_cnt.to_string())
+            .replace("{3}", &fmt_mem(pss))
+            .replace("{4}", src)
     }
 }
 
 pub fn format_group_count(on: usize, n: usize, g_pss: u64) -> String {
-    if is_uk() {
-        if g_pss > 0 {
-            format!("{on} з {n} увімк. · {} PSS", fmt_mem(g_pss))
-        } else {
-            format!("{on} з {n} увімк.")
-        }
-    } else if g_pss > 0 {
-        format!("{on} of {n} on · {} PSS", fmt_mem(g_pss))
+    if g_pss > 0 {
+        tr("{0} of {1} on · {2} PSS")
+            .replace("{0}", &on.to_string())
+            .replace("{1}", &n.to_string())
+            .replace("{2}", &fmt_mem(g_pss))
     } else {
-        format!("{on} of {n} on")
+        tr("{0} of {1} on")
+            .replace("{0}", &on.to_string())
+            .replace("{1}", &n.to_string())
     }
 }
 
@@ -666,10 +871,14 @@ pub fn format_flat_head(by_ram: bool, count: usize) -> String {
         } else {
             format!("Сортування: за назвою · {count} {w}")
         }
-    } else if by_ram {
-        format!("Sorted by RAM ↓ · {count} items")
     } else {
-        format!("Sorted by Name · {count} items")
+        let tmpl = match (by_ram, count == 1) {
+            (true, true) => tr("Sorted by RAM ↓ · {0} item"),
+            (true, false) => tr("Sorted by RAM ↓ · {0} items"),
+            (false, true) => tr("Sorted by Name · {0} item"),
+            (false, false) => tr("Sorted by Name · {0} items"),
+        };
+        tmpl.replace("{0}", &count.to_string())
     }
 }
 
@@ -677,76 +886,49 @@ pub fn format_search_placeholder(count: usize) -> String {
     if is_uk() {
         format!("Пошук серед {count} {}…", plural_items(count))
     } else {
-        format!("Search {count} items…")
+        tr("Search {0} items…").replace("{0}", &count.to_string())
     }
 }
 
 pub fn format_only_desktop(only: &str, kept_off: bool, on_disk: bool) -> String {
-    if is_uk() {
-        let tail = if kept_off {
-            if on_disk { "працює у своєму вході" } else { "тримається вимк." }
-        } else if on_disk {
-            "запускається у своєму вході"
+    let tmpl = if kept_off {
+        if on_disk {
+            tr("{0} only · runs at its login")
         } else {
-            "вимк."
-        };
-        format!("Лише {only} · {tail}")
+            tr("{0} only · kept off")
+        }
+    } else if on_disk {
+        tr("{0} only · starts at its login")
     } else {
-        let tail = if kept_off {
-            if on_disk { "runs at its login" } else { "kept off" }
-        } else if on_disk {
-            "starts at its login"
-        } else {
-            "off"
-        };
-        format!("{only} only · {tail}")
-    }
+        tr("{0} only · off")
+    };
+    tmpl.replace("{0}", only)
 }
 
 pub fn format_running_pid(pid_str: &str, pss_mem: Option<(&str, &str)>) -> String {
-    if is_uk() {
-        match pss_mem {
-            Some((mem, src)) => format!("Працює · PID {pid_str} · {mem} {src}"),
-            None => format!("Працює · PID {pid_str}"),
-        }
-    } else {
-        match pss_mem {
-            Some((mem, src)) => format!("Running · PID {pid_str} · {mem} {src}"),
-            None => format!("Running · PID {pid_str}"),
-        }
+    match pss_mem {
+        Some((mem, src)) => tr("Running · PID {0} · {1} {2}")
+            .replace("{0}", pid_str)
+            .replace("{1}", mem)
+            .replace("{2}", src),
+        None => tr("Running · PID {0}").replace("{0}", pid_str),
     }
 }
 
 pub fn format_scheduled_next(trimmed: &str) -> String {
-    if is_uk() {
-        format!("За розкладом · далі {trimmed}")
-    } else {
-        format!("Scheduled · next {trimmed}")
-    }
+    tr("Scheduled · next {0}").replace("{0}", trimmed)
 }
 
 pub fn format_ran_exit(code: &str) -> String {
-    if is_uk() {
-        format!("Запускалося при вході (код {code})")
-    } else {
-        format!("Ran at login (exit {code})")
-    }
+    tr("Ran at login (exit {0})").replace("{0}", code)
 }
 
 pub fn format_cost_start_cpu(ms_str: &str) -> String {
-    if is_uk() {
-        format!("старт {ms_str} ЦП")
-    } else {
-        format!("start {ms_str} CPU")
-    }
+    tr("start {0} CPU").replace("{0}", ms_str)
 }
 
 pub fn format_cost_took(ms_str: &str) -> String {
-    if is_uk() {
-        format!("тривало {ms_str}")
-    } else {
-        format!("took {ms_str}")
-    }
+    tr("took {0}").replace("{0}", ms_str)
 }
 
 pub fn format_saved_msg(saved: usize, failed: usize, bk: &str) -> String {
@@ -758,36 +940,36 @@ pub fn format_saved_msg(saved: usize, failed: usize, bk: &str) -> String {
             String::new()
         };
         format!("Збережено {saved} {ch}.{fail_tail} Резервні копії в {bk}.")
+    } else if failed > 0 {
+        tr("Saved {0} change(s). {1} failed. Backups in {2}.")
+            .replace("{0}", &saved.to_string())
+            .replace("{1}", &failed.to_string())
+            .replace("{2}", bk)
     } else {
-        format!(
-            "Saved {saved} change(s).{} Backups in {bk}.",
-            if failed > 0 { format!(" {failed} failed.") } else { String::new() }
-        )
+        tr("Saved {0} change(s). Backups in {1}.")
+            .replace("{0}", &saved.to_string())
+            .replace("{1}", bk)
     }
 }
 
 pub fn format_initial_check_msg(short: &str, fixed_count: usize) -> String {
-    if is_uk() {
-        if fixed_count == 0 {
-            format!("Перевірка входу {short}: усі збережені параметри дотримано.")
-        } else {
-            let w = uk_plural(fixed_count, "параметр", "параметри", "параметрів");
-            format!("Перевірка входу {short}: повторно застосовано {fixed_count} {w}.")
-        }
-    } else if fixed_count == 0 {
-        format!("Login check ran {short}: all saved choices held.")
+    if fixed_count == 0 {
+        tr("Login check ran {0}: all saved choices held.").replace("{0}", short)
+    } else if is_uk() {
+        let w = uk_plural(fixed_count, "параметр", "параметри", "параметрів");
+        format!("Перевірка входу {short}: повторно застосовано {fixed_count} {w}.")
     } else {
-        format!("Login check ran {short}: re-applied {fixed_count} choice(s).")
+        tr("Login check ran {0}: re-applied {1} choice(s).")
+            .replace("{0}", short)
+            .replace("{1}", &fixed_count.to_string())
     }
 }
 
 pub fn format_banner_names(names: &[String]) -> String {
     if names.is_empty() {
         tr("At login some saved choices were re-applied.").into()
-    } else if is_uk() {
-        format!("Під час входу збережений вибір відновлено: {}", names.join("; "))
     } else {
-        format!("At login the saved choice won again: {}", names.join("; "))
+        tr("At login the saved choice won again: {0}").replace("{0}", &names.join("; "))
     }
 }
 
@@ -800,70 +982,60 @@ pub fn format_save_btn(n_pending: usize) -> String {
 }
 
 pub fn format_not_installed(name: &str) -> String {
-    if is_uk() {
-        format!("{name}  (не встановлено)")
-    } else {
-        format!("{name}  (not installed)")
-    }
+    tr("{0}  (not installed)").replace("{0}", name)
 }
 
 pub fn format_det_start_cost(time_str: &str, bits: &[String]) -> String {
-    if is_uk() {
-        format!("Вартість запуску (виміряно через ~30 с після входу, {time_str}): {}", bits.join(", "))
-    } else {
-        format!("Start cost (measured ~30 s after login, {time_str}): {}", bits.join(", "))
-    }
+    tr("Start cost (measured ~30 s after login, {0}): {1}")
+        .replace("{0}", time_str)
+        .replace("{1}", &bits.join(", "))
 }
 
 pub fn format_det_next_run(next: Option<&str>, last: Option<&str>) -> String {
     let next_s = next.unwrap_or_else(|| tr("none"));
-    if is_uk() {
-        let last_s = last.map(|l| format!(" · останній: {l}")).unwrap_or_default();
-        format!("Наступний запуск: {next_s}{last_s}")
+    if let Some(l) = last {
+        tr("Next run: {0} · last: {1}")
+            .replace("{0}", next_s)
+            .replace("{1}", l)
     } else {
-        let last_s = last.map(|l| format!(" · last: {l}")).unwrap_or_default();
-        format!("Next run: {next_s}{last_s}")
+        tr("Next run: {0}").replace("{0}", next_s)
     }
 }
 
 pub fn format_det_unit_label(is_system: bool, scheduled: bool, unit: &str) -> String {
-    if is_uk() {
-        let scope = if is_system { "системний " } else { "користувацький " };
-        let kind = if scheduled { "таймер " } else { "юніт " };
-        format!("{scope}{kind}{unit}")
-    } else {
-        let scope = if is_system { "system " } else { "user " };
-        let kind = if scheduled { "timer " } else { "unit " };
-        format!("{scope}{kind}{unit}")
-    }
+    let tmpl = match (is_system, scheduled) {
+        (true, true) => tr("system timer {0}"),
+        (true, false) => tr("system unit {0}"),
+        (false, true) => tr("user timer {0}"),
+        (false, false) => tr("user unit {0}"),
+    };
+    tmpl.replace("{0}", unit)
 }
 
 pub fn format_unsaved_desc(n: usize) -> String {
     if is_uk() {
         format!("список автозавантаження ({n} {})", plural_changes(n))
+    } else if n == 1 {
+        tr("the startup list ({0} change)").replace("{0}", &n.to_string())
     } else {
-        format!("the startup list ({n} {})", plural_changes(n))
+        tr("the startup list ({0} changes)").replace("{0}", &n.to_string())
     }
 }
 
 pub fn format_profile_switch_desc(prof_title: &str, mb: i64, target_str: &str) -> String {
-    if is_uk() {
-        format!(
-            "Перемкнути на «{prof_title}» (оболонка в простої ~{mb} МБ PSS{target_str}). Поточні налаштування спершу буде збережено в резервну копію; «Скасувати профіль» поверне саме їх. Набуде чинності під час наступного входу."
-        )
-    } else {
-        format!(
-            "Switch to {prof_title} (idle shell ~{mb} MB PSS{target_str}). The current choices are backed up first; “Undo profile” goes back to exactly them. Takes effect at the next login."
-        )
-    }
+    tr("Switch to {0} (idle shell ~{1} MB PSS{2}). The current choices are backed up first; “Undo profile” goes back to exactly them. Takes effect at the next login.")
+        .replace("{0}", prof_title)
+        .replace("{1}", &mb.to_string())
+        .replace("{2}", target_str)
 }
 
 pub fn format_profile_target(t: u64, met: bool) -> String {
-    if is_uk() {
-        format!("; ціль до {t} МБ: {}", if met { "досягнуто" } else { "не досягнуто" })
+    let tmpl = if met {
+        tr("; target under {0} MB: met")
     } else {
-        format!("; target under {t} MB: {}", if met { "met" } else { "not met" })
-    }
+        tr("; target under {0} MB: not met")
+    };
+    tmpl.replace("{0}", &t.to_string())
 }
 
 pub fn format_profile_undo_desc(prof_title: &str, tm: &str, n_changes: usize) -> String {
@@ -873,6 +1045,9 @@ pub fn format_profile_undo_desc(prof_title: &str, tm: &str, n_changes: usize) ->
             plural_changes(n_changes)
         )
     } else {
-        format!("Back to the choices from before {prof_title} ({tm}): {n_changes} change(s).")
+        tr("Back to the choices from before {0} ({1}): {2} change(s).")
+            .replace("{0}", prof_title)
+            .replace("{1}", tm)
+            .replace("{2}", &n_changes.to_string())
     }
 }

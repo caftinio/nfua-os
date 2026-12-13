@@ -11,6 +11,7 @@
 
 pub mod catalog;
 pub mod locales;
+pub mod packs;
 pub mod phrases;
 pub mod phrases_ext;
 
@@ -19,7 +20,10 @@ pub use locales::{
     find_locale, is_blocked_locale_tag, locale_index, resolve_locale, try_resolve_locale,
     LocaleMeta, DEFAULT_LOCALE, LOCALES,
 };
-pub use phrases::{tr, tr_dyn, tr_dyn_locale, tr_locale};
+pub use packs::{
+    clear_missing_pack_cache, has_external_pack, installed_external_packs, validate_pack_bytes,
+};
+pub use phrases::{has_full_translation, tr, tr_dyn, tr_dyn_locale, tr_locale};
 pub use phrases_ext::EXT_PHRASE_COUNT;
 
 use crate::config;

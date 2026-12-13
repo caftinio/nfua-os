@@ -54,7 +54,7 @@ use crate::theme::Palette;
 const XK_BACKSPACE: u32 = 0xff08;
 
 const RESOLUTIONS: &[&str] = &["native", "2160", "1440", "1080", "720"];
-const FPS_OPTS: &[&str] = &["30", "60", "120"];
+const FPS_OPTS: &[&str] = &["30", "60", "120", "160"];
 const QUALITIES: &[&str] = &["low", "balanced", "high", "custom"];
 const CODECS: &[&str] = &["hevc", "h264", "av1"];
 const BACKENDS: &[&str] = &["auto", "gsr", "ffmpeg"];
@@ -1693,6 +1693,17 @@ pub fn render_settings_window(
                 "right" => "Right",
                 _ => "Top",
             });
+            let panel_key = st.cfg.key_for("panel");
+            let panel_anchor_desc = if panel_key.trim().is_empty() {
+                "Screen edge where the overlay panel opens.".to_string()
+            } else {
+                format!("Screen edge where {} overlay panel opens.", panel_key)
+            };
+            let gpu_stats_desc = if panel_key.trim().is_empty() {
+                "Display GPU load, temperature, and VRAM in the overlay bar.".to_string()
+            } else {
+                format!("Display GPU load, temperature, and VRAM in the {} bar.", panel_key)
+            };
             draw_cycle_row(
                 surf,
                 text,
@@ -1700,7 +1711,7 @@ pub fn render_settings_window(
                 &st.hovered,
                 &mut cy,
                 "Overlay Panel Anchor",
-                "Screen edge where Alt+Z overlay panel opens.",
+                &panel_anchor_desc,
                 pc_lbl,
                 SetAction::CycleStr("panel_corner", PANEL_CORNERS),
             );
@@ -1710,7 +1721,7 @@ pub fn render_settings_window(
                 &mut st.hits,
                 &mut cy,
                 "Show Live GPU Telemetry in Panel",
-                "Display GPU load, temperature, and VRAM in the Alt+Z bar.",
+                &gpu_stats_desc,
                 st.cfg.gpu_stats,
                 "gpu_stats",
             );
@@ -1836,12 +1847,21 @@ pub fn open_hud_preview_window(dry_run: bool) -> i32 {
         ("BR", "bottom-right"),
     ];
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PreviewBtn {
+        Close,
+        Corner(&'static str),
+    }
+    let mut pressed_btn: Option<PreviewBtn> = None;
+    let mut drag_origin: Option<(i32, i32, i32, i32)> = None;
+
     let paint_preview = |surf: &mut ShmSurface,
                          text: &mut TextEngine,
                          cfg: &OverlaySettings,
                          gpu_now: &Option<gpu::GpuStats>,
                          sys: &SysSampler,
-                         hud_st: &CornerHudState|
+                         hud_st: &CornerHudState,
+                         pressed: Option<PreviewBtn>|
      -> (Vec<(HitRect, &'static str)>, HitRect) {
         let w = surf.width() as i32;
         let h = surf.height() as i32;
@@ -1853,7 +1873,7 @@ pub fn open_hud_preview_window(dry_run: bool) -> i32 {
         corner::render_corner_hud_area(
             surf, text, cfg, &pal, gpu_now.as_ref(), sys, hud_st, scale, hud_h,
         );
-        if cfg.is_transparent_backdrop() {
+        if cfg.is_transparent_backdrop() || cfg.hud_opacity <= 0 {
             let stride = (w as usize) * 4;
             let end = (hud_h as usize).min(h as usize) * stride;
             let bg = [tok.canvas.2, tok.canvas.1, tok.canvas.0, 255];
@@ -1878,7 +1898,16 @@ pub fn open_hud_preview_window(dry_run: bool) -> i32 {
                 w: s(32.0),
                 h: btn_h,
             };
-            draw_btn(surf, text, r, short, (cfg.hud_position == pos, false), &tok, scale);
+            let is_prs = pressed == Some(PreviewBtn::Corner(pos));
+            draw_btn(
+                surf,
+                text,
+                r,
+                short,
+                (cfg.hud_position == pos || is_prs, is_prs),
+                &tok,
+                scale,
+            );
             corner_hits.push((r, pos));
             bx += s(36.0);
         }
@@ -1890,12 +1919,13 @@ pub fn open_hud_preview_window(dry_run: bool) -> i32 {
             w: close_w,
             h: btn_h,
         };
-        draw_btn(surf, text, close_r, done_lbl, (false, false), &tok, scale);
+        let done_prs = pressed == Some(PreviewBtn::Close);
+        draw_btn(surf, text, close_r, done_lbl, (done_prs, done_prs), &tok, scale);
         (corner_hits, close_r)
     };
 
     let (mut c_hits, mut close_r) =
-        paint_preview(&mut surf, &mut text_eng, &cfg, &gpu_now, &sys, &hud_st);
+        paint_preview(&mut surf, &mut text_eng, &cfg, &gpu_now, &sys, &hud_st, pressed_btn);
     let _ = conn.map_window(win);
     let _ = surf.present(&conn, win, gc, depth);
     let _ = conn.flush();
@@ -1903,15 +1933,42 @@ pub fn open_hud_preview_window(dry_run: bool) -> i32 {
     // (focus as fallback) so Esc closes the preview wherever the pointer is.
     let kb_grab = grab_preview_keyboard(&conn, win);
 
-    let mut locale_watch = FileWatcher::new(&[i18n::locale_file()]).ok();
+    let mut cfg_watch = FileWatcher::new(&[i18n::locale_file(), settings::settings_path()]).ok();
     let xfd = conn.stream().as_raw_fd();
     let mut last_tick = Instant::now();
 
     'pv: loop {
         let mut dirty = false;
-        if let Some(ref mut fw) = locale_watch {
-            let prev = i18n::current_locale();
-            if !fw.drain_changes().is_empty() && i18n::reload_active_locale() != prev {
+        if let Some(ref mut fw) = cfg_watch {
+            if !fw.drain_changes().is_empty() {
+                i18n::reload_active_locale();
+                if drag_origin.is_none() {
+                    let latest = OverlaySettings::load();
+                    let geom_changed = latest.hud_position != cfg.hud_position
+                        || latest.hud_offset_x != cfg.hud_offset_x
+                        || latest.hud_offset_y != cfg.hud_offset_y
+                        || latest.hud_scale != cfg.hud_scale
+                        || latest.hud_preset != cfg.hud_preset
+                        || latest.hud_layout != cfg.hud_layout;
+                    cfg = latest;
+                    if geom_changed {
+                        let (nx, ny, nw, nh) = compute_geom(&cfg);
+                        wx = nx;
+                        wy = ny;
+                        ww = nw;
+                        wh = nh;
+                        surf.ensure_size(&conn, ww, wh);
+                        let _ = conn.configure_window(
+                            win,
+                            &ConfigureWindowAux::new()
+                                .x(wx)
+                                .y(wy)
+                                .width(ww)
+                                .height(wh)
+                                .stack_mode(StackMode::ABOVE),
+                        );
+                    }
+                }
                 dirty = true;
             }
         }
@@ -1925,37 +1982,110 @@ pub fn open_hud_preview_window(dry_run: bool) -> i32 {
                         break 'pv;
                     }
                 }
-                Event::ButtonRelease(br) if br.detail == 1 => {
-                    let px = i32::from(br.event_x);
-                    let py = i32::from(br.event_y);
+                Event::ButtonPress(bp) if bp.detail == 1 => {
+                    let px = i32::from(bp.event_x);
+                    let py = i32::from(bp.event_y);
+                    pressed_btn = None;
+                    drag_origin = None;
                     if close_r.contains(px, py) {
-                        break 'pv;
+                        pressed_btn = Some(PreviewBtn::Close);
+                        dirty = true;
+                    } else if let Some(&(_, pos)) = c_hits.iter().find(|&&(r, _)| r.contains(px, py)) {
+                        pressed_btn = Some(PreviewBtn::Corner(pos));
+                        dirty = true;
+                    } else if py < (wh as i32 - bar_h) {
+                        drag_origin = Some((i32::from(bp.root_x), i32::from(bp.root_y), wx, wy));
                     }
-                    for &(r, pos) in &c_hits {
-                        if r.contains(px, py) {
-                            cfg.hud_position = pos.to_string();
-                            if !readonly {
-                                let mut m = Map::new();
-                                m.insert("hud_position".into(), json!(pos));
-                                let _ = settings::apply_settings(m);
-                            }
-                            let (nx, ny, nw, nh) = compute_geom(&cfg);
+                }
+                Event::MotionNotify(mn) => {
+                    if let Some((rx0, ry0, wx0, wy0)) = drag_origin {
+                        let nx = (wx0 + (i32::from(mn.root_x) - rx0))
+                            .clamp(0, (scr_w - ww as i32).max(0));
+                        let ny = (wy0 + (i32::from(mn.root_y) - ry0))
+                            .clamp(0, (scr_h - wh as i32).max(0));
+                        if nx != wx || ny != wy {
                             wx = nx;
                             wy = ny;
-                            ww = nw;
-                            wh = nh;
-                            surf.ensure_size(&conn, ww, wh);
                             let _ = conn.configure_window(
                                 win,
                                 &ConfigureWindowAux::new()
                                     .x(wx)
                                     .y(wy)
-                                    .width(ww)
-                                    .height(wh)
                                     .stack_mode(StackMode::ABOVE),
                             );
+                            let _ = conn.flush();
+                            let (pos, ox, oy) = corner::coords_to_hud_offset(
+                                (0, 0, scr_w, scr_h),
+                                (wx, wy),
+                                (ww as i32, wh as i32),
+                                scale,
+                            );
+                            cfg.hud_position = pos;
+                            cfg.hud_offset_x = ox;
+                            cfg.hud_offset_y = oy;
                             dirty = true;
                         }
+                    }
+                }
+                Event::ButtonRelease(br) if br.detail == 1 => {
+                    let px = i32::from(br.event_x);
+                    let py = i32::from(br.event_y);
+                    if drag_origin.take().is_some() {
+                        let (pos, ox, oy) = corner::coords_to_hud_offset(
+                            (0, 0, scr_w, scr_h),
+                            (wx, wy),
+                            (ww as i32, wh as i32),
+                            scale,
+                        );
+                        cfg.hud_position = pos.clone();
+                        cfg.hud_offset_x = ox;
+                        cfg.hud_offset_y = oy;
+                        if !readonly {
+                            let mut m = Map::new();
+                            m.insert("hud_position".into(), json!(pos));
+                            m.insert("hud_offset_x".into(), json!(ox));
+                            m.insert("hud_offset_y".into(), json!(oy));
+                            let _ = settings::apply_settings(m);
+                        }
+                        dirty = true;
+                    } else if let Some(armed) = pressed_btn.take() {
+                        match armed {
+                            PreviewBtn::Close => {
+                                if close_r.contains(px, py) {
+                                    break 'pv;
+                                }
+                            }
+                            PreviewBtn::Corner(pos) => {
+                                if c_hits.iter().any(|&(r, p)| p == pos && r.contains(px, py)) {
+                                    cfg.hud_position = pos.to_string();
+                                    cfg.hud_offset_x = 0;
+                                    cfg.hud_offset_y = 0;
+                                    if !readonly {
+                                        let mut m = Map::new();
+                                        m.insert("hud_position".into(), json!(pos));
+                                        m.insert("hud_offset_x".into(), json!(0));
+                                        m.insert("hud_offset_y".into(), json!(0));
+                                        let _ = settings::apply_settings(m);
+                                    }
+                                    let (nx, ny, nw, nh) = compute_geom(&cfg);
+                                    wx = nx;
+                                    wy = ny;
+                                    ww = nw;
+                                    wh = nh;
+                                    surf.ensure_size(&conn, ww, wh);
+                                    let _ = conn.configure_window(
+                                        win,
+                                        &ConfigureWindowAux::new()
+                                            .x(wx)
+                                            .y(wy)
+                                            .width(ww)
+                                            .height(wh)
+                                            .stack_mode(StackMode::ABOVE),
+                                    );
+                                }
+                            }
+                        }
+                        dirty = true;
                     }
                 }
                 _ => {}
@@ -1969,8 +2099,15 @@ pub fn open_hud_preview_window(dry_run: bool) -> i32 {
             dirty = true;
         }
         if dirty {
-            let (ch, cr) =
-                paint_preview(&mut surf, &mut text_eng, &cfg, &gpu_now, &sys, &hud_st);
+            let (ch, cr) = paint_preview(
+                &mut surf,
+                &mut text_eng,
+                &cfg,
+                &gpu_now,
+                &sys,
+                &hud_st,
+                pressed_btn,
+            );
             c_hits = ch;
             close_r = cr;
             let _ = surf.present(&conn, win, gc, depth);
@@ -1986,7 +2123,7 @@ pub fn open_hud_preview_window(dry_run: bool) -> i32 {
                 revents: 0,
             },
             libc::pollfd {
-                fd: locale_watch.as_ref().map_or(-1, FileWatcher::as_raw_fd),
+                fd: cfg_watch.as_ref().map_or(-1, FileWatcher::as_raw_fd),
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -2368,7 +2505,7 @@ mod tests {
         let mut st = SettingsWinState::new(SettingsPage::Hotkeys, true);
         st.cfg = OverlaySettings::from_path(std::path::Path::new("/nonexistent/settings.json"));
         st.rebinding_action = Some("open_last".into());
-        st.finish_rebind("alt+z");
+        st.finish_rebind("alt+shift+z");
         assert_eq!(st.rebinding_action, None);
         assert!(
             st.status_msg.contains("already used by Overlay panel"),

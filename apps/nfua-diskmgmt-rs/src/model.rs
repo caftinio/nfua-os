@@ -882,6 +882,38 @@ impl Source {
         out
     }
 
+    pub fn read_crypttab_entries(&self) -> Vec<(String, String)> {
+        let path = env::var("NFUA_DISKMGMT_CRYPTTAB")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                if self.fstab_path == Path::new("/etc/fstab") {
+                    PathBuf::from("/etc/crypttab")
+                } else {
+                    self.fstab_path
+                        .parent()
+                        .unwrap_or_else(|| Path::new("/nonexistent"))
+                        .join("crypttab")
+                }
+            });
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let parts: Vec<&str> = trimmed.split_whitespace().collect();
+            if parts.len() >= 2 {
+                out.push((parts[0].to_string(), parts[1].to_string()));
+            }
+        }
+        out
+    }
+
     pub fn real_path(&self, mount: &str) -> PathBuf {
         if self.root_prefix.is_empty() {
             PathBuf::from(mount)
@@ -2628,6 +2660,59 @@ impl Layout {
 
         let booted_esp = src.read_booted_esp_partuuid();
         let fstab_sys = src.read_fstab_system_entries();
+        let crypttab_entries = src.read_crypttab_entries();
+
+        let spec_matches_volume = |raw_spec: &str, v: &Volume| -> bool {
+            let spec = raw_spec.trim().trim_matches(['"', '\'']);
+            if spec.is_empty() {
+                return false;
+            }
+            if spec == v.path {
+                return true;
+            }
+            if let Some((k, val)) = spec.split_once('=') {
+                let clean = val.trim_matches(['"', '\'']);
+                if k.eq_ignore_ascii_case("UUID") {
+                    return !v.uuid.is_empty() && clean.eq_ignore_ascii_case(&v.uuid);
+                }
+                if k.eq_ignore_ascii_case("PARTUUID") {
+                    return !v.partuuid.is_empty() && clean.eq_ignore_ascii_case(&v.partuuid);
+                }
+                if k.eq_ignore_ascii_case("LABEL") {
+                    return !v.label.is_empty() && clean == v.label;
+                }
+                if k.eq_ignore_ascii_case("PARTLABEL") {
+                    let by_pl = format!("/dev/disk/by-partlabel/{clean}");
+                    if let Ok(real) = fs::canonicalize(&by_pl) {
+                        return real.to_string_lossy() == v.path;
+                    }
+                    return false;
+                }
+            }
+            if let Some(u) = spec.strip_prefix("/dev/disk/by-uuid/") {
+                if !v.uuid.is_empty() && u.eq_ignore_ascii_case(&v.uuid) {
+                    return true;
+                }
+            }
+            if let Some(pu) = spec.strip_prefix("/dev/disk/by-partuuid/") {
+                if !v.partuuid.is_empty() && pu.eq_ignore_ascii_case(&v.partuuid) {
+                    return true;
+                }
+            }
+            if let Some(lb) = spec.strip_prefix("/dev/disk/by-label/") {
+                if !v.label.is_empty() && (lb == v.label || lb.replace("\\x20", " ") == v.label) {
+                    return true;
+                }
+            }
+            if spec.starts_with("/dev/") {
+                if let Ok(real) = fs::canonicalize(spec) {
+                    if real.to_string_lossy() == v.path {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
 
         // Evaluate disks + roms
         let num_disks = self.disks.len();
@@ -2657,19 +2742,12 @@ impl Layout {
                     .filter(|m| SYSTEM_MOUNTS.contains(&m.as_str()))
                     .cloned()
                     .collect();
-                let fstab_match = fstab_sys.iter().find_map(|(spec, mp)| {
-                    let matched = spec == &v.path
-                        || (!v.uuid.is_empty()
-                            && spec
-                                .strip_prefix("UUID=")
-                                .is_some_and(|u| u.eq_ignore_ascii_case(&v.uuid)))
-                        || (!v.partuuid.is_empty()
-                            && spec
-                                .strip_prefix("PARTUUID=")
-                                .is_some_and(|pu| pu.eq_ignore_ascii_case(&v.partuuid)))
-                        || (!v.label.is_empty() && spec == &format!("LABEL={}", v.label));
-                    matched.then(|| mp.clone())
-                });
+                let fstab_match = fstab_sys
+                    .iter()
+                    .find_map(|(spec, mp)| spec_matches_volume(spec, v).then(|| mp.clone()));
+                let crypttab_match = crypttab_entries
+                    .iter()
+                    .find_map(|(target, spec)| spec_matches_volume(spec, v).then(|| target.clone()));
                 let is_booted_esp = v.is_efi()
                     && booted_esp
                         .as_deref()
@@ -2700,6 +2778,11 @@ impl Layout {
                 } else if let Some(fmp) = fstab_match {
                     (
                         format!("configured in /etc/fstab as a system mount ({fmp})"),
+                        true,
+                    )
+                } else if let Some(ct_target) = crypttab_match {
+                    (
+                        format!("configured in /etc/crypttab ({ct_target})"),
                         true,
                     )
                 } else if is_swap {
@@ -2804,6 +2887,9 @@ impl Layout {
                     let mut dz = d_danger.clone();
                     if v.is_efi() {
                         dz.insert(0, "an EFI System Partition (a computer boots from it)".into());
+                    }
+                    if v.fstype == "crypto_LUKS" {
+                        dz.push("locked encrypted volume (LUKS — contents hidden until unlocked)".into());
                     }
                     if let Some(ref os) = v.contents.os {
                         dz.push(format!("holds an installed system: {os}"));
@@ -3396,4 +3482,113 @@ pub fn smart_detail_rows(d: &Disk) -> Vec<(String, String)> {
     }
     rows.push(("Source".into(), format!("udisks (read-only, {})", s.kind)));
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locked_luks_and_crypttab_and_quoted_fstab_tiers() {
+        let dir = env::temp_dir().join(format!("nfua-diskmgmt-luks-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fstab = dir.join("fstab");
+        let crypttab = dir.join("crypttab");
+        fs::write(
+            &fstab,
+            "UUID=\"QUOTED-EFI\" /efi vfat defaults 0 2\n\
+             /dev/disk/by-uuid/BYUUID-VAR /var ext4 defaults 0 2\n",
+        )
+        .unwrap();
+        fs::write(&crypttab, "cryptroot UUID=\"LUKS-SYS-1\" none luks,discard\n").unwrap();
+
+        let src = Source {
+            lsblk_cmd: None,
+            udisksctl: "true".into(),
+            smart_attrs_dir: None,
+            swaps_path: PathBuf::from("/nonexistent"),
+            explorer_cfg: PathBuf::from("/nonexistent"),
+            protected_path: PathBuf::from("/nonexistent"),
+            keep_path: PathBuf::from("/nonexistent"),
+            root_prefix: String::new(),
+            restart_script: PathBuf::new(),
+            proc_dir: PathBuf::from("/nonexistent"),
+            efivars_dir: PathBuf::from("/nonexistent"),
+            fstab_path: fstab,
+            user: "testuser".into(),
+        };
+
+        let nodes = vec![
+            json!({
+                "name": "sda", "kname": "sda", "path": "/dev/sda", "type": "disk",
+                "size": 500 * GIB, "pttype": "gpt", "log-sec": 512,
+                "children": [
+                    {
+                        "name": "sda1", "kname": "sda1", "path": "/dev/sda1", "type": "part",
+                        "size": 100 * GIB, "fstype": "crypto_LUKS", "uuid": "LUKS-SYS-1",
+                        "mountpoints": [], "start": 2048, "log-sec": 512
+                    }
+                ]
+            }),
+            json!({
+                "name": "sdb", "kname": "sdb", "path": "/dev/sdb", "type": "disk",
+                "size": 500 * GIB, "pttype": "gpt", "log-sec": 512,
+                "children": [
+                    {
+                        "name": "sdb1", "kname": "sdb1", "path": "/dev/sdb1", "type": "part",
+                        "size": 100 * GIB, "fstype": "crypto_LUKS", "uuid": "LUKS-DATA-2",
+                        "mountpoints": [], "start": 2048, "log-sec": 512
+                    }
+                ]
+            }),
+            json!({
+                "name": "sdc", "kname": "sdc", "path": "/dev/sdc", "type": "disk",
+                "size": 500 * GIB, "pttype": "gpt", "log-sec": 512,
+                "children": [
+                    {
+                        "name": "sdc1", "kname": "sdc1", "path": "/dev/sdc1", "type": "part",
+                        "size": 512 * MIB, "fstype": "vfat", "uuid": "QUOTED-EFI",
+                        "mountpoints": [], "start": 2048, "log-sec": 512
+                    },
+                    {
+                        "name": "sdc2", "kname": "sdc2", "path": "/dev/sdc2", "type": "part",
+                        "size": 100 * GIB, "fstype": "ext4", "uuid": "BYUUID-VAR",
+                        "mountpoints": [], "start": 1050624, "log-sec": 512
+                    }
+                ]
+            }),
+        ];
+
+        let layout = Layout::from_nodes(
+            nodes,
+            Vec::new(),
+            HashMap::new(),
+            HashSet::new(),
+            Vec::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            String::new(),
+            UdisksDump::default(),
+            false,
+            &src,
+        )
+        .unwrap();
+        let sda1 = layout.volumes.iter().find(|v| v.uuid == "LUKS-SYS-1").unwrap();
+        assert_eq!(sda1.tier(), SafetyTier::A, "crypttab LUKS must be Tier A even when locked");
+        assert!(sda1.refuse.contains("crypttab"));
+
+        let sdb1 = layout.volumes.iter().find(|v| v.uuid == "LUKS-DATA-2").unwrap();
+        assert_eq!(sdb1.tier(), SafetyTier::B, "other locked LUKS must be at least Tier B");
+        assert!(!sdb1.danger.is_empty());
+
+        let sdc1 = layout.volumes.iter().find(|v| v.uuid == "QUOTED-EFI").unwrap();
+        assert_eq!(sdc1.tier(), SafetyTier::A, "quoted UUID in /etc/fstab must be Tier A");
+
+        let sdc2 = layout.volumes.iter().find(|v| v.uuid == "BYUUID-VAR").unwrap();
+        assert_eq!(sdc2.tier(), SafetyTier::A, "/dev/disk/by-uuid/ in /etc/fstab must be Tier A");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -757,11 +757,7 @@ fn start_open_device(
     state.scan_cancel = Arc::new(AtomicBool::new(false));
     state.scan_gen = state.scan_gen.wrapping_add(1);
     state.busy = Busy::Scan;
-    state.scan_head = if i18n::current_locale() == "uk" {
-        format!("Пошук на {}", dev.name)
-    } else {
-        format!("Looking on {}", dev.name)
-    };
+    state.scan_head = plan::tr_tpl("Looking on {0}", "Пошук на {0}").replace("{0}", &dev.name);
     state.scan_text = i18n::tr("Connecting...").into();
     state.page = Page::Scan;
     state.settings = settings::load();
@@ -862,11 +858,7 @@ fn bundle_caption(b: &crate::media::Bundle) -> String {
         extra.push(format!("+{}", b.files.len() - 1));
     }
     if !b.is_new {
-        extra.push(if i18n::current_locale() == "uk" {
-            "раніше".to_string()
-        } else {
-            "old".to_string()
-        });
+        extra.push(plan::tr_tpl("old", "раніше").to_string());
     }
     if extra.is_empty() {
         b.main.name.clone()
@@ -876,39 +868,61 @@ fn bundle_caption(b: &crate::media::Bundle) -> String {
 }
 
 fn tr_err_ui(msg: &str) -> String {
-    let loc = i18n::current_locale();
-    if loc == "en" {
+    if i18n::current_locale() == "en" {
         return msg.to_string();
     }
     let tr = i18n::tr_dyn(msg);
     if tr != msg {
         return tr.into_owned();
     }
-    if loc == "uk" {
-        match msg {
-            "The phone is not connected any more." => {
-                return "Цей телефон більше не підключено.".to_string();
-            }
-            "The camera is not connected any more." => {
-                return "Цю камеру більше не підключено.".to_string();
-            }
-            "The memory card is not connected any more." => {
-                return "Цю карту пам’яті більше не підключено.".to_string();
-            }
-            "The folder is not connected any more." => {
-                return "Ця тека більше не підключена.".to_string();
-            }
-            "The device is not connected any more." => {
-                return "Цей пристрій більше не підключено.".to_string();
-            }
-            _ => {}
+    match msg {
+        "The phone is not connected any more." => {
+            return plan::tr_tpl(
+                "The phone is not connected any more.",
+                "Цей телефон більше не підключено.",
+            )
+            .to_string();
         }
-        if let Some(rest) = msg.strip_prefix("not deleted: ") {
-            return format!("не видалено: {}", tr_err_ui(rest));
+        "The camera is not connected any more." => {
+            return plan::tr_tpl(
+                "The camera is not connected any more.",
+                "Цю камеру більше не підключено.",
+            )
+            .to_string();
         }
-        if let Some(rest) = msg.strip_prefix("could not remember this import: ") {
-            return format!("не вдалося запам’ятати цей імпорт: {rest}");
+        "The memory card is not connected any more." => {
+            return plan::tr_tpl(
+                "The memory card is not connected any more.",
+                "Цю карту пам\u{2019}яті більше не підключено.",
+            )
+            .to_string();
         }
+        "The folder is not connected any more." => {
+            return plan::tr_tpl(
+                "The folder is not connected any more.",
+                "Ця тека більше не підключена.",
+            )
+            .to_string();
+        }
+        "The device is not connected any more." => {
+            return plan::tr_tpl(
+                "The device is not connected any more.",
+                "Цей пристрій більше не підключено.",
+            )
+            .to_string();
+        }
+        _ => {}
+    }
+    if let Some(rest) = msg.strip_prefix("not deleted: ") {
+        return plan::tr_tpl("not deleted: {0}", "не видалено: {0}")
+            .replace("{0}", &tr_err_ui(rest));
+    }
+    if let Some(rest) = msg.strip_prefix("could not remember this import: ") {
+        return plan::tr_tpl(
+            "could not remember this import: {0}",
+            "не вдалося запам\u{2019}ятати цей імпорт: {0}",
+        )
+        .replace("{0}", rest);
     }
     msg.to_string()
 }
@@ -1228,11 +1242,8 @@ fn render_window(
                         let sub = match state.dev_last_imports.get(&d.id).copied().flatten() {
                             Some(ts) => {
                                 let dt = plan::fmt_datetime_ui(ts);
-                                if i18n::current_locale() == "uk" {
-                                    format!("Останній імпорт {dt}")
-                                } else {
-                                    format!("Last import {dt}")
-                                }
+                                plan::tr_tpl("Last import {0}", "Останній імпорт {0}")
+                                    .replace("{0}", &dt)
                             }
                             None => i18n::tr("Not imported from yet").to_string(),
                         };
@@ -1473,11 +1484,11 @@ fn render_window(
                 .as_ref()
                 .map(|d| d.name.as_str())
                 .unwrap_or_else(|| i18n::tr("Phone"));
-            let lock_state = if i18n::current_locale() == "uk" {
-                format!("{dev_name} · повторна спроба кожні кілька секунд")
-            } else {
-                format!("{dev_name} · trying again every few seconds")
-            };
+            let lock_state = plan::tr_tpl(
+                "{0} · trying again every few seconds",
+                "{0} · повторна спроба кожні кілька секунд",
+            )
+            .replace("{0}", dev_name);
             let ls_w = text.measure_width(&lock_state, 12.0, scale, FontRole::UiRegular);
             let pill_w = (ls_w + s(20)).min(cw);
             let pill_r = Rect::new(cx, cy, pill_w, pill_h);
@@ -1619,42 +1630,33 @@ fn render_window(
                     let photos_cnt = g.bundles.iter().filter(|b| b.kind == "photo").count();
                     let videos_cnt = g.bundles.len() - photos_cnt;
                     let mut kparts = Vec::new();
-                    let is_uk = i18n::current_locale() == "uk";
-                    if is_uk {
-                        if photos_cnt > 0 {
-                            kparts.push(format!("{} фото", plan::fmt_num_u64(photos_cnt as u64)));
-                        }
-                        if videos_cnt > 0 {
-                            kparts.push(format!("{} відео", plan::fmt_num_u64(videos_cnt as u64)));
-                        }
-                    } else {
-                        if photos_cnt > 0 {
-                            kparts.push(plan::plural(photos_cnt, "photo", None));
-                        }
-                        if videos_cnt > 0 {
-                            kparts.push(plan::plural(videos_cnt, "video", None));
-                        }
+                    if photos_cnt > 0 {
+                        kparts.push(if photos_cnt == 1 {
+                            plan::tr_tpl("1 photo", "1 фото").to_string()
+                        } else {
+                            plan::tr_tpl("{0} photos", "{0} фото")
+                                .replace("{0}", &plan::fmt_num_u64(photos_cnt as u64))
+                        });
+                    }
+                    if videos_cnt > 0 {
+                        kparts.push(if videos_cnt == 1 {
+                            plan::tr_tpl("1 video", "1 відео").to_string()
+                        } else {
+                            plan::tr_tpl("{0} videos", "{0} відео")
+                                .replace("{0}", &plan::fmt_num_u64(videos_cnt as u64))
+                        });
                     }
                     let g_new = g.bundles.iter().filter(|b| b.is_new).count();
                     let g_sel = g.bundles.iter().filter(|b| b.selected).count();
                     let g_sz: u64 = g.bundles.iter().map(|b| b.size).sum();
-                    let counts_str = if is_uk {
-                        format!(
-                            "{} · нових: {} · вибрано: {} · {}",
-                            kparts.join(", "),
-                            plan::fmt_num_u64(g_new as u64),
-                            plan::fmt_num_u64(g_sel as u64),
-                            plan::fmt_size_ui(g_sz)
-                        )
-                    } else {
-                        format!(
-                            "{} · {} new · {} selected · {}",
-                            kparts.join(", "),
-                            plan::fmt_num_u64(g_new as u64),
-                            plan::fmt_num_u64(g_sel as u64),
-                            plan::fmt_size_ui(g_sz)
-                        )
-                    };
+                    let counts_str = plan::tr_tpl(
+                        "{0} · {1} new · {2} selected · {3}",
+                        "{0} · нових: {1} · вибрано: {2} · {3}",
+                    )
+                    .replace("{0}", &kparts.join(", "))
+                    .replace("{1}", &plan::fmt_num_u64(g_new as u64))
+                    .replace("{2}", &plan::fmt_num_u64(g_sel as u64))
+                    .replace("{3}", &plan::fmt_size_ui(g_sz));
                     let counts_w = text.measure_width(&counts_str, 12.0, scale, FontRole::UiRegular);
                     let counts_x = (gx_right - counts_w).max(gx + cb_sz + s(60));
 
@@ -1861,13 +1863,12 @@ fn render_window(
 
                         // Top-right crisp media badge (VIDEO / LIVE / OLD)
                         type BadgeSpec<'a> = (&'a str, (u8, u8, u8), (u8, u8, u8));
-                        let is_uk = i18n::current_locale() == "uk";
                         let badge_spec: Option<BadgeSpec<'_>> = if b.kind == "video" {
-                            Some((if is_uk { "ВІДЕО" } else { "VIDEO" }, pal.sidebar, pal.text))
+                            Some((plan::tr_tpl("VIDEO", "ВІДЕО"), pal.sidebar, pal.text))
                         } else if b.live {
-                            Some((if is_uk { "НАЖИВО" } else { "LIVE" }, pal.accent, pal.accent_ink))
+                            Some((plan::tr_tpl("LIVE", "НАЖИВО"), pal.accent, pal.accent_ink))
                         } else if !b.is_new {
-                            Some((if is_uk { "РАНІШЕ" } else { "OLD" }, pal.sidebar, pal.text_dim))
+                            Some((plan::tr_tpl("OLD", "РАНІШЕ"), pal.sidebar, pal.text_dim))
                         } else {
                             None
                         };
@@ -1956,24 +1957,28 @@ fn render_window(
                 let dev_name = &p.device.name;
                 let is_uk = i18n::current_locale() == "uk";
                 let head = if total == 0 {
-                    if is_uk {
-                        format!("Немає фото й відео на {dev_name}")
-                    } else {
-                        format!("No photos or videos on {dev_name}")
-                    }
+                    plan::tr_tpl("No photos or videos on {0}", "Немає фото й відео на {0}")
+                        .replace("{0}", dev_name)
                 } else if new_cnt > 0 {
                     if is_uk {
                         format!(
                             "Знайдено {} на {dev_name}",
                             plan::plural_uk(new_cnt, "новий елемент", "нові елементи", "нових елементів")
                         )
+                    } else if new_cnt == 1 {
+                        plan::tr_tpl("1 new item found on {0}", "Знайдено 1 новий елемент на {0}")
+                            .replace("{0}", dev_name)
                     } else {
-                        format!("{} found on {dev_name}", plan::plural(new_cnt, "new item", None))
+                        plan::tr_tpl(
+                            "{0} new items found on {1}",
+                            "Знайдено {0} нових елементів на {1}",
+                        )
+                        .replace("{0}", &plan::fmt_num_u64(new_cnt as u64))
+                        .replace("{1}", dev_name)
                     }
-                } else if is_uk {
-                    format!("Немає нічого нового на {dev_name}")
                 } else {
-                    format!("Nothing new on {dev_name}")
+                    plan::tr_tpl("Nothing new on {0}", "Немає нічого нового на {0}")
+                        .replace("{0}", dev_name)
                 };
                 surf.draw_text(
                     text,
@@ -1998,15 +2003,38 @@ fn render_window(
                     }
                 } else {
                     match p.last_import {
-                        Some(ts) => format!(
-                            "{} on the device · last import {}",
-                            plan::plural(total, "item", None),
-                            plan::fmt_datetime_ui(ts)
-                        ),
-                        None => format!(
-                            "{} on the device · not imported from before",
-                            plan::plural(total, "item", None)
-                        ),
+                        Some(ts) => {
+                            let dt = plan::fmt_datetime_ui(ts);
+                            if total == 1 {
+                                plan::tr_tpl(
+                                    "1 item on the device · last import {0}",
+                                    "1 елемент на пристрої · останній імпорт {0}",
+                                )
+                                .replace("{0}", &dt)
+                            } else {
+                                plan::tr_tpl(
+                                    "{0} items on the device · last import {1}",
+                                    "{0} елементів на пристрої · останній імпорт {1}",
+                                )
+                                .replace("{0}", &plan::fmt_num_u64(total as u64))
+                                .replace("{1}", &dt)
+                            }
+                        }
+                        None => {
+                            if total == 1 {
+                                plan::tr_tpl(
+                                    "1 item on the device · not imported from before",
+                                    "1 елемент на пристрої · ще не імпортовано",
+                                )
+                                .to_string()
+                            } else {
+                                plan::tr_tpl(
+                                    "{0} items on the device · not imported from before",
+                                    "{0} елементів на пристрої · ще не імпортовано",
+                                )
+                                .replace("{0}", &plan::fmt_num_u64(total as u64))
+                            }
+                        }
                     }
                 };
                 surf.draw_text(
@@ -2178,25 +2206,15 @@ fn render_window(
                 state.hits.btn_import = Rect::new(state.hits.btn_rev_back.x - gap - imp_w, btn_y, imp_w, btn_h);
                 state.hits.btn_options = Rect::new(state.hits.btn_import.x - gap - opt_w, btn_y, opt_w, btn_h);
 
-                let summary = if is_uk {
-                    format!(
-                        "Вибрано {} ({}) · фото до {}, відео до {} · теки «{}»",
-                        plan::fmt_num_u64(sel_cnt as u64),
-                        plan::fmt_size_ui(sel_sz),
-                        settings::short_home(&p.dest.photo),
-                        settings::short_home(&p.dest.video),
-                        state.settings.pattern
-                    )
-                } else {
-                    format!(
-                        "{} selected ({}) · photos to {}, videos to {} · folders named \"{}\"",
-                        plan::fmt_num_u64(sel_cnt as u64),
-                        plan::fmt_size_ui(sel_sz),
-                        settings::short_home(&p.dest.photo),
-                        settings::short_home(&p.dest.video),
-                        state.settings.pattern
-                    )
-                };
+                let summary = plan::tr_tpl(
+                    "{0} selected ({1}) · photos to {2}, videos to {3} · folders named \"{4}\"",
+                    "Вибрано {0} ({1}) · фото до {2}, відео до {3} · теки «{4}»",
+                )
+                .replace("{0}", &plan::fmt_num_u64(sel_cnt as u64))
+                .replace("{1}", &plan::fmt_size_ui(sel_sz))
+                .replace("{2}", &settings::short_home(&p.dest.photo))
+                .replace("{3}", &settings::short_home(&p.dest.video))
+                .replace("{4}", &state.settings.pattern);
                 let max_sum_w = (state.hits.btn_options.x - pad - s(14)).max(s(100));
                 let sum_elided = text.elide_right(&summary, max_sum_w, 12.0, scale, FontRole::UiRegular);
                 let sum_y = if del_visible {
@@ -2372,31 +2390,37 @@ fn render_window(
                 let mut btxt = format!("{}.", importer::capitalize_first(&importer::result_text_ui(res)));
                 if !res.folders.is_empty() {
                     let more = res.folders.len() - 1;
-                    if is_uk {
-                        let extra = if more > 0 {
-                            format!(
-                                " та ще в {}",
-                                plan::plural_uk(more, "іншій теці", "інших теках", "інших теках")
+                    let first_folder = settings::short_home(&res.folders[0]);
+                    if more == 0 {
+                        btxt.push('\n');
+                        btxt.push_str(
+                            &plan::tr_tpl("Saved in {0}", "Збережено в {0}")
+                                .replace("{0}", &first_folder),
+                        );
+                    } else if is_uk {
+                        btxt.push_str(&format!(
+                            "\nЗбережено в {first_folder} та ще в {}",
+                            plan::plural_uk(more, "іншій теці", "інших теках", "інших теках")
+                        ));
+                    } else if more == 1 {
+                        btxt.push('\n');
+                        btxt.push_str(
+                            &plan::tr_tpl(
+                                "Saved in {0} and 1 other folder",
+                                "Збережено в {0} та ще в 1 іншій теці",
                             )
-                        } else {
-                            String::new()
-                        };
-                        btxt.push_str(&format!(
-                            "\nЗбережено в {}{}",
-                            settings::short_home(&res.folders[0]),
-                            extra
-                        ));
+                            .replace("{0}", &first_folder),
+                        );
                     } else {
-                        let extra = if more > 0 {
-                            format!(" and {}", plan::plural(more, "other folder", None))
-                        } else {
-                            String::new()
-                        };
-                        btxt.push_str(&format!(
-                            "\nSaved in {}{}",
-                            settings::short_home(&res.folders[0]),
-                            extra
-                        ));
+                        btxt.push('\n');
+                        btxt.push_str(
+                            &plan::tr_tpl(
+                                "Saved in {0} and {1} other folders",
+                                "Збережено в {0} та ще в {1} інших теках",
+                            )
+                            .replace("{0}", &first_folder)
+                            .replace("{1}", &plan::fmt_num_u64(more as u64)),
+                        );
                     }
                 }
                 let errs = res
@@ -2974,11 +2998,11 @@ pub fn run_gui(device_spec: String, standalone: bool, shot_path: Option<PathBuf>
                         start_open_device(&mut state, d, &thumbs, &tx, wake_wr);
                     } else {
                         state.page = Page::Devices;
-                        state.dev_err = if i18n::current_locale() == "uk" {
-                            format!("Пристрій {spec} не підключено.")
-                        } else {
-                            format!("No device {spec} is connected.")
-                        };
+                        state.dev_err = plan::tr_tpl(
+                            "No device {0} is connected.",
+                            "Пристрій {0} не підключено.",
+                        )
+                        .replace("{0}", &spec);
                         state.message = "no device".into();
                         if !monitor.start() {
                             state.poll_at = Some(Instant::now() + RETRY_INTERVAL);
@@ -2999,10 +3023,22 @@ pub fn run_gui(device_spec: String, standalone: bool, shot_path: Option<PathBuf>
                                 "Поки знайдено {}{suffix}",
                                 plan::plural_uk(n, "фото чи відео", "фото чи відео", "фото й відео")
                             )
+                        } else if n == 1 {
+                            format!(
+                                "{}{suffix}",
+                                plan::tr_tpl(
+                                    "Found 1 photo or video so far",
+                                    "Поки знайдено 1 фото чи відео",
+                                )
+                            )
                         } else {
                             format!(
-                                "Found {} so far{suffix}",
-                                plan::plural(n, "photo or video", Some("photos and videos"))
+                                "{}{suffix}",
+                                plan::tr_tpl(
+                                    "Found {0} photos and videos so far",
+                                    "Поки знайдено {0} фото й відео",
+                                )
+                                .replace("{0}", &plan::fmt_num_u64(n as u64))
                             )
                         };
                         dirty = true;
@@ -3032,10 +3068,13 @@ pub fn run_gui(device_spec: String, standalone: bool, shot_path: Option<PathBuf>
                                 let msg_ui = tr_err_ui(&msg);
                                 state.dev_err = if dname.is_empty() {
                                     msg_ui
-                                } else if i18n::current_locale() == "uk" {
-                                    format!("Не вдалося прочитати {dname}: {msg_ui}")
                                 } else {
-                                    format!("Could not read {dname}: {msg_ui}")
+                                    plan::tr_tpl(
+                                        "Could not read {0}: {1}",
+                                        "Не вдалося прочитати {0}: {1}",
+                                    )
+                                    .replace("{0}", &dname)
+                                    .replace("{1}", &msg_ui)
                                 };
                                 state.message = msg;
                                 spawn_refresh_devices(tx.clone(), wake_wr);
@@ -3047,23 +3086,14 @@ pub fn run_gui(device_spec: String, standalone: bool, shot_path: Option<PathBuf>
                 WorkerMsg::ImportProgress(v) => {
                     if state.page == Page::Progress {
                         let shown = (v.index + 1).min(v.items);
-                        state.prog_text = if i18n::current_locale() == "uk" {
-                            format!(
-                                "Елемент {} із {} · {} з {}",
-                                plan::fmt_num_u64(shown as u64),
-                                plan::fmt_num_u64(v.items as u64),
-                                plan::fmt_size_ui(v.bytes),
-                                plan::fmt_size_ui(v.bytes_total)
-                            )
-                        } else {
-                            format!(
-                                "Item {} of {} · {} of {}",
-                                plan::fmt_num_u64(shown as u64),
-                                plan::fmt_num_u64(v.items as u64),
-                                plan::fmt_size_ui(v.bytes),
-                                plan::fmt_size_ui(v.bytes_total)
-                            )
-                        };
+                        state.prog_text = plan::tr_tpl(
+                            "Item {0} of {1} · {2} of {3}",
+                            "Елемент {0} із {1} · {2} з {3}",
+                        )
+                        .replace("{0}", &plan::fmt_num_u64(shown as u64))
+                        .replace("{1}", &plan::fmt_num_u64(v.items as u64))
+                        .replace("{2}", &plan::fmt_size_ui(v.bytes))
+                        .replace("{3}", &plan::fmt_size_ui(v.bytes_total));
                         state.prog_frac = if v.bytes_total > 0 {
                             (v.bytes as f32 / v.bytes_total as f32).clamp(0.0, 1.0)
                         } else if v.items > 0 {
@@ -4255,11 +4285,7 @@ fn start_import_action(
     state.busy = Busy::Import;
     state.prog_stopping = false;
     thumbs.clear();
-    state.prog_head = if i18n::current_locale() == "uk" {
-        format!("Імпортування з {}", dev.name)
-    } else {
-        format!("Importing from {}", dev.name)
-    };
+    state.prog_head = plan::tr_tpl("Importing from {0}", "Імпортування з {0}").replace("{0}", &dev.name);
     state.prog_text = i18n::tr("Starting...").into();
     state.prog_file.clear();
     state.prog_frac = 0.0;

@@ -604,7 +604,8 @@ pub fn sync_session(enabled: Option<bool>, theme_name: Option<&str>) {
     if pa::sandbox_dir().is_some()
         || paths::in_test()
         || env::var_os("NFUA_SOUND_PACTL").is_some()
-        || env::vars().any(|(k, _)| k.starts_with("CLAUDE"))
+        || nfua_common_rs::agent_gate::current_env_is_agent()
+        || !nfua_common_rs::agent_gate::agent_env_keys().is_empty()
     {
         return;
     }

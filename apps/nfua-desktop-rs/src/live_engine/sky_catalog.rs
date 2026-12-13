@@ -135,11 +135,11 @@ const ORION_STARS: &[SkyStar] = &[
 ];
 
 const ORION_EDGES: &[(usize, usize)] = &[
-    // Primary hourglass + Belt + Sword:
+    // Primary hourglass + Belt + Sword (open legs: Saiph & Rigel are separate feet):
     (2, 0), (2, 1), (0, 1),   // Head & shoulders
     (0, 5), (1, 3),           // Torso waist
     (3, 4), (4, 5),           // Orion's Belt (Mintaka - Alnilam - Alnitak)
-    (5, 6), (3, 7), (6, 7),   // Legs & knees (Saiph & Rigel)
+    (5, 6), (3, 7),           // Legs (Alnitak->Saiph, Mintaka->Rigel)
     (4, 8), (8, 9), (9, 10),  // Orion's Sword & M42
     // Secondary Shield & Raised Club:
     (1, 13), (11, 12), (12, 13), (13, 14), (14, 15), (15, 16),
@@ -201,7 +201,7 @@ const GEMINI_STARS: &[SkyStar] = &[
 ];
 const GEMINI_EDGES: &[(usize, usize)] = &[
     (0, 2), (2, 3), (3, 4), (4, 5), // Castor twin
-    (2, 1),                         // Twins shoulder bridge
+    (0, 1),                         // Twin heads (Castor - Pollux)
     (1, 6), (1, 7), (7, 8), (8, 9), // Pollux twin to Alhena
     (7, 11), (11, 10),              // Pollux lower leg to Alzirr
 ];
@@ -275,7 +275,7 @@ const SCORPIUS_STARS: &[SkyStar] = &[
     star("Lesath", 17.5129, -37.296, 2.69, BlueWhite),  // 14
 ];
 const SCORPIUS_EDGES: &[(usize, usize)] = &[
-    (3, 1), (4, 1), (5, 1), (1, 0), (0, 2), (2, 6), (6, 7),
+    (3, 4), (4, 5), (4, 1), (1, 0), (0, 2), (2, 6), (6, 7),
     (7, 8), (8, 9), (9, 10), (10, 11), (11, 12), (12, 13), (13, 14),
 ];
 
@@ -423,7 +423,7 @@ pub const SKY_CONSTELLATIONS: &[SkyConstellation] = &[
         polar_north: false,
         stars: ORION_STARS,
         edges: ORION_EDGES,
-        primary_edges: 13,
+        primary_edges: 12,
     },
     // Northern frame: Ursa Major (Big Dipper), Ursa Minor (Polaris), Cassiopeia (W), Cygnus (Northern Cross)
     SkyConstellation {

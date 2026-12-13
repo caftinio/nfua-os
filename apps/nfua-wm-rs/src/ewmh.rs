@@ -1,6 +1,7 @@
 //! ICCCM / EWMH plumbing: atoms, `WM_Sn` ownership, root properties and monitor detection.
 
 use crate::geom::Rect;
+use nfua_common_rs::monitor_scale::{LiveMonitor, MonRect};
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::errors::ReplyError;
@@ -40,12 +41,30 @@ x11rb::atom_manager! {
         _NFUA_APP_STARTING,
         // Root CARDINAL (1/0): whether a non-shell, non-hidden fullscreen client is on the current desktop.
         _NFUA_FULLSCREEN_ACTIVE,
+        // Root CARDINAL: `_NET_WM_PID` of the active fullscreen client (`0` when none or unset).
+        _NFUA_FULLSCREEN_PID,
+        // Root CARDINAL: monotonic counter bumped on behind-window stack/geometry changes when
+        // Glass Transparency is enabled and fullscreen_suspend is false.
+        _NFUA_GLASS_BACKDROP_GEN,
+        // Selection owned by `nfua-sessiond` while its XI2 raw key hooks are active.
+        _NFUA_SESSION_RAW_HOOKS,
+        // Root CARDINAL (1/0): set by `nfua-wm` while its XI2 raw watcher is suspended in fullscreen
+        // and lone-Super tap is delegated to `nfua-sessiond`.
+        _NFUA_WM_RAW_SUPER_DELEGATED,
         // Root ClientMessage from `nfua-wm --reload`: read the frame look and the theme again.
         _NFUA_WM_RELOAD,
+        // Root UTF8_STRING: per-monitor scale table (`nfua_common_rs::monitor_scale`).
+        _NFUA_MONITOR_SCALES,
+        // CARDINAL[2] an app sets before map ([version, created pct]) / CARDINAL[3] the WM pushes.
+        _NFUA_DPI_AWARE, _NFUA_WINDOW_SCALE,
+        // RandR output property with the monitor's EDID bytes.
+        EDID,
         _NET_SUPPORTED, _NET_SUPPORTING_WM_CHECK,
         _NET_CLIENT_LIST, _NET_CLIENT_LIST_STACKING, _NET_ACTIVE_WINDOW,
         _NET_NUMBER_OF_DESKTOPS, _NET_CURRENT_DESKTOP, _NET_DESKTOP_NAMES,
         _NET_DESKTOP_GEOMETRY, _NET_DESKTOP_VIEWPORT, _NET_WORKAREA, _NET_SHOWING_DESKTOP,
+        // GTK reads per-monitor `_GTK_WORKAREAS_D<n>` only when this is in `_NET_SUPPORTED`.
+        _GTK_WORKAREAS,
         _NET_CLOSE_WINDOW, _NET_MOVERESIZE_WINDOW, _NET_WM_MOVERESIZE, _NET_RESTACK_WINDOW,
         _NET_REQUEST_FRAME_EXTENTS, _NET_FRAME_EXTENTS,
         _NET_WM_NAME, _NET_WM_DESKTOP, _NET_WM_PID, _NET_WM_USER_TIME, _NET_WM_USER_TIME_WINDOW,
@@ -101,9 +120,14 @@ impl Atoms {
             self._NET_WM_STATE_SKIP_TASKBAR, self._NET_WM_STATE_SKIP_PAGER, self._NET_WM_STATE_HIDDEN,
             self._NET_WM_STATE_FULLSCREEN, self._NET_WM_STATE_ABOVE, self._NET_WM_STATE_BELOW,
             self._NET_WM_STATE_DEMANDS_ATTENTION, self._NET_WM_STATE_FOCUSED,
-            self._NFUA_WM_SNAP_RECT,
+            self._NFUA_WM_SNAP_RECT, self._GTK_WORKAREAS,
         ]
     }
+}
+
+/// `_GTK_WORKAREAS_D<n>` value: `x, y, w, h` of every monitor's workarea, in monitor order.
+pub fn gtk_workareas(areas: &[Rect]) -> Vec<u32> {
+    areas.iter().flat_map(|r| [r.x.max(0) as u32, r.y.max(0) as u32, r.w.max(0) as u32, r.h.max(0) as u32]).collect()
 }
 
 /// Connection plus everything that stays constant for the lifetime of the WM.
@@ -247,6 +271,8 @@ impl Ewmh {
         for p in [
             a._NET_SUPPORTING_WM_CHECK, a._NET_SUPPORTED, a._NET_CLIENT_LIST,
             a._NET_CLIENT_LIST_STACKING, a._NET_ACTIVE_WINDOW, a._NET_WORKAREA, a._NET_SHOWING_DESKTOP,
+            // Without the WM nobody keeps it right: apps fall back to the session scale.
+            a._NFUA_MONITOR_SCALES,
         ] {
             let _ = self.conn.delete_property(self.root, p);
         }
@@ -262,12 +288,36 @@ impl Ewmh {
         );
     }
 
-    pub fn publish_geometry(&self, screen: Rect, workarea: Rect, desktops: u32) {
+    /// `_NET_WORKAREA` (one rectangle over all monitors, EWMH's limit) and, per desktop,
+    /// `_GTK_WORKAREAS_D<n>`: what the docks leave of each monitor, so GTK menus near the bottom
+    /// of a second monitor do not open under its taskbar.
+    pub fn publish_geometry(&self, screen: Rect, workarea: Rect, monitor_areas: &[Rect], desktops: u32) {
         let a = &self.atoms;
         self.set_cardinals(self.root, a._NET_DESKTOP_GEOMETRY, &[screen.w as u32, screen.h as u32]);
         let one = [workarea.x as u32, workarea.y as u32, workarea.w as u32, workarea.h as u32];
         let all: Vec<u32> = (0..desktops).flat_map(|_| one).collect();
         self.set_cardinals(self.root, a._NET_WORKAREA, &all);
+        let per_monitor = gtk_workareas(monitor_areas);
+        for d in 0..desktops {
+            let name = format!("_GTK_WORKAREAS_D{d}");
+            let atom = self.conn.intern_atom(false, name.as_bytes()).ok().and_then(|c| c.reply().ok());
+            if let Some(atom) = atom {
+                self.set_cardinals(self.root, atom.atom, &per_monitor);
+            }
+        }
+    }
+
+    /// Delete `_GTK_WORKAREAS_D<n>` of the desktops in `gone` (their desktops no longer exist), so
+    /// GTK never reads a stale workarea. Atoms that were never made are not made now.
+    pub fn drop_gtk_workareas(&self, gone: std::ops::Range<u32>) {
+        let asked: Vec<_> = gone
+            .map(|d| self.conn.intern_atom(true, format!("_GTK_WORKAREAS_D{d}").as_bytes()).ok())
+            .collect();
+        for reply in asked.into_iter().flatten().filter_map(|c| c.reply().ok()) {
+            if reply.atom != x11rb::NONE {
+                let _ = self.conn.delete_property(self.root, reply.atom);
+            }
+        }
     }
 
     pub fn set_windows(&self, win: Window, prop: u32, vals: &[u32]) {
@@ -315,28 +365,81 @@ impl Ewmh {
 
     /// Active monitors, primary first. Never empty.
     pub fn monitors(&self, screen: Rect) -> Vec<Rect> {
-        let mut mons: Vec<(bool, Rect)> = self
-            .conn
-            .randr_get_monitors(self.root, true)
-            .ok()
-            .and_then(|c| c.reply().ok())
+        self.monitors_named(screen).iter().map(|m| Rect::new(m.rect.x, m.rect.y, m.rect.w, m.rect.h)).collect()
+    }
+
+    /// Active monitors with their names, outputs and EDID identity, primary first, exact mirrors
+    /// once. Never empty. Asks the server once per monitor for its EDID: only on start and RandR
+    /// changes, never per event.
+    pub fn monitors_named(&self, screen: Rect) -> Vec<LiveMonitor> {
+        let reply = self.conn.randr_get_monitors(self.root, true).ok().and_then(|c| c.reply().ok());
+        let mut mons: Vec<LiveMonitor> = reply
             .map(|r| {
                 r.monitors
                     .iter()
                     .filter(|m| m.width > 0 && m.height > 0)
                     .map(|m| {
-                        let r = Rect::new(m.x.into(), m.y.into(), m.width.into(), m.height.into());
-                        (m.primary, r)
+                        let output = m.outputs.first().copied();
+                        LiveMonitor {
+                            name: self.atom_name(m.name).unwrap_or_default(),
+                            rect: MonRect::new(m.x.into(), m.y.into(), m.width.into(), m.height.into()),
+                            primary: m.primary,
+                            output: output.and_then(|o| self.output_name(o)),
+                            edid_key: output.and_then(|o| self.output_edid_key(o)),
+                        }
                     })
                     .collect()
             })
             .unwrap_or_default();
-        mons.sort_by_key(|(primary, _)| !primary);
-        let mut out: Vec<Rect> = mons.into_iter().map(|(_, r)| r).collect();
-        out.dedup(); // mirrored outputs
-        if out.is_empty() {
-            out.push(screen);
+        qualify_twins(&mut mons);
+        mons.sort_by_key(|m| !m.primary);
+        let mut seen: Vec<MonRect> = Vec::with_capacity(mons.len());
+        mons.retain(|m| {
+            let fresh = !seen.contains(&m.rect); // mirrored outputs
+            seen.push(m.rect);
+            fresh
+        });
+        if mons.is_empty() {
+            mons.push(LiveMonitor {
+                name: "screen".into(),
+                rect: MonRect::new(screen.x, screen.y, screen.w, screen.h),
+                primary: true,
+                ..LiveMonitor::default()
+            });
         }
-        out
+        mons
+    }
+
+    fn atom_name(&self, atom: u32) -> Option<String> {
+        let r = self.conn.get_atom_name(atom).ok()?.reply().ok()?;
+        Some(String::from_utf8_lossy(&r.name).into_owned()).filter(|n| !n.is_empty())
+    }
+
+    fn output_name(&self, output: randr::Output) -> Option<String> {
+        let r = self.conn.randr_get_output_info(output, 0).ok()?.reply().ok()?;
+        Some(String::from_utf8_lossy(&r.name).into_owned()).filter(|n| !n.is_empty())
+    }
+
+    fn output_edid_key(&self, output: randr::Output) -> Option<String> {
+        let r = self
+            .conn
+            .randr_get_output_property(output, self.atoms.EDID, AtomEnum::ANY, 0, 256, false, false)
+            .ok()?
+            .reply()
+            .ok()?;
+        nfua_common_rs::edid::edid_key(&r.data)
+    }
+}
+
+/// Two identical panels share an EDID key: theirs get the output (else monitor) name appended, the
+/// same way Settings stores them (see `nfua_common_rs::edid::qualify_duplicate_keys`), so each keeps
+/// its own scale. Done over every active monitor, mirrors included, as Settings sees them.
+pub fn qualify_twins(mons: &mut [LiveMonitor]) {
+    let mut keys: Vec<Option<String>> = mons.iter().map(|m| m.edid_key.clone()).collect();
+    let places: Vec<String> = mons.iter().map(|m| m.output.clone().unwrap_or_else(|| m.name.clone())).collect();
+    let places: Vec<&str> = places.iter().map(String::as_str).collect();
+    nfua_common_rs::edid::qualify_duplicate_keys(&mut keys, &places);
+    for (m, k) in mons.iter_mut().zip(keys) {
+        m.edid_key = k;
     }
 }

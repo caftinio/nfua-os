@@ -60,6 +60,9 @@ fn spawn_detached(args: &[&str]) {
 
 /// Start the watcher for the currently active Game Mode (exact parity with `run.py:start_watcher`).
 pub fn start_watcher() {
+    if cfg!(test) {
+        return;
+    }
     if !core::read_state()
         .get("on")
         .and_then(Value::as_bool)
@@ -690,6 +693,24 @@ pub fn key_table() -> KeyTable {
     kt
 }
 
+/// Recover stale `on: true` state on daemon startup when no live watcher process exists:
+/// disengage Game Mode and explicitly thaw any `SIGSTOP`-stopped apps.
+pub fn recover_stale_on_state() -> bool {
+    let st = core::read_state();
+    let stale_on = st.get("on").and_then(Value::as_bool).unwrap_or(false)
+        && !core::watcher_alive(Some(&st));
+    if !stale_on {
+        return false;
+    }
+    if core::may_act() {
+        let _ = core::off("watcher missing at daemon start", false);
+        let empty_pids = BTreeSet::new();
+        let empty_units = BTreeSet::new();
+        let _ = core::thaw_stopped_apps(None, None, &empty_pids, &empty_units, &[]);
+    }
+    true
+}
+
 pub fn daemon_main() -> i32 {
     i18n::reload_active_locale();
     let sock = ipc::socket_path(core::APP, false);
@@ -711,6 +732,7 @@ pub fn daemon_main() -> i32 {
     };
 
     sys::install_signal_handlers(&[sys::SIGTERM, sys::SIGINT, sys::SIGHUP]);
+    let _ = recover_stale_on_state();
     let mut locale_watcher = FileWatcher::new(&[i18n::locale_file()]).ok();
     let mut kt = key_table();
     let mut scan = AutoScan::new();
@@ -770,6 +792,7 @@ pub fn daemon_main() -> i32 {
                 let r = core::on(None, None, false);
                 if r.get("on").and_then(Value::as_bool).unwrap_or(false) {
                     owned_on = true;
+                    start_watcher();
                 }
                 return Some(serde_json::to_string(&r).unwrap_or_else(|_| "{}".into()));
             }
@@ -781,6 +804,9 @@ pub fn daemon_main() -> i32 {
             if trimmed == "TOGGLE" {
                 let r = core::toggle(false);
                 owned_on = r.get("on").and_then(Value::as_bool).unwrap_or(false);
+                if owned_on {
+                    start_watcher();
+                }
                 return Some(serde_json::to_string(&r).unwrap_or_else(|_| "{}".into()));
             }
             if trimmed == "LIST" {
@@ -859,6 +885,7 @@ pub fn daemon_main() -> i32 {
                         let r = core::on(None, None, false);
                         if r.get("on").and_then(Value::as_bool).unwrap_or(false) {
                             owned_on = true;
+                            start_watcher();
                             feedback::show(&r, None);
                         }
                     }
@@ -909,4 +936,19 @@ pub fn daemon_main() -> i32 {
         let _ = focus::disengage();
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn daemon_main_spawns_watcher_and_recovers_stale_on_state() {
+        let src = include_str!("guard.rs");
+        let daemon = src.split("pub fn daemon_main() -> i32 {").nth(1).unwrap();
+        let daemon = &daemon[..daemon.find("#[cfg(test)]").unwrap()];
+        assert!(daemon.contains("recover_stale_on_state()"));
+        assert!(
+            daemon.matches("start_watcher();").count() >= 3,
+            "ON, TOGGLE, and auto_on must all spawn start_watcher()"
+        );
+    }
 }

@@ -1,7 +1,7 @@
 //! `.deb` & `.AppImage` inspection, pure-Rust SHA-256, and `io.github.nfuaos.Install1`
 //! D-Bus polkit helper bridge.
 //!
-//! Strictly refuses any privileged D-Bus write call inside automation sessions (`CLAUDE*` etc.).
+//! Strictly refuses any privileged D-Bus write call inside automation sessions (agent-session env).
 
 use std::collections::HashMap;
 use std::env;
@@ -1338,6 +1338,62 @@ pub enum HelperSignal {
     Output(String),
     /// A package asks something while it is set up (`questions` = the helper's JSON list).
     Question { qid: String, questions: String },
+    /// Byte counts of the helper's parallel download (Install1 1.4+).
+    Transfer(TransferInfo),
+}
+
+/// One `Transfer` signal: real bytes on disk, the rate over the last second, files.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TransferInfo {
+    pub done: u64,
+    pub total: u64,
+    pub rate: u64,
+    pub eta: Option<u64>,
+    pub files_done: u64,
+    pub files_total: u64,
+    pub workers: u64,
+}
+
+impl TransferInfo {
+    /// The signal's JSON; `None` when it is not an object.
+    pub fn parse(text: &str) -> Option<Self> {
+        let v: Value = serde_json::from_str(text).ok()?;
+        let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+        v.is_object().then(|| Self {
+            done: n("done"),
+            total: n("total"),
+            rate: n("rate"),
+            eta: v.get("eta").and_then(Value::as_u64),
+            files_done: n("files_done"),
+            files_total: n("files_total"),
+            workers: n("workers"),
+        })
+    }
+
+    pub fn percent(&self) -> f32 {
+        if self.total == 0 { 0.0 } else { (self.done as f64 * 100.0 / self.total as f64).min(100.0) as f32 }
+    }
+
+    /// `Downloading 12 of 40 · 312.4 of 820.1 MB · 38.2 MB/s · 13 s left` in the active language.
+    pub fn status(&self) -> String {
+        self.status_for(nfua_common_rs::i18n::current_locale())
+    }
+
+    /// The status line for `locale`.
+    pub fn status_for(&self, locale: &str) -> String {
+        let mb = |b: u64| format!("{:.1}", b as f64 / 1e6);
+        let tr = |en| crate::strings::tr_dyn_locale(locale, en);
+        let mut t = tr("Downloading {files_done} of {files_total} · {done} of {total} MB · {rate} MB/s")
+            .replace("{files_done}", &self.files_done.to_string())
+            .replace("{files_total}", &self.files_total.to_string())
+            .replace("{done}", &mb(self.done))
+            .replace("{total}", &mb(self.total))
+            .replace("{rate}", &mb(self.rate));
+        if let Some(e) = self.eta {
+            t.push_str(&tr(" · {eta} s left").replace("{eta}", &e.to_string()));
+        }
+        t
+    }
 }
 
 /// Parse one GVariant tuple item list from `gdbus monitor` (single-quoted strings and numbers).
@@ -1435,6 +1491,7 @@ pub fn parse_gdbus_signal_line(line: &str, expected_token: &str) -> Option<Helpe
             qid: args[1].clone(),
             questions: args[2].clone(),
         }),
+        "Transfer" if args.len() >= 2 => TransferInfo::parse(&args[1]).map(HelperSignal::Transfer),
         _ => None,
     }
 }

@@ -19,6 +19,7 @@ use nfua_common_rs::context_menu::{show_context_menu_with_expose, MenuItem};
 use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::ipc::{self, InstanceLock, LineServer};
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::shm_surface::{
     PhysicalKeys, ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_UP,
 };
@@ -33,9 +34,10 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConnectionExt, EventMask};
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, EventMask, PropMode};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 const XK_F1: u32 = 0xffbe;
 const XK_F5: u32 = 0xffc2;
@@ -68,9 +70,9 @@ pub(crate) fn security_policy_copy(uk: bool) -> (&'static str, &'static str, &'s
         )
     } else {
         (
-            "Private subnets & SMB signing",
-            "Samba restricts connections to private IP ranges via hosts allow; Public network blocking also depends on an active firewall profile. Mandatory SMB 2/3 signing is not enforced here — smb.conf defaults apply.",
-            "Private IPs · Default signing",
+            i18n::tr("Private subnets & SMB signing"),
+            i18n::tr("Samba restricts connections to private IP ranges via hosts allow; Public network blocking also depends on an active firewall profile. Mandatory SMB 2/3 signing is not enforced here — smb.conf defaults apply."),
+            i18n::tr("Private IPs · Default signing"),
         )
     }
 }
@@ -79,7 +81,7 @@ pub(crate) fn file_sharing_copy(uk: bool) -> &'static str {
     if uk {
         "Запускати сервер Samba (smbd) з обмеженням hosts allow до приватних IP-діапазонів і оновлювати правила брандмауера для профілю Private під час збереження."
     } else {
-        "Run the Samba server (smbd) restricted to private IP ranges via hosts allow and update Private-profile firewall rules when saved."
+        i18n::tr("Run the Samba server (smbd) restricted to private IP ranges via hosts allow and update Private-profile firewall rules when saved.")
     }
 }
 
@@ -104,15 +106,13 @@ pub fn build_save_plan(
     }
     if wanted.filesharing != initial.filesharing {
         steps.push(SaveStep::RootBool("SetFileSharing", wanted.filesharing));
+        if Some(wanted.filesharing) != fw_allowed {
+            steps.push(SaveStep::FirewallFileSharing(wanted.filesharing));
+        }
     }
     if wanted.discovery != initial.discovery {
         steps.push(SaveStep::RootBool("SetDiscovery", wanted.discovery));
-    }
-    if wanted.filesharing != initial.filesharing || wanted.discovery != initial.discovery {
-        let want_fw = wanted.filesharing || wanted.discovery;
-        if Some(want_fw) != fw_allowed {
-            steps.push(SaveStep::Firewall(want_fw));
-        }
+        steps.push(SaveStep::FirewallDiscovery(wanted.discovery));
     }
     steps
 }
@@ -291,7 +291,7 @@ impl CplState {
         let fw_allowed = self.fw_state.as_ref().and_then(FirewallState::allowed_opt);
         build_save_plan(w, i, fw_allowed)
             .iter()
-            .any(|s| matches!(s, SaveStep::RootBool(..) | SaveStep::Firewall(..)))
+            .any(|s| matches!(s, SaveStep::RootBool(..) | SaveStep::FirewallFileSharing(..) | SaveStep::FirewallDiscovery(..)))
     }
 
     fn root_allowed(&self) -> bool {
@@ -321,39 +321,38 @@ impl CplState {
 
     fn password_note(&self) -> (String, &'static str) {
         let user = shares::me();
-        let uk = i18n::current_locale() == "uk";
         match &self.svc {
             None => (
-                if uk {
-                    format!("Мережевий пароль для {user}: невідомо (системний помічник не встановлено).")
-                } else {
-                    format!("Network password for {user}: unknown (system helper not installed).")
-                },
+                dialogs::tr_tpl(
+                    "Network password for {0}: unknown (system helper not installed).",
+                    "Мережевий пароль для {0}: невідомо (системний помічник не встановлено).",
+                )
+                .replace("{0}", &user),
                 i18n::tr("Set password..."),
             ),
             Some(s) => match s.has_password {
                 None => (
-                    if uk {
-                        format!("Мережевий пароль для {user}: невідомо (Samba не встановлено).")
-                    } else {
-                        format!("Network password for {user}: unknown (Samba not installed).")
-                    },
+                    dialogs::tr_tpl(
+                        "Network password for {0}: unknown (Samba not installed).",
+                        "Мережевий пароль для {0}: невідомо (Samba не встановлено).",
+                    )
+                    .replace("{0}", &user),
                     i18n::tr("Set password..."),
                 ),
                 Some(true) => (
-                    if uk {
-                        format!("Мережевий пароль для {user}: налаштовано (інші ПК входять як {user}).")
-                    } else {
-                        format!("Network password for {user}: configured (other PCs sign in as {user}).")
-                    },
+                    dialogs::tr_tpl(
+                        "Network password for {0}: configured (other PCs sign in as {0}).",
+                        "Мережевий пароль для {0}: налаштовано (інші ПК входять як {0}).",
+                    )
+                    .replace("{0}", &user),
                     i18n::tr("Change password..."),
                 ),
                 Some(false) => (
-                    if uk {
-                        format!("Мережевий пароль для {user}: ще не задано.")
-                    } else {
-                        format!("Network password for {user}: not set yet.")
-                    },
+                    dialogs::tr_tpl(
+                        "Network password for {0}: not set yet.",
+                        "Мережевий пароль для {0}: ще не задано.",
+                    )
+                    .replace("{0}", &user),
                     i18n::tr("Set password..."),
                 ),
             },
@@ -397,17 +396,13 @@ impl CplState {
         }
         if !self.fw_errors.is_empty() {
             let errs = self.fw_errors.join(" ");
-            let msg = if i18n::current_locale() == "uk" {
-                format!(
-                    "Параметри спільного доступу збережено, але брандмауер не оновлено: {errs} \
-                     Дозвольте «Спільний доступ до файлів і принтерів» у Брандмауері NFUA, щоб інші ПК могли підключатися."
-                )
-            } else {
-                format!(
-                    "Sharing settings were saved, but the firewall wasn't updated: {errs} \
-                     Allow File and Printer Sharing in NFUA Firewall so other PCs can connect."
-                )
-            };
+            let msg = dialogs::tr_tpl(
+                "Sharing settings were saved, but the firewall wasn't updated: {0} \
+                 Allow File and Printer Sharing in NFUA Firewall so other PCs can connect.",
+                "Параметри спільного доступу збережено, але брандмауер не оновлено: {0} \
+                 Дозвольте «Спільний доступ до файлів і принтерів» у Брандмауері NFUA, щоб інші ПК могли підключатися.",
+            )
+            .replace("{0}", &errs);
             out.push((BannerKind::Warn, msg));
         }
         out
@@ -490,7 +485,7 @@ fn format_shared_folders_count(n: usize) -> String {
         };
         format!("{n} {noun}")
     } else {
-        format!("{n} Shared Folders")
+        dialogs::tr_tpl("{0} Shared Folders", "{0} спільних тек").replace("{0}", &n.to_string())
     }
 }
 
@@ -911,11 +906,11 @@ pub(crate) fn render_cpl_frame(
             let sw_h = px(22, scale);
 
             let uk = i18n::current_locale() == "uk";
-            let disc_desc = if uk {
-                format!("Зробити {host} видимим для інших комп'ютерів у локальній мережі через wsdd.")
-            } else {
-                format!("Make {host} visible to other computers on your local network using wsdd.")
-            };
+            let disc_desc = dialogs::tr_tpl(
+                "Make {0} visible to other computers on your local network using wsdd.",
+                "Зробити {0} видимим для інших комп'ютерів у локальній мережі через wsdd.",
+            )
+            .replace("{0}", host);
             let fs_desc = file_sharing_copy(uk);
             let prot_desc = i18n::tr("Require account login to access shared folders — recommended.");
             let (pw_txt, pw_lbl) = st.password_note();
@@ -923,17 +918,12 @@ pub(crate) fn render_cpl_frame(
             let pw_bh = px(26, scale);
             let pw_tw = (inner_w - pw_bw - px(12, scale)).max(px(120, scale));
             let pw_sub_h = widgets::measure_wrapped_height(text, pw_tw, &pw_txt, 11.5, scale, FontRole::UiRegular).max(pw_bh) + px(14, scale);
-            let pub_desc = if uk {
-                format!(
-                    "Надати спільний доступ до ~/Public як \\\\{host}\\{} для швидкого обміну файлами в мережі.",
-                    shares::PUBLIC_NAME
-                )
-            } else {
-                format!(
-                    "Share ~/Public as \\\\{host}\\{} for quick drop-box access on your network.",
-                    shares::PUBLIC_NAME
-                )
-            };
+            let pub_desc = dialogs::tr_tpl(
+                "Share ~/Public as \\\\{0}\\{1} for quick drop-box access on your network.",
+                "Надати спільний доступ до ~/Public як \\\\{0}\\{1} для швидкого обміну файлами в мережі.",
+            )
+            .replace("{0}", host)
+            .replace("{1}", shares::PUBLIC_NAME);
             let (iso_title, iso_desc, iso_badge_lbl) = security_policy_copy(uk);
             let iso_badge_w = widgets::measure_pill_width(text, iso_badge_lbl, true, scale);
             let iso_tw = (cw - pad_i * 2 - iso_badge_w - px(16, scale)).max(px(120, scale));
@@ -1733,7 +1723,22 @@ pub fn run_advanced_settings(
     expand: Option<&str>,
     keys_table: &KeyTable,
 ) -> i32 {
-    let scale = ctx.scale;
+    let store = WindowGeomStore::for_app(shares::ID).ok();
+    let fallback_scale = ctx.scale;
+    let place_hint = if ctx.shot_path.is_none() {
+        store
+            .as_ref()
+            .and_then(|s| s.load("main", fallback_scale))
+            .map(|g| (g.x + g.w as i32 / 2, g.y + g.h as i32 / 2))
+    } else {
+        None
+    };
+    let mut scale = if shares::env_opt("SCALE").is_some() {
+        fallback_scale
+    } else {
+        WindowScale::guess(conn, screen_num, place_hint)
+    };
+    ctx.scale = scale;
     let sock_path = ipc::socket_path(shares::APP, false);
     let mut _inst_lock: Option<InstanceLock> = None;
     let mut line_server: Option<LineServer> = None;
@@ -1775,7 +1780,6 @@ pub fn run_advanced_settings(
     let min_w = px(560, scale) as u32;
     let min_h = px(420, scale) as u32;
 
-    let store = WindowGeomStore::for_app(shares::ID).ok();
     let screen = &conn.setup().roots[screen_num];
     let cx = ((screen.width_in_pixels as i32) - (def_w as i32)) / 2;
     let cy = ((screen.height_in_pixels as i32) - (def_h as i32)) / 2;
@@ -1806,6 +1810,7 @@ pub fn run_advanced_settings(
     window_geom::set_window_title(conn, win.window, i18n::tr("Network & Folder Sharing"));
     window_geom::set_wm_class(conn, win.window, shares::APP, "NfuaSharing");
     icons::set_window_icon(conn, win.window, &mut ctx.icons);
+    let mut win_scale = WindowScale::attach(conn, win.root, win.window, scale);
 
     let mut surf = ShmSurface::new(conn);
     let keys = PhysicalKeys::from_connection(conn);
@@ -1904,17 +1909,11 @@ pub fn run_advanced_settings(
                 st.fw_errors = outcome.fw_errors.clone();
                 st.reload();
                 if !outcome.errors.is_empty() {
-                    let msg = if i18n::current_locale() == "uk" {
-                        format!(
-                            "Не всі зміни вдалося зберегти.\n\n{}",
-                            outcome.errors.join("\n")
-                        )
-                    } else {
-                        format!(
-                            "Not every change was saved.\n\n{}",
-                            outcome.errors.join("\n")
-                        )
-                    };
+                    let msg = dialogs::tr_tpl(
+                        "Not every change was saved.\n\n{0}",
+                        "Не всі зміни вдалося зберегти.\n\n{0}",
+                    )
+                    .replace("{0}", &outcome.errors.join("\n"));
                     let mut repaint = || {
                         let _ = surf.present(conn, win.window, win.gc, win.depth);
                     };
@@ -2012,6 +2011,32 @@ pub fn run_advanced_settings(
 
         // Drain X11 events
         while let Some(ev) = ctx.poll_event(conn) {
+            if let Some(ch) = win_scale.on_event(conn, &ev) {
+                let ratio = if ch.old > 0.0 { ch.new / ch.old } else { 1.0 };
+                scale = ch.new;
+                ctx.scale = scale;
+                ctx.icons.clear();
+                cursors.release(conn);
+                cursors = CursorManager::new(conn, screen_num, scale);
+                let min_w = px(560, scale) as u32;
+                let min_h = px(420, scale) as u32;
+                let mut hints = [0u32; 18];
+                hints[0] = 1 << 4; // PMinSize
+                hints[5] = min_w;
+                hints[6] = min_h;
+                let _ = conn.change_property32(
+                    PropMode::REPLACE,
+                    win.window,
+                    AtomEnum::WM_NORMAL_HINTS,
+                    AtomEnum::WM_SIZE_HINTS,
+                    &hints,
+                );
+                scroll_y = ((scroll_y as f32) * ratio).round().max(0.0) as i32;
+                dragging_sb = false;
+                hover_mx = -1;
+                hover_my = -1;
+                dirty = true;
+            }
             match ev {
                 Event::Expose(e) if e.window == win.window => {
                     let _ = surf.present(conn, win.window, win.gc, win.depth);
@@ -2464,8 +2489,14 @@ pub fn run_advanced_settings(
             }
             dirty = true;
         }
+        if should_quit {
+            break 'ev;
+        }
         if dirty {
             hit = render(&mut surf, ctx, &st, cur_w, cur_h, &mut scroll_y, hover_mx, hover_my);
+        }
+        if should_quit {
+            break 'ev;
         }
 
         // Sleep until X11, the IPC socket, the theme watch or the next deadline wakes us:

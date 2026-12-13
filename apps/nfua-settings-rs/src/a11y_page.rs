@@ -4,11 +4,11 @@
 //! ORCA_APT_PACKAGES, apply_config_to_gate, daltonize_rgb, load_from, save_to,
 //! semantic_status_colors}` into Settings with strict sandbox/test guards so tests
 //! and automation sessions never read or mutate real `$HOME/.config/nfua/shell/a11y.json`
-//! or launch `pkexec` package installs.
+//! or start package installs. The optional Orca pack installs through the root helper
+//! `io.github.nfuaos.Install1` ([`crate::pkg_install`]): no terminal, no `pkexec`, no `sudo`.
 
 use std::env;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use nfua_common_rs::a11y::color_vision::Rgb;
 use nfua_common_rs::a11y::{
@@ -18,6 +18,7 @@ use nfua_common_rs::a11y::{
 use nfua_common_rs::paths;
 
 use crate::backends;
+use crate::pkg_install::{install_packages, PkgError, PkgOps, Stage};
 
 /// One preview swatch entry `(name, original_rgb, corrected_rgb)`.
 pub type PreviewSwatch = (&'static str, Rgb, Rgb);
@@ -141,7 +142,7 @@ pub fn save_config(cfg: &A11yConfig) -> Result<A11ySaveOutcome, String> {
 }
 
 /// Persist `cfg` into `path` via [`nfua_common_rs::a11y::save_to`] and refresh the fast gate.
-/// Strictly refuses writes outside temp paths during tests / `CLAUDE*` / automation sessions.
+/// Strictly refuses writes outside temp paths during tests / agent / automation sessions.
 pub fn save_config_to(path: &Path, cfg: &A11yConfig) -> Result<A11ySaveOutcome, String> {
     let normalized = A11yConfig {
         speech_rate: cfg.clamped_speech_rate(),
@@ -171,74 +172,47 @@ pub fn is_orca_installed() -> bool {
     command_exists_on_path("orca")
 }
 
-/// Build the terminal + `pkexec apt-get install -y` command `(program, args)` for Orca.
-pub fn build_orca_install_command_with<F>(has_bin: F) -> (String, Vec<String>)
-where
-    F: Fn(&str) -> bool,
-{
-    let pkgs = ORCA_APT_PACKAGES.join(" ");
-    let shell_cmd = format!(
-        "pkexec sh -c 'apt-get update && apt-get install -y \"$@\"' _ {pkgs}; \
-         rc=$?; echo; if [ $rc -eq 0 ]; then echo 'Orca screen reader installed.'; \
-         else echo \"Install exited with status $rc.\"; fi; \
-         printf 'Press Enter to close...'; read _"
-    );
-    for term in ["xfce4-terminal", "x-terminal-emulator", "konsole", "gnome-terminal"] {
-        if has_bin(term) {
-            let args = match term {
-                "gnome-terminal" => vec![
-                    "--title=NFUA OS — Orca Screen Reader Install".to_string(),
-                    "--".to_string(),
-                    "sh".to_string(),
-                    "-c".to_string(),
-                    shell_cmd,
-                ],
-                "xfce4-terminal" => vec![
-                    "-T".to_string(),
-                    "NFUA OS — Orca Screen Reader Install".to_string(),
-                    "-x".to_string(),
-                    "sh".to_string(),
-                    "-c".to_string(),
-                    shell_cmd,
-                ],
-                _ => vec!["-e".to_string(), "sh".to_string(), "-c".to_string(), shell_cmd],
-            };
-            return (term.to_string(), args);
-        }
+/// One-line reason shown by the package helper (and in its restore point list).
+pub const ORCA_INSTALL_NOTE: &str = "Orca screen reader (from Settings)";
+
+/// The dry-run text when this session must not install anything (tests, sandbox, automation
+/// sessions), else `None`. Checked before any bus connection exists.
+pub fn orca_install_gate() -> Option<String> {
+    if cfg!(test) || backends::is_sandboxed() || paths::in_test() || paths::in_automation() {
+        Some(format!(
+            "Dry-run: would ask the package helper to install {}.",
+            ORCA_APT_PACKAGES.join(" ")
+        ))
+    } else {
+        None
     }
-    let mut args = vec!["apt-get".to_string(), "install".to_string(), "-y".to_string()];
-    args.extend(ORCA_APT_PACKAGES.iter().map(|p| (*p).to_string()));
-    ("pkexec".to_string(), args)
 }
 
-/// Launch a terminal + `pkexec apt-get install -y` flow for [`ORCA_APT_PACKAGES`].
-/// Strictly blocked / dry-run in `cfg!(test)`, `CLAUDE*`, and automation sessions.
-pub fn install_orca_screen_reader() -> Result<String, String> {
-    if cfg!(test) || backends::is_sandboxed() || paths::in_test() || paths::in_automation() {
-        return Ok(format!(
-            "Dry-run: would run `pkexec apt-get install -y {}`.",
-            ORCA_APT_PACKAGES.join(" ")
-        ));
-    }
+/// Install [`ORCA_APT_PACKAGES`] through `pkg` (the root helper `io.github.nfuaos.Install1`:
+/// polkit password, restore point, stale package lists refreshed once). Blocks; run it on a
+/// worker thread.
+pub fn install_orca_with(pkg: &dyn PkgOps, stage: &mut dyn FnMut(Stage)) -> Result<(), PkgError> {
+    install_packages(pkg, ORCA_APT_PACKAGES, ORCA_INSTALL_NOTE, stage)
+}
 
-    let (prog, args) = build_orca_install_command_with(command_exists_on_path);
-    match Command::new(&prog)
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(mut child) => {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-            Ok(format!(
-                "Opened installer for Orca screen reader ({}).",
-                ORCA_APT_PACKAGES.join(", ")
-            ))
-        }
-        Err(e) => Err(format!("Could not start {prog}: {e}")),
+/// Status text for a running Orca install (English; the banner translates it).
+pub fn orca_stage_text(stage: Stage) -> String {
+    match stage {
+        Stage::Authorizing => "Waiting for the administrator password to install Orca…".into(),
+        Stage::Checking => "Preparing the Orca screen reader installation…".into(),
+        Stage::Refreshing => "Refreshing the package lists…".into(),
+        Stage::Downloading(p) => format!("Downloading the Orca screen reader: {}%", p.round() as u32),
+        Stage::Installing(p) => format!("Installing the Orca screen reader: {}%", p.round() as u32),
+    }
+}
+
+/// The banner after the install finished, or `None` when the user closed the password dialog
+/// (nothing to report then). `true` = success.
+pub fn orca_result_text(res: &Result<(), PkgError>) -> Option<(bool, String)> {
+    match res {
+        Ok(()) => Some((true, "Orca screen reader installed.".into())),
+        Err(e) if e.dismissed() => None,
+        Err(e) => Some((false, format!("Could not install the Orca screen reader: {}", e.summary()))),
     }
 }
 
@@ -353,34 +327,51 @@ mod tests {
     }
 
     #[test]
-    fn orca_install_command_and_dry_run_guard() {
-        let (prog, args) = build_orca_install_command_with(|bin| bin == "xfce4-terminal");
-        assert_eq!(prog, "xfce4-terminal");
-        let cmd_str = args.last().unwrap();
-        assert!(cmd_str.contains("pkexec"));
-        assert!(cmd_str.contains("apt-get install -y"));
-        for pkg in ORCA_APT_PACKAGES {
-            assert!(cmd_str.contains(pkg), "missing package {pkg}");
+    fn orca_installs_through_the_package_helper_only() {
+        use std::cell::RefCell;
+        struct Fake {
+            answers: RefCell<Vec<Result<(), PkgError>>>,
+            seen: RefCell<Vec<(Vec<String>, String)>>,
         }
-
-        let (fb_prog, fb_args) = build_orca_install_command_with(|_| false);
-        assert_eq!(fb_prog, "pkexec");
+        impl PkgOps for Fake {
+            fn install(&self, packages: &[&str], note: &str, p: &mut dyn FnMut(&str, f64)) -> Result<(), PkgError> {
+                self.seen.borrow_mut().push((packages.iter().map(|s| s.to_string()).collect(), note.to_string()));
+                p("download", 25.0);
+                p("install", 90.0);
+                self.answers.borrow_mut().remove(0)
+            }
+            fn refresh(&self, _: &mut dyn FnMut(&str, f64)) -> Result<(), PkgError> {
+                Ok(())
+            }
+        }
+        let fake = Fake { answers: RefCell::new(vec![Ok(())]), seen: RefCell::default() };
+        let mut texts = Vec::new();
+        let res = install_orca_with(&fake, &mut |st| texts.push(orca_stage_text(st)));
+        assert_eq!(res, Ok(()));
+        let (pkgs, note) = fake.seen.borrow()[0].clone();
+        assert_eq!(pkgs, ORCA_APT_PACKAGES.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(note, ORCA_INSTALL_NOTE);
         assert_eq!(
-            fb_args,
-            vec![
-                "apt-get",
-                "install",
-                "-y",
-                "orca",
-                "speech-dispatcher",
-                "espeak-ng",
-                "at-spi2-core",
+            texts,
+            [
+                "Waiting for the administrator password to install Orca…",
+                "Downloading the Orca screen reader: 25%",
+                "Installing the Orca screen reader: 90%",
             ]
         );
+        assert_eq!(orca_result_text(&res), Some((true, "Orca screen reader installed.".into())));
 
-        let dry = install_orca_screen_reader().expect("dry run in tests");
+        // A closed password dialog stays silent; real failures say why.
+        let dismissed = crate::pkg_install::error_from_reply("io.github.nfuaos.Install1.Error.Dismissed", "x");
+        assert_eq!(orca_result_text(&Err(dismissed)), None);
+        let failed = PkgError { kind: "Failed".into(), message: "The package manager stopped with exit code 100.".into(), tail: vec!["E: broken".into()] };
+        let (ok, msg) = orca_result_text(&Err(failed)).unwrap();
+        assert!(!ok && msg.starts_with("Could not install the Orca screen reader:") && msg.contains("E: broken"), "{msg}");
+
+        // Tests, sandbox and automation sessions only dry-run, and never mention pkexec or sudo.
+        let dry = orca_install_gate().expect("dry run in tests");
         assert!(dry.starts_with("Dry-run:"));
-        assert!(dry.contains("orca"));
-        assert!(dry.contains("at-spi2-core"));
+        assert!(dry.contains("orca") && dry.contains("at-spi2-core"));
+        assert!(!dry.contains("pkexec") && !dry.contains("sudo"));
     }
 }

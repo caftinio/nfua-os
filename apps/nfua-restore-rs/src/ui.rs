@@ -28,6 +28,7 @@ use nfua_common_rs::dialogs::{self, AboutInfo, ConfirmOpts};
 use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::paths as common_paths;
 use nfua_common_rs::scrollbar::{clamp_len, VScrollbar};
 use nfua_common_rs::session;
@@ -42,7 +43,9 @@ use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
 use serde_json::{json, Map, Value};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt, EventMask, KeyButMask};
+use x11rb::protocol::xproto::{
+    AtomEnum, ConfigureWindowAux, ConnectionExt, EventMask, KeyButMask, PropMode,
+};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
@@ -53,6 +56,7 @@ use crate::data::{self, Ctx, PointMeta, ScanReport};
 use crate::dbus_client::{self, RestoreClient, ServiceError};
 use crate::icons::{self, RestoreIcon};
 use crate::names;
+use crate::strings;
 use crate::widgets::{
     self, ButtonStyle, Palette, Rect, HEADING_LPX, SMALL_LPX, UI_LPX,
 };
@@ -3597,11 +3601,21 @@ pub fn run_gui(parsed: &ParsedArgs) -> i32 {
         Err(rc) => return rc,
     };
 
-    let scale = parsed
-        .scale_override
-        .unwrap_or_else(|| shm_surface::detect_scale_strict(Some(&conn), screen_num));
-
+    let geom_store = WindowGeomStore::for_app(names::APP).ok();
+    let fallback_scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
     let mut state = AppState::new(ctx, initial_view, parsed.standalone, force_light);
+    let place_hint = if parsed.shot.is_none() {
+        state
+            .view
+            .geom_key()
+            .and_then(|k| geom_store.as_ref().and_then(|s| s.load(k, fallback_scale)))
+            .map(|g| (g.x + g.w as i32 / 2, g.y + g.h as i32 / 2))
+    } else {
+        None
+    };
+    let mut scale = parsed
+        .scale_override
+        .unwrap_or_else(|| WindowScale::guess(&conn, screen_num, place_hint));
     if matches!(win_mode, WindowMode::AfterSignIn | WindowMode::ResultDialog) {
         if let Some(ref r) = state.last_result {
             if r.get("result_id").and_then(Value::as_str).is_some() && !parsed.standalone {
@@ -3639,7 +3653,6 @@ pub fn run_gui(parsed: &ParsedArgs) -> i32 {
     let min_w = ((min_lw as f32) * scale).round() as u32;
     let min_h = ((min_lh as f32) * scale).round() as u32;
 
-    let geom_store = WindowGeomStore::for_app(names::APP).ok();
     let screen = &conn.setup().roots[screen_num];
     let center_x = ((screen.width_in_pixels as i32) - (def_w as i32)) / 2;
     let center_y = ((screen.height_in_pixels as i32) - (def_h as i32)) / 2;
@@ -3694,6 +3707,7 @@ pub fn run_gui(parsed: &ParsedArgs) -> i32 {
 
     window_geom::set_window_title(&conn, win.window, state.view.window_title());
     window_geom::set_wm_class(&conn, win.window, names::APP, names::APP);
+    let mut win_scale = WindowScale::attach(&conn, win.root, win.window, scale);
 
     let mut surf = ShmSurface::new(&conn);
     surf.ensure_size(&conn, ww, wh);
@@ -3834,6 +3848,10 @@ pub fn run_gui(parsed: &ParsedArgs) -> i32 {
             dirty = true;
         }
 
+        if state.quit {
+            break;
+        }
+
         if dirty {
             render_app(
                 &mut surf,
@@ -3856,6 +3874,10 @@ pub fn run_gui(parsed: &ParsedArgs) -> i32 {
                     let _ = conn.flush();
                 }
             }
+        }
+
+        if state.quit {
+            break;
         }
 
         // Sleep until X11 / theme / signal input arrives. x11rb's own queue is checked first:
@@ -3905,6 +3927,30 @@ pub fn run_gui(parsed: &ParsedArgs) -> i32 {
                     }
                 },
             };
+            if let Some(ch) = win_scale.on_event(&conn, &ev) {
+                scale = ch.new;
+                icons.clear();
+                cursors.release(&conn);
+                cursors = CursorManager::new(&conn, screen_num, scale);
+                let (min_lw, min_lh) = state.view.min_logical_size();
+                let min_w = ((min_lw as f32) * scale).round() as u32;
+                let min_h = ((min_lh as f32) * scale).round() as u32;
+                let mut hints = [0u32; 18];
+                hints[0] = 1 << 4; // PMinSize
+                hints[5] = min_w;
+                hints[6] = min_h;
+                let _ = conn.change_property32(
+                    PropMode::REPLACE,
+                    win.window,
+                    AtomEnum::WM_NORMAL_HINTS,
+                    AtomEnum::WM_SIZE_HINTS,
+                    &hints,
+                );
+                state.hovered = None;
+                state.sb_drag = None;
+                state.sb_hover = None;
+                dirty = true;
+            }
             match ev {
                 Event::MotionNotify(m) => {
                     pending_motion = Some((m.event_x as i32, m.event_y as i32));
@@ -4557,12 +4603,16 @@ fn trigger_finish(
     }
     let Some(m) = state.chosen.clone() else { return };
     let desc_tr = i18n::tr_dyn(&m.description);
-    let body = if i18n::current_locale() == "en" {
-        format!(
-            "Restore to {} ({}): programs installed after it are removed.\n\nSave your work: the computer restarts twice.",
-            m.when_ui(),
-            m.description
-        )
+    // A btrfs helper makes the snapshot the system at once: one restart instead of two.
+    let instant = !state.standalone && RestoreClient::connect(None).is_ok_and(|c| c.instant_restore());
+    let loc = i18n::current_locale();
+    let body = if strings::has_own_words(loc) {
+        let template = if instant {
+            "Restore to {when} ({desc}): programs installed after it are removed. Your files, games, logs and accounts stay. The current system is kept as an archived broken system, so you can undo.\n\nSave your work: the computer restarts once."
+        } else {
+            "Restore to {when} ({desc}): programs installed after it are removed.\n\nSave your work: the computer restarts twice."
+        };
+        strings::fill(loc, template, &m.when_ui(), &desc_tr)
     } else {
         format!(
             "{}: {} ({desc_tr})\n\n{}\n\n{}",
@@ -4620,8 +4670,9 @@ fn trigger_finish(
     let pid = m.id.clone();
     state.spawn_worker(WorkerOp::Restore(m), move |tx| {
         let c = RestoreClient::connect(None)?;
-        c.restore(
+        c.restore_when(
             &pid,
+            instant,
             Some(move |ph: &str, pc: f64, tx_s: &str| {
                 let _ = tx.send(WorkerEvent::Progress {
                     phase: ph.into(),
@@ -4963,12 +5014,16 @@ fn handle_worker_done(
             }
         }
         WorkerOp::Restore(m) => match res {
-            Ok(_) => {
-                let heading = if i18n::current_locale() == "en" {
-                    format!(
-                        "The restore to {} runs when the computer starts. Restart now?",
-                        m.when_ui()
-                    )
+            Ok(r) => {
+                let done_now = r.get("done").and_then(serde_json::Value::as_bool) == Some(true);
+                let loc = i18n::current_locale();
+                let heading = if strings::has_own_words(loc) {
+                    let template = if done_now {
+                        "The system was restored to {when}. Restart now to start it?"
+                    } else {
+                        "The restore to {when} runs when the computer starts. Restart now?"
+                    };
+                    strings::fill(loc, template, &m.when_ui(), "")
                 } else {
                     format!("{} ({})?", i18n::tr("Restart now"), m.when_ui())
                 };
@@ -5269,10 +5324,10 @@ fn show_restore_shortcuts(
             (
                 i18n::tr("Navigation"),
                 &[
-                    (i18n::tr("Enter / Alt+N"), i18n::tr("Next step or confirm")),
+                    ("Enter / Alt+N", i18n::tr("Next step or confirm")),
                     ("Alt+B", i18n::tr("Previous step")),
                     (i18n::tr("Up / Down"), i18n::tr("Select restore point")),
-                    (i18n::tr("Home / End"), i18n::tr("Jump to first / last point")),
+                    ("Home / End", i18n::tr("Jump to first / last point")),
                     ("Esc", &close_cancel),
                 ],
             ),
@@ -5795,5 +5850,35 @@ mod tests {
         assert!(!handle_wheel(&mut st, 50, 320, -1), "table 1 fits: nothing to scroll");
         assert_eq!(st.scan_scroll[1], 0);
         assert!(!handle_wheel(&mut st, 500, 500, -1), "outside every table");
+    }
+
+    #[test]
+    fn scale_change_renders_crisp_and_preserves_view_state() {
+        use nfua_common_rs::monitor_scale::{WindowScale, WindowScaleValue};
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut icons = IconLoader::new();
+        let pal = Palette::from_snapshot(&theme::current_theme(), Some(true));
+        let mut st = AppState::new(Ctx::from_env(), ActiveView::WizardList, true, Some(true));
+        let mut ws = WindowScale::detached(1, 2.0);
+        for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+            let ch = ws
+                .apply(WindowScaleValue { pct, gen: 1, monitor: 1 })
+                .expect("scale change");
+            assert!((ch.new - want).abs() < 1e-4);
+            icons.clear();
+            let (dw, dh) = st.view.default_logical_size();
+            let w = ((dw as f32) * ch.new).round() as u32;
+            let h = ((dh as f32) * ch.new).round() as u32;
+            let mut surf = ShmSurface::new_offscreen(w, h);
+            render_app(&mut surf, &mut text, &mut icons, &mut st, &pal, ch.new, true);
+            assert!(surf.pixels().iter().any(|&b| b != 0));
+            assert_eq!(st.view, ActiveView::WizardList);
+        }
+        let src = include_str!("ui.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        assert!(code.contains("WindowScale::attach(&conn, win.root, win.window, scale)"));
+        assert!(code.contains("win_scale.on_event(&conn, &ev)"));
     }
 }

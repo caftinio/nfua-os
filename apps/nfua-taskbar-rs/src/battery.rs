@@ -119,6 +119,7 @@ fn read_f64(path: &Path) -> Option<f64> {
     read_text(path)?.parse::<f64>().ok()
 }
 
+#[allow(dead_code)]
 pub fn find_batteries_in(root: &Path) -> Vec<PathBuf> {
     let Ok(rd) = fs::read_dir(root) else {
         return Vec::new();
@@ -154,25 +155,6 @@ fn is_unreliable_ec(d: &Path) -> bool {
     false
 }
 
-fn mains_online_in(root: &Path) -> Option<bool> {
-    let Ok(rd) = fs::read_dir(root) else {
-        return None;
-    };
-    let mut seen = false;
-    for ent in rd.flatten() {
-        let d = ent.path();
-        if read_text(&d.join("type")).as_deref() == Some("Mains") {
-            if let Some(v) = read_text(&d.join("online")) {
-                seen = true;
-                if v == "1" {
-                    return Some(true);
-                }
-            }
-        }
-    }
-    if seen { Some(false) } else { None }
-}
-
 const MAX_ETA_MINUTES: u32 = 24 * 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,8 +188,7 @@ fn read_battery_sample(d: &Path) -> Option<(f64, f64, f64, BatUnit)> {
     None
 }
 
-pub fn read_battery_in(root: &Path) -> Option<BatteryInfo> {
-    let bats = find_batteries_in(root);
+fn read_battery_from_dirs(bats: &[PathBuf], mains_online: Option<bool>) -> Option<BatteryInfo> {
     if bats.is_empty() {
         return None;
     }
@@ -219,7 +200,7 @@ pub fn read_battery_in(root: &Path) -> Option<BatteryInfo> {
     let mut states = Vec::new();
     let mut any_unreliable = false;
 
-    for d in &bats {
+    for d in bats {
         if is_unreliable_ec(d) {
             any_unreliable = true;
         }
@@ -266,7 +247,7 @@ pub fn read_battery_in(root: &Path) -> Option<BatteryInfo> {
         ChargeState::Idle
     };
 
-    let plugged = match mains_online_in(root) {
+    let plugged = match mains_online {
         Some(true) => true,
         Some(false) if state != ChargeState::Charging => false,
         _ => state != ChargeState::Discharging,
@@ -298,8 +279,107 @@ pub fn read_battery_in(root: &Path) -> Option<BatteryInfo> {
     })
 }
 
+#[allow(dead_code)]
+pub fn read_battery_in(root: &Path) -> Option<BatteryInfo> {
+    let Ok(rd) = fs::read_dir(root) else {
+        return None;
+    };
+    let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    dirs.sort();
+
+    let mut bats = Vec::new();
+    let mut mains_online: Option<bool> = None;
+    for d in dirs {
+        match read_text(&d.join("type")).as_deref() {
+            Some("Battery") => {
+                if read_text(&d.join("scope")).as_deref() != Some("Device")
+                    && read_text(&d.join("present")).as_deref() != Some("0")
+                {
+                    bats.push(d);
+                }
+            }
+            Some("Mains")
+                if mains_online != Some(true) => {
+                    if let Some(v) = read_text(&d.join("online")) {
+                        if v == "1" {
+                            mains_online = Some(true);
+                        } else if mains_online.is_none() {
+                            mains_online = Some(false);
+                        }
+                    }
+                }
+            _ => {}
+        }
+    }
+    read_battery_from_dirs(&bats, mains_online)
+}
+
+#[allow(dead_code)]
 pub fn read_battery() -> Option<BatteryInfo> {
     read_battery_in(&power_supply_root())
+}
+
+/// Single-pass scan of a `power_supply` directory returning both the system laptop
+/// battery summary and connected wireless peripheral batteries without reading
+/// `/sys/class/power_supply` multiple times.
+pub fn read_power_supply_snapshot_in(root: &Path) -> (Option<BatteryInfo>, Vec<DeviceBattery>) {
+    let Ok(rd) = fs::read_dir(root) else {
+        return (None, Vec::new());
+    };
+    let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    dirs.sort();
+
+    let mut bats = Vec::new();
+    let mut mains_online: Option<bool> = None;
+    let mut devices = Vec::new();
+    let mut seen_dev: HashSet<String> = HashSet::new();
+
+    for d in dirs {
+        if read_text(&d.join("scope")).as_deref() == Some("Device") {
+            if read_text(&d.join("present")).as_deref() == Some("0") {
+                continue;
+            }
+            let Some(cap) = read_f64(&d.join("capacity")) else {
+                continue;
+            };
+            let percent = cap.round().clamp(0.0, 100.0) as u8;
+            let name = friendly_peripheral_name(&d);
+            let status = read_text(&d.join("status")).unwrap_or_default();
+            let key = name.to_ascii_lowercase();
+            if seen_dev.insert(key) {
+                devices.push(DeviceBattery {
+                    name,
+                    percent,
+                    status,
+                });
+            }
+            continue;
+        }
+        match read_text(&d.join("type")).as_deref() {
+            Some("Battery") => {
+                if read_text(&d.join("present")).as_deref() != Some("0") {
+                    bats.push(d);
+                }
+            }
+            Some("Mains")
+                if mains_online != Some(true) => {
+                    if let Some(v) = read_text(&d.join("online")) {
+                        if v == "1" {
+                            mains_online = Some(true);
+                        } else if mains_online.is_none() {
+                            mains_online = Some(false);
+                        }
+                    }
+                }
+            _ => {}
+        }
+    }
+    devices.sort_by_key(|a| a.name.to_ascii_lowercase());
+    (read_battery_from_dirs(&bats, mains_online), devices)
+}
+
+pub fn read_power_supply_snapshot() -> (Option<BatteryInfo>, Vec<DeviceBattery>) {
+    read_power_supply_snapshot_in(&power_supply_root())
 }
 
 // ---------------------------------------------------------------------------
@@ -379,6 +459,7 @@ fn friendly_peripheral_name(dir: &Path) -> String {
 /// Pure, zero-blocking parser for connected peripheral batteries under a sysfs
 /// `power_supply` directory (only `scope == "Device"` entries; strictly ignores main
 /// laptop batteries `BAT0`/`BAT1` and `Mains`/`AC` adapters).
+#[allow(dead_code)]
 pub fn read_device_batteries_in(root: &Path) -> Vec<DeviceBattery> {
     let Ok(rd) = fs::read_dir(root) else {
         return Vec::new();
@@ -416,6 +497,7 @@ pub fn read_device_batteries_in(root: &Path) -> Vec<DeviceBattery> {
 }
 
 /// Fast, zero-blocking read of connected peripheral batteries from `/sys/class/power_supply`.
+#[allow(dead_code)]
 pub fn read_device_batteries() -> Vec<DeviceBattery> {
     read_device_batteries_in(&power_supply_root())
 }
@@ -1030,6 +1112,12 @@ mod tests {
         // Main laptop battery reader still sees only BAT0, ignoring the Device supplies.
         let main_bat = read_battery_in(&root).expect("BAT0 present");
         assert_eq!(main_bat.percent, 72);
+        assert!(main_bat.plugged);
+
+        // Single-pass snapshot must match individual readers identically.
+        let (snap_bat, snap_devs) = read_power_supply_snapshot_in(&root);
+        assert_eq!(snap_bat, Some(main_bat));
+        assert_eq!(snap_devs, devs);
 
         // Merge with BlueZ headset without duplicating existing devices
         let merged = merge_device_batteries(

@@ -228,6 +228,8 @@ struct SlideAnim {
 /// Complete lock screen view model + cached layers + renderer.
 pub struct LockView {
     pub cfg: LockConfig,
+    /// "Other user" is offered only when a display manager can switch to its login screen.
+    pub dm_switch_available: bool,
     pub theme: LockTheme,
     pub explicit_background: bool,
     pub software_cursor: bool,
@@ -265,6 +267,7 @@ impl LockView {
     pub fn new(cfg: LockConfig, software_cursor: bool) -> Self {
         Self {
             cfg,
+            dm_switch_available: true,
             theme: LockTheme::load(),
             explicit_background: settings::user_config_sets_background(&settings::config_path()),
             software_cursor,
@@ -1036,15 +1039,13 @@ impl LockView {
         light_bg: bool,
     ) {
         let h = surf.height() as f32;
-        let other_label = if i18n::current_locale() == "en" {
-            "Other user".to_string()
+        let other_label = crate::strings::other_user_label(i18n::current_locale()).to_string();
+        let mut rows = vec![("user:me", self.user_name.clone(), true)];
+        if self.dm_switch_available {
+            rows.push(("user:other", other_label, false));
         } else {
-            i18n::tr("Switch user").to_string()
-        };
-        let rows = [
-            ("user:me", self.user_name.clone(), true),
-            ("user:other", other_label, false),
-        ];
+            self.rects.remove("user:other");
+        }
         let mut y = h - 24.0 * s - 64.0 * s * rows.len() as f32;
         let lpx = 15.0 * boost;
         let (la, _, lh) = text.line_metrics(lpx, s, FontRole::UiRegular);

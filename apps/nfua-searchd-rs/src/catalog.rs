@@ -3,7 +3,7 @@
 //!
 //! Scans XDG application directories (`$XDG_DATA_HOME/applications`, Flatpak exports,
 //! `$XDG_DATA_DIRS/applications`), parses `.desktop` files honouring `OnlyShowIn`,
-//! `NotShowIn`, `NoDisplay`, `Hidden`, `TryExec`, `X-NFUA-Search`, localized `uk`/`ru`
+//! `NotShowIn`, `NoDisplay`, `Hidden`, `TryExec`, `X-NFUA-Search`, localized `uk`
 //! fields, and `[Desktop Action ...]` jump-list actions, and merges NFUA OS settings entries.
 
 use crate::config::env_override;
@@ -299,21 +299,54 @@ pub fn parse_exec_argv(exec: &str, name: &str, icon: &str, path: &str) -> Vec<St
     out
 }
 
-fn executable_exists(prog: &str) -> bool {
+fn executable_exists_in(
+    prog: &str,
+    home: &Path,
+    exe_dir: Option<&Path>,
+    path_var: &str,
+) -> bool {
     if prog.is_empty() {
         return false;
     }
     let p = Path::new(prog);
     if p.is_absolute() {
-        return p.exists();
+        return p.is_file();
     }
-    let path_var = env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    search_dirs.push(home.join(".local/bin"));
+    if let Some(ed) = exe_dir {
+        let pb = ed.to_path_buf();
+        if !search_dirs.contains(&pb) {
+            search_dirs.push(pb);
+        }
+    }
     for dir in path_var.split(':').filter(|d| !d.is_empty()) {
-        if Path::new(dir).join(prog).exists() {
+        let pb = PathBuf::from(dir);
+        if !search_dirs.contains(&pb) {
+            search_dirs.push(pb);
+        }
+    }
+    for d in ["/usr/local/bin", "/usr/bin", "/bin"] {
+        let pb = PathBuf::from(d);
+        if !search_dirs.contains(&pb) {
+            search_dirs.push(pb);
+        }
+    }
+    for dir in search_dirs {
+        if dir.join(prog).is_file() {
             return true;
         }
     }
     false
+}
+
+fn executable_exists(prog: &str) -> bool {
+    let home = paths::home_dir();
+    let exe_dir = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from));
+    let path_var = env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    executable_exists_in(prog, &home, exe_dir.as_deref(), &path_var)
 }
 
 fn program_exists(argv: &[String]) -> bool {
@@ -675,6 +708,10 @@ fn find_settings_bin() -> Option<String> {
     }
     if cfg!(test) {
         return None;
+    }
+    let local_bin = paths::home_dir().join(".local/bin/nfua-settings");
+    if local_bin.is_file() {
+        return Some(local_bin.to_string_lossy().into_owned());
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -1287,5 +1324,37 @@ mod tests {
             assert_eq!(parse_iso_timestamp(bad), 0.0, "{bad}");
         }
         assert_eq!(percent_decode("/tmp/hello%20world.txt"), "/tmp/hello world.txt");
+    }
+
+    #[test]
+    fn test_executable_exists_finds_local_bin_and_current_exe_sibling() {
+        let tmp = env::temp_dir().join(format!(
+            "nfua-searchd-exec-exists-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let local_bin = tmp.join(".local/bin");
+        let exe_dir = tmp.join("exe_dir");
+        fs::create_dir_all(&local_bin).unwrap();
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::write(local_bin.join("nfua-calc"), "#!/bin/sh\n").unwrap();
+        fs::write(exe_dir.join("nfua-sibling-tool"), "#!/bin/sh\n").unwrap();
+
+        // Even when PATH omits ~/.local/bin (e.g. systemd user service), ~/.local/bin apps are found!
+        assert!(executable_exists_in("nfua-calc", &tmp, None, "/usr/bin:/bin"));
+        assert!(executable_exists_in(
+            "nfua-sibling-tool",
+            &tmp,
+            Some(&exe_dir),
+            "/usr/bin:/bin"
+        ));
+        assert!(!executable_exists_in(
+            "definitely-nonexistent-nfua-bin-xyz",
+            &tmp,
+            Some(&exe_dir),
+            "/usr/bin:/bin"
+        ));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

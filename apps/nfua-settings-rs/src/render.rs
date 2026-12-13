@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 
+use nfua_common_rs::glass::{GlassConfig, GlassLiveMode, GlassStrength};
 use nfua_common_rs::modern_ui::{ModernPaletteId, ModernTokens};
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::ShmSurface;
@@ -69,6 +70,30 @@ pub struct SliderTrack {
     pub min: i64,
     pub max: i64,
     pub step: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BannerKind {
+    #[default]
+    Info,
+    Success,
+    #[allow(dead_code)]
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SearchBoxGeom {
+    pub text_x: i32,
+    pub font_px: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct TextBoxGeom {
+    /// Text key (`"lang_search"` or `item.key`, matching `focused_text_key`).
+    pub key: String,
+    pub text_x: i32,
+    pub font_px: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,6 +211,7 @@ pub struct RenderView<'a> {
     pub apps_light: bool,
     pub custom_colour_mode: bool,
     pub ui_style: theme::UiStyle,
+    pub glass_cfg: GlassConfig,
     pub modern_palette: ModernPaletteId,
     pub accent_hex: &'a str,
     pub palette_target: &'a str,
@@ -197,6 +223,7 @@ pub struct RenderView<'a> {
     pub search_hits: &'a [SearchHit],
     pub search_sel: usize,
     pub hover_id: Option<&'a str>,
+    pub armed_id: Option<&'a str>,
     pub scroll_y: i32,
     pub sidebar_scroll_y: i32,
     pub ensure_sidebar_active_visible: bool,
@@ -206,6 +233,7 @@ pub struct RenderView<'a> {
     pub show_update_history: bool,
     pub show_font_details: bool,
     pub status_banner: &'a str,
+    pub status_banner_kind: Option<BannerKind>,
     pub open_dropdown: Option<&'a OpenDropdown>,
     /// First visible row of a long open dropdown (index into the filtered list).
     pub dropdown_scroll: usize,
@@ -217,8 +245,16 @@ pub struct RenderView<'a> {
     pub focused_text_buf: &'a str,
     /// Ctrl+A selected the whole focused text field.
     pub focused_text_all: bool,
+    /// Caret character offset inside `focused_text_buf`.
+    pub focused_text_cursor: usize,
+    /// Selection anchor character offset when highlighting a range in `focused_text_buf`.
+    pub focused_text_sel_anchor: Option<usize>,
     /// Ctrl+A selected the whole search query.
     pub search_all: bool,
+    /// Caret character offset inside `search_text` (`0..=search_text.chars().count()`).
+    pub search_cursor: usize,
+    /// Selection anchor character offset when highlighting a range in `search_text`.
+    pub search_sel_anchor: Option<usize>,
     pub hw: &'a HardwareInfo,
     pub bench: &'a BenchElo,
     pub drives: &'a [StorageDrive],
@@ -232,6 +268,10 @@ pub struct RenderView<'a> {
     pub adv_sel_scales: &'a std::collections::HashMap<String, f64>,
     /// The active monitors when each can have a scale of its own, else empty.
     pub monitors: &'a [Monitor],
+    /// How monitors of different scale are shown (picked or in use).
+    pub scale_mode: nfua_common_rs::monitor_scale::ScaleMode,
+    /// "Use HDR": what the displays can do and the setting (read when the Display page opens).
+    pub hdr: Option<&'a crate::hdr_page::HdrProbe>,
     /// Seconds left to answer "Keep these display settings?".
     pub display_secs: Option<u64>,
     pub updates: Option<&'a UpdateSnapshot>,
@@ -293,17 +333,27 @@ pub struct RenderView<'a> {
     pub a11y_cfg: nfua_common_rs::a11y::A11yConfig,
     /// Whether the optional `orca` screen-reader binary is installed on `PATH`.
     pub a11y_orca_installed: bool,
+    /// An Orca install through the package helper is running.
+    pub a11y_orca_busy: bool,
     pub page_items: &'a [PageItem],
 }
 
 /// Live wallpaper buttons of the Background page (`livewp:<id>` writes `wallpaper.live`).
+/// Synced with all 12 shipped live wallpaper scenes plus `"off"` (Static).
 pub const LIVE_WALLPAPER_CHOICES: &[(&str, &str)] = &[
     ("off", "Static"),
     ("hue-shift", "Hue-Shift"),
     ("aurora-silk", "Aurora Silk"),
-    ("starfield", "Starfield"),
     ("polyhedra", "Polyhedra"),
-    ("video:loop.mp4", "Video Loop (mpv)"),
+    ("midnight-rain", "Midnight Rain"),
+    ("sakura-night", "Sakura Night"),
+    ("twilight-comets", "Twilight Comets"),
+    ("cozy-embers", "Cozy Embers"),
+    ("synthwave-grid", "Synthwave Grid"),
+    ("bioluminescent", "Bioluminescent"),
+    ("digital-rain", "Digital Rain"),
+    ("constellation", "Constellation"),
+    ("solar-system", "Solar System"),
 ];
 
 /// Preview text engine for the Fonts page, keyed by the font roles + text mode it was built for.
@@ -338,6 +388,16 @@ pub struct FrameLayout {
     pub dropdown: Option<crate::dropdown::DropdownGeom>,
     /// Scrollbar for the 50-language global picker card when filtered list overflows.
     pub lang_scrollbar: Option<VScrollbar>,
+    /// Geometry of the Settings search box drawn this frame (for mouse caret hit-testing).
+    pub search_box: Option<SearchBoxGeom>,
+    /// Geometries of rendered inline text boxes (`lang_search`, `ItemKind::Text`), for mouse caret/drag hit-testing.
+    pub text_boxes: Vec<TextBoxGeom>,
+}
+
+impl FrameLayout {
+    pub fn text_box(&self, key: &str) -> Option<&TextBoxGeom> {
+        self.text_boxes.iter().rev().find(|b| b.key == key)
+    }
 }
 
 /// Compute the minimal clamped scroll offset that ensures row `row_idx` is fully visible
@@ -351,13 +411,26 @@ pub fn scroll_offset_to_show_row(
 ) -> i32 {
     let top = (row_idx as i32) * row_h;
     let bot = top + row_h;
-    let mut s = current_scroll.clamp(0, max_scroll.max(0));
+    let max_s = max_scroll.max(0);
+    let mut s = current_scroll.clamp(0, max_s);
     if top < s {
         s = top;
     } else if bot > s + viewport_h {
-        s = bot - viewport_h;
+        let min_s = bot - viewport_h;
+        // Snap up to the next full row boundary when it fits within max_scroll so scrolling
+        // down to reveal a bottom row avoids leaving a sliced partial row at the top edge.
+        if row_h > 0 && viewport_h >= row_h {
+            let snapped = ((min_s + row_h - 1) / row_h) * row_h;
+            s = if snapped <= max_s && top >= snapped {
+                snapped
+            } else {
+                min_s
+            };
+        } else {
+            s = min_s;
+        }
     }
-    s.clamp(0, max_scroll.max(0))
+    s.clamp(0, max_s)
 }
 
 pub(crate) fn sc(v: i32, scale: f32) -> i32 {
@@ -530,7 +603,7 @@ fn render_home(
     let sb_h = s(36);
     let sb_x = (pw - sb_w) / 2;
     let sb_y = s(34) + th + s(22);
-    draw_search_box(
+    let search_box = Some(draw_search_box(
         surf,
         text,
         &mut hits,
@@ -542,7 +615,7 @@ fn render_home(
         view,
         scale,
         crate::l10n::tr_for(loc, "Find a setting"),
-    );
+    ));
 
     // TileGrid (40px below search box)
     let grid_top = sb_y + sb_h + s(40);
@@ -572,7 +645,11 @@ fn render_home(
         }
         let hit_id = format!("cat:{}", cat.id);
         let hovered = view.hover_id == Some(hit_id.as_str());
-        if hovered {
+        let pressed = hovered && view.armed_id == Some(hit_id.as_str());
+        if pressed {
+            surf.fill_rect(tx + 1, ty + 1, tile_w - 2, tile_h - 2, pal.hover);
+            surf.stroke_rect(tx + 1, ty + 1, tile_w - 2, tile_h - 2, s(2).max(2), pal.accent);
+        } else if hovered {
             surf.stroke_rect(tx + 1, ty + 1, tile_w - 2, tile_h - 2, s(2).max(2), pal.tile_border);
         }
 
@@ -680,8 +757,8 @@ fn render_home(
         None
     };
 
-    // Floating search results overlay if search query is active
-    if !view.search_text.trim().is_empty() {
+    // Floating search results overlay when search box is focused and query is non-empty
+    if view.search_focused && !view.search_text.trim().is_empty() {
         draw_search_results(surf, text, &mut hits, &pal, sb_x, sb_y + sb_h + s(2), sb_w.max(s(420)), view, scale);
     }
 
@@ -696,6 +773,8 @@ fn render_home(
         sidebar_scrollbar: None,
         dropdown: None,
         lang_scrollbar: None,
+        search_box,
+        text_boxes: Vec::new(),
     }
 }
 
@@ -817,11 +896,24 @@ fn draw_status_toast(
     w: i32,
     h: i32,
     msg: &str,
+    kind: Option<BannerKind>,
     lines: &[String],
     scale: f32,
 ) {
     let s = |v: i32| sc(v, scale);
-    let stripe = if status_is_error(msg) { pal.err } else { pal.ok };
+    let resolved = kind.unwrap_or_else(|| {
+        if status_is_error(msg) {
+            BannerKind::Error
+        } else {
+            BannerKind::Success
+        }
+    });
+    let stripe = match resolved {
+        BannerKind::Info => pal.accent,
+        BannerKind::Success => pal.ok,
+        BannerKind::Warn => pal.warn,
+        BannerKind::Error => pal.err,
+    };
     surf.fill_rect(x, y, w, h, pal.popup);
     surf.stroke_rect(x, y, w, h, s(1).max(1), pal.popup_border);
     surf.fill_rect(x, y, s(4).max(3), h, stripe);
@@ -844,6 +936,122 @@ fn draw_status_toast(
     hits.push(HitRect { id: "toast:dismiss".into(), x, y, w, h, cursor: CursorKind::Pointer });
 }
 
+fn char_to_byte(s: &str, char_idx: usize) -> usize {
+    s.char_indices().nth(char_idx).map(|(b, _)| b).unwrap_or(s.len())
+}
+
+fn focused_text_selection_range(view: &RenderView<'_>, text_val: &str, focused: bool) -> Option<(usize, usize)> {
+    let char_len = text_val.chars().count();
+    if !focused || char_len == 0 {
+        return None;
+    }
+    let cursor = view.focused_text_cursor.min(char_len);
+    if let Some(anchor) = view.focused_text_sel_anchor {
+        let a = anchor.min(char_len);
+        if a != cursor {
+            return Some((a.min(cursor), a.max(cursor)));
+        }
+    }
+    if view.focused_text_all {
+        return Some((0, char_len));
+    }
+    None
+}
+
+/// Draw an inline text input's contents with exact partial/full selection highlight and caret.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_editable_text_contents(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    view: &RenderView<'_>,
+    text_x: i32,
+    text_max_x: i32,
+    box_y: i32,
+    box_h: i32,
+    font_px: f32,
+    scale: f32,
+    val: &str,
+    placeholder: &str,
+    focused: bool,
+    text_ink: (u8, u8, u8),
+    dim_ink: (u8, u8, u8),
+    accent: (u8, u8, u8),
+    accent_ink: (u8, u8, u8),
+    caret_ink: (u8, u8, u8),
+) {
+    let s = |v: i32| sc(v, scale);
+    let (va, _, vlh) = text.line_metrics(font_px, scale, FontRole::UiRegular);
+    let text_y = box_y + (box_h - vlh) / 2 + va;
+
+    if val.is_empty() {
+        let el = text.elide_right(placeholder, (text_max_x - text_x).max(1), font_px, scale, FontRole::UiRegular);
+        surf.draw_text(text, text_x, text_y, text_max_x, &el, font_px, scale, FontRole::UiRegular, dim_ink);
+        if focused {
+            surf.fill_rect(text_x, box_y + s(7), s(1).max(2), box_h - s(14), caret_ink);
+        }
+        return;
+    }
+
+    let char_len = val.chars().count();
+    let cursor = view.focused_text_cursor.min(char_len);
+    let cur_b = char_to_byte(val, cursor);
+    let cur_w = text.measure_width(&val[..cur_b], font_px, scale, FontRole::UiRegular);
+
+    if let Some((lo, hi)) = focused_text_selection_range(view, val, focused) {
+        let lo_b = char_to_byte(val, lo);
+        let hi_b = char_to_byte(val, hi);
+        let pre = &val[..lo_b];
+        let mid = &val[lo_b..hi_b];
+        let post = &val[hi_b..];
+        let pre_w = text.measure_width(pre, font_px, scale, FontRole::UiRegular);
+        let hi_w = text.measure_width(&val[..hi_b], font_px, scale, FontRole::UiRegular);
+        let x_lo = text_x + pre_w;
+        let x_hi = text_x + hi_w;
+        let rx0 = (x_lo - s(1)).max(text_x - s(1)).min(text_max_x);
+        let rx1 = (x_hi + s(1)).max(rx0).min(text_max_x);
+        if rx1 > rx0 {
+            surf.fill_rect(rx0, box_y + s(6), rx1 - rx0, box_h - s(12), accent);
+        }
+        if !pre.is_empty() {
+            surf.draw_text(text, text_x, text_y, x_lo.min(text_max_x), pre, font_px, scale, FontRole::UiRegular, text_ink);
+        }
+        if !mid.is_empty() && x_lo < text_max_x {
+            surf.draw_text(text, x_lo, text_y, text_max_x, mid, font_px, scale, FontRole::UiRegular, accent_ink);
+        }
+        if !post.is_empty() && x_hi < text_max_x {
+            surf.draw_text(text, x_hi, text_y, text_max_x, post, font_px, scale, FontRole::UiRegular, text_ink);
+        }
+    } else if focused {
+        surf.draw_text(text, text_x, text_y, text_max_x, val, font_px, scale, FontRole::UiRegular, text_ink);
+    } else {
+        let el = text.elide_right(val, (text_max_x - text_x).max(1), font_px, scale, FontRole::UiRegular);
+        surf.draw_text(text, text_x, text_y, text_max_x, &el, font_px, scale, FontRole::UiRegular, text_ink);
+    }
+
+    if focused {
+        let cx = (text_x + cur_w).min(text_max_x);
+        surf.fill_rect(cx, box_y + s(7), s(1).max(2), box_h - s(14), caret_ink);
+    }
+}
+
+fn search_selection_range(view: &RenderView<'_>) -> Option<(usize, usize)> {
+    let char_len = view.search_text.chars().count();
+    if !view.search_focused || char_len == 0 {
+        return None;
+    }
+    let cursor = view.search_cursor.min(char_len);
+    if let Some(anchor) = view.search_sel_anchor {
+        let a = anchor.min(char_len);
+        if a != cursor {
+            return Some((a.min(cursor), a.max(cursor)));
+        }
+    }
+    if view.search_all {
+        return Some((0, char_len));
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_search_box(
     surf: &mut ShmSurface,
@@ -857,7 +1065,7 @@ fn draw_search_box(
     view: &RenderView<'_>,
     scale: f32,
     placeholder: &str,
-) {
+) -> SearchBoxGeom {
     let s = |v: i32| sc(v, scale);
     let fill = if view.search_focused { pal.field } else { pal.search_bg };
     let border = if view.search_focused {
@@ -871,31 +1079,66 @@ fn draw_search_box(
     surf.fill_rect(x, y, w, h, fill);
     surf.stroke_rect(x, y, w, h, bw, border);
 
-    let (a, _, lh) = text.line_metrics(14.5, scale, FontRole::UiRegular);
-    let shown = if view.search_text.is_empty() {
-        placeholder
-    } else {
-        view.search_text
-    };
-    let mut ink = if view.search_text.is_empty() { pal.dim } else { pal.text };
+    let font_px = 14.5;
+    let (a, _, lh) = text.line_metrics(font_px, scale, FontRole::UiRegular);
     let text_x = x + s(10);
+    let text_max_x = x + w - s(34);
     let text_y = y + (h - lh) / 2 + a;
-    let all_sel = view.search_focused && view.search_all && !view.search_text.is_empty();
-    if all_sel {
-        let tw = text.measure_width(view.search_text, 14.5, scale, FontRole::UiRegular);
-        surf.fill_rect(text_x - s(1), y + s(6), (tw + s(2)).min(w - s(44)), h - s(12), pal.accent);
-        ink = theme::contrast_ink(pal.accent);
-    }
-    surf.draw_text(text, text_x, text_y, x + w - s(34), shown, 14.5, scale, FontRole::UiRegular, ink);
 
-    if view.search_focused && !all_sel {
-        let cur_w = if view.search_text.is_empty() {
-            0
+    if view.search_text.is_empty() {
+        surf.draw_text(text, text_x, text_y, text_max_x, placeholder, font_px, scale, FontRole::UiRegular, pal.dim);
+        if view.search_focused {
+            surf.fill_rect(text_x, y + s(7), s(1).max(2), h - s(14), pal.text);
+        }
+    } else {
+        let full = view.search_text;
+        let char_len = full.chars().count();
+        let cursor = view.search_cursor.min(char_len);
+        let cur_b = char_to_byte(full, cursor);
+        let cur_w = text.measure_width(&full[..cur_b], font_px, scale, FontRole::UiRegular);
+
+        if let Some((lo, hi)) = search_selection_range(view) {
+            let lo_b = char_to_byte(full, lo);
+            let hi_b = char_to_byte(full, hi);
+            let pre = &full[..lo_b];
+            let mid = &full[lo_b..hi_b];
+            let post = &full[hi_b..];
+            let pre_w = text.measure_width(pre, font_px, scale, FontRole::UiRegular);
+            let hi_w = text.measure_width(&full[..hi_b], font_px, scale, FontRole::UiRegular);
+            let x_lo = text_x + pre_w;
+            let x_hi = text_x + hi_w;
+            let rx0 = (x_lo - s(1)).max(text_x - s(1)).min(text_max_x);
+            let rx1 = (x_hi + s(1)).max(rx0).min(text_max_x);
+            if rx1 > rx0 {
+                surf.fill_rect(rx0, y + s(6), rx1 - rx0, h - s(12), pal.accent);
+            }
+            if !pre.is_empty() {
+                surf.draw_text(text, text_x, text_y, x_lo.min(text_max_x), pre, font_px, scale, FontRole::UiRegular, pal.text);
+            }
+            if !mid.is_empty() && x_lo < text_max_x {
+                surf.draw_text(
+                    text,
+                    x_lo,
+                    text_y,
+                    text_max_x,
+                    mid,
+                    font_px,
+                    scale,
+                    FontRole::UiRegular,
+                    theme::contrast_ink(pal.accent),
+                );
+            }
+            if !post.is_empty() && x_hi < text_max_x {
+                surf.draw_text(text, x_hi, text_y, text_max_x, post, font_px, scale, FontRole::UiRegular, pal.text);
+            }
         } else {
-            text.measure_width(view.search_text, 14.5, scale, FontRole::UiRegular)
-        };
-        let cx = (text_x + cur_w + s(1)).min(x + w - s(34));
-        surf.fill_rect(cx, y + s(7), s(1).max(2), h - s(14), pal.text);
+            surf.draw_text(text, text_x, text_y, text_max_x, full, font_px, scale, FontRole::UiRegular, pal.text);
+        }
+
+        if view.search_focused {
+            let cx = (text_x + cur_w).min(text_max_x);
+            surf.fill_rect(cx, y + s(7), s(1).max(2), h - s(14), pal.text);
+        }
     }
 
     draw_search_magnifier(surf, x + w - s(18), y + h / 2, s(15), pal.search_glyph);
@@ -908,6 +1151,10 @@ fn draw_search_box(
         h,
         cursor: CursorKind::Text,
     });
+    SearchBoxGeom {
+        text_x,
+        font_px,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -978,6 +1225,7 @@ fn render_category_page(
     let mut hits = Vec::new();
     let mut sliders = Vec::new();
     let mut lang_scrollbar: Option<VScrollbar> = None;
+    let mut text_boxes: Vec<TextBoxGeom> = Vec::new();
 
     // ---- Content Pane (rendered first so scroll never bleeds over left nav) ----
     let content_x = nav_w + s(24);
@@ -1009,6 +1257,7 @@ fn render_category_page(
             &mut hits,
             &mut sliders,
             &mut lang_scrollbar,
+            &mut text_boxes,
             &pal,
             view,
             item,
@@ -1074,7 +1323,20 @@ fn render_category_page(
     if let Some(t) = &toast {
         let tw = toast_w(if scrollbar.is_some() { s(12) } else { 0 });
         let ty = (ph - t.h - s(12)).max(0);
-        draw_status_toast(surf, text, &mut hits, &pal, toast_x, ty, tw, t.h, view.status_banner, &t.lines, scale);
+        draw_status_toast(
+            surf,
+            text,
+            &mut hits,
+            &pal,
+            toast_x,
+            ty,
+            tw,
+            t.h,
+            view.status_banner,
+            view.status_banner_kind,
+            &t.lines,
+            scale,
+        );
     }
 
     // ---- Left Navigation Pane (320px logical, scrollable sub-page list) ----
@@ -1096,7 +1358,7 @@ fn render_category_page(
     let list_h = (list_bot - list_top).max(1);
     let row_h = s(40);
     let ico_px = s(20);
-    let (ra, _, rlh) = text.line_metrics(14.0, scale, FontRole::UiRegular);
+    let (ra, rd, rlh) = text.line_metrics(14.0, scale, FontRole::UiRegular);
 
     let cat_pages = catalog::pages_in_category(cat_def.id);
     let total_list_h = (cat_pages.len() as i32) * row_h;
@@ -1131,28 +1393,41 @@ fn render_category_page(
     let row_hit_w = sidebar_scrollbar.map(|sb| sb.hit_x).unwrap_or(nav_w);
     let sb_pad_r = if sidebar_scrollbar.is_some() { s(16) } else { s(8) };
 
-    // Draw scrollable sub-page rows first (clipped cleanly by redrawing fixed top/bottom chrome over them)
+    // Draw scrollable sub-page rows; skip any row whose icon or text box crosses above
+    // `list_top` or below `list_bot` so ZERO sliced 3px descender slivers ever appear
+    // under the category heading or at the bottom edge.
     let mut ny = list_top - sb_scroll;
     for p in &cat_pages {
         if ny + row_h > list_top && ny < list_bot {
             let hid = format!("page:{}", p.id);
             let selected = p.id == page_def.id;
             let hovered = view.hover_id == Some(hid.as_str());
+            let pressed = hovered && view.armed_id == Some(hid.as_str());
             let vis_y0 = ny.max(list_top);
             let vis_y1 = (ny + row_h).min(list_bot);
             let vis_h = (vis_y1 - vis_y0).max(0);
-            if hovered && vis_h > 0 {
-                surf.fill_rect(0, vis_y0, nav_w, vis_h, pal.hover);
-            }
-            if selected {
-                let bar_y0 = (ny + s(8)).max(list_top);
-                let bar_y1 = (ny + row_h - s(8)).min(list_bot);
-                if bar_y1 > bar_y0 {
-                    surf.fill_rect(0, bar_y0, s(4).max(3), bar_y1 - bar_y0, pal.accent);
-                }
-            }
             let ico_y = ny + (row_h - ico_px) / 2;
-            if ico_y >= list_top - s(4) && ico_y + ico_px <= list_bot + s(4) {
+            let txt_top = ny + (row_h - rlh) / 2;
+            let baseline = txt_top + ra;
+            let glyph_top = baseline - ra;
+            let glyph_bot = (txt_top + rlh).max(baseline + rd);
+            let row_content_fits = ico_y >= list_top
+                && ico_y + ico_px <= list_bot
+                && glyph_top >= list_top
+                && glyph_bot <= list_bot;
+            if row_content_fits {
+                if pressed && vis_h > 0 {
+                    surf.fill_rect(0, vis_y0, nav_w, vis_h, darken_rgb(pal.hover, if pal.light { 0.88 } else { 0.78 }));
+                } else if hovered && vis_h > 0 {
+                    surf.fill_rect(0, vis_y0, nav_w, vis_h, pal.hover);
+                }
+                if selected {
+                    let bar_y0 = (ny + s(8)).max(list_top);
+                    let bar_y1 = (ny + row_h - s(8)).min(list_bot);
+                    if bar_y1 > bar_y0 {
+                        surf.fill_rect(0, bar_y0, s(4).max(3), bar_y1 - bar_y0, pal.accent);
+                    }
+                }
                 assets.blit_settings_icon(
                     surf,
                     s(16),
@@ -1162,29 +1437,29 @@ fn render_category_page(
                     ico_px as u32,
                     pal.accent,
                 );
-            }
-            let p_title = crate::l10n::tr_for(loc, p.title);
-            let el = text.elide_right(p_title, nav_w - s(56) - sb_pad_r, 14.0, scale, FontRole::UiRegular);
-            surf.draw_text(
-                text,
-                s(52),
-                ny + (row_h - rlh) / 2 + ra,
-                nav_w - sb_pad_r,
-                &el,
-                14.0,
-                scale,
-                FontRole::UiRegular,
-                pal.text,
-            );
-            if vis_h > 0 {
-                hits.push(HitRect {
-                    id: hid,
-                    x: 0,
-                    y: vis_y0,
-                    w: row_hit_w,
-                    h: vis_h,
-                    cursor: CursorKind::Pointer,
-                });
+                let p_title = crate::l10n::tr_for(loc, p.title);
+                let el = text.elide_right(p_title, nav_w - s(56) - sb_pad_r, 14.0, scale, FontRole::UiRegular);
+                surf.draw_text(
+                    text,
+                    s(52),
+                    baseline,
+                    nav_w - sb_pad_r,
+                    &el,
+                    14.0,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.text,
+                );
+                if vis_h > 0 {
+                    hits.push(HitRect {
+                        id: hid,
+                        x: 0,
+                        y: vis_y0,
+                        w: row_hit_w,
+                        h: vis_h,
+                        cursor: CursorKind::Pointer,
+                    });
+                }
             }
         }
         ny += row_h;
@@ -1228,7 +1503,12 @@ fn render_category_page(
 
     // Back row (32px)
     if view.hover_id == Some("nav:back") {
-        surf.fill_rect(0, 0, nav_w, back_h, pal.hover);
+        let bg = if view.armed_id == Some("nav:back") {
+            darken_rgb(pal.hover, if pal.light { 0.88 } else { 0.78 })
+        } else {
+            pal.hover
+        };
+        surf.fill_rect(0, 0, nav_w, back_h, bg);
     }
     if !assets.blit_settings_icon(surf, s(16), (back_h - s(16)) / 2, view.icon_style, "ui-back", s(16) as u32, pal.text) {
         draw_arrow_icon(surf, s(24), back_h / 2, s(14), 0, pal.text);
@@ -1239,7 +1519,12 @@ fn render_category_page(
 
     // Home row (44px, 10px below Back)
     if view.hover_id == Some("nav:home") {
-        surf.fill_rect(0, home_y, nav_w, home_h, pal.hover);
+        let bg = if view.armed_id == Some("nav:home") {
+            darken_rgb(pal.hover, if pal.light { 0.88 } else { 0.78 })
+        } else {
+            pal.hover
+        };
+        surf.fill_rect(0, home_y, nav_w, home_h, bg);
     }
     assets.blit_settings_icon(surf, s(16), home_y + (home_h - s(20)) / 2, view.icon_style, "ui-home", s(20) as u32, pal.accent);
     let (ha, _, hlh) = text.line_metrics(14.0, scale, FontRole::UiRegular);
@@ -1247,7 +1532,19 @@ fn render_category_page(
     hits.push(HitRect { id: "nav:home".into(), x: 0, y: home_y, w: nav_w, h: home_h, cursor: CursorKind::Pointer });
 
     // Nav search box (6px below Home, 16px L/R margin)
-    draw_search_box(surf, text, &mut hits, &pal, sb_x, sb_y, sb_w, sb_h, view, scale, crate::l10n::tr_for(loc, "Find a setting"));
+    let search_box = Some(draw_search_box(
+        surf,
+        text,
+        &mut hits,
+        &pal,
+        sb_x,
+        sb_y,
+        sb_w,
+        sb_h,
+        view,
+        scale,
+        crate::l10n::tr_for(loc, "Find a setting"),
+    ));
 
     // Category Title (22px below SearchBox, 15px Bold)
     surf.draw_text(text, s(16), ct_y + ca, nav_w - s(12), crate::l10n::tr_for(loc, cat_def.title), 15.0, scale, FontRole::UiBold, pal.text);
@@ -1257,8 +1554,8 @@ fn render_category_page(
         .open_dropdown
         .map(|dd| draw_dropdown_popup(surf, text, &mut hits, &pal, dd, view, scale));
 
-    // Floating search results overlay if search query active (rendered on top!)
-    if !view.search_text.trim().is_empty() {
+    // Floating search results overlay when search box is focused and query is non-empty (rendered on top!)
+    if view.search_focused && !view.search_text.trim().is_empty() {
         draw_search_results(surf, text, &mut hits, &pal, sb_x, sb_y + sb_h + s(2), s(420), view, scale);
     }
 
@@ -1273,6 +1570,8 @@ fn render_category_page(
         sidebar_scrollbar,
         dropdown,
         lang_scrollbar,
+        search_box,
+        text_boxes,
     }
 }
 
@@ -1372,6 +1671,7 @@ fn render_page_item(
     hits: &mut Vec<HitRect>,
     sliders: &mut Vec<SliderTrack>,
     lang_sb: &mut Option<VScrollbar>,
+    text_boxes: &mut Vec<TextBoxGeom>,
     pal: &Palette,
     view: &RenderView<'_>,
     item: &PageItem,
@@ -1432,11 +1732,13 @@ fn render_page_item(
             let sw_h = s(20);
             let hid = format!("toggle:{}", item.key);
             if vis(y, sw_h + s(4)) {
-                draw_toggle_switch(surf, x, y, scale, on, true, pal.accent, pal.text, pal.light);
+                let pressed = view.hover_id == Some(hid.as_str()) && view.armed_id == Some(hid.as_str());
+                let sw_accent = if pressed { darken_rgb(pal.accent, 0.80) } else { pal.accent };
+                draw_toggle_switch(surf, x, y, scale, on, true, sw_accent, pal.text, pal.light);
                 let (sa, _, slh) = text.line_metrics(14.5, scale, FontRole::UiRegular);
                 let on_off_lbl = crate::l10n::on_off(loc, on);
                 let lbl_w = text.measure_width(on_off_lbl, 14.5, scale, FontRole::UiRegular);
-                surf.draw_text(text, x + sw_w + s(12), y + (sw_h - slh) / 2 + sa, x + w, on_off_lbl, 14.5, scale, FontRole::UiRegular, pal.text);
+                surf.draw_text(text, x + sw_w + s(12), y + (sw_h - slh) / 2 + sa, x + w, on_off_lbl, 14.5, scale, FontRole::UiRegular, if pressed { pal.dim } else { pal.text });
                 hits.push(HitRect { id: hid, x, y: y - s(2), w: (sw_w + s(18) + lbl_w).max(sw_w + s(48)), h: sw_h + s(4), cursor: CursorKind::Pointer });
             }
             y += sw_h + s(6);
@@ -1535,7 +1837,7 @@ fn render_page_item(
             let btn_s = s(30);
             let box_w = s(90);
             if vis(y, bh) {
-                draw_flat_btn(surf, text, hits, pal, &format!("num_dec:{}", item.key), "−", x, y, btn_s, bh, false, view.hover_id, scale);
+                draw_flat_btn(surf, text, hits, pal, &format!("num_dec:{}", item.key), "−", x, y, btn_s, bh, false, view.hover_id, view.armed_id, scale);
                 let vx = x + btn_s + s(4);
                 surf.fill_rect(vx, y, box_w, bh, pal.field);
                 surf.stroke_rect(vx, y, box_w, bh, s(2).max(2), pal.field_border);
@@ -1543,7 +1845,7 @@ fn render_page_item(
                 let (va, _, vlh) = text.line_metrics(14.0, scale, FontRole::UiRegular);
                 let vw = text.measure_width(&vs, 14.0, scale, FontRole::UiRegular);
                 surf.draw_text(text, vx + (box_w - vw) / 2, y + (bh - vlh) / 2 + va, vx + box_w - s(4), &vs, 14.0, scale, FontRole::UiRegular, pal.text);
-                draw_flat_btn(surf, text, hits, pal, &format!("num_inc:{}", item.key), "+", vx + box_w + s(4), y, btn_s, bh, false, view.hover_id, scale);
+                draw_flat_btn(surf, text, hits, pal, &format!("num_inc:{}", item.key), "+", vx + box_w + s(4), y, btn_s, bh, false, view.hover_id, view.armed_id, scale);
                 if !suffix.is_empty() {
                     let sfx_tr = crate::l10n::tr_dyn_for(loc, suffix);
                     surf.draw_text(text, vx + box_w + btn_s + s(12), y + (bh - vlh) / 2 + va, x + w, &sfx_tr, 14.0, scale, FontRole::UiRegular, pal.dim);
@@ -1573,21 +1875,33 @@ fn render_page_item(
                 surf.fill_rect(x, y, tw, th, pal.field);
                 surf.stroke_rect(x, y, tw, th, s(2).max(2), if focused { pal.accent } else { pal.field_border });
                 let ph_tr = crate::l10n::tr_dyn_for(loc, placeholder);
-                let shown = if val.is_empty() { ph_tr.as_ref() } else { val.as_str() };
-                let mut ink = if val.is_empty() { pal.dim } else { pal.text };
-                let (va, _, vlh) = text.line_metrics(14.0, scale, FontRole::UiRegular);
                 let tx = x + s(8);
-                let val_w = if val.is_empty() { 0 } else { text.measure_width(&val, 14.0, scale, FontRole::UiRegular) };
-                if focused && view.focused_text_all && !val.is_empty() {
-                    // Whole value selected (Ctrl+A): accent highlight, the next key replaces it.
-                    surf.fill_rect(tx - s(1), y + s(6), (val_w + s(2)).min(tw - s(14)), th - s(12), pal.accent);
-                    ink = theme::contrast_ink(pal.accent);
-                }
-                surf.draw_text(text, tx, y + (th - vlh) / 2 + va, x + tw - s(8), shown, 14.0, scale, FontRole::UiRegular, ink);
-                if focused && !view.focused_text_all {
-                    let cx = (tx + val_w + s(1)).min(x + tw - s(8));
-                    surf.fill_rect(cx, y + s(7), s(1).max(2), th - s(14), pal.text);
-                }
+                let text_max_x = x + tw - s(8);
+                let font_px = 14.0;
+                draw_editable_text_contents(
+                    surf,
+                    text,
+                    view,
+                    tx,
+                    text_max_x,
+                    y,
+                    th,
+                    font_px,
+                    scale,
+                    &val,
+                    ph_tr.as_ref(),
+                    focused,
+                    pal.text,
+                    pal.dim,
+                    pal.accent,
+                    theme::contrast_ink(pal.accent),
+                    pal.text,
+                );
+                text_boxes.push(TextBoxGeom {
+                    key: item.key.to_string(),
+                    text_x: tx,
+                    font_px,
+                });
                 hits.push(HitRect { id: hid, x, y, w: tw, h: th, cursor: CursorKind::Text });
             }
             y += th + s(6);
@@ -1620,7 +1934,7 @@ fn render_page_item(
                 .min(w);
             let bh = s(32);
             if vis(y, bh) {
-                draw_flat_btn(surf, text, hits, pal, &format!("action:{}", item.key), &btn_lbl, x, y, bw, bh, false, view.hover_id, scale);
+                draw_flat_btn(surf, text, hits, pal, &format!("action:{}", item.key), &btn_lbl, x, y, bw, bh, false, view.hover_id, view.armed_id, scale);
             }
             y += bh + s(6);
             y = draw_item_footer(surf, text, x, y, w, ph, loc, item, view.show_details, pal, scale);
@@ -1631,10 +1945,15 @@ fn render_page_item(
             let (la, _, llh) = text.line_metrics(14.5, scale, FontRole::UiRegular);
             let hid = format!("action:{}", item.key);
             let hov = view.hover_id == Some(hid.as_str());
+            let pressed = hov && view.armed_id == Some(hid.as_str());
             let link_lbl = crate::l10n::tr_dyn_for(loc, item.label);
             let lw = text.measure_width(&link_lbl, 14.5, scale, FontRole::UiRegular).min(w);
             if vis(y, llh + s(4)) {
-                surf.draw_text(text, x, y + la, x + w, &link_lbl, 14.5, scale, FontRole::UiRegular, if hov { pal.dim } else { pal.link });
+                let col = if pressed { darken_rgb(pal.link, 0.72) } else if hov { pal.dim } else { pal.link };
+                surf.draw_text(text, x, y + la, x + w, &link_lbl, 14.5, scale, FontRole::UiRegular, col);
+                if pressed {
+                    surf.fill_rect(x, y + la + s(2), lw, s(1).max(1), col);
+                }
                 hits.push(HitRect { id: hid, x, y, w: lw + s(8), h: llh + s(4), cursor: CursorKind::Pointer });
             }
             y += llh + s(4);
@@ -1643,7 +1962,7 @@ fn render_page_item(
             }
             y + s(6)
         }
-        ItemKind::Custom { kind } => render_custom_widget(surf, text, assets, hits, sliders, lang_sb, pal, view, *kind, x, y, w, ph, scale),
+        ItemKind::Custom { kind } => render_custom_widget(surf, text, assets, hits, sliders, lang_sb, text_boxes, pal, view, *kind, x, y, w, ph, scale),
     }
 }
 
@@ -1731,19 +2050,33 @@ pub(crate) fn draw_flat_btn(
     h: i32,
     checked: bool,
     hover_id: Option<&str>,
+    armed_id: Option<&str>,
     scale: f32,
 ) {
     let s = |v: i32| sc(v, scale);
     let hov = hover_id == Some(id);
-    let bg = if checked { pal.accent } else { pal.control };
+    let pressed = hov && armed_id == Some(id);
+    let bg = if checked {
+        if pressed {
+            darken_rgb(pal.accent, 0.80)
+        } else {
+            pal.accent
+        }
+    } else if pressed {
+        darken_rgb(pal.control, if pal.light { 0.84 } else { 0.72 })
+    } else {
+        pal.control
+    };
     let border = if checked {
+        if pressed { darken_rgb(pal.accent, 0.75) } else { pal.accent }
+    } else if pressed {
         pal.accent
     } else if hov {
         pal.button_hover
     } else {
         pal.control
     };
-    let ink = if checked { theme::contrast_ink(pal.accent) } else { pal.text };
+    let ink = if checked { theme::contrast_ink(bg) } else { pal.text };
     surf.fill_rect(x, y, w, h, bg);
     surf.stroke_rect(x, y, w, h, s(2).max(2), border);
     let (a, _, lh) = text.line_metrics(14.0, scale, FontRole::UiRegular);
@@ -1764,6 +2097,7 @@ fn render_custom_widget(
     hits: &mut Vec<HitRect>,
     sliders: &mut Vec<SliderTrack>,
     lang_sb: &mut Option<VScrollbar>,
+    text_boxes: &mut Vec<TextBoxGeom>,
     pal: &Palette,
     view: &RenderView<'_>,
     kind: CustomKind,
@@ -1904,7 +2238,7 @@ fn render_custom_widget(
                 ph,
                 crate::l10n::tr_for(
                     loc,
-                    "Switch between Classic sharp 90° menus and Modern (Soft Fluent) rounded floating surfaces. Applies live across the shell.",
+                    "Switch between Classic sharp 90° menus and Modern (Soft) rounded floating surfaces. Applies live across the shell.",
                 ),
                 13.0,
                 pal.dim,
@@ -1927,7 +2261,7 @@ fn render_custom_widget(
                     (
                         theme::UiStyle::Modern,
                         "ui_style:modern",
-                        crate::l10n::tr_for(loc, "Modern (Soft Fluent)"),
+                        crate::l10n::tr_for(loc, "Modern (Soft)"),
                         crate::l10n::tr_for(loc, "Rounded floating cards, pill buttons & soft surfaces"),
                     ),
                 ];
@@ -2127,6 +2461,285 @@ fn render_custom_widget(
                     crate::l10n::tr_for(
                         loc,
                         "Stored in: ~/.config/nfua/shell/theme.json → ui_style   ·   Applied by: all running shell daemons switch live",
+                    ),
+                    12.0,
+                    pal.dim,
+                    scale,
+                );
+            }
+            y + s(10)
+        }
+
+        CustomKind::GlassTransparency => {
+            y += s(8);
+            let (ha, _, hlh) = text.line_metrics(20.0, scale, FontRole::UiRegular);
+            if vis(y, hlh) {
+                surf.draw_text(
+                    text,
+                    x,
+                    y + ha,
+                    x + w,
+                    crate::l10n::tr_for(loc, "Glass Transparency (Uncomposited Blur)"),
+                    20.0,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.text,
+                );
+            }
+            y += hlh + s(4);
+            y = draw_wrapped_dim(
+                surf,
+                text,
+                x,
+                y,
+                w,
+                ph,
+                crate::l10n::tr_for(
+                    loc,
+                    "Translucent blurred taskbar, menus, and flyouts with zero compositor overhead. Auto-pauses in fullscreen games.",
+                ),
+                13.0,
+                pal.dim,
+                scale,
+            );
+            y += s(8);
+
+            let glass_on = view.glass_cfg.glass_enabled;
+            let is_modern = view.ui_style == theme::UiStyle::Modern;
+
+            // Main OFF / ON toggle row
+            let sw_w = s(44);
+            let sw_h = s(22);
+            let tog_row_h = s(30);
+            if vis(y, tog_row_h) {
+                let sw_y = y + (tog_row_h - sw_h) / 2;
+                let hov = view.hover_id == Some("glass_enabled:toggle");
+                let sw_acc = if hov {
+                    blend_rgb(pal.accent, (255, 255, 255), 0.12)
+                } else {
+                    pal.accent
+                };
+                draw_toggle_switch(surf, x, sw_y, scale, glass_on, true, sw_acc, pal.text, pal.light);
+                let state_lbl = if glass_on {
+                    crate::l10n::tr_for(loc, "On")
+                } else {
+                    crate::l10n::tr_for(loc, "Off")
+                };
+                let (sa, _, slh) = text.line_metrics(14.0, scale, FontRole::UiBold);
+                surf.draw_text(
+                    text,
+                    x + sw_w + s(12),
+                    y + (tog_row_h - slh) / 2 + sa,
+                    x + w,
+                    state_lbl,
+                    14.0,
+                    scale,
+                    FontRole::UiBold,
+                    if glass_on { pal.text } else { pal.dim },
+                );
+                let hit_w = (sw_w + s(12) + text.measure_width(state_lbl, 14.0, scale, FontRole::UiBold) + s(16)).min(w);
+                hits.push(HitRect {
+                    id: "glass_enabled:toggle".into(),
+                    x,
+                    y,
+                    w: hit_w,
+                    h: tog_row_h,
+                    cursor: CursorKind::Pointer,
+                });
+            }
+            y += tog_row_h + s(10);
+
+            // Glass Style segmented selector: Subtle | Balanced | Frosted
+            let (la, _, llh) = text.line_metrics(13.5, scale, FontRole::UiBold);
+            if vis(y, llh) {
+                surf.draw_text(
+                    text,
+                    x,
+                    y + la,
+                    x + w,
+                    crate::l10n::tr_for(loc, "Glass Style"),
+                    13.5,
+                    scale,
+                    FontRole::UiBold,
+                    if glass_on { pal.text } else { pal.dim },
+                );
+            }
+            y += llh + s(6);
+
+            let seg_gap = s(8);
+            let seg_h = s(36);
+            let strength_opts = [
+                (GlassStrength::Subtle, "glass_strength:subtle", crate::l10n::tr_for(loc, "Subtle")),
+                (GlassStrength::Balanced, "glass_strength:balanced", crate::l10n::tr_for(loc, "Balanced")),
+                (GlassStrength::Frosted, "glass_strength:frosted", crate::l10n::tr_for(loc, "Frosted")),
+            ];
+            let seg_w = ((w - seg_gap * 2) / 3).max(s(96));
+            if vis(y, seg_h) {
+                let (ba, _, blh) = text.line_metrics(13.0, scale, FontRole::UiBold);
+                for (idx, (val, hid, lbl)) in strength_opts.iter().enumerate() {
+                    let bx = x + (idx as i32) * (seg_w + seg_gap);
+                    let active = view.glass_cfg.glass_strength == *val;
+                    let hov = view.hover_id == Some(*hid);
+                    let bg = if active && glass_on {
+                        blend_rgb(pal.accent, pal.card, if pal.light { 0.14 } else { 0.24 })
+                    } else if active || hov {
+                        pal.hover
+                    } else {
+                        pal.card
+                    };
+                    let bdr = if active && glass_on {
+                        pal.accent
+                    } else if hov {
+                        pal.field_hover
+                    } else {
+                        pal.popup_border
+                    };
+                    let bw = if active && glass_on { s(2).max(2) } else { s(1).max(1) };
+                    if is_modern {
+                        let r = s(8) as f32;
+                        fill_round_rect(surf, bx, y, seg_w, seg_h, r, bg, 255);
+                        stroke_round_rect(surf, bx, y, seg_w, seg_h, r, bw as f32, bdr);
+                    } else {
+                        surf.fill_rect(bx, y, seg_w, seg_h, bg);
+                        surf.stroke_rect(bx, y, seg_w, seg_h, bw, bdr);
+                    }
+                    let tw = text.measure_width(lbl, 13.0, scale, FontRole::UiBold);
+                    let tx = bx + ((seg_w - tw) / 2).max(s(6));
+                    let el = text.elide_right(lbl, (seg_w - s(12)).max(24), 13.0, scale, FontRole::UiBold);
+                    surf.draw_text(
+                        text,
+                        tx,
+                        y + (seg_h - blh) / 2 + ba,
+                        bx + seg_w - s(6),
+                        &el,
+                        13.0,
+                        scale,
+                        FontRole::UiBold,
+                        if glass_on || active { pal.text } else { pal.dim },
+                    );
+                    hits.push(HitRect {
+                        id: (*hid).into(),
+                        x: bx,
+                        y,
+                        w: seg_w,
+                        h: seg_h,
+                        cursor: CursorKind::Pointer,
+                    });
+                }
+            }
+            y += seg_h + s(12);
+
+            // Live Wallpaper Glass segmented selector: 144 Hz Live | Static Snapshot
+            if vis(y, llh) {
+                surf.draw_text(
+                    text,
+                    x,
+                    y + la,
+                    x + w,
+                    crate::l10n::tr_for(loc, "Live Wallpaper Glass"),
+                    13.5,
+                    scale,
+                    FontRole::UiBold,
+                    if glass_on { pal.text } else { pal.dim },
+                );
+            }
+            y += llh + s(6);
+
+            let live_opts = [
+                (
+                    GlassLiveMode::Live144Hz,
+                    "glass_live:live144hz",
+                    crate::l10n::tr_for(loc, "144 Hz Live"),
+                    crate::l10n::tr_for(loc, "Tracks live wallpapers smoothly; pauses in games"),
+                ),
+                (
+                    GlassLiveMode::StaticSnapshot,
+                    "glass_live:static_snapshot",
+                    crate::l10n::tr_for(loc, "Static Snapshot"),
+                    crate::l10n::tr_for(loc, "Single blurred snapshot; 0% live-blur CPU load"),
+                ),
+            ];
+            let lcard_w = ((w - seg_gap) / 2).max(s(140));
+            let lcard_h = s(54);
+            if vis(y, lcard_h) {
+                let (ta, _, tlh) = text.line_metrics(13.5, scale, FontRole::UiBold);
+                let (da, _, dlh) = text.line_metrics(11.5, scale, FontRole::UiRegular);
+                for (idx, (val, hid, title, sub)) in live_opts.iter().enumerate() {
+                    let bx = x + (idx as i32) * (lcard_w + seg_gap);
+                    let active = view.glass_cfg.glass_live_wallpaper == *val;
+                    let hov = view.hover_id == Some(*hid);
+                    let bg = if active && glass_on {
+                        blend_rgb(pal.accent, pal.card, if pal.light { 0.14 } else { 0.24 })
+                    } else if active || hov {
+                        pal.hover
+                    } else {
+                        pal.card
+                    };
+                    let bdr = if active && glass_on {
+                        pal.accent
+                    } else if hov {
+                        pal.field_hover
+                    } else {
+                        pal.popup_border
+                    };
+                    let bw = if active && glass_on { s(2).max(2) } else { s(1).max(1) };
+                    if is_modern {
+                        let r = s(8) as f32;
+                        fill_round_rect(surf, bx, y, lcard_w, lcard_h, r, bg, 255);
+                        stroke_round_rect(surf, bx, y, lcard_w, lcard_h, r, bw as f32, bdr);
+                    } else {
+                        surf.fill_rect(bx, y, lcard_w, lcard_h, bg);
+                        surf.stroke_rect(bx, y, lcard_w, lcard_h, bw, bdr);
+                    }
+                    let tx = bx + s(12);
+                    let max_tw = (lcard_w - s(24)).max(32);
+                    let el_t = text.elide_right(title, max_tw, 13.5, scale, FontRole::UiBold);
+                    let el_s = text.elide_right(sub, max_tw, 11.5, scale, FontRole::UiRegular);
+                    surf.draw_text(
+                        text,
+                        tx,
+                        y + s(9) + ta,
+                        bx + lcard_w - s(10),
+                        &el_t,
+                        13.5,
+                        scale,
+                        FontRole::UiBold,
+                        if glass_on || active { pal.text } else { pal.dim },
+                    );
+                    surf.draw_text(
+                        text,
+                        tx,
+                        y + s(9) + tlh + s(3) + da,
+                        bx + lcard_w - s(10),
+                        &el_s,
+                        11.5,
+                        scale,
+                        FontRole::UiRegular,
+                        pal.dim,
+                    );
+                    let _ = dlh;
+                    hits.push(HitRect {
+                        id: (*hid).into(),
+                        x: bx,
+                        y,
+                        w: lcard_w,
+                        h: lcard_h,
+                        cursor: CursorKind::Pointer,
+                    });
+                }
+            }
+            y += lcard_h + s(6);
+            if view.show_details {
+                y = draw_wrapped_dim(
+                    surf,
+                    text,
+                    x,
+                    y,
+                    w,
+                    ph,
+                    crate::l10n::tr_for(
+                        loc,
+                        "Stored in: ~/.config/nfua/shell/theme.json → glass_*   ·   Applied by: all running shell daemons switch live",
                     ),
                     12.0,
                     pal.dim,
@@ -2390,26 +3003,35 @@ fn render_custom_widget(
 
             y += rows * card_h + (rows - 1).max(0) * card_gap + s(12);
 
-            // Prominent pill button opening NFUA Studio to fine-tune individual color slots
+            // Prominent action button opening NFUA Studio (pill in Modern, sharp 90° in Classic)
             let btn_lbl = crate::l10n::tr_for(loc, "Customize palette colors in NFUA Studio →");
             let (pa, _, plh) = text.line_metrics(13.5, scale, FontRole::UiBold);
             let pill_w = (text.measure_width(btn_lbl, 13.5, scale, FontRole::UiBold) + s(36)).min(w);
             let pill_h = s(36);
             if vis(y, pill_h) {
                 let hov = view.hover_id == Some("modern_palette:studio");
-                let pill_r = (pill_h as f32) * 0.5;
-                let pill_bg = if hov {
+                let pressed = hov && view.armed_id == Some("modern_palette:studio");
+                let is_modern = view.ui_style == theme::UiStyle::Modern;
+                let pill_bg = if pressed {
+                    darken_rgb(pal.accent, 0.80)
+                } else if hov {
                     pal.accent
                 } else {
                     blend_rgb(pal.accent, pal.card, if pal.light { 0.12 } else { 0.24 })
                 };
                 let pill_ink = if hov {
-                    theme::contrast_ink(pal.accent)
+                    theme::contrast_ink(pill_bg)
                 } else {
                     pal.text
                 };
-                fill_round_rect(surf, x, y, pill_w, pill_h, pill_r, pill_bg, 255);
-                stroke_round_rect(surf, x, y, pill_w, pill_h, pill_r, (1.5 * scale).max(1.5), pal.accent);
+                if is_modern {
+                    let pill_r = (pill_h as f32) * 0.5;
+                    fill_round_rect(surf, x, y, pill_w, pill_h, pill_r, pill_bg, 255);
+                    stroke_round_rect(surf, x, y, pill_w, pill_h, pill_r, (1.5 * scale).max(1.5), pal.accent);
+                } else {
+                    surf.fill_rect(x, y, pill_w, pill_h, pill_bg);
+                    surf.stroke_rect(x, y, pill_w, pill_h, s(1).max(1), pal.accent);
+                }
                 let el_btn = text.elide_right(btn_lbl, (pill_w - s(24)).max(s(40)), 13.5, scale, FontRole::UiBold);
                 let tw_btn = text.measure_width(&el_btn, 13.5, scale, FontRole::UiBold);
                 surf.draw_text(
@@ -2556,16 +3178,32 @@ fn render_custom_widget(
             }
             y += 4 * (sw + gap) + s(8);
 
-            // Reset to default button
+            // Custom color... + Reset to default buttons (wraps cleanly on narrow panes)
+            let custom_lbl = crate::l10n::tr_for(loc, "Custom color...");
+            let cbw = (text.measure_width(custom_lbl, 14.0, scale, FontRole::UiRegular) + s(28))
+                .max(s(144))
+                .min(w);
             let reset_lbl = crate::l10n::tr_for(loc, "Reset to default");
             let rbw = (text.measure_width(reset_lbl, 14.0, scale, FontRole::UiRegular) + s(28))
                 .max(s(156))
                 .min(w);
             let rbh = s(32);
             if vis(y, rbh) {
-                draw_flat_btn(surf, text, hits, pal, "accent_reset", reset_lbl, x, y, rbw, rbh, false, view.hover_id, scale);
+                draw_flat_btn(surf, text, hits, pal, "accent_custom", custom_lbl, x, y, cbw, rbh, false, view.hover_id, view.armed_id, scale);
             }
-            y + rbh + s(12)
+            let gap_x = s(10);
+            if cbw + gap_x + rbw <= w {
+                if vis(y, rbh) {
+                    draw_flat_btn(surf, text, hits, pal, "accent_reset", reset_lbl, x + cbw + gap_x, y, rbw, rbh, false, view.hover_id, view.armed_id, scale);
+                }
+                y + rbh + s(12)
+            } else {
+                y += rbh + s(8);
+                if vis(y, rbh) {
+                    draw_flat_btn(surf, text, hits, pal, "accent_reset", reset_lbl, x, y, rbw, rbh, false, view.hover_id, view.armed_id, scale);
+                }
+                y + rbh + s(12)
+            }
         }
 
         CustomKind::LiveWallpapers => {
@@ -2595,39 +3233,65 @@ fn render_custom_widget(
                     wx = x + s(12);
                     wy += s(38);
                 }
-                let act = cur_wp == id || (id.starts_with("video:") && cur_wp.starts_with("video:"));
+                let act = cur_wp == id;
                 row1_btns.push((format!("livewp:{id}"), lbl, wx, wy, bw, act));
                 wx += bw + s(6);
             }
 
-            // Animation speed and frame rate cap are their own Choice rows below this card.
-            let mut ry = wy + s(46);
+            // Auto-pause toggles separated from the scene selector pills above via a divider & real switches.
+            let sep_y = wy + s(40);
+            let mut ry = sep_y + s(12);
             let mut fx = x + s(12);
-            let mut row2_btns: Vec<(String, String, i32, i32, i32, bool)> = Vec::new();
+            let sw_w = s(40);
+            let sw_h = s(20);
+            let tog_h = s(28);
+            let mut row2_togs: Vec<(String, String, i32, i32, i32, bool)> = Vec::new();
             let pause_cov_lbl = crate::l10n::tr_for(loc, if pause_cov { "Pause Covered: On" } else { "Pause Covered: Off" });
             let pause_bat_lbl = crate::l10n::tr_for(loc, if pause_bat { "Battery Pause: On" } else { "Battery Pause: Off" });
             for (hid, lbl, active) in [
                 ("livewp_pause_cov", pause_cov_lbl, pause_cov),
                 ("livewp_pause_bat", pause_bat_lbl, pause_bat),
             ] {
-                let btn_w = (text.measure_width(lbl, 13.0, scale, FontRole::UiRegular) + s(24)).min(max_btn_w);
-                if fx > x + s(12) && fx + btn_w > right_lim {
+                let chip_w = (sw_w + s(10) + text.measure_width(lbl, 13.0, scale, FontRole::UiRegular) + s(16)).min(max_btn_w);
+                if fx > x + s(12) && fx + chip_w > right_lim {
                     fx = x + s(12);
-                    ry += s(38);
+                    ry += tog_h + s(6);
                 }
-                row2_btns.push((hid.to_string(), lbl.to_string(), fx, ry, btn_w, active));
-                fx += btn_w + s(6);
+                row2_togs.push((hid.to_string(), lbl.to_string(), fx, ry, chip_w, active));
+                fx += chip_w + s(10);
             }
 
-            let card_h = (ry - y) + s(30) + s(14);
+            let card_h = (ry - y) + tog_h + s(14);
             if vis(y, card_h) {
                 surf.fill_rect(x, y, w, card_h, pal.card);
                 surf.stroke_rect(x, y, w, card_h, 1, pal.popup_border);
                 for (hid, lbl, bx, by, bw, act) in &row1_btns {
-                    draw_flat_btn(surf, text, hits, pal, hid, lbl, *bx, *by, *bw, s(32), *act, view.hover_id, scale);
+                    draw_flat_btn(surf, text, hits, pal, hid, lbl, *bx, *by, *bw, s(32), *act, view.hover_id, view.armed_id, scale);
                 }
-                for (hid, lbl, bx, by, bw, act) in &row2_btns {
-                    draw_flat_btn(surf, text, hits, pal, hid, lbl, *bx, *by, *bw, s(30), *act, view.hover_id, scale);
+                surf.fill_rect(x + s(12), sep_y, (w - s(24)).max(1), s(1).max(1), pal.popup_border);
+                let (ta, _, tlh) = text.line_metrics(13.0, scale, FontRole::UiRegular);
+                for (hid, lbl, bx, by, bw, act) in &row2_togs {
+                    let hov = view.hover_id == Some(hid.as_str());
+                    let pressed = hov && view.armed_id == Some(hid.as_str());
+                    if pressed {
+                        surf.fill_rect(*bx, *by, *bw, tog_h, darken_rgb(pal.hover, if pal.light { 0.88 } else { 0.78 }));
+                    } else if hov {
+                        surf.fill_rect(*bx, *by, *bw, tog_h, pal.hover);
+                    }
+                    let sw_accent = if pressed { darken_rgb(pal.accent, 0.80) } else { pal.accent };
+                    draw_toggle_switch(surf, *bx + s(6), *by + (tog_h - sw_h) / 2, scale, *act, true, sw_accent, pal.text, pal.light);
+                    surf.draw_text(
+                        text,
+                        *bx + s(6) + sw_w + s(8),
+                        *by + (tog_h - tlh) / 2 + ta,
+                        *bx + *bw - s(4),
+                        lbl,
+                        13.0,
+                        scale,
+                        FontRole::UiRegular,
+                        pal.text,
+                    );
+                    hits.push(HitRect { id: hid.clone(), x: *bx, y: *by, w: *bw, h: tog_h, cursor: CursorKind::Pointer });
                 }
             }
             y + card_h + s(12)
@@ -2659,9 +3323,9 @@ fn render_custom_widget(
             let bw2 = (text.measure_width(lbl2, 14.0, scale, FontRole::UiRegular) + s(28)).max(s(130)).min(w);
             let wrap = bw1 + s(8) + bw2 > w;
             if vis(y, bh + if wrap { bh + s(6) } else { 0 }) {
-                draw_flat_btn(surf, text, hits, pal, "start_layout:classic", lbl1, x, y, bw1, bh, cur == "classic", view.hover_id, scale);
+                draw_flat_btn(surf, text, hits, pal, "start_layout:classic", lbl1, x, y, bw1, bh, cur == "classic", view.hover_id, view.armed_id, scale);
                 let (x2, y2) = if wrap { (x, y + bh + s(6)) } else { (x + bw1 + s(8), y) };
-                draw_flat_btn(surf, text, hits, pal, "start_layout:modern", lbl2, x2, y2, bw2, bh, cur == "modern", view.hover_id, scale);
+                draw_flat_btn(surf, text, hits, pal, "start_layout:modern", lbl2, x2, y2, bw2, bh, cur == "modern", view.hover_id, view.armed_id, scale);
             }
             y += bh + if wrap { bh + s(6) } else { 0 } + s(6);
             let summary_en = if cur == "modern" {
@@ -2702,7 +3366,7 @@ fn render_custom_widget(
                     y += bh + s(6);
                 }
                 if vis(y, bh) {
-                    draw_flat_btn(surf, text, hits, pal, &format!("start_size:{id}"), lbl, bx, y, bw, bh, cur == id, view.hover_id, scale);
+                    draw_flat_btn(surf, text, hits, pal, &format!("start_size:{id}"), lbl, bx, y, bw, bh, cur == id, view.hover_id, view.armed_id, scale);
                 }
                 bx += bw + s(6);
             }
@@ -2745,18 +3409,42 @@ fn render_custom_widget(
             let has_pending = view.updates.is_some_and(|u| u.pending_updates > 0);
             let wrap_inst = has_pending && check_w + s(8) + inst_w > w;
             if vis(y, bh + if wrap_inst { bh + s(6) } else { 0 }) {
-                draw_flat_btn(surf, text, hits, pal, "update:check", check_lbl, x, y, check_w, bh, false, view.hover_id, scale);
+                draw_flat_btn(surf, text, hits, pal, "update:check", check_lbl, x, y, check_w, bh, false, view.hover_id, view.armed_id, scale);
                 if has_pending {
                     let (ix, iy) = if wrap_inst { (x, y + bh + s(6)) } else { (x + check_w + s(8), y) };
-                    draw_flat_btn(surf, text, hits, pal, "update:install", inst_lbl, ix, iy, inst_w, bh, true, view.hover_id, scale);
+                    draw_flat_btn(surf, text, hits, pal, "update:install", inst_lbl, ix, iy, inst_w, bh, true, view.hover_id, view.armed_id, scale);
                 }
             }
             y += bh + if wrap_inst { bh + s(6) } else { 0 } + s(16);
 
             // Featured clickable Patch Notes card (sharp 90° 3x3 NFUA emblem + accent CTA)
             {
-                let card_w = w.min(s(600));
-                let card_h = s(72);
+                let card_w = w.min(s(680));
+                let logo_sz = s(32);
+                let logo_x = x + s(18);
+                let cta_lbl = crate::l10n::tr_for(loc, "Read notes  \u{2192}");
+                let cta_tw = text.measure_width(cta_lbl, 13.5, scale, FontRole::UiBold);
+                let cta_w = cta_tw + s(24);
+                let cta_h = s(34);
+                let cta_x = x + card_w - cta_w - s(16);
+                let tx = logo_x + logo_sz + s(14);
+                let tmax = (cta_x - s(12)).max(tx + s(40));
+                let text_avail = (tmax - tx).max(s(40));
+                let (ta, _, tlh) = text.line_metrics(15.0, scale, FontRole::UiBold);
+                let (sa, _, slh) = text.line_metrics(12.5, scale, FontRole::UiRegular);
+                let pn_sub_raw = crate::l10n::tr_for(
+                    loc,
+                    "Release highlights, speedups & changelog \u{00B7} nfuaos.org/patches",
+                );
+                let mut sub_lines = wrap_lines(text, pn_sub_raw, text_avail, 12.5, scale, FontRole::UiRegular, 2);
+                if sub_lines.is_empty() {
+                    sub_lines.push(String::new());
+                } else if let Some(last) = sub_lines.last_mut() {
+                    *last = text.elide_right(last, text_avail, 12.5, scale, FontRole::UiRegular);
+                }
+                let sub_h = (sub_lines.len() as i32) * slh + ((sub_lines.len() as i32) - 1).max(0) * s(2);
+                let block_h = tlh + s(4) + sub_h;
+                let card_h = s(72).max(block_h + s(24));
                 let hov = view.hover_id == Some("update:patch_notes");
                 if vis(y, card_h) {
                     let accent_vis = nfua_common_rs::theme::ensure_visible_on_bg(pal.accent, pal.card, 3.5);
@@ -2775,17 +3463,10 @@ fn render_custom_widget(
                     surf.fill_rect(x + s(2), y + s(10), s(4), card_h - s(20), accent_vis);
 
                     // Sharp 90-degree 3x3 NFUA emblem (Rule #1)
-                    let logo_sz = s(32);
-                    let logo_x = x + s(18);
                     let logo_y = y + (card_h - logo_sz) / 2;
                     surf.draw_nfua_logo_3x3(logo_x, logo_y, logo_sz);
 
                     // Right CTA pill button
-                    let cta_lbl = crate::l10n::tr_for(loc, "Read notes  \u{2192}");
-                    let cta_tw = text.measure_width(cta_lbl, 13.5, scale, FontRole::UiBold);
-                    let cta_w = cta_tw + s(24);
-                    let cta_h = s(34);
-                    let cta_x = x + card_w - cta_w - s(16);
                     let cta_y = y + (card_h - cta_h) / 2;
                     let cta_bg = if hov {
                         nfua_common_rs::theme::ensure_visible_on_bg(pal.accent, card_bg, 4.5)
@@ -2811,29 +3492,21 @@ fn render_custom_widget(
                         cta_ink,
                     );
 
-                    // Center title + subtitle
-                    let tx = logo_x + logo_sz + s(14);
-                    let tmax = (cta_x - s(12)).max(tx + s(40));
-                    let (ta, _, tlh) = text.line_metrics(15.0, scale, FontRole::UiBold);
-                    let (sa, _, slh) = text.line_metrics(12.5, scale, FontRole::UiRegular);
-                    let block_h = tlh + s(4) + slh;
+                    // Center title + wrapped subtitle (keeps nfuaos.org/patches visible in UK)
                     let ty = y + (card_h - block_h) / 2;
                     let pn_title = text.elide_right(
                         crate::l10n::tr_for(loc, "What's New in NFUA OS \u{2014} Patch Notes"),
-                        tmax - tx,
+                        text_avail,
                         15.0,
                         scale,
                         FontRole::UiBold,
                     );
-                    let pn_sub = text.elide_right(
-                        crate::l10n::tr_for(loc, "Release highlights, speedups & changelog \u{00B7} nfuaos.org/patches"),
-                        tmax - tx,
-                        12.5,
-                        scale,
-                        FontRole::UiRegular,
-                    );
                     surf.draw_text(text, tx, ty + ta, tmax, &pn_title, 15.0, scale, FontRole::UiBold, pal.text);
-                    surf.draw_text(text, tx, ty + tlh + s(4) + sa, tmax, &pn_sub, 12.5, scale, FontRole::UiRegular, pal.dim);
+                    let mut sy = ty + tlh + s(4);
+                    for sub_line in &sub_lines {
+                        surf.draw_text(text, tx, sy + sa, tmax, sub_line, 12.5, scale, FontRole::UiRegular, pal.dim);
+                        sy += slh + s(2);
+                    }
 
                     hits.push(HitRect {
                         id: "update:patch_notes".into(),
@@ -2991,12 +3664,28 @@ fn render_custom_widget(
                     summary_lines.push(crate::l10n::tr_for(loc, "Reading connected displays…").into());
                 } else {
                     for d in view.randr_displays {
-                        summary_lines.push(crate::l10n::tr_dyn_for(loc, d).into_owned());
+                        summary_lines.push(crate::l10n::tr_randr_line(loc, d));
                     }
                 }
             }
-            let rows = summary_lines.len().max(1) as i32;
-            let ch = s(20) + rows * s(26);
+            let (a, _, lh) = text.line_metrics(13.5, scale, FontRole::UiRegular);
+            let max_line_w = (w - s(28)).max(s(80));
+            let mut wrapped_rows: Vec<(String, (u8, u8, u8))> = Vec::new();
+            for (i, d) in summary_lines.iter().enumerate() {
+                let col = if i == 0 { txt_col } else { dim_col };
+                let mut lines = wrap_lines(text, d, max_line_w, 13.5, scale, FontRole::UiRegular, 2);
+                if lines.is_empty() {
+                    lines.push(String::new());
+                } else if let Some(last) = lines.last_mut() {
+                    *last = text.elide_right(last, max_line_w, 13.5, scale, FontRole::UiRegular);
+                }
+                for line in lines {
+                    wrapped_rows.push((line, col));
+                }
+            }
+            let row_step = (lh + s(6)).max(s(24));
+            let rows = wrapped_rows.len().max(1) as i32;
+            let ch = s(20) + rows * row_step;
             if vis(y, ch) {
                 if modern {
                     let r = s(mtok.r_card) as f32;
@@ -3006,13 +3695,10 @@ fn render_custom_widget(
                     surf.fill_rect(x, y, w, ch, card_bg);
                     surf.stroke_rect(x, y, w, ch, 1, card_bdr);
                 }
-                let (a, _, _) = text.line_metrics(13.5, scale, FontRole::UiRegular);
                 let mut ry = y + s(12);
-                for (i, d) in summary_lines.iter().enumerate() {
-                    let el = text.elide_right(d, w - s(28), 13.5, scale, FontRole::UiRegular);
-                    let col = if i == 0 { txt_col } else { dim_col };
-                    surf.draw_text(text, x + s(14), ry + a, x + w - s(14), &el, 13.5, scale, FontRole::UiRegular, col);
-                    ry += s(26);
+                for (line, col) in &wrapped_rows {
+                    surf.draw_text(text, x + s(14), ry + a, x + w - s(14), line, 13.5, scale, FontRole::UiRegular, *col);
+                    ry += row_step;
                 }
             }
             y + ch + s(12)
@@ -3134,7 +3820,7 @@ fn render_custom_widget(
             let bw = (text.measure_width(reset_lbl, 14.0, scale, FontRole::UiRegular) + s(28)).max(s(160)).min(w);
             let bh = s(32);
             if vis(y, bh) {
-                draw_flat_btn(surf, text, hits, pal, "live:font_roles_reset", reset_lbl, x, y, bw, bh, false, view.hover_id, scale);
+                draw_flat_btn(surf, text, hits, pal, "live:font_roles_reset", reset_lbl, x, y, bw, bh, false, view.hover_id, view.armed_id, scale);
             }
             y += bh + s(8);
             y = draw_wrapped_dim(
@@ -3189,6 +3875,59 @@ fn render_custom_widget(
             y + s(8)
         }
 
+        CustomKind::DisplayHdr => {
+            let Some(p) = view.hdr else { return y };
+            // A stored "on" for a display without HDR shows (and works) as off; the switch is
+            // disabled then.
+            let on = p.shown_on();
+            let can = p.can_toggle();
+            // The same air above it as above the Night light toggle.
+            y += s(12);
+            let (la, _, llh) = text.line_metrics(15.0, scale, FontRole::UiRegular);
+            if vis(y, llh) {
+                surf.draw_text(text, x, y + la, x + w, crate::l10n::tr_for(loc, "Use HDR"), 15.0, scale, FontRole::UiRegular, pal.text);
+            }
+            y += llh + s(6);
+            let sw_w = s(44);
+            let sw_h = s(20);
+            let state_lbl = crate::l10n::on_off(loc, on);
+            let state_w = text.measure_width(state_lbl, 14.5, scale, FontRole::UiRegular);
+            if vis(y, sw_h + s(4)) {
+                draw_toggle_switch(surf, x, y, scale, on, can, pal.accent, pal.text, pal.light);
+                let (sa, _, slh) = text.line_metrics(14.5, scale, FontRole::UiRegular);
+                let ink = if can { pal.text } else { pal.dim };
+                surf.draw_text(text, x + sw_w + s(12), y + (sw_h - slh) / 2 + sa, x + w, state_lbl, 14.5, scale, FontRole::UiRegular, ink);
+                if can {
+                    hits.push(HitRect { id: "hdr_toggle".into(), x, y: y - s(2), w: sw_w + s(18) + state_w, h: sw_h + s(4), cursor: CursorKind::Pointer });
+                }
+            }
+            y += sw_h + s(8);
+            for line in p.capability_lines() {
+                let line = crate::l10n::tr_hdr_capability(loc, &line);
+                y = draw_wrapped_dim(surf, text, x, y, w, ph, &line, 13.0, pal.text, scale);
+            }
+            y += s(4);
+            if !on {
+                let off = "Off: nothing runs for HDR and the desktop is not touched.";
+                return draw_wrapped_dim(surf, text, x, y, w, ph, crate::l10n::tr_for(loc, off), 12.5, pal.dim, scale) + s(8);
+            }
+            for l in [
+                "HDR runs in its own game session that drives the display directly (DRM/KMS). The X11 desktop stays SDR and uncomposited.",
+                "Games there get HDR10 (BT.2020 colours, PQ, 10-bit) with the brightness data they send.",
+            ] {
+                y = draw_wrapped_dim(surf, text, x, y, w, ph, crate::l10n::tr_for(loc, l), 12.5, pal.dim, scale);
+            }
+            if let Some(m) = p.blocker() {
+                y = draw_wrapped_dim(surf, text, x, y + s(2), w, ph, crate::l10n::tr_for(loc, m), 12.5, pal.warn, scale);
+            }
+            if let Some(cmd) = p.session_command(&crate::hdr_page::default_inner()) {
+                y += s(4);
+                y = draw_wrapped_dim(surf, text, x, y, w, ph, crate::l10n::tr_for(loc, "Session command:"), 12.5, pal.dim, scale);
+                y = draw_wrapped_dim(surf, text, x + s(12), y, w - s(12), ph, &cmd.join(" "), 12.0, pal.text, scale);
+            }
+            y + s(8)
+        }
+
         CustomKind::InstalledApps => {
             if let Some((total, list)) = view.apps_cache {
                 let hdr = crate::l10n::format_installed_apps_hdr(loc, *total);
@@ -3223,7 +3962,7 @@ fn render_custom_widget(
         }
 
         other => crate::render_live::render_live_custom(
-            surf, text, hits, sliders, lang_sb, pal, view, other, x, y, w, ph, scale,
+            surf, text, hits, sliders, lang_sb, text_boxes, pal, view, other, x, y, w, ph, scale,
         ),
     }
 }
@@ -3301,27 +4040,60 @@ fn render_classic_system(
     let srch_h = s(24);
     let srch_x = pw - srch_w - s(10);
     let srch_y = s(7);
+    let srch_tx = srch_x + s(7);
+    let srch_max_x = srch_x + srch_w - s(24);
     surf.fill_rect(srch_x, srch_y, srch_w, srch_h, pane);
     surf.stroke_rect(srch_x, srch_y, srch_w, srch_h, 1, if view.search_focused { accent } else { border });
     let (sa, _, slh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
-    let s_shown = if view.search_text.is_empty() {
-        crate::l10n::tr_for(loc, "Search Control Panel")
+    let srch_ty = srch_y + (srch_h - slh) / 2 + sa;
+    if view.search_text.is_empty() {
+        let ph_txt = crate::l10n::tr_for(loc, "Search Control Panel");
+        surf.draw_text(text, srch_tx, srch_ty, srch_max_x, ph_txt, 12.0, scale, FontRole::UiRegular, dim);
+        if view.search_focused {
+            surf.fill_rect(srch_tx, srch_y + s(4), s(1).max(2), srch_h - s(8), fg);
+        }
     } else {
-        view.search_text
-    };
-    surf.draw_text(
-        text,
-        srch_x + s(7),
-        srch_y + (srch_h - slh) / 2 + sa,
-        srch_x + srch_w - s(24),
-        s_shown,
-        12.0,
-        scale,
-        FontRole::UiRegular,
-        if view.search_text.is_empty() { dim } else { fg },
-    );
+        let full = view.search_text;
+        let char_len = full.chars().count();
+        let cursor = view.search_cursor.min(char_len);
+        let cur_b = char_to_byte(full, cursor);
+        let cur_w = text.measure_width(&full[..cur_b], 12.0, scale, FontRole::UiRegular);
+        if let Some((lo, hi)) = search_selection_range(view) {
+            let lo_b = char_to_byte(full, lo);
+            let hi_b = char_to_byte(full, hi);
+            let pre = &full[..lo_b];
+            let mid = &full[lo_b..hi_b];
+            let post = &full[hi_b..];
+            let x_lo = srch_tx + text.measure_width(pre, 12.0, scale, FontRole::UiRegular);
+            let x_hi = srch_tx + text.measure_width(&full[..hi_b], 12.0, scale, FontRole::UiRegular);
+            let rx0 = (x_lo - s(1)).max(srch_tx - s(1)).min(srch_max_x);
+            let rx1 = (x_hi + s(1)).max(rx0).min(srch_max_x);
+            if rx1 > rx0 {
+                surf.fill_rect(rx0, srch_y + s(3), rx1 - rx0, srch_h - s(6), accent);
+            }
+            if !pre.is_empty() {
+                surf.draw_text(text, srch_tx, srch_ty, x_lo.min(srch_max_x), pre, 12.0, scale, FontRole::UiRegular, fg);
+            }
+            if !mid.is_empty() && x_lo < srch_max_x {
+                surf.draw_text(text, x_lo, srch_ty, srch_max_x, mid, 12.0, scale, FontRole::UiRegular, theme::contrast_ink(accent));
+            }
+            if !post.is_empty() && x_hi < srch_max_x {
+                surf.draw_text(text, x_hi, srch_ty, srch_max_x, post, 12.0, scale, FontRole::UiRegular, fg);
+            }
+        } else {
+            surf.draw_text(text, srch_tx, srch_ty, srch_max_x, full, 12.0, scale, FontRole::UiRegular, fg);
+        }
+        if view.search_focused {
+            let cx = (srch_tx + cur_w).min(srch_max_x);
+            surf.fill_rect(cx, srch_y + s(4), s(1).max(2), srch_h - s(8), fg);
+        }
+    }
     draw_search_magnifier(surf, srch_x + srch_w - s(12), srch_y + srch_h / 2, s(11), dim);
     hits.push(HitRect { id: "search".into(), x: srch_x, y: srch_y, w: srch_w, h: srch_h, cursor: CursorKind::Text });
+    let search_box = Some(SearchBoxGeom {
+        text_x: srch_tx,
+        font_px: 12.0,
+    });
 
     // Address bar with monitor icon + clickable breadcrumbs
     let addr_x = s(104);
@@ -3640,6 +4412,28 @@ fn render_classic_system(
         surf.draw_text(text, val_x, y + la, mx + mw, &view.hw.installed_on, 12.0, scale, FontRole::UiRegular, fg);
     }
 
+    if !view.status_banner.is_empty() {
+        let pal = Palette::for_mode(light, view.accent_hex);
+        let tx = sb_w + s(12);
+        let tw = (pw - tx - s(12)).max(s(160));
+        let toast = status_toast_layout(text, view.status_banner, tw, ph, scale);
+        let ty = (ph - toast.h - s(12)).max(0);
+        draw_status_toast(
+            surf,
+            text,
+            &mut hits,
+            &pal,
+            tx,
+            ty,
+            tw,
+            toast.h,
+            view.status_banner,
+            view.status_banner_kind,
+            &toast.lines,
+            scale,
+        );
+    }
+
     FrameLayout {
         hits,
         sliders: Vec::new(),
@@ -3651,6 +4445,8 @@ fn render_classic_system(
         sidebar_scrollbar: None,
         dropdown: None,
         lang_scrollbar: None,
+        search_box,
+        text_boxes: Vec::new(),
     }
 }
 
@@ -3871,6 +4667,7 @@ pub(crate) struct AdvTheme {
     pub(crate) field_border: (u8, u8, u8),
     pub(crate) r_card: f32,
     pub(crate) r_input: f32,
+    pub(crate) armed_id: Option<String>,
 }
 
 impl AdvTheme {
@@ -3904,6 +4701,7 @@ impl AdvTheme {
                 field_border: mtok.border_strong,
                 r_card: s(mtok.r_card) as f32,
                 r_input: s(mtok.r_input) as f32,
+                armed_id: view.armed_id.map(str::to_string),
             }
         } else {
             let card_bg = pal.card;
@@ -3933,6 +4731,7 @@ impl AdvTheme {
                 field_border: pal.field_border,
                 r_card: 0.0,
                 r_input: 0.0,
+                armed_id: view.armed_id.map(str::to_string),
             }
         }
     }
@@ -3978,14 +4777,19 @@ pub(crate) fn draw_styled_btn(
 ) {
     let s = |v: i32| sc(v, scale);
     let hov = enabled && hover_id == Some(id);
+    let pressed = hov && at.armed_id.as_deref() == Some(id);
     let bg = if !enabled {
         blend_rgb(at.btn_bg, at.card_bg, 0.5)
     } else if primary {
-        if hov {
+        if pressed {
+            darken_rgb(at.accent, 0.80)
+        } else if hov {
             blend_rgb((255, 255, 255), at.accent, 0.12)
         } else {
             at.accent
         }
+    } else if pressed {
+        darken_rgb(at.btn_hover, if at.light { 0.86 } else { 0.78 })
     } else if hov {
         at.btn_hover
     } else {
@@ -4493,11 +5297,23 @@ fn render_adv_display_mode(
             draw_styled_combo(surf, text, &at, x, y, cw, combo_h, &lbl, view.hover_id == Some(hid), scale);
             hits.push(HitRect { id: hid.into(), x, y, w: cw, h: combo_h, cursor: CursorKind::Pointer });
         }
+        y += combo_h + s(12);
+
+        // How monitors of different scale are shown. The main display is never scaled in either.
+        if vis(y, llh) {
+            let lbl = crate::l10n::tr_for(loc, "Mixed scales");
+            surf.draw_text(text, x, y + la, x + w, lbl, 14.5, scale, FontRole::UiRegular, pal.text);
+        }
+        y += llh + s(6);
+        if vis(y, combo_h) {
+            let hid = "choice:advdisp_mixed";
+            let lbl = crate::l10n::tr_for(loc, mixed_scales_label(view.scale_mode));
+            let cw = mixed_scales_combo_w(text, loc, scale).min(w);
+            draw_styled_combo(surf, text, &at, x, y, cw, combo_h, lbl, view.hover_id == Some(hid), scale);
+            hits.push(HitRect { id: hid.into(), x, y, w: cw, h: combo_h, cursor: CursorKind::Pointer });
+        }
         y += combo_h + s(6);
-        let note = crate::l10n::tr_for(
-            loc,
-            "The desktop is drawn at the largest scale; displays with a smaller one are scaled down by the graphics card.",
-        );
+        let note = crate::l10n::tr_for(loc, mixed_scales_help(view.scale_mode));
         y = draw_wrapped_dim(surf, text, x, y, w, ph, note, 12.5, pal.dim, scale) + s(10);
     }
 
@@ -4523,14 +5339,7 @@ fn render_adv_display_mode(
         None => crate::l10n::tr_for(loc, adv_display::NA_TEXT).into(),
     };
     let rate_lbl = sel_rate
-        .map(|r| {
-            let raw = adv_display::format_rate(r);
-            if crate::l10n::is_uk(loc) {
-                raw.replace(" Hz", " Гц")
-            } else {
-                raw
-            }
-        })
+        .map(|r| crate::l10n::tr_rate_str(loc, &adv_display::format_rate(r)))
         .unwrap_or_else(|| crate::l10n::tr_for(loc, adv_display::NA_TEXT).into());
     let draw_dsc_pill = |surf: &mut ShmSurface, text: &mut TextEngine, px: i32, py: i32| {
         if info.link.dsc_active {
@@ -4898,11 +5707,7 @@ fn render_adv_display_driver(
         y += hlh + s(6);
 
         let persist_note = crate::l10n::tr_nv_persistence_note(loc, &info.nv_persistence_note);
-        let vsync_det = if crate::l10n::is_uk(loc) {
-            format!("Зберігається в: стані X-сервера (nvidia-settings -a SyncToVBlank) · {persist_note}")
-        } else {
-            format!("Stored in: X server state (nvidia-settings -a SyncToVBlank) · {persist_note}")
-        };
+        let vsync_det = crate::l10n::format_stored_nvidia_attr(loc, "SyncToVBlank", &persist_note);
         y = draw_live_toggle_block(
             surf,
             text,
@@ -4925,11 +5730,7 @@ fn render_adv_display_driver(
             scale,
         );
 
-        let flip_det = if crate::l10n::is_uk(loc) {
-            format!("Зберігається в: стані X-сервера (nvidia-settings -a AllowFlipping) · {persist_note}")
-        } else {
-            format!("Stored in: X server state (nvidia-settings -a AllowFlipping) · {persist_note}")
-        };
+        let flip_det = crate::l10n::format_stored_nvidia_attr(loc, "AllowFlipping", &persist_note);
         y = draw_live_toggle_block(
             surf,
             text,
@@ -5126,7 +5927,7 @@ fn render_proton_frame_cap(
         ph,
         crate::l10n::tr_for(
             loc,
-            "For games run through Proton (DXVK and VKD3D); native Linux games are not affected. 0 = no cap; otherwise 30 to 1000.",
+            "For games run through Proton (DXVK and VKD3D); native Linux games are not affected. 0 = no cap; otherwise 30 to 100000.",
         ),
         13.0,
         pal.dim,
@@ -5150,6 +5951,41 @@ fn render_proton_frame_cap(
         );
     }
     y + s(8)
+}
+
+/// Name of a "Mixed scales" choice.
+pub fn mixed_scales_label(mode: nfua_common_rs::monitor_scale::ScaleMode) -> &'static str {
+    match mode {
+        nfua_common_rs::monitor_scale::ScaleMode::Native => "Sharp on every display",
+        nfua_common_rs::monitor_scale::ScaleMode::Uniform => "Same size for all apps",
+    }
+}
+
+/// Width of the "Mixed scales" combo: 320 px, or wider when a choice needs it in `loc`. Its list
+/// opens at the same width, so both choices fit there too (14 px rows, 10 px inset, 20 px slack).
+pub fn mixed_scales_combo_w(text: &mut TextEngine, loc: &str, scale: f32) -> i32 {
+    use nfua_common_rs::monitor_scale::ScaleMode;
+    let s = |v: i32| sc(v, scale);
+    let mut need = s(320);
+    for mode in [ScaleMode::Native, ScaleMode::Uniform] {
+        let lbl = crate::l10n::tr_for(loc, mixed_scales_label(mode));
+        let in_combo = text.measure_width(lbl, 13.5, scale, FontRole::UiRegular) + s(36) + s(8);
+        let in_list = text.measure_width(lbl, 14.0, scale, FontRole::UiRegular) + s(20) + s(8);
+        need = need.max(in_combo).max(in_list);
+    }
+    need
+}
+
+/// What a "Mixed scales" choice does, honestly.
+pub fn mixed_scales_help(mode: nfua_common_rs::monitor_scale::ScaleMode) -> &'static str {
+    match mode {
+        nfua_common_rs::monitor_scale::ScaleMode::Native => {
+            "Window frames and NFUA apps are drawn for each display. Other apps (browsers, Steam, GTK) use the main display's size everywhere."
+        }
+        nfua_common_rs::monitor_scale::ScaleMode::Uniform => {
+            "Other displays are scaled by the graphics card so every app has the same size. The main display is never scaled."
+        }
+    }
 }
 
 #[cfg(test)]

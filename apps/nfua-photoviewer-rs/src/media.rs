@@ -99,6 +99,54 @@ pub(crate) fn create_unique_temp(
     Err("could not allocate unique temp file".into())
 }
 
+/// Why a path the viewer was asked to show cannot be opened as a picture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Unopenable {
+    /// Nothing is there.
+    NotFound,
+    /// A symbolic link whose target is gone (or loops).
+    BrokenLink,
+    /// A named pipe, socket, device or folder.
+    NotRegular,
+    NoPermission,
+    Other(String),
+}
+
+/// Check that `path` is a regular file this user can open, without ever blocking and without
+/// opening anything that is not a regular file: the type is looked up first, then the file
+/// is opened non-blocking and its type checked again on the descriptor (so a file swapped for
+/// a FIFO in between is still caught).
+pub(crate) fn check_openable(path: &Path) -> Result<(), Unopenable> {
+    use std::io::ErrorKind;
+    let classify = |e: std::io::Error| match e.kind() {
+        ErrorKind::NotFound => Unopenable::NotFound,
+        ErrorKind::PermissionDenied => Unopenable::NoPermission,
+        _ if e.raw_os_error() == Some(libc::ELOOP) => Unopenable::BrokenLink,
+        _ => Unopenable::Other(e.to_string()),
+    };
+    let link = fs::symlink_metadata(path).map_err(classify)?;
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if (link.file_type().is_symlink() && e.kind() == ErrorKind::NotFound) || e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(Unopenable::BrokenLink);
+        }
+        Err(e) => return Err(classify(e)),
+    };
+    if !meta.file_type().is_file() {
+        return Err(Unopenable::NotRegular);
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(classify)?;
+    match file.metadata() {
+        Ok(m) if m.file_type().is_file() => Ok(()),
+        Ok(_) => Err(Unopenable::NotRegular),
+        Err(e) => Err(classify(e)),
+    }
+}
+
 /// Open a file non-blockingly (`O_NONBLOCK`), verify it is a regular file, and read at most
 /// `max_bytes` bytes (rejecting FIFOs, device nodes like `/dev/zero`, sockets, and oversized inputs).
 pub(crate) fn read_regular_capped(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
@@ -202,8 +250,17 @@ fn run_cmd_capped_timeout(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
+    run_cmd_capped_timeout_with_stdin(cmd, Stdio::null(), timeout, max_bytes)
+}
+
+fn run_cmd_capped_timeout_with_stdin(
+    cmd: &mut Command,
+    stdin_cfg: Stdio,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
     let mut child = cmd
-        .stdin(Stdio::null())
+        .stdin(stdin_cfg)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -836,13 +893,16 @@ pub fn list_folder_images(folder: &Path, include: Option<&Path>, include_videos:
             rows.push((name, path, meta.len(), mtime));
         }
     }
+    // The picture asked for always has its own place in the list, even when it is missing, a
+    // broken link or not a regular file: it then shows its own error instead of a neighbour.
+    // Only its name and link are looked at here, never its contents.
     if let Some(inc) = include {
-        if inc.is_file() && !rows.iter().any(|r| r.1 == inc) {
+        if !rows.iter().any(|r| r.1 == inc) {
             let name = inc
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_default();
-            let meta = fs::metadata(inc).ok();
+            let meta = fs::metadata(inc).or_else(|_| fs::symlink_metadata(inc)).ok();
             let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
             let mtime = meta
                 .and_then(|m| m.modified().ok())
@@ -1382,6 +1442,50 @@ fn try_decode_svg_bytes(bytes: &[u8]) -> Option<DecodedImage> {
     Some(img)
 }
 
+/// Map file extensions to an explicit allowlisted raster-only ImageMagick coder prefix.
+/// Never permits delegate/scriptable/network coders (`mvg`, `msl`, `svg`, `url`, `text`, `@file`).
+fn allowlisted_magick_coder(ext: &str) -> Option<&'static str> {
+    match ext {
+        "heic" | "heif" | "hif" => Some("heic"),
+        "avif" => Some("avif"),
+        "tif" | "tiff" => Some("tiff"),
+        "webp" => Some("webp"),
+        "jxl" => Some("jxl"),
+        "jp2" | "j2k" => Some("jp2"),
+        "psd" => Some("psd"),
+        "dds" => Some("dds"),
+        "tga" => Some("tga"),
+        "exr" => Some("exr"),
+        "hdr" => Some("hdr"),
+        "pbm" => Some("pbm"),
+        "pgm" => Some("pgm"),
+        "ppm" => Some("ppm"),
+        "pam" => Some("pam"),
+        "xbm" => Some("xbm"),
+        "xpm" => Some("xpm"),
+        "ico" | "cur" => Some("ico"),
+        "bmp" => Some("bmp"),
+        "gif" => Some("gif"),
+        "png" => Some("png"),
+        "jpg" | "jpeg" => Some("jpeg"),
+        _ => None,
+    }
+}
+
+fn open_verified_regular_for_decoder(path: &Path, max_bytes: u64) -> Option<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > max_bytes {
+        return None;
+    }
+    Some(file)
+}
+
 fn decode_external_fallback(path: &Path, ext: &str) -> Result<DynamicImage, String> {
     // 1. Dedicated HEIF/HEIC decoder if installed
     if matches!(ext, "heic" | "heif" | "hif") {
@@ -1440,15 +1544,34 @@ fn decode_external_fallback(path: &Path, ext: &str) -> Result<DynamicImage, Stri
         }
     }
 
-    // 3. ImageMagick (`magick` or `convert`) fallback
-    let src_spec = format!("{}[0]", path.display());
-    for bin in ["magick", "convert"] {
-        let mut im_cmd = Command::new(bin);
-        im_cmd.args([&src_spec, "png:-"]);
-        if let Ok(stdout) = run_cmd_capped_timeout(&mut im_cmd, EXTERNAL_CMD_TIMEOUT, MAX_EXTERNAL_PNG_BYTES) {
-            if stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
-                if let Ok(img) = image::load_from_memory(&stdout) {
-                    return Ok(img);
+    // 3. ImageMagick (`magick` or `convert`) fallback — locked down to verified regular files
+    //    fed via stdin with an explicit allowlisted raster coder and strict resource limits.
+    if let Some(coder) = allowlisted_magick_coder(ext) {
+        let src_spec = format!("{coder}:-[0]");
+        for bin in ["magick", "convert"] {
+            let Some(file) = open_verified_regular_for_decoder(path, 64 * 1024 * 1024) else {
+                break;
+            };
+            let mut im_cmd = Command::new(bin);
+            im_cmd.args([
+                "-limit", "memory", "256MiB",
+                "-limit", "map", "256MiB",
+                "-limit", "disk", "512MiB",
+                "-limit", "area", "128MP",
+                "-limit", "time", "10",
+                &src_spec,
+                "png:-",
+            ]);
+            if let Ok(stdout) = run_cmd_capped_timeout_with_stdin(
+                &mut im_cmd,
+                Stdio::from(file),
+                EXTERNAL_CMD_TIMEOUT,
+                MAX_EXTERNAL_PNG_BYTES,
+            ) {
+                if stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
+                    if let Ok(img) = image::load_from_memory(&stdout) {
+                        return Ok(img);
+                    }
                 }
             }
         }
@@ -1985,6 +2108,111 @@ pub fn in_test_sandbox(path: &Path) -> bool {
         && fs::canonicalize(path).map_or(true, |real| real.to_string_lossy().starts_with(PREFIX))
 }
 
+/// Encode an RGBA8 buffer to PNG bytes (for clipboard copy of annotated slides).
+pub fn rgba_to_png_bytes(w: u32, h: u32, rgba: Vec<u8>) -> Result<Vec<u8>, String> {
+    let img = image::RgbaImage::from_raw(w, h, rgba)
+        .ok_or_else(|| "invalid rgba buffer".to_string())?;
+    let mut out = Cursor::new(Vec::new());
+    DynamicImage::ImageRgba8(img)
+        .write_to(&mut out, ImageFormat::Png)
+        .map_err(|e| format!("png encode: {e}"))?;
+    Ok(out.into_inner())
+}
+
+/// Returns `true` if `img` at `path` can be atomically overwritten with composited annotations.
+pub fn can_overwrite_annotated_image(img: &DecodedImage, path: &Path) -> bool {
+    if img.is_svg || img.frames.len() > 1 {
+        return false;
+    }
+    let fmt = img.format_name.as_str();
+    let supported_fmt = matches!(fmt, "PNG" | "JPEG" | "WebP" | "BMP" | "TGA" | "QOI")
+        || matches!(
+            ext_of(path).as_str(),
+            "png" | "jpg" | "jpeg" | "jpe" | "jfif" | "webp" | "bmp" | "tga" | "qoi"
+        );
+    if !supported_fmt {
+        return false;
+    }
+    fs::metadata(path).is_ok_and(|m| !m.permissions().readonly())
+}
+
+/// Encode `rgba` in the file's original format (`PNG`, `JPEG` q95, `WebP`, `BMP`, `TGA`, `QOI`)
+/// and atomically overwrite `path` on disk via `atomic_replace_file`.
+pub fn save_annotated_image(path: &Path, img: &DecodedImage, rgba: &[u8]) -> Result<(), String> {
+    if paths::in_automation()
+        && env::var("NFUA_PHOTOVIEWER_ALLOW_WRITE").as_deref() != Ok("1")
+        && !in_test_sandbox(path)
+    {
+        return Err("write blocked outside test sandbox".into());
+    }
+    if img.is_svg || img.frames.len() > 1 {
+        return Err("unsupported_format".into());
+    }
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let meta = fs::metadata(&target).map_err(|e| e.to_string())?;
+    if meta.permissions().readonly() {
+        return Err("readonly".into());
+    }
+
+    let fmt = match img.format_name.as_str() {
+        "PNG" => "PNG",
+        "JPEG" => "JPEG",
+        "WebP" => "WebP",
+        "BMP" => "BMP",
+        "TGA" => "TGA",
+        "QOI" => "QOI",
+        _ => match ext_of(&target).as_str() {
+            "png" => "PNG",
+            "jpg" | "jpeg" | "jpe" | "jfif" => "JPEG",
+            "webp" => "WebP",
+            "bmp" => "BMP",
+            "tga" => "TGA",
+            "qoi" => "QOI",
+            _ => return Err("unsupported_format".into()),
+        },
+    };
+
+    let rgba_img = image::RgbaImage::from_raw(img.w, img.h, rgba.to_vec())
+        .ok_or_else(|| "invalid buffer".to_string())?;
+    let mut encoded = Cursor::new(Vec::new());
+    match fmt {
+        "JPEG" => {
+            let rgb = DynamicImage::ImageRgba8(rgba_img).to_rgb8();
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 95);
+            enc.encode_image(&rgb)
+                .map_err(|e| format!("encode JPEG: {e}"))?;
+        }
+        "PNG" => {
+            DynamicImage::ImageRgba8(rgba_img)
+                .write_to(&mut encoded, ImageFormat::Png)
+                .map_err(|e| format!("encode PNG: {e}"))?;
+        }
+        "WebP" => {
+            DynamicImage::ImageRgba8(rgba_img)
+                .write_to(&mut encoded, ImageFormat::WebP)
+                .map_err(|e| format!("encode WebP: {e}"))?;
+        }
+        "BMP" => {
+            DynamicImage::ImageRgba8(rgba_img)
+                .write_to(&mut encoded, ImageFormat::Bmp)
+                .map_err(|e| format!("encode BMP: {e}"))?;
+        }
+        "TGA" => {
+            DynamicImage::ImageRgba8(rgba_img)
+                .write_to(&mut encoded, ImageFormat::Tga)
+                .map_err(|e| format!("encode TGA: {e}"))?;
+        }
+        "QOI" => {
+            DynamicImage::ImageRgba8(rgba_img)
+                .write_to(&mut encoded, ImageFormat::Qoi)
+                .map_err(|e| format!("encode QOI: {e}"))?;
+        }
+        _ => return Err("unsupported_format".into()),
+    }
+    atomic_replace_file(&target, &encoded.into_inner())?;
+    Ok(())
+}
+
 pub fn save_rotated_image(path: &Path, img: &DecodedImage, quarter_turns: i32) -> Result<bool, String> {
     if paths::in_automation() && env::var("NFUA_PHOTOVIEWER_ALLOW_WRITE").as_deref() != Ok("1") {
         // Still allow writes inside `/tmp/nfua-rust-lab-*` test sandboxes
@@ -2410,7 +2638,9 @@ pub fn expand_desktop_exec(exec: &str, target: &Path) -> Option<Vec<String>> {
         return None;
     }
     let path_str = target.to_string_lossy().into_owned();
-    let uri_str = format!("file://{path_str}");
+    let uri_str = nfua_common_rs::xdnd::format_uri_list(&[target.to_path_buf()])
+        .trim_end_matches(&['\r', '\n'][..])
+        .to_string();
     let mut out = Vec::with_capacity(tokens.len() + 1);
     let mut placed = false;
     for tok in tokens {
@@ -2720,6 +2950,8 @@ pub fn format_duration(secs: f64) -> String {
 }
 
 pub fn probe_video_info(path: &Path) -> Option<VideoInfo> {
+    // ffprobe opens by name and would wait for ever on a named pipe.
+    check_openable(path).ok()?;
     let mut cmd = Command::new("ffprobe");
     cmd.args([
         "-v",
@@ -2867,6 +3099,11 @@ impl ThumbCache {
         self.entries.remove(path);
     }
 
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
     pub fn contains(&self, path: &Path) -> bool {
         self.entries.contains_key(path)
     }
@@ -2889,6 +3126,8 @@ impl ThumbCache {
 }
 
 pub fn make_thumbnail(path: &Path, box_w: u32, box_h: u32) -> Option<ThumbPixmap> {
+    // ffmpeg opens by name: never hand it a pipe or a device.
+    check_openable(path).ok()?;
     if is_video_path(path) {
         return make_video_thumbnail(path, box_w, box_h);
     }
@@ -2905,4 +3144,25 @@ pub fn make_thumbnail(path: &Path, box_w: u32, box_h: u32) -> Option<ThumbPixmap
         h: th,
         rgba: resized.into_raw(),
     })
+}
+
+#[cfg(test)]
+mod sec_tests {
+    use super::*;
+
+    #[test]
+    fn test_magick_coder_allowlist_and_percent_encoded_desktop_uri() {
+        assert_eq!(allowlisted_magick_coder("heic"), Some("heic"));
+        assert_eq!(allowlisted_magick_coder("avif"), Some("avif"));
+        assert_eq!(allowlisted_magick_coder("tiff"), Some("tiff"));
+        assert_eq!(allowlisted_magick_coder("mvg"), None);
+        assert_eq!(allowlisted_magick_coder("msl"), None);
+        assert_eq!(allowlisted_magick_coder("svg"), None);
+        assert_eq!(allowlisted_magick_coder("txt"), None);
+
+        let argv = expand_desktop_exec("viewer %u", Path::new("/tmp/a\nb file.png")).unwrap();
+        assert_eq!(argv[0], "viewer");
+        assert_eq!(argv[1], "file:///tmp/a%0Ab%20file.png");
+        assert!(!argv[1].contains('\n'));
+    }
 }

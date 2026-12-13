@@ -1,6 +1,8 @@
 //! Milestone 2 live tests: selective compositing, snapping, window memory, keys, menu, polish.
 
 use super::*;
+
+mod mixed_dpi;
 use serde_json::json;
 use x11rb::protocol::composite::ConnectionExt as _;
 use x11rb::protocol::sync::{ConnectionExt as _, Int64};

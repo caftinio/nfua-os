@@ -1414,6 +1414,7 @@ pub fn render_live_custom(
     hits: &mut Vec<HitRect>,
     sliders: &mut Vec<SliderTrack>,
     lang_sb: &mut Option<VScrollbar>,
+    text_boxes: &mut Vec<crate::render::TextBoxGeom>,
     pal: &Palette,
     view: &RenderView<'_>,
     kind: CustomKind,
@@ -1544,18 +1545,18 @@ pub fn render_live_custom(
             let Some(ua) = view.update_auto else {
                 return draw_loading_card(
                     surf, text, &at, x, y, w, ph,
-                    crate::l10n::tr_for(loc, "Reading nfua-install --updates list --json…"),
+                    crate::l10n::tr_for(loc, "Checking automatic update settings…"),
                     scale,
                 );
             };
             y = draw_live_toggle_block(
                 surf, text, hits, pal, loc, x, y, w, ph,
                 "live:upd_auto_toggle",
-                crate::l10n::tr_for(loc, "Automatic updates"),
+                crate::l10n::tr_for(loc, "Enable automatic updates"),
                 ua.enabled,
                 crate::l10n::tr_for(
                     loc,
-                    "Managed by nfua-install --updates auto on|off. Waits during Game Mode, battery, or metered connections.",
+                    "Waits automatically during Game Mode, battery power, or metered connections.",
                 ),
                 Some(crate::l10n::tr_for(loc, "Backed by: nfua-install --updates auto on|off")),
                 view.show_details,
@@ -1595,7 +1596,7 @@ pub fn render_live_custom(
                 &ua.time,
                 crate::l10n::tr_for(
                     loc,
-                    "Local time for scheduled checks (nfua-install --updates auto set time=HH:MM).",
+                    "Local time for daily or weekly scheduled checks.",
                 ),
                 scale,
             );
@@ -1682,9 +1683,14 @@ pub fn render_live_custom(
                     scale,
                 )
             } else {
-                // Still show a slider starting at 80% if brightness-toggle or nfua-osd exists, with clear note
                 let rows = vec![(crate::l10n::tr_for(loc, "Monitor brightness"), br_desc.into_owned())];
                 y = draw_kv_card(surf, text, &at, x, y, w, ph, &rows, scale);
+                // Not reported at all: no slider (it would drive nothing from a made-up 80%).
+                if !br.has_target() {
+                    return y;
+                }
+                // A DDC/CI bus or panel is known but its level could not be read: a slider that
+                // sends to it, starting at 80%.
                 draw_live_slider_row(
                     surf, text, hits, sliders, pal, x, y, w, ph,
                     "live_disp_brightness",
@@ -2095,11 +2101,7 @@ pub fn render_live_custom(
                     scale,
                 );
                 let drv_lbl = crate::l10n::tr_laptop_fan_label(loc, &lt.fan.label);
-                let drv_line = if crate::l10n::is_uk(loc) {
-                    format!("Драйвер: {drv_lbl}")
-                } else {
-                    format!("Driver: {drv_lbl}")
-                };
+                let drv_line = crate::l10n::format_driver_line(loc, &drv_lbl);
                 y = draw_wrapped_dim(surf, text, x, y, w, ph, &drv_line, 13.0, pal.dim, scale);
                 let items: Vec<(String, String, bool)> = lt
                     .fan
@@ -2625,14 +2627,7 @@ pub fn render_live_custom(
                 scale,
             );
 
-            let date_fmt_lbl = if crate::l10n::is_uk(loc) {
-                dt.region_date_fmt
-                    .replace("DD", "ДД")
-                    .replace("MM", "ММ")
-                    .replace("YYYY", "РРРР")
-            } else {
-                dt.region_date_fmt.clone()
-            };
+            let date_fmt_lbl = crate::l10n::tr_date_pattern(loc, &dt.region_date_fmt);
             y = draw_live_combo_row(
                 surf, text, hits, pal, &at, view, x, y, w, ph,
                 "live_reg_date_fmt",
@@ -2730,7 +2725,7 @@ pub fn render_live_custom(
         }
 
         CustomKind::LanguageLive => {
-            draw_language_picker(surf, text, hits, lang_sb, pal, &at, view, x, y, w, ph, scale)
+            draw_language_picker(surf, text, hits, lang_sb, text_boxes, pal, &at, view, x, y, w, ph, scale)
         }
 
         CustomKind::TypingLive => {
@@ -3034,14 +3029,16 @@ pub fn render_live_custom(
                     surf.draw_text(text, tx, ty + la, x + w - pad, ln, 13.0, scale, FontRole::UiBold, scol);
                     ty += llh + s(2);
                 }
-                hits.push(HitRect {
-                    id: "live:smooth_gaming".into(),
-                    x,
-                    y,
-                    w,
-                    h: card_h,
-                    cursor: CursorKind::Pointer,
-                });
+                if fp.hz.is_some() {
+                    hits.push(HitRect {
+                        id: "live:smooth_gaming".into(),
+                        x,
+                        y,
+                        w,
+                        h: card_h,
+                        cursor: CursorKind::Pointer,
+                    });
+                }
             }
             y + card_h + s(12)
         }
@@ -3255,6 +3252,7 @@ pub fn render_live_custom(
                             btn_h,
                             active,
                             view.hover_id,
+                            view.armed_id,
                             scale,
                         );
                         sx += bw + seg_gap;
@@ -3357,7 +3355,7 @@ fn draw_display_multimon_sync(
         if pin_on {
             if let Some(ref f) = hz_plan.fastest_output {
                 let fhz = mixed_hz::format_hz_label(f.refresh_hz);
-                let fhz_tr = if crate::l10n::is_uk(loc) { fhz.replace("Hz", "Гц") } else { fhz };
+                let fhz_tr = crate::l10n::tr_rate_str(loc, &fhz);
                 (
                     at.ok,
                     crate::l10n::tr_mixed_hz_badge(loc, &hz_plan.rates_summary, &f.name, &fhz_tr),
@@ -3376,7 +3374,7 @@ fn draw_display_multimon_sync(
                 .as_ref()
                 .map(|f| {
                     let fhz = mixed_hz::format_hz_label(f.refresh_hz);
-                    let fhz_tr = if crate::l10n::is_uk(loc) { fhz.replace("Hz", "Гц") } else { fhz };
+                    let fhz_tr = crate::l10n::tr_rate_str(loc, &fhz);
                     format!("{} @ {fhz_tr}", f.name)
                 })
                 .unwrap_or_default();
@@ -3452,24 +3450,14 @@ fn draw_display_multimon_sync(
         .as_ref()
         .map(|f| {
             let fhz = mixed_hz::format_hz_label(f.refresh_hz);
-            let fhz_tr = if crate::l10n::is_uk(loc) { fhz.replace("Hz", "Гц") } else { fhz };
-            let pri = if f.is_primary {
-                if crate::l10n::is_uk(loc) { ", основний" } else { ", primary" }
-            } else {
-                ""
-            };
-            format!("{} ({}×{} @ {fhz_tr}{pri})", f.name, f.width, f.height)
+            crate::l10n::format_fastest_display_label(loc, &f.name, f.width, f.height, &fhz, f.is_primary)
         })
         .unwrap_or_else(|| crate::l10n::tr_for(loc, "Detecting…").into());
     let sync_lbl = if let Some(st) = view.mixed_hz_sync_status {
         crate::l10n::tr_mixed_hz_sync_target(loc, &st.summary).into_owned()
     } else if hz_plan.is_mixed_hz && pin_on {
         let fast = hz_plan.fastest_output.as_ref().map_or("—", |f| f.name.as_str());
-        if crate::l10n::is_uk(loc) {
-            format!("{fast} через {}", mixed_hz::DROPIN_FILENAME)
-        } else {
-            format!("{fast} via {}", mixed_hz::DROPIN_FILENAME)
-        }
+        crate::l10n::format_via_file(loc, fast, mixed_hz::DROPIN_FILENAME)
     } else {
         crate::l10n::tr_for(loc, "Default (driver auto)").into()
     };
@@ -3560,6 +3548,7 @@ fn draw_language_picker(
     text: &mut TextEngine,
     hits: &mut Vec<HitRect>,
     lang_sb: &mut Option<VScrollbar>,
+    text_boxes: &mut Vec<crate::render::TextBoxGeom>,
     pal: &Palette,
     at: &AdvTheme,
     view: &RenderView<'_>,
@@ -3685,45 +3674,34 @@ fn draw_language_picker(
             );
         }
         let ph_txt = crate::l10n::tr_for(loc, "Search language, native name, BCP-47 tag, or RTL…");
-        let shown = if query_shown.is_empty() { ph_txt } else { query_shown };
-        let mut ink = if query_shown.is_empty() {
-            at.dim
-        } else {
-            theme::ensure_visible_on_bg(at.text, at.field_bg, 4.5)
-        };
-        let (va, _, vlh) = text.line_metrics(13.5, scale, FontRole::UiRegular);
         let tx = x + s(10);
-        let val_w = if query_shown.is_empty() {
-            0
-        } else {
-            text.measure_width(query_shown, 13.5, scale, FontRole::UiRegular)
-        };
-        if search_focused && view.focused_text_all && !query_shown.is_empty() {
-            surf.fill_rect(
-                tx - s(1),
-                y + s(6),
-                (val_w + s(2)).min(sw - s(18)),
-                sh - s(12),
-                at.accent,
-            );
-            ink = at.accent_ink;
-        }
-        let el = text.elide_right(shown, sw - s(20), 13.5, scale, FontRole::UiRegular);
-        surf.draw_text(
+        let text_max_x = x + sw - s(8);
+        let font_px = 13.5;
+        let text_ink = theme::ensure_visible_on_bg(at.text, at.field_bg, 4.5);
+        crate::render::draw_editable_text_contents(
+            surf,
             text,
+            view,
             tx,
-            y + (sh - vlh) / 2 + va,
-            x + sw - s(8),
-            &el,
-            13.5,
+            text_max_x,
+            y,
+            sh,
+            font_px,
             scale,
-            FontRole::UiRegular,
-            ink,
+            query_shown,
+            ph_txt,
+            search_focused,
+            text_ink,
+            at.dim,
+            at.accent,
+            at.accent_ink,
+            at.text,
         );
-        if search_focused && !view.focused_text_all {
-            let cx = (tx + val_w + s(1)).min(x + sw - s(8));
-            surf.fill_rect(cx, y + s(7), s(1).max(2), sh - s(14), at.text);
-        }
+        text_boxes.push(crate::render::TextBoxGeom {
+            key: "lang_search".into(),
+            text_x: tx,
+            font_px,
+        });
         hits.push(HitRect {
             id: "lang_search".into(),
             x,
@@ -3796,7 +3774,7 @@ fn draw_language_picker(
         let row_w = w - sb_gutter - s(2);
         let (ra, _, rlh) = text.line_metrics(13.5, scale, FontRole::UiRegular);
         let active_pill_lbl = crate::l10n::tr_for(loc, "Active");
-        let rtl_pill_lbl = if crate::l10n::is_uk(loc) { "RTL" } else { crate::l10n::tr_for(loc, "RTL") };
+        let rtl_pill_lbl = "RTL";
         for slot in 0..rows_shown {
             let idx = scroll + slot;
             let Some(&meta) = filtered.get(idx) else {
@@ -3841,6 +3819,10 @@ fn draw_language_picker(
             right_edge -= draw_pill_badge_rtl(surf, text, at, right_edge, cy, meta.code, at.dim, true, scale);
             if lang_picker::is_rtl(meta.code) {
                 right_edge -= draw_pill_badge_rtl(surf, text, at, right_edge, cy, rtl_pill_lbl, at.warn, false, scale);
+            }
+            if lang_picker::has_full_translation(meta.code) {
+                let full_lbl = crate::l10n::tr_for(loc, "Full");
+                right_edge -= draw_pill_badge_rtl(surf, text, at, right_edge, cy, full_lbl, at.accent, false, scale);
             }
             if is_act {
                 right_edge -= draw_pill_badge_rtl(surf, text, at, right_edge, cy, active_pill_lbl, at.ok, false, scale);
@@ -3907,27 +3889,85 @@ fn draw_language_picker(
     let (pa_r, _, plh_r) = text.line_metrics(13.0, scale, FontRole::UiRegular);
     let row_step = plh_r + s(8);
     let btn_h = s(32);
-    let prev_card_h = s(14) + plh_b + s(10) + 4 * row_step + s(10) + btn_h + s(14);
+    let hdr = crate::l10n::tr_lang_preview_header(loc, prev.native_name, prev.english_name);
+    let dir_badge = if prev.rtl { "RTL" } else { "LTR" };
+    let has_full_pack = lang_picker::has_full_translation(prev.code);
+    let pack_badge = crate::l10n::tr_for(loc, if has_full_pack { "100%" } else { "Core" });
+    let badge_w = |lbl: &str, mono: bool, text: &mut TextEngine| -> i32 {
+        let role = if mono { FontRole::Mono } else { FontRole::UiBold };
+        let px = if mono { 11.5 } else { 11.0 };
+        text.measure_width(lbl, px, scale, role) + s(16) + s(6)
+    };
+    let badges_total_w = badge_w(prev.code, true, text)
+        + badge_w(dir_badge, false, text)
+        + badge_w(pack_badge, false, text);
+    let hdr_w = text.measure_width(&hdr, 14.5, scale, FontRole::UiBold);
+    let badges_on_second_row = hdr_w + badges_total_w + s(34) > w;
+    let hdr_extra_h = if badges_on_second_row { s(26) } else { 0 };
+    let prev_card_h = s(14) + plh_b + hdr_extra_h + s(10) + 4 * row_step + s(10) + btn_h + s(14);
     if vis(y, prev_card_h) {
         draw_styled_card(surf, at, x, y, w, prev_card_h, at.card_bg, at.border);
         let mut py = y + s(12);
-        let hdr = crate::l10n::tr_lang_preview_header(loc, prev.native_name, prev.english_name);
-        let mut hdr_right = x + w - s(14);
-        hdr_right -= draw_pill_badge_rtl(surf, text, at, hdr_right, py + plh_b / 2, prev.code, at.accent, true, scale);
-        hdr_right -= draw_pill_badge_rtl(
-            surf,
-            text,
-            at,
-            hdr_right,
-            py + plh_b / 2,
-            crate::l10n::tr_for(loc, if prev.rtl { "RTL" } else { "LTR" }),
-            if prev.rtl { at.warn } else { at.dim },
-            false,
-            scale,
-        );
-        let hdr_el = text.elide_right(&hdr, (hdr_right - x - s(20)).max(s(80)), 14.5, scale, FontRole::UiBold);
-        surf.draw_text(text, x + s(14), py + pa_b, hdr_right - s(6), &hdr_el, 14.5, scale, FontRole::UiBold, at.text);
-        py += plh_b + s(10);
+        if badges_on_second_row {
+            let hdr_max_w = (w - s(28)).max(s(80));
+            let hdr_el = text.elide_right(&hdr, hdr_max_w, 14.5, scale, FontRole::UiBold);
+            surf.draw_text(text, x + s(14), py + pa_b, x + w - s(14), &hdr_el, 14.5, scale, FontRole::UiBold, at.text);
+            py += plh_b + s(6);
+            let mut hdr_right = x + w - s(14);
+            let badge_cy = py + s(10);
+            hdr_right -= draw_pill_badge_rtl(surf, text, at, hdr_right, badge_cy, prev.code, at.accent, true, scale);
+            hdr_right -= draw_pill_badge_rtl(
+                surf,
+                text,
+                at,
+                hdr_right,
+                badge_cy,
+                dir_badge,
+                if prev.rtl { at.warn } else { at.dim },
+                false,
+                scale,
+            );
+            let _ = draw_pill_badge_rtl(
+                surf,
+                text,
+                at,
+                hdr_right,
+                badge_cy,
+                pack_badge,
+                if has_full_pack { at.ok } else { at.dim },
+                false,
+                scale,
+            );
+            py += s(20) + s(10);
+        } else {
+            let mut hdr_right = x + w - s(14);
+            hdr_right -= draw_pill_badge_rtl(surf, text, at, hdr_right, py + plh_b / 2, prev.code, at.accent, true, scale);
+            hdr_right -= draw_pill_badge_rtl(
+                surf,
+                text,
+                at,
+                hdr_right,
+                py + plh_b / 2,
+                dir_badge,
+                if prev.rtl { at.warn } else { at.dim },
+                false,
+                scale,
+            );
+            hdr_right -= draw_pill_badge_rtl(
+                surf,
+                text,
+                at,
+                hdr_right,
+                py + plh_b / 2,
+                pack_badge,
+                if has_full_pack { at.ok } else { at.dim },
+                false,
+                scale,
+            );
+            let hdr_el = text.elide_right(&hdr, (hdr_right - x - s(20)).max(s(80)), 14.5, scale, FontRole::UiBold);
+            surf.draw_text(text, x + s(14), py + pa_b, hdr_right - s(6), &hdr_el, 14.5, scale, FontRole::UiBold, at.text);
+            py += plh_b + s(10);
+        }
 
         let key_col_w = s(148).min(w / 3);
         let val_x = x + s(14) + key_col_w;
@@ -3967,6 +4007,31 @@ fn draw_language_picker(
             view.hover_id,
             scale,
         );
+        let mut next_x = x + s(14) + apply_w + s(10);
+        if !has_full_pack {
+            let dl_lbl = crate::l10n::tr_for(loc, "Download pack (~330 KB)");
+            let dl_w = (text.measure_width(dl_lbl, 13.0, scale, FontRole::UiRegular) + s(24))
+                .max(s(140))
+                .min((x + w - s(14) - next_x).max(s(110)));
+            let dl_id = format!("live:lang_download_pack:{}", prev.code);
+            draw_styled_btn(
+                surf,
+                text,
+                hits,
+                at,
+                &dl_id,
+                dl_lbl,
+                next_x,
+                py,
+                dl_w,
+                btn_h,
+                false,
+                true,
+                view.hover_id,
+                scale,
+            );
+            next_x += dl_w + s(10);
+        }
         let note = crate::l10n::tr_lang_apply_note(
             loc,
             pending,
@@ -3975,7 +4040,7 @@ fn draw_language_picker(
             prev.font_family_hint,
         );
         let (na, _, nlh) = text.line_metrics(12.5, scale, FontRole::UiRegular);
-        let note_x = x + s(14) + apply_w + s(12);
+        let note_x = next_x;
         if x + w - s(14) > note_x + s(40) {
             let note_el = text.elide_right(&note, (x + w - s(14) - note_x).max(s(40)), 12.5, scale, FontRole::UiRegular);
             surf.draw_text(text, note_x, py + (btn_h - nlh) / 2 + na, x + w - s(14), &note_el, 12.5, scale, FontRole::UiRegular, at.dim);
@@ -4970,7 +5035,7 @@ fn draw_a11y_vision_page(
         let (br_lbl, br_tone) = if bridge_active {
             (crate::l10n::tr_for(loc, "Bridge Active"), at.ok)
         } else {
-            (crate::l10n::tr_for(loc, "0.5 ns Idle Gate"), at.dim)
+            (crate::l10n::tr_for(loc, "Idle"), at.dim)
         };
         let mut hdr_right = x + w - s(14);
         hdr_right -= draw_pill_badge_rtl(
@@ -5140,7 +5205,7 @@ fn draw_a11y_vision_page(
                 cy,
                 btn_w,
                 c2_btn_h,
-                !view.a11y_orca_installed,
+                !view.a11y_orca_installed && !view.a11y_orca_busy,
                 true,
                 view.hover_id,
                 scale,

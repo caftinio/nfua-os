@@ -494,6 +494,8 @@ pub fn escape_shell_completion(s: &str) -> String {
 }
 
 /// Shell-quote a dropped filesystem path for safe insertion into the terminal prompt.
+/// Uses ANSI-C `$'...'` quoting when control characters (`\r`, `\n`, ESC, etc.) are present
+/// so dropped filenames can never inject newlines or execute commands at the shell prompt.
 pub fn shell_quote_path(path: &Path) -> String {
     let s = path.to_string_lossy();
     let safe = !s.is_empty()
@@ -501,7 +503,32 @@ pub fn shell_quote_path(path: &Path) -> String {
             b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_' | b'+' | b':' | b'@')
         });
     if safe {
-        s.into_owned()
+        return s.into_owned();
+    }
+    let has_ctrl = s.chars().any(|c| c.is_control());
+    if has_ctrl {
+        let mut out = String::with_capacity(s.len() + 4);
+        out.push_str("$'");
+        for ch in s.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '\'' => out.push_str("\\'"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                    use std::fmt::Write;
+                    let _ = write!(&mut out, "\\x{:02x}", c as u32);
+                }
+                c if c.is_control() => {
+                    use std::fmt::Write;
+                    let _ = write!(&mut out, "\\u{:04x}", c as u32);
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('\'');
+        out
     } else {
         format!("'{}'", s.replace('\'', "'\\''"))
     }
@@ -824,6 +851,12 @@ mod tests {
         // Shell quoting for XDND paths
         assert_eq!(shell_quote_path(Path::new("/tmp/clean.txt")), "/tmp/clean.txt");
         assert_eq!(shell_quote_path(Path::new("/tmp/my file's.txt")), "'/tmp/my file'\\''s.txt'");
+        // Control chars (\r, \n, ESC) MUST use ANSI-C $'...' quoting with zero raw newlines
+        let quoted_nl = shell_quote_path(Path::new("/tmp/evil\r\nwhoami"));
+        assert_eq!(quoted_nl, "$'/tmp/evil\\r\\nwhoami'");
+        assert!(!quoted_nl.contains('\n') && !quoted_nl.contains('\r'));
+        let quoted_esc = shell_quote_path(Path::new("/tmp/a\x1bb'c"));
+        assert_eq!(quoted_esc, "$'/tmp/a\\x1bb\\'c'");
 
         // Security: skip filenames containing control characters & shell-escape metacharacters
         let _ = fs::write(dir.join("evil\nrm -rf"), b"x");

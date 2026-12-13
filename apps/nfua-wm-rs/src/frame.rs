@@ -4,6 +4,7 @@
 //! whose background is a pixmap rendered here. The X server repaints both by itself on exposure, so
 //! moving windows over each other costs the WM no work and cannot flicker without a compositor.
 
+use crate::config::FrameLook;
 use crate::geom::{Extents, Rect, ResizeEdges};
 use crate::icon::Icon;
 use nfua_common_rs::modern_ui::{current_palette_id, mix_rgb, ModernPaletteId, ModernTokens};
@@ -15,9 +16,8 @@ use std::sync::Arc;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt as _, CreateGCAux, Window};
 use x11rb::rust_connection::RustConnection;
-use x11rb::wrapper::ConnectionExt as _;
 
-type Rgb = (u8, u8, u8);
+pub type Rgb = (u8, u8, u8);
 
 const BUTTON_W_LPX: f32 = 46.0;
 const GLYPH_LPX: f32 = 10.0;
@@ -42,9 +42,31 @@ const DOT_LEAD_LPX: f32 = 8.0;
 
 /// Largest corner radius in logical px (`corner_radius` in the frames settings).
 pub const MAX_CORNER_LPX: i32 = 24;
-/// Superellipse exponent of rounded frame corners and Modern pills: `4` gives continuous-curvature
-/// squircles (no visible kink where the curve meets the straight edge); `2` would be a quarter circle.
+/// Superellipse exponent of Classic explicit rounded frame corners and Modern pills (`n = 4`).
 pub const CORNER_EXPONENT: f32 = 4.0;
+/// Default logical corner radius in Modern (Soft) mode (`8–10 lpx` matching Modern Soft frame
+/// proportions cleanly against the 31 lpx titlebar and 12 lpx glass popups).
+pub const MODERN_CORNER_RADIUS_LPX: i32 = 10;
+/// G2 curvature-continuous corner tangent extent along each straight edge (`1.528665 * R`),
+/// easing curvature strictly monotonically from `κ = 0` on the straight edge into the central arc.
+pub const G2_CORNER_EXTENT: f32 = 1.528_665;
+/// Exact G2 curvature-continuous unit-radius (`R = 1.0`) corner parameters:
+/// symmetric cubic Bezier clothoid ease-in (`P0..P3`) + central circular arc `(C, C, RA)`
+/// spanning `[ALPHA, π/2 - ALPHA]` + mirrored cubic Bezier ease-out (`Q3..Q0`).
+/// Guaranteed exact C0 + C1 + C2 continuity at both joins (`κ(0) = 0`, `κ(1) = 1/RA`, `κ'(t) >= 0`).
+const G2_ARC_CENTER: f32 = 1.002;
+const G2_ARC_RADIUS: f32 = 0.965;
+const G2_ARC_ALPHA: f32 = 0.497_418_84; // 28.50 deg
+const G2_P0_X: f32 = G2_CORNER_EXTENT;
+const G2_P1_X: f32 = 1.164_134_6;
+const G2_P2_X: f32 = 0.825_066_75;
+const G2_P3_X: f32 = 0.541_541_8;
+const G2_P3_Y: f32 = 0.153_941_5;
+/// Coverage threshold below which a pixel contributes 0/255 in 8-bit RGB and is cut out of XShape.
+const AA_OUTER_CUT_EPS: f32 = 0.5 / 255.0;
+/// Coverage threshold above which a pixel is 255/255 interior and cut out of corner pieces so live
+/// titlebar/client pixels show straight through.
+const AA_INNER_SOLID_EPS: f32 = 254.5 / 255.0;
 
 /// Which end of the title bar holds the window buttons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -509,6 +531,660 @@ pub fn corner_band_n(corner: Corner, r: i32, border: i32, n: f32) -> Vec<Rect> {
         .collect()
 }
 
+/// Effective logical corner radius for `ui_style` and `configured_lpx` (`frames/config.json`):
+/// - `UiStyle::Classic`: preserves `configured_lpx` verbatim (default `0` = crisp 90° square!).
+/// - `UiStyle::Modern`: uses `configured_lpx` when non-zero, otherwise [`MODERN_CORNER_RADIUS_LPX`].
+#[inline]
+pub fn effective_corner_radius_lpx(ui_style: UiStyle, configured_lpx: i32) -> i32 {
+    let cfg = configured_lpx.clamp(0, MAX_CORNER_LPX);
+    match ui_style {
+        UiStyle::Classic => cfg,
+        UiStyle::Modern => {
+            if cfg > 0 {
+                cfg
+            } else {
+                MODERN_CORNER_RADIUS_LPX
+            }
+        }
+    }
+}
+
+/// Corner AA patch side in physical pixels for a G2 curvature-continuous corner of nominal radius `r`:
+/// `ceil(1.60 * r) + 2` so the full `1.528665 * r` ease-in/ease-out plus straight-edge margin sits
+/// inside the AA patch with ZERO 1-px notch at the straight-to-curve join.
+#[inline]
+pub fn g2_corner_patch_side(r: i32) -> i32 {
+    if r <= 0 {
+        return 0;
+    }
+    ((r as f32) * 1.60).ceil() as i32 + 2
+}
+
+/// Largest nominal radius `r` whose G2 corner patch fits cleanly inside `max_patch` pixels.
+#[inline]
+pub fn clamp_g2_radius_for_patch(r: i32, max_patch: i32) -> i32 {
+    if r <= 0 || max_patch < 4 {
+        return 0;
+    }
+    if g2_corner_patch_side(r) <= max_patch {
+        return r;
+    }
+    let mut cand = (((max_patch - 2) as f32) / 1.60).floor() as i32;
+    while cand > 0 && g2_corner_patch_side(cand) > max_patch {
+        cand -= 1;
+    }
+    cand.max(0)
+}
+
+/// Evaluate the unit-radius G2 ease-in cubic Bezier `B1(t)` and its 1st/2nd derivatives at `t ∈ [0, 1]`.
+/// `P0, P1, P2` lie on `y = 0` (`κ(0) = 0` exact!) and `P3` meets the central circular arc with exact
+/// C0 + C1 + C2 continuity (`κ(1) = 1 / G2_ARC_RADIUS`).
+#[inline]
+fn g2_bezier_eval(t: f32) -> (f32, f32, f32, f32, f32, f32) {
+    let u = 1.0 - t;
+    let uu = u * u;
+    let tt = t * t;
+    let x = uu * u * G2_P0_X + 3.0 * uu * t * G2_P1_X + 3.0 * u * tt * G2_P2_X + tt * t * G2_P3_X;
+    let y = tt * t * G2_P3_Y;
+    let dx = 3.0 * uu * (G2_P1_X - G2_P0_X)
+        + 6.0 * u * t * (G2_P2_X - G2_P1_X)
+        + 3.0 * tt * (G2_P3_X - G2_P2_X);
+    let dy = 3.0 * tt * G2_P3_Y;
+    let ddx = 6.0 * u * (G2_P2_X - 2.0 * G2_P1_X + G2_P0_X) + 6.0 * t * (G2_P3_X - 2.0 * G2_P2_X + G2_P1_X);
+    let ddy = 6.0 * t * G2_P3_Y;
+    (x, y, dx, dy, ddx, ddy)
+}
+
+/// Exact Euclidean signed distance (in unit-`R` coordinates) from canonical Top-Left point `(px, py)`
+/// (origin `(0, 0)` at outer vertex, `+x` right, `+y` down) to the G2 curvature-continuous corner.
+/// Negative inside the rounded frame, `0.0` on the boundary, positive outside (`|∇sdf| == 1.0`).
+#[inline]
+pub fn g2_corner_sdf_unit(px: f32, py: f32) -> f32 {
+    // Symmetric across the 45° diagonal: fold into upper half `u >= v`.
+    let (u, v) = if px >= py { (px, py) } else { (py, px) };
+
+    // 1. Straight top edge ray: x >= G2_CORNER_EXTENT, y = 0.
+    let rx = u.max(G2_CORNER_EXTENT);
+    let d_ray = (u - rx).hypot(v);
+    let s_ray = if v < 0.0 { 1.0f32 } else { -1.0f32 };
+
+    // 2. Central circular arc centered at (G2_ARC_CENTER, G2_ARC_CENTER), radius G2_ARC_RADIUS,
+    // spanning angle [G2_ARC_ALPHA, π/4] measured from vertical top.
+    let adx = u - G2_ARC_CENTER;
+    let ady = v - G2_ARC_CENTER;
+    let raw_ang = if adx < 0.0 || ady < 0.0 {
+        (-adx).atan2(-ady)
+    } else {
+        std::f32::consts::FRAC_PI_4
+    };
+    let ang = raw_ang.clamp(G2_ARC_ALPHA, std::f32::consts::FRAC_PI_4);
+    let ax = G2_ARC_CENTER - G2_ARC_RADIUS * ang.sin();
+    let ay = G2_ARC_CENTER - G2_ARC_RADIUS * ang.cos();
+    let d_arc = (u - ax).hypot(v - ay);
+    let s_arc = if adx.hypot(ady) > G2_ARC_RADIUS { 1.0f32 } else { -1.0f32 };
+
+    // 3. Ease-in cubic Bezier B1(t), t ∈ [0, 1]: 9 coarse samples + 5 Newton-Raphson iterations
+    // for exact Euclidean closest point (< 1e-6 px accuracy).
+    let mut best_t = 0.0f32;
+    let mut best_d2 = f32::INFINITY;
+    for i in 0..=8 {
+        let t = (i as f32) * 0.125;
+        let (bx, by, _, _, _, _) = g2_bezier_eval(t);
+        let d2 = (u - bx) * (u - bx) + (v - by) * (v - by);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_t = t;
+        }
+    }
+    let mut t = best_t;
+    for _ in 0..5 {
+        let (bx, by, dx, dy, ddx, ddy) = g2_bezier_eval(t);
+        let (ex, ey) = (bx - u, by - v);
+        let g = ex * dx + ey * dy;
+        let gp = dx * dx + dy * dy + ex * ddx + ey * ddy;
+        if gp.abs() > 1e-10 {
+            t = (t - g / gp).clamp(0.0, 1.0);
+        }
+    }
+    let (bx, by, dx, dy, _, _) = g2_bezier_eval(t);
+    let d_bez = (u - bx).hypot(v - by);
+    let outward = (u - bx) * (-dy) + (v - by) * dx;
+    let s_bez = if outward > 0.0 { 1.0f32 } else { -1.0f32 };
+
+    // Closest Euclidean boundary segment determines the exact signed distance.
+    let (mut best_d, mut best_s) = (d_ray, s_ray);
+    if d_bez < best_d {
+        best_d = d_bez;
+        best_s = s_bez;
+    }
+    if d_arc < best_d {
+        best_d = d_arc;
+        best_s = s_arc;
+    }
+    best_s * best_d
+}
+
+/// Exact Euclidean signed distance (in physical pixels) from canonical Top-Left pixel coordinate
+/// `(px, py)` to a G2 curvature-continuous corner of nominal physical radius `r`.
+#[inline]
+pub fn g2_corner_sdf(px: f32, py: f32, r: f32) -> f32 {
+    if r <= 0.0 {
+        return (-px).max(-py);
+    }
+    g2_corner_sdf_unit(px / r, py / r) * r
+}
+
+/// Map local `(lx, ly)` in a `patch × patch` corner square to canonical TopLeft `(ux, uy)` where
+/// `(0, 0)` is the outer corner vertex and `(patch - 1, patch - 1)` is the inner side.
+#[inline]
+fn canonical_corner_xy(corner: Corner, lx: i32, ly: i32, patch: i32) -> (i32, i32) {
+    let ux = if matches!(corner, Corner::TopRight | Corner::BottomRight) { patch - 1 - lx } else { lx };
+    let uy = if matches!(corner, Corner::BottomLeft | Corner::BottomRight) { patch - 1 - ly } else { ly };
+    (ux, uy)
+}
+
+/// Anti-aliased `(outer_cov, inner_cov)` coverages in `[0.0, 1.0]` for local pixel `(lx, ly)` of
+/// a `patch × patch` G2 curvature-continuous corner of nominal radius `r` and physical `border`.
+///
+/// - `outer_cov`: `0.0` outside the rounded frame, `(0, 1)` on the 1-px outer AA rim, `1.0` inside.
+/// - `inner_cov`: `0.0` in the border/outside, `(0, 1)` on the 1-px inner border-to-interior AA rim,
+///   `1.0` strictly inside the titlebar/client interior.
+#[inline]
+pub fn corner_pixel_coverage(corner: Corner, lx: i32, ly: i32, r: i32, patch: i32, border: i32) -> (f32, f32) {
+    if r <= 0 || patch <= 0 {
+        return (1.0, 1.0);
+    }
+    let (ux, uy) = canonical_corner_xy(corner, lx, ly, patch);
+    let sd_outer = g2_corner_sdf(ux as f32 + 0.5, uy as f32 + 0.5, r as f32);
+    let sd_inner = sd_outer + border.max(1) as f32;
+    (aa_coverage(sd_outer), aa_coverage(sd_inner))
+}
+
+/// Exact outward unit normal `(nx, ny)` in local corner pixel coordinates pointing from inside the
+/// corner outward toward the cut backdrop region (central-difference gradient of exact Euclidean SDF).
+#[inline]
+fn corner_outward_normal(corner: Corner, lx: i32, ly: i32, r: i32, patch: i32) -> (f32, f32) {
+    let (ux, uy) = canonical_corner_xy(corner, lx, ly, patch);
+    let (px, py, rf) = (ux as f32 + 0.5, uy as f32 + 0.5, r.max(1) as f32);
+    let eps = 0.02f32;
+    let gx = g2_corner_sdf(px + eps, py, rf) - g2_corner_sdf(px - eps, py, rf);
+    let gy = g2_corner_sdf(px, py + eps, rf) - g2_corner_sdf(px, py - eps, rf);
+    let len = gx.hypot(gy);
+    let (dux, duy) = if len > 1e-6 {
+        (gx / len, gy / len)
+    } else {
+        (-std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2)
+    };
+    let nx = if matches!(corner, Corner::TopRight | Corner::BottomRight) { -dux } else { dux };
+    let ny = if matches!(corner, Corner::BottomLeft | Corner::BottomRight) { -duy } else { duy };
+    (nx, ny)
+}
+
+/// Fast 1-bit `XShape` bounding rectangles for a G2 corner frame during active drag/resize
+/// (`sd_outer <= 0.0`, zero stale backdrop pixels at 144 Hz).
+pub fn g2_drag_shape(w: i32, h: i32, r: i32) -> Vec<Rect> {
+    let patch = g2_corner_patch_side(r).min(w / 2).min(h / 2);
+    if r <= 0 || patch <= 0 || w <= 0 || h <= 0 {
+        return Vec::new();
+    }
+    let rf = r as f32;
+    let mut top: Vec<Rect> = Vec::new();
+    for y in 0..patch {
+        let mut inset = patch;
+        for x in 0..patch {
+            if g2_corner_sdf(x as f32 + 0.5, y as f32 + 0.5, rf) <= 0.0 {
+                inset = x;
+                break;
+            }
+        }
+        match top.last_mut() {
+            Some(last) if last.x == inset => last.h += 1,
+            _ => top.push(Rect::new(inset, y, w - 2 * inset, 1)),
+        }
+    }
+    let mut out = top.clone();
+    if h - 2 * patch > 0 {
+        out.push(Rect::new(0, patch, w, h - 2 * patch));
+    }
+    out.extend(top.iter().rev().map(|b| Rect::new(b.x, h - b.y - b.h, b.w, b.h)));
+    out.retain(|b| b.w > 0 && b.h > 0);
+    out
+}
+
+/// Solid border corner band in `patch × patch` local coordinates for a G2 corner during active drag.
+pub fn g2_drag_corner_band(corner: Corner, r: i32, patch: i32, border: i32) -> Vec<Rect> {
+    if r <= 0 || patch <= 0 || border <= 0 {
+        return Vec::new();
+    }
+    let rf = r as f32;
+    let bf = border.max(1) as f32;
+    let mut out: Vec<Rect> = Vec::new();
+    let mut band: Vec<(i32, i32)> = Vec::new();
+    let mut band_y = 0i32;
+    let mut band_h = 0i32;
+    let mut runs: Vec<(i32, i32)> = Vec::new();
+    let flush = |out: &mut Vec<Rect>, band: &[(i32, i32)], y: i32, h: i32| {
+        for &(x, w) in band {
+            out.push(Rect::new(x, y, w, h));
+        }
+    };
+    for y in 0..patch {
+        runs.clear();
+        let mut x = 0;
+        while x < patch {
+            let (ux, uy) = canonical_corner_xy(corner, x, y, patch);
+            let sd = g2_corner_sdf(ux as f32 + 0.5, uy as f32 + 0.5, rf);
+            if !(sd <= 0.0 && sd + bf > 0.0) {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < patch {
+                let (ux2, uy2) = canonical_corner_xy(corner, x, y, patch);
+                let sd2 = g2_corner_sdf(ux2 as f32 + 0.5, uy2 as f32 + 0.5, rf);
+                if !(sd2 <= 0.0 && sd2 + bf > 0.0) {
+                    break;
+                }
+                x += 1;
+            }
+            runs.push((start, x - start));
+        }
+        if band_h > 0 && runs == band {
+            band_h += 1;
+            continue;
+        }
+        flush(&mut out, &band, band_y, band_h);
+        band.clone_from(&runs);
+        band_y = y;
+        band_h = 1;
+    }
+    flush(&mut out, &band, band_y, band_h);
+    out
+}
+
+/// Frame bounding `XShape` rectangles for Settled 8-Bit AA G2 corners: keeps every pixel with
+/// `outer_cov >= 0.5/255` (including the entire 1-px outer AA rim painted by the corner pieces)
+/// while cutting strictly-outside pixels (`outer_cov < 0.5/255`) as live transparent holes.
+pub fn g2_aa_outer_shape(w: i32, h: i32, r: i32) -> Vec<Rect> {
+    let patch = g2_corner_patch_side(r).min(w / 2).min(h / 2);
+    if r <= 0 || patch <= 0 || w <= 0 || h <= 0 {
+        return Vec::new();
+    }
+    let mut top: Vec<Rect> = Vec::new();
+    for y in 0..patch {
+        let mut inset = patch;
+        for x in 0..patch {
+            let (outer_cov, _) = corner_pixel_coverage(Corner::TopLeft, x, y, r, patch, 1);
+            if outer_cov >= AA_OUTER_CUT_EPS {
+                inset = x;
+                break;
+            }
+        }
+        match top.last_mut() {
+            Some(last) if last.x == inset => last.h += 1,
+            _ => top.push(Rect::new(inset, y, w - 2 * inset, 1)),
+        }
+    }
+    let mut out = top.clone();
+    if h - 2 * patch > 0 {
+        out.push(Rect::new(0, patch, w, h - 2 * patch));
+    }
+    out.extend(top.iter().rev().map(|b| Rect::new(b.x, h - b.y - b.h, b.w, b.h)));
+    out.retain(|b| b.w > 0 && b.h > 0);
+    out
+}
+
+/// Corner piece bounding `XShape` rectangles in Settled 8-Bit AA G2 mode: covers ONLY the curved
+/// ring (`outer_cov >= 0.5/255 && inner_cov < 254.5/255`) so the outer corner stays live
+/// transparent and the interior (`c.title` / `c.win`) shows straight through with zero overdraw.
+pub fn g2_aa_corner_piece_shape(corner: Corner, r: i32, patch: i32, border: i32) -> Vec<Rect> {
+    if r <= 0 || patch <= 0 {
+        return Vec::new();
+    }
+    let mut out: Vec<Rect> = Vec::new();
+    let mut band: Vec<(i32, i32)> = Vec::new();
+    let mut band_y = 0i32;
+    let mut band_h = 0i32;
+    let mut runs: Vec<(i32, i32)> = Vec::new();
+    let flush = |out: &mut Vec<Rect>, band: &[(i32, i32)], y: i32, h: i32| {
+        for &(x, w) in band {
+            out.push(Rect::new(x, y, w, h));
+        }
+    };
+    for y in 0..patch {
+        runs.clear();
+        let mut x = 0;
+        while x < patch {
+            let (oc, ic) = corner_pixel_coverage(corner, x, y, r, patch, border);
+            if !(oc >= AA_OUTER_CUT_EPS && ic < AA_INNER_SOLID_EPS) {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < patch {
+                let (oc2, ic2) = corner_pixel_coverage(corner, x, y, r, patch, border);
+                if !(oc2 >= AA_OUTER_CUT_EPS && ic2 < AA_INNER_SOLID_EPS) {
+                    break;
+                }
+                x += 1;
+            }
+            runs.push((start, x - start));
+        }
+        if band_h > 0 && runs == band {
+            band_h += 1;
+            continue;
+        }
+        flush(&mut out, &band, band_y, band_h);
+        band.clone_from(&runs);
+        band_y = y;
+        band_h = 1;
+    }
+    flush(&mut out, &band, band_y, band_h);
+    out
+}
+
+/// Which pixels of a padded `(patch + 2) × (patch + 2)` root corner capture belong to our own
+/// frame and MUST NOT be sampled as backdrop (prevents self-feedback darkening on repeated settles).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackdropExclude {
+    /// Pre-map capture (frame not mapped yet): every in-bounds pixel is true backdrop.
+    None,
+    /// Frame is mapped with the tight 1-bit drag shape (`sd_outer <= 0.0`).
+    DragShape,
+    /// Frame is mapped with the settled AA outer shape (`outer_cov >= 0.5/255`).
+    SettledAaShape,
+}
+
+/// Clipped root-window pixel capture of a padded box around one `patch × patch` corner square.
+/// Coordinates `(rx, ry)` are expressed relative to the corner square's `(0, 0)` origin (so `-1`
+/// is 1 px outside the frame and `patch` is 1 px past the corner square).
+#[derive(Debug, Clone)]
+pub struct CornerCapture {
+    pub x0: i32,
+    pub y0: i32,
+    pub w: i32,
+    pub h: i32,
+    /// Row-major RGB24 pixels (`w * h * 3` bytes).
+    pub rgb: Vec<u8>,
+}
+
+impl CornerCapture {
+    /// Build a capture from raw X11 ZPixmap 32-bpp bytes (handles LSBFirst BGRA and MSBFirst ARGB).
+    pub fn from_x11_zpixmap(x0: i32, y0: i32, w: i32, h: i32, data: &[u8], msb_first: bool) -> Option<Self> {
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let pixels = (w as usize).checked_mul(h as usize)?;
+        if data.len() < pixels.checked_mul(4)? {
+            return None;
+        }
+        let mut rgb = Vec::with_capacity(pixels * 3);
+        for px in data[..pixels * 4].as_chunks::<4>().0 {
+            if msb_first {
+                rgb.push(px[1]);
+                rgb.push(px[2]);
+                rgb.push(px[3]);
+            } else {
+                rgb.push(px[2]);
+                rgb.push(px[1]);
+                rgb.push(px[0]);
+            }
+        }
+        Some(Self { x0, y0, w, h, rgb })
+    }
+
+    #[inline]
+    pub fn get(&self, rx: i32, ry: i32) -> Option<Rgb> {
+        if rx < self.x0 || ry < self.y0 || rx >= self.x0 + self.w || ry >= self.y0 + self.h {
+            return None;
+        }
+        let idx = (((ry - self.y0) as usize) * (self.w as usize) + (rx - self.x0) as usize) * 3;
+        Some((self.rgb[idx], self.rgb[idx + 1], self.rgb[idx + 2]))
+    }
+}
+
+/// True when `(rx, ry)` (relative to the corner patch's `(0, 0)` origin) is guaranteed to lie
+/// OUTSIDE our own frame given `exclude`, `r`, and `patch`, so its root pixel is true backdrop.
+#[inline]
+fn is_true_backdrop_pixel(
+    corner: Corner,
+    rx: i32,
+    ry: i32,
+    r: i32,
+    patch: i32,
+    exclude: BackdropExclude,
+) -> bool {
+    if exclude == BackdropExclude::None {
+        return true;
+    }
+    let outside_x = match corner {
+        Corner::TopLeft | Corner::BottomLeft => rx < 0,
+        Corner::TopRight | Corner::BottomRight => rx >= patch,
+    };
+    let outside_y = match corner {
+        Corner::TopLeft | Corner::TopRight => ry < 0,
+        Corner::BottomLeft | Corner::BottomRight => ry >= patch,
+    };
+    if outside_x || outside_y {
+        return true;
+    }
+    if rx < 0 || ry < 0 || rx >= patch || ry >= patch {
+        return false;
+    }
+    let (ux, uy) = canonical_corner_xy(corner, rx, ry, patch);
+    let sd_outer = g2_corner_sdf(ux as f32 + 0.5, uy as f32 + 0.5, r as f32);
+    match exclude {
+        BackdropExclude::None => true,
+        BackdropExclude::DragShape => sd_outer > 0.0,
+        BackdropExclude::SettledAaShape => aa_coverage(sd_outer) < AA_OUTER_CUT_EPS,
+    }
+}
+
+/// Extract a `patch × patch` row-major backdrop RGB slice for one G2 corner from a padded root
+/// `capture`, probing 1..=3 px radially outward along the exact SDF normal whenever a rim pixel
+/// lies inside our own currently-mapped frame shape. Never reads our own frame pixels back into itself.
+pub fn extract_corner_backdrop(
+    corner: Corner,
+    r: i32,
+    patch: i32,
+    capture: Option<&CornerCapture>,
+    exclude: BackdropExclude,
+    fallback: Rgb,
+) -> Vec<Rgb> {
+    let side = patch.max(0) as usize;
+    let mut out = vec![fallback; side * side];
+    let Some(cap) = capture else {
+        return out;
+    };
+    if side == 0 {
+        return out;
+    }
+
+    let (vx, vy) = match corner {
+        Corner::TopLeft => (0, 0),
+        Corner::TopRight => (patch - 1, 0),
+        Corner::BottomLeft => (0, patch - 1),
+        Corner::BottomRight => (patch - 1, patch - 1),
+    };
+    let vertex_fallback = cap
+        .get(vx, vy)
+        .filter(|_| is_true_backdrop_pixel(corner, vx, vy, r, patch, exclude))
+        .unwrap_or(fallback);
+
+    for ly in 0..patch {
+        for lx in 0..patch {
+            let idx = (ly as usize) * side + (lx as usize);
+            if is_true_backdrop_pixel(corner, lx, ly, r, patch, exclude) {
+                if let Some(c) = cap.get(lx, ly) {
+                    out[idx] = c;
+                    continue;
+                }
+            }
+            let (outer_cov, _) = corner_pixel_coverage(corner, lx, ly, r, patch, 1);
+            if outer_cov >= 1.0 - AA_OUTER_CUT_EPS {
+                out[idx] = vertex_fallback;
+                continue;
+            }
+            let (nx, ny) = corner_outward_normal(corner, lx, ly, r, patch);
+            let mut found = None;
+            for step in [1.0f32, 1.5, 2.0, 2.5, 3.0] {
+                let px = (lx as f32 + nx * step).round() as i32;
+                let py = (ly as f32 + ny * step).round() as i32;
+                if is_true_backdrop_pixel(corner, px, py, r, patch, exclude) {
+                    if let Some(c) = cap.get(px, py) {
+                        found = Some(c);
+                        break;
+                    }
+                }
+            }
+            if found.is_none() {
+                'search: for dist in 1..=2i32 {
+                    for dy in -dist..=dist {
+                        for dx in -dist..=dist {
+                            let (px, py) = (lx + dx, ly + dy);
+                            if is_true_backdrop_pixel(corner, px, py, r, patch, exclude) {
+                                if let Some(c) = cap.get(px, py) {
+                                    found = Some(c);
+                                    break 'search;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            out[idx] = found.unwrap_or(vertex_fallback);
+        }
+    }
+    out
+}
+
+/// Sample the client window's actual corner interior colour from a mapped bottom corner capture so
+/// the inner 1-px AA edge of bottom corners blends seamlessly into the client surface (terminal,
+/// browser, light/dark app) with zero extra X11 round trips.
+pub fn sample_client_corner_interior(
+    corner: Corner,
+    r: i32,
+    patch: i32,
+    border: i32,
+    capture: Option<&CornerCapture>,
+    fallback: Rgb,
+) -> Rgb {
+    let Some(cap) = capture else {
+        return fallback;
+    };
+    let b = border.max(1);
+    let diag = ((r as f32) * (G2_ARC_CENTER - G2_ARC_RADIUS * std::f32::consts::FRAC_1_SQRT_2)
+        + b as f32
+        + 1.5)
+        .ceil() as i32;
+    let probe = diag.clamp(b + 1, (patch - 1).max(0));
+    let candidates = [
+        (probe, probe),
+        (patch - 1, b + 1),
+        (b + 1, patch - 1),
+        (patch - 1, patch - 1),
+    ];
+    for (ux, uy) in candidates {
+        let lx = if matches!(corner, Corner::TopRight | Corner::BottomRight) { patch - 1 - ux } else { ux };
+        let ly = if matches!(corner, Corner::BottomLeft | Corner::BottomRight) { patch - 1 - uy } else { uy };
+        let (_, ic) = corner_pixel_coverage(corner, lx, ly, r, patch, b);
+        if ic >= AA_INNER_SOLID_EPS {
+            if let Some(c) = cap.get(lx, ly) {
+                return c;
+            }
+        }
+    }
+    fallback
+}
+
+/// Blend two 8-bit RGB colours linearly (`t = 0.0 -> a`, `t = 1.0 -> b`).
+#[inline]
+pub fn blend_rgb_aa(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round().clamp(0.0, 255.0) as u8;
+    (ch(a.0, b.0), ch(a.1, b.1), ch(a.2, b.2))
+}
+
+/// Render a `patch × patch` 8-bit anti-aliased G2 corner pixmap in X11 32-bpp ZPixmap byte order
+/// (`[B, G, R, 255]` for LSB-first, `[255, R, G, B]` for MSB-first).
+#[allow(clippy::too_many_arguments)]
+pub fn render_aa_corner_bgra(
+    corner: Corner,
+    r: i32,
+    patch: i32,
+    border: i32,
+    backdrop: &[Rgb],
+    border_rgb: Rgb,
+    interior_rgb: Rgb,
+    msb_first: bool,
+) -> Vec<u8> {
+    let side = patch.max(0) as usize;
+    let mut out = vec![0u8; side * side * 4];
+    if side == 0 {
+        return out;
+    }
+    for ly in 0..patch {
+        for lx in 0..patch {
+            let idx = (ly as usize) * side + (lx as usize);
+            let bg = backdrop.get(idx).copied().unwrap_or(interior_rgb);
+            let (outer_cov, inner_cov) = corner_pixel_coverage(corner, lx, ly, r, patch, border);
+            let inside = blend_rgb_aa(border_rgb, interior_rgb, inner_cov);
+            let final_rgb = blend_rgb_aa(bg, inside, outer_cov);
+            let o = idx * 4;
+            if msb_first {
+                out[o] = 255;
+                out[o + 1] = final_rgb.0;
+                out[o + 2] = final_rgb.1;
+                out[o + 3] = final_rgb.2;
+            } else {
+                out[o] = final_rgb.2;
+                out[o + 1] = final_rgb.1;
+                out[o + 2] = final_rgb.0;
+                out[o + 3] = 255;
+            }
+        }
+    }
+    out
+}
+
+/// Upload an `r × r` ZPixmap buffer as the self-repainting `background_pixmap` of corner `piece`.
+pub fn apply_corner_pixmap(
+    conn: &RustConnection,
+    depth: u8,
+    piece: Window,
+    r: i32,
+    pixels: &[u8],
+) -> Result<(), String> {
+    if r <= 0 || pixels.len() < (r as usize) * (r as usize) * 4 {
+        return Ok(());
+    }
+    let side = r as u16;
+    let run = || -> Result<(), Box<dyn std::error::Error>> {
+        let pixmap = conn.generate_id()?;
+        conn.create_pixmap(depth, pixmap, piece, side, side)?;
+        let gc = conn.generate_id()?;
+        conn.create_gc(gc, pixmap, &CreateGCAux::new().graphics_exposures(0))?;
+        conn.put_image(
+            x11rb::protocol::xproto::ImageFormat::Z_PIXMAP,
+            pixmap,
+            gc,
+            side,
+            side,
+            0,
+            0,
+            0,
+            depth,
+            pixels,
+        )?;
+        conn.change_window_attributes(piece, &ChangeWindowAttributesAux::new().background_pixmap(pixmap))?;
+        conn.clear_area(false, piece, 0, 0, 0, 0)?;
+        conn.free_gc(gc)?;
+        conn.free_pixmap(pixmap)?;
+        Ok(())
+    };
+    run().map_err(|e| format!("corner pixmap: {e}"))
+}
+
 /// Frame colours for the current theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Palette {
@@ -520,6 +1196,7 @@ pub struct Palette {
     pub border_inactive: Rgb,
     pub hover: Rgb,
     pub pressed: Rgb,
+    pub accent: Rgb,
 }
 
 const CLOSE_HOVER: Rgb = (0xc4, 0x2b, 0x1c);
@@ -541,6 +1218,24 @@ const DOT_MAXIMIZE: Rgb = (0x28, 0xc8, 0x40);
 const DOT_MUTED_DARK: Rgb = (0x4a, 0x55, 0x68);
 const DOT_MUTED_LIGHT: Rgb = (0xc4, 0xc9, 0xd2);
 
+/// Hover and pressed button fills for a custom active title bar colour `bg` with text `ink`.
+/// Shifts away from `bg` while keeping `ink` sharply legible (>= 4.5 contrast).
+fn title_hover_pressed(bg: Rgb, ink: Rgb) -> (Rgb, Rgb) {
+    let light_ink = theme::relative_luminance_rgb(ink) >= 0.5;
+    let bg_lum = theme::relative_luminance_rgb(bg);
+    if light_ink {
+        if bg_lum < 0.08 {
+            (mix_rgb(bg, (0xff, 0xff, 0xff), 0.16), mix_rgb(bg, (0xff, 0xff, 0xff), 0.28))
+        } else {
+            (mix_rgb(bg, (0x00, 0x00, 0x00), 0.16), mix_rgb(bg, (0x00, 0x00, 0x00), 0.28))
+        }
+    } else if bg_lum > 0.75 {
+        (mix_rgb(bg, (0x00, 0x00, 0x00), 0.12), mix_rgb(bg, (0x00, 0x00, 0x00), 0.22))
+    } else {
+        (mix_rgb(bg, (0xff, 0xff, 0xff), 0.16), mix_rgb(bg, (0xff, 0xff, 0xff), 0.28))
+    }
+}
+
 impl Palette {
     pub const DARK: Self = Self {
         title_active: (0x00, 0x00, 0x00),
@@ -551,6 +1246,7 @@ impl Palette {
         border_inactive: (0x3a, 0x3b, 0x3d),
         hover: (0x1a, 0x1a, 0x1a),
         pressed: (0x40, 0x40, 0x40),
+        accent: (0x00, 0x78, 0xd7),
     };
     pub const LIGHT: Self = Self {
         title_active: (0xff, 0xff, 0xff),
@@ -561,6 +1257,7 @@ impl Palette {
         border_inactive: (0xb4, 0xb6, 0xba),
         hover: (0xe5, 0xe5, 0xe5),
         pressed: (0xcc, 0xcc, 0xcc),
+        accent: (0x00, 0x78, 0xd7),
     };
 
     /// Soft-fluent palettes (Titanium Neon and its siblings): accent-lit active border.
@@ -574,6 +1271,7 @@ impl Palette {
             border_inactive: t.border,
             hover: t.hover,
             pressed: t.border_strong,
+            accent: t.accent,
         }
     }
 
@@ -600,17 +1298,49 @@ impl Palette {
         p
     }
 
-    /// Read `theme.json` (and the frames' `accent_surfaces` choice for the modern look).
-    pub fn current(accent_surfaces: bool) -> Self {
-        match (theme::effective_ui_style(crate::APP), theme::current_theme().apps_mode) {
+    /// Apply explicit active title bar overrides (`title_follow_accent` / `title_active`) from
+    /// `frames/config.json` onto a base theme palette. `title_follow_accent` uses `accent`; else
+    /// an explicit `title_active` wins; else the base theme palette is preserved untouched.
+    pub fn apply_title_override(mut self, look: &FrameLook, accent: Rgb) -> Self {
+        let chosen = if look.title_follow_accent {
+            Some(accent)
+        } else {
+            look.title_active
+        };
+        if let Some(bg) = chosen {
+            self.title_active = bg;
+            self.text_active = theme::ensure_visible_on_bg(theme::contrast_ink(bg), bg, 4.5);
+            let (hover, pressed) = title_hover_pressed(bg, self.text_active);
+            self.hover = hover;
+            self.pressed = pressed;
+        }
+        self
+    }
+
+    /// Read `theme.json` and apply `look` (`accent_surfaces`, `title_follow_accent`, `title_active`).
+    pub fn for_look(look: &FrameLook) -> Self {
+        let snap = theme::current_theme();
+        let accent = theme::hex_to_rgb(&snap.accent)
+            .unwrap_or_else(|| theme::hex_to_rgb(theme::DEFAULT_ACCENT).unwrap_or((0x00, 0x78, 0xd7)));
+        let mut base = match (theme::effective_ui_style(crate::APP), snap.apps_mode) {
             (UiStyle::Modern, _) => Self::modern_frame(
                 &ModernTokens::current(ThemeTarget::Apps),
                 current_palette_id(),
-                accent_surfaces,
+                look.accent_surfaces,
             ),
             (UiStyle::Classic, ThemeMode::Dark) => Self::DARK,
             (UiStyle::Classic, ThemeMode::Light) => Self::LIGHT,
-        }
+        };
+        base.accent = accent;
+        base.apply_title_override(look, accent)
+    }
+
+    /// Read `theme.json` (and the frames' `accent_surfaces` choice for the modern look).
+    pub fn current(accent_surfaces: bool) -> Self {
+        Self::for_look(&FrameLook {
+            accent_surfaces,
+            ..FrameLook::default()
+        })
     }
 
     pub fn border(&self, active: bool) -> Rgb {
@@ -666,6 +1396,8 @@ pub struct TitleLook {
     pub side: ButtonSide,
     pub style: ButtonStyle,
     pub align: TitleAlign,
+    /// Scale of the monitor the frame is on: a move to another scale repaints.
+    pub scale_pct: u16,
 }
 
 /// Draws title strips into one shared scratch surface.
@@ -673,24 +1405,29 @@ pub struct Renderer {
     surface: ShmSurface,
     text: Option<TextEngine>,
     pub palette: Palette,
+    /// Session (legacy) metrics; each frame is drawn with the metrics of its own monitor.
     pub metrics: Metrics,
+    /// Scale of the pointer-located overlays (snap bar, layouts flyout, power zones), set by the WM
+    /// to the scale of the monitor they open on, right before they open or update.
+    pub ui_scale: f32,
     depth: u8,
 }
 
 impl Renderer {
     pub fn new(conn: &RustConnection, depth: u8, metrics: Metrics) -> Self {
         Self {
-            surface: ShmSurface::new(conn),
+            surface: ShmSurface::new_double_buffered(conn),
             text: TextEngine::new(None),
             palette: Palette::current(false),
+            ui_scale: metrics.scale,
             metrics,
             depth,
         }
     }
 
-    /// Re-read the theme; `accent_surfaces` comes from the frames settings.
-    pub fn reload_theme(&mut self, accent_surfaces: bool) {
-        self.palette = Palette::current(accent_surfaces);
+    /// Re-read the theme and apply active title overrides from the frames settings.
+    pub fn reload_theme(&mut self, look: &FrameLook) {
+        self.palette = Palette::for_look(look);
     }
 
     /// Re-read smoothing and the font family.
@@ -700,8 +1437,11 @@ impl Renderer {
         }
     }
 
+    /// New session metrics. The glyph cache is keyed by physical pixel size, so frames of other
+    /// scales keep theirs; only fonts that are no longer used at all are dropped.
     pub fn set_metrics(&mut self, metrics: Metrics) {
         self.metrics = metrics;
+        self.ui_scale = metrics.scale;
         if let Some(t) = self.text.as_mut() {
             t.flush_cache();
         }
@@ -715,18 +1455,26 @@ impl Renderer {
     /// Give the scratch pixels back while nothing is being redrawn.
     pub fn idle(&mut self, conn: &RustConnection) {
         if self.surface.is_allocated() {
+            let _ = self.surface.sync_if_pending(conn);
             self.surface.release(conn);
         }
     }
 
-    /// Render `look` and make it the self-repainting background of `title`.
-    pub fn paint(&mut self, conn: &RustConnection, title: Window, look: &TitleLook) -> Result<(), String> {
-        // Grow in steps so an interactive resize does not reallocate shared memory every motion.
+    /// Render `look` with `metrics` (those of the frame's monitor) and make it the self-repainting
+    /// background of `title`.
+    pub fn paint(&mut self, conn: &RustConnection, title: Window, look: &TitleLook, metrics: &Metrics) -> Result<(), String> {
+        // Grow in steps so an interactive resize does not reallocate shared memory every motion. Never
+        // shrink here: the taller overlay (Snap flyout) shares the surface, and switching between the
+        // two heights would reallocate it on every hover change; only the sub-rect is presented.
         let room = (look.w as u32).div_ceil(512) * 512;
-        if self.surface.width() < room || self.surface.height() != look.h as u32 {
-            self.surface.ensure_size(conn, room, look.h as u32);
+        let (w, h) = (look.w.max(1) as u32, look.h.max(1) as u32);
+        if self.surface.width() < w || self.surface.height() < h {
+            let _ = self.surface.sync_if_pending(conn);
+            self.surface.ensure_size(conn, room.max(self.surface.width()), h.max(self.surface.height()));
+        } else {
+            self.surface.sync_before_draw(conn)?;
         }
-        draw(&mut self.surface, self.text.as_mut(), &self.palette, &self.metrics, look);
+        draw(&mut self.surface, self.text.as_mut(), &self.palette, metrics, look);
 
         let run = || -> Result<u32, Box<dyn std::error::Error>> {
             let pixmap = conn.generate_id()?;
@@ -738,11 +1486,11 @@ impl Renderer {
             conn.clear_area(false, title, 0, 0, 0, 0)?;
             conn.free_gc(gc)?;
             conn.free_pixmap(pixmap)?;
-            // The server has to be done reading the shared pixels before the next strip is drawn.
-            conn.sync()?;
             Ok(pixmap)
         };
-        run().map(|_| ()).map_err(|e| format!("title paint: {e}"))
+        let res = run().map(|_| ()).map_err(|e| format!("title paint: {e}"));
+        self.surface.swap_buffers();
+        res
     }
 
     /// Render an arbitrary overlay (`w` x `h` physical px) into the shared scratch surface and apply
@@ -758,7 +1506,10 @@ impl Renderer {
         let uw = w.max(1) as u32;
         let uh = h.max(1) as u32;
         if self.surface.width() < uw || self.surface.height() < uh {
+            let _ = self.surface.sync_if_pending(conn);
             self.surface.ensure_size(conn, uw.max(self.surface.width()), uh.max(self.surface.height()));
+        } else {
+            self.surface.sync_before_draw(conn)?;
         }
         draw_fn(&mut self.surface, self.text.as_mut());
         let run = || -> Result<u32, Box<dyn std::error::Error>> {
@@ -771,10 +1522,11 @@ impl Renderer {
             conn.clear_area(false, win, 0, 0, 0, 0)?;
             conn.free_gc(gc)?;
             conn.free_pixmap(pixmap)?;
-            conn.sync()?;
             Ok(pixmap)
         };
-        run().map(|_| ()).map_err(|e| format!("overlay paint: {e}"))
+        let res = run().map(|_| ()).map_err(|e| format!("overlay paint: {e}"));
+        self.surface.swap_buffers();
+        res
     }
 }
 
@@ -844,7 +1596,13 @@ fn draw_classic_buttons(s: &mut ShmSurface, p: &Palette, m: &Metrics, look: &Tit
         }
         let glyph_ink = match (b, fill) {
             (Button::Close, Some(_)) => (0xff, 0xff, 0xff),
-            (_, Some(_)) => p.text_active,
+            (_, Some(f)) => {
+                if theme::contrast_ratio_rgb(p.text_active, f) >= 4.5 {
+                    p.text_active
+                } else {
+                    theme::contrast_ink(f)
+                }
+            }
             _ => ink,
         };
         draw_glyph(s, b, look.maximized, x, m, look.h, glyph_ink);
@@ -888,7 +1646,13 @@ fn draw_pill_buttons(s: &mut ShmSurface, p: &Palette, m: &Metrics, look: &TitleL
         }
         let glyph_ink = match (b, fill) {
             (Button::Close, Some(_)) => (0xff, 0xff, 0xff),
-            (_, Some(_)) => p.text_active,
+            (_, Some(f)) => {
+                if theme::contrast_ratio_rgb(p.text_active, f) >= 4.5 {
+                    p.text_active
+                } else {
+                    theme::contrast_ink(f)
+                }
+            }
             _ => ink,
         };
         let under = fill.unwrap_or(bg);
@@ -1124,7 +1888,7 @@ mod tests {
         TitleLook {
             w, h: 60, text: "Window title — Вікно".into(), active: true, hung: false, maximized: false,
             buttons: ALL, hover: None, pressed: None, icon: None,
-            side: ButtonSide::Right, style: ButtonStyle::Classic, align: TitleAlign::Left,
+            side: ButtonSide::Right, style: ButtonStyle::Classic, align: TitleAlign::Left, scale_pct: 200,
         }
     }
 
@@ -1132,6 +1896,16 @@ mod tests {
         let o = ((y as u32 * s.width() + x as u32) * 4) as usize;
         let p = s.pixels();
         (p[o + 2], p[o + 1], p[o])
+    }
+
+    #[test]
+    fn title_paints_never_shrink_the_surface_the_overlay_grew() {
+        let src = include_str!("frame.rs");
+        let paint = src.split("pub fn paint(&mut self, conn: &RustConnection, title: Window").nth(1).unwrap();
+        let paint = &paint[..paint.find("draw(&mut self.surface").unwrap()];
+        assert!(paint.contains("self.surface.height() < h"), "grow only, never ping-pong with the overlay");
+        assert!(!paint.contains("self.surface.height() != "));
+        assert!(paint.contains("h.max(self.surface.height())"));
     }
 
     #[test]
@@ -1955,5 +2729,236 @@ mod tests {
         assert_eq!(aa_coverage(-1.0), 1.0);
         assert_eq!(aa_coverage(1.0), 0.0);
         assert_eq!(m.corner_radius_for((800, 600), m.extents(true, false), true), 0);
+    }
+
+    #[test]
+    fn title_active_override_sets_exact_rgb_and_keeps_readable_contrast() {
+        let dir = std::env::temp_dir().join(format!("nfua-wm-title-override-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, r##"{"title_active": "#E81123", "title_follow_accent": false}"##).unwrap();
+
+        let look = FrameLook::read_from(std::slice::from_ref(&cfg));
+        assert_eq!(look.title_active, Some((0xe8, 0x11, 0x23)));
+        assert!(!look.title_follow_accent);
+
+        for base in [
+            Palette::DARK,
+            Palette::LIGHT,
+            Palette::modern_frame(
+                &ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, false, "#38bdf8"),
+                ModernPaletteId::TitaniumNeon,
+                false,
+            ),
+        ] {
+            let p = base.apply_title_override(&look, (0x00, 0x78, 0xd7));
+            assert_eq!(p.title_active, (0xe8, 0x11, 0x23));
+            assert!(theme::contrast_ratio_rgb(p.text_active, p.title_active) >= 4.5, "{p:?}");
+            assert!(theme::contrast_ratio_rgb(p.text_active, p.hover) >= 4.5, "{p:?}");
+            assert_ne!(p.hover, p.title_active);
+            assert_ne!(p.pressed, p.hover);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn title_follow_accent_uses_theme_accent_and_ensures_contrast_across_hues() {
+        let look = FrameLook {
+            title_active: Some((0x10, 0x7c, 0x10)),
+            title_follow_accent: true,
+            ..FrameLook::default()
+        };
+        for accent in [
+            (0x00, 0x78, 0xd7),
+            (0xe8, 0x11, 0x23),
+            (0xff, 0xb9, 0x00),
+            (0x14, 0xf1, 0x95),
+            (0x00, 0xcc, 0x6a),
+            (0x00, 0x00, 0x00),
+            (0xff, 0xff, 0xff),
+        ] {
+            for base in [Palette::DARK, Palette::LIGHT] {
+                let p = base.apply_title_override(&look, accent);
+                assert_eq!(p.title_active, accent, "follow_accent wins over title_active");
+                assert!(theme::contrast_ratio_rgb(p.text_active, p.title_active) >= 4.5, "{accent:?} -> {p:?}");
+                assert!(theme::contrast_ratio_rgb(p.text_active, p.hover) >= 4.5, "{accent:?} -> {p:?}");
+                assert_ne!(p.hover, p.title_active, "{accent:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn null_title_active_without_follow_accent_preserves_theme_defaults() {
+        let dir = std::env::temp_dir().join(format!("nfua-wm-title-reset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, r#"{"title_active": null, "title_follow_accent": false}"#).unwrap();
+
+        let look = FrameLook::read_from(&[cfg]);
+        assert_eq!(look.title_active, None);
+        assert!(!look.title_follow_accent);
+
+        let accent = (0xe8, 0x11, 0x23);
+        assert_eq!(Palette::DARK.apply_title_override(&look, accent), Palette::DARK);
+        assert_eq!(Palette::LIGHT.apply_title_override(&look, accent), Palette::LIGHT);
+        let mod_tok = ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, false, "#38bdf8");
+        let mod_pal = Palette::modern_frame(&mod_tok, ModernPaletteId::TitaniumNeon, false);
+        assert_eq!(mod_pal.apply_title_override(&look, accent), mod_pal);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn modern_g2_aa_corners_produce_smooth_8bit_ramp_with_zero_join_notch() {
+        // Classic stays 0 by default; Modern defaults to 10 lpx (20 px at 200%, patch = 34 px).
+        assert_eq!(effective_corner_radius_lpx(UiStyle::Classic, 0), 0);
+        assert_eq!(effective_corner_radius_lpx(UiStyle::Classic, 8), 8);
+        assert_eq!(effective_corner_radius_lpx(UiStyle::Modern, 0), MODERN_CORNER_RADIUS_LPX);
+        assert_eq!(effective_corner_radius_lpx(UiStyle::Modern, 12), 12);
+        assert_eq!(g2_corner_patch_side(20), 34, "ceil(1.60 * 20) + 2 = 34 px");
+
+        // Verify exact Euclidean SDF (|grad sdf| == 1.0) and zero 1-px notch at y=R and y=L!
+        let r20 = 20.0f32;
+        let patch20 = g2_corner_patch_side(20);
+        let mut prev_oc = 1.0f32;
+        let mut saw_subpixel_ease = 0usize;
+        for x in (0..patch20).rev() {
+            let (oc, _) = corner_pixel_coverage(Corner::TopLeft, x, 0, 20, patch20, 2);
+            // Strictly monotonic ease-out from 1.0 -> 0.0 along the top edge with ZERO jump!
+            assert!(
+                oc <= prev_oc + 1e-5,
+                "non-monotonic top edge at x={x}: {oc} > {prev_oc}"
+            );
+            assert!(
+                prev_oc - oc < 0.25,
+                "abrupt notch at x={x}: drop {:.3} >= 0.25",
+                prev_oc - oc
+            );
+            if oc > 0.01 && oc < 0.99 {
+                saw_subpixel_ease += 1;
+            }
+            prev_oc = oc;
+        }
+        assert!(
+            saw_subpixel_ease >= 10,
+            "G2 clothoid ease-in along top edge must span >= 10 smooth subpixel steps, got {saw_subpixel_ease}"
+        );
+        // At x = patch20 - 1 (past 1.528665 * R = 30.57 px), curve meets straight edge identically!
+        let sd_join = g2_corner_sdf((patch20 - 1) as f32 + 0.5, 0.5, r20);
+        assert!((sd_join + 0.5).abs() < 1e-5, "exact straight-edge join sd={sd_join}");
+
+        for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+            let m = Metrics::new(scale, 31)
+                .with_look(ButtonSide::Right, effective_corner_radius_lpx(UiStyle::Modern, 0));
+            let r = m.radius;
+            let patch = g2_corner_patch_side(r);
+            let b = m.border;
+            assert!(r >= 10, "scale {scale}: radius {r}");
+            assert!(patch < m.title, "scale {scale}: G2 patch {patch} fits inside titlebar {}", m.title);
+
+            let backdrop_col = (240u8, 60u8, 20u8);
+            let border_col = (40u8, 56u8, 82u8);
+            let interior_col = (13u8, 20u8, 32u8);
+            let backdrop = vec![backdrop_col; (patch * patch) as usize];
+
+            for corner in Corner::ALL {
+                let bgra = render_aa_corner_bgra(
+                    corner,
+                    r,
+                    patch,
+                    b,
+                    &backdrop,
+                    border_col,
+                    interior_col,
+                    false,
+                );
+                let mut intermediate_outer = 0usize;
+                let mut distinct_reds = std::collections::HashSet::new();
+                for ly in 0..patch {
+                    for lx in 0..patch {
+                        let (oc, ic) = corner_pixel_coverage(corner, lx, ly, r, patch, b);
+                        let o = ((ly * patch + lx) * 4) as usize;
+                        let px = (bgra[o + 2], bgra[o + 1], bgra[o]);
+                        if oc > 0.02 && oc < 0.98 {
+                            intermediate_outer += 1;
+                            assert!(
+                                px.0 > border_col.0 && px.0 < backdrop_col.0,
+                                "scale {scale} {corner:?} ({lx},{ly}) oc={oc:.3} px={px:?}"
+                            );
+                            distinct_reds.insert(px.0);
+                        } else if oc >= 0.999 && ic <= 0.001 {
+                            assert_eq!(px, border_col, "solid border band");
+                        } else if ic >= 0.999 {
+                            assert_eq!(px, interior_col, "interior pixel");
+                        }
+                    }
+                }
+                assert!(
+                    intermediate_outer >= 12,
+                    "scale {scale} {corner:?}: expected >= 12 G2 AA outer pixels, got {intermediate_outer}"
+                );
+                assert!(
+                    distinct_reds.len() >= 8,
+                    "scale {scale} {corner:?}: expected >= 8 distinct 8-bit AA levels, got {}",
+                    distinct_reds.len()
+                );
+
+                // Piece shape cuts out both exterior holes AND fully-interior pixels.
+                let piece_rects = g2_aa_corner_piece_shape(corner, r, patch, b);
+                let covers = |x: i32, y: i32| {
+                    piece_rects.iter().any(|rc| x >= rc.x && x < rc.x + rc.w && y >= rc.y && y < rc.y + rc.h)
+                };
+                let (vx, vy) = match corner {
+                    Corner::TopLeft => (0, 0),
+                    Corner::TopRight => (patch - 1, 0),
+                    Corner::BottomLeft => (0, patch - 1),
+                    Corner::BottomRight => (patch - 1, patch - 1),
+                };
+                assert!(!covers(vx, vy), "{corner:?}: outer vertex cut");
+                assert!(!covers(patch - 1 - vx, patch - 1 - vy), "{corner:?}: inner interior cut");
+            }
+        }
+    }
+
+    #[test]
+    fn extract_corner_backdrop_excludes_own_frame_and_probes_live_outside_pixels() {
+        let r = 20;
+        let patch = g2_corner_patch_side(r);
+        let backdrop = (20u8, 220u8, 240u8);
+        let poison = (255u8, 0u8, 255u8);
+        for exclude in [BackdropExclude::None, BackdropExclude::DragShape, BackdropExclude::SettledAaShape] {
+            for corner in Corner::ALL {
+                let w = patch + 2;
+                let h = patch + 2;
+                let mut rgb = vec![0u8; (w * h * 3) as usize];
+                for dy in 0..h {
+                    for dx in 0..w {
+                        let (rx, ry) = (dx - 1, dy - 1);
+                        let is_bg = is_true_backdrop_pixel(corner, rx, ry, r, patch, exclude);
+                        let col = if is_bg { backdrop } else { poison };
+                        let i = ((dy * w + dx) * 3) as usize;
+                        rgb[i] = col.0;
+                        rgb[i + 1] = col.1;
+                        rgb[i + 2] = col.2;
+                    }
+                }
+                let cap = CornerCapture { x0: -1, y0: -1, w, h, rgb };
+                let out = extract_corner_backdrop(corner, r, patch, Some(&cap), exclude, (0, 0, 0));
+                for ly in 0..patch {
+                    for lx in 0..patch {
+                        let (oc, _) = corner_pixel_coverage(corner, lx, ly, r, patch, 2);
+                        if oc > 0.0 && oc < 1.0 {
+                            assert_eq!(
+                                out[(ly * patch + lx) as usize],
+                                backdrop,
+                                "{exclude:?} {corner:?} ({lx},{ly}) must NEVER read own frame pixels"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

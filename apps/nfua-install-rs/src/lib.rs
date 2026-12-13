@@ -21,6 +21,7 @@ mod licence;
 mod resolve_setup;
 mod rollback;
 mod steam;
+mod strings;
 mod ui;
 
 pub use autofix::{
@@ -290,6 +291,7 @@ fn run_packages_cli(argv: &[String]) -> i32 {
     let req = PlanRequest {
         op: "change".to_string(),
         packages: o.install.clone(),
+        versions: std::collections::BTreeMap::new(),
         remove: o.remove.clone(),
         deb: None,
         deb_sha256: None,
@@ -617,6 +619,8 @@ fn build_updates_list_json() -> serde_json::Value {
         "read_only": ro_reason.is_some(),
         "read_only_reason": ro_reason,
         "last_checked": last_checked,
+        "op": plan.op,
+        "nvidia_safe_promoted": plan.nvidia_safe_promoted,
         "sections": [
             {"id": "nfua", "name": "NFUA OS", "updates": nfua_rows},
             {"id": "ubuntu", "name": "Ubuntu", "updates": ubuntu_rows},
@@ -632,6 +636,7 @@ fn build_updates_list_json() -> serde_json::Value {
         "phased": plan.phased,
         "held": held,
         "autoremovable": plan.autoremovable,
+        "warnings": plan.warnings,
         "errors": plan.errors,
         "ok": plan.ok,
         "auto": {"enabled": auto_enabled, "installed": auto_enabled},
@@ -1471,7 +1476,7 @@ fn __nfua_orig_main() {
             .cloned()
             .collect();
         if rest.is_empty() {
-            eprintln!("nfua-install-rs --plan: operation required (install, remove, purge, update, update-all, deb, autoremove)");
+            eprintln!("nfua-install-rs --plan: operation required (install, remove, purge, update, update-all, full-upgrade, deb, autoremove)");
             std::process::exit(2);
         }
         let op = rest[0].clone();
@@ -1657,10 +1662,18 @@ pub(crate) fn parse_ui_launch_args(args: &[String]) -> UiLaunchArgs {
                 page = PageId::from_arg(p);
             }
             "--entry" => {
-                if let Some(e) = args.get(i + 1) {
-                    initial_entry = Some(e.clone());
-                    page = PageId::Browse;
+                let mut entries = Vec::new();
+                while i + 1 < args.len() && !args[i + 1].starts_with('-') {
                     i += 1;
+                    for part in args[i].split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        if !entries.iter().any(|x| x == part) {
+                            entries.push(part.to_string());
+                        }
+                    }
+                }
+                if !entries.is_empty() {
+                    initial_entry = Some(entries.join(","));
+                    page = PageId::Browse;
                 }
             }
             "--package" => {
@@ -1743,6 +1756,9 @@ pub(crate) fn build_ipc_handover_message(ui_args: &UiLaunchArgs) -> String {
         format!("SEARCH\t{clean}")
     } else if let Some(ref e) = ui_args.initial_entry {
         format!("ENTRY\t{e}")
+    } else if let Some(ref p) = ui_args.initial_package {
+        let clean = p.replace(['\t', '\r', '\n'], " ");
+        format!("PACKAGE\t{clean}")
     } else if ui_args.page != PageId::Browse {
         format!("PAGE {}", ui_args.page.as_str())
     } else {
@@ -2227,6 +2243,14 @@ E: Unable to satisfy dependencies. Reached two conflicting assignments:
                 text: "Unpacking audacity...".to_string(),
             })
         );
+        let t_line = "/io/github/nfuaos/Install1: io.github.nfuaos.Install1.Transfer ('deadbeef01234567', '{\"done\":312400000,\"total\":820100000,\"rate\":38200000,\"eta\":13,\"files_done\":12,\"files_total\":40,\"workers\":4,\"active\":[]}')";
+        let Some(deb::HelperSignal::Transfer(t)) = deb::parse_gdbus_signal_line(t_line, tok) else { panic!("transfer not parsed") };
+        assert_eq!((t.done, t.files_total, t.eta), (312_400_000, 40, Some(13)));
+        assert_eq!(t.status_for("en"), "Downloading 12 of 40 · 312.4 of 820.1 MB · 38.2 MB/s · 13 s left");
+        assert_eq!(t.status_for("uk"), "Завантаження 12 з 40 · 312.4 з 820.1 МБ · 38.2 МБ/с · ще 13 с");
+        assert!((t.percent() - 38.09).abs() < 0.1);
+        let junk = "/io/github/nfuaos/Install1: io.github.nfuaos.Install1.Transfer ('deadbeef01234567', 'not json')";
+        assert_eq!(deb::parse_gdbus_signal_line(junk, tok), None);
         let o_line = "/io/github/nfuaos/Install1: io.github.nfuaos.Install1.Output ('deadbeef01234567', 'Setting up audacity (3.7.7)...')";
         assert_eq!(
             deb::parse_gdbus_signal_line(o_line, tok),
@@ -3068,9 +3092,29 @@ End-Date: 2026-11-29  14:00:35
 
         let rev0 = rollback::build_history_revert_request(&entries[0]).unwrap();
         assert_eq!(rev0.op, "install");
-        assert!(rev0.packages.contains(&"curl:amd64=8.10.0-1".to_string()));
-        assert!(rev0.packages.contains(&"old-helper:amd64=1.2-1".to_string()));
+        assert!(rev0.packages.contains(&"curl:amd64".to_string()));
+        assert!(rev0.packages.contains(&"old-helper:amd64".to_string()));
+        assert_eq!(rev0.versions.get("curl:amd64").map(String::as_str), Some("8.10.0-1"));
+        assert_eq!(rev0.versions.get("old-helper:amd64").map(String::as_str), Some("1.2-1"));
         assert!(rev0.accept_downgrade.contains(&"curl".to_string()));
+        let cmd = aptplan::build_command(&rev0, true).unwrap();
+        assert!(cmd.contains(&"curl:amd64=8.10.0-1".to_string()));
+        assert!(cmd.contains(&"old-helper:amd64=1.2-1".to_string()));
+        // All shell/boot/LUKS critical packages are protected from removal.
+        for pkg in [
+            "nfua-shell-rs", "nfua-release", "nfua-keyring", "btrfs-progs", "cryptsetup",
+            "cryptsetup-initramfs", "initramfs-tools", "shim-signed", "grub-efi-amd64-signed",
+            "grub-efi-amd64-bin", "grub-pc", "grub-pc-bin", "grub2-common",
+        ] {
+            assert!(!aptplan::critical_packages([pkg]).is_empty(), "{pkg} must be SESSION_CRITICAL");
+        }
+        // Invalid version pins are rejected cleanly.
+        let mut bad_ver = rev0.clone();
+        bad_ver.versions.insert("curl:amd64".into(), "-bad;ver".into());
+        assert!(aptplan::build_command(&bad_ver, true).is_err());
+        let mut unlisted = rev0.clone();
+        unlisted.versions.insert("unlisted-pkg".into(), "1.0".into());
+        assert!(aptplan::build_command(&unlisted, true).is_err());
 
         // Older entry (pure install -> revert removes newly installed packages)
         assert_eq!(entries[1].install.len(), 3);
@@ -3274,6 +3318,36 @@ End-Date: 2026-11-29  14:00:35
     }
 
     #[test]
+    fn test_package_cli_flag_ipc_and_apt_search_focus() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        let parsed = parse_ui_launch_args(&s(&["--page", "browse", "--package", "openssh-server"]));
+        assert_eq!(parsed.page, PageId::Browse);
+        assert_eq!(parsed.initial_package.as_deref(), Some("openssh-server"));
+        assert_eq!(build_ipc_handover_message(&parsed), "PACKAGE\topenssh-server");
+
+        let opts = LaunchOpts {
+            page: PageId::Browse,
+            initial_category: None,
+            initial_entry: None,
+            initial_package: Some("openssh-server".to_string()),
+            initial_search: None,
+            initial_select: Vec::new(),
+            initial_file: None,
+            install_ge_proton: false,
+            shot: Some(env::temp_dir().join("nfua-rust-lab-pkg-shot.png")),
+            shot_demo: None,
+            standalone: true,
+            cfg_path: env::temp_dir().join("nfua-rust-lab-pkg-cfg.json"),
+            sock_path: env::temp_dir().join("nfua-rust-lab-pkg.sock"),
+            keys: build_key_table(),
+        };
+        let st = ui::AppState::new(&opts, 2.0);
+        assert_eq!(st.page, PageId::Browse);
+        assert_eq!(st.search_text, "openssh-server");
+        assert!(st.search_active);
+    }
+
+    #[test]
     fn test_dry_run_epic_games_names_a_real_route_not_a_missing_tool() {
         let inst = HashMap::new();
         let cat = CatalogStore::load(&inst);
@@ -3385,5 +3459,254 @@ End-Date: 2026-11-29  14:00:35
         fs::write(&deb_path, b"swapped evil bytes").unwrap();
         assert!(ui::AppState::verify_pinned_deb_before_helper(dpath, Some(&orig_sha)).is_err());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn nvidia_kernel_upgrade_safely_promotes_to_full_upgrade() {
+        // Real Ubuntu 26.04 scenario: linux-image-7.0.0-48-generic + held-back
+        // linux-modules-nvidia-595-open-generic & 595.112.07 driver packages where
+        // full-upgrade ONLY removes superseded linux-modules-nvidia-595-open-7.0.0-43-generic.
+        let upgrade_out = "\
+Reading package lists...
+Building dependency tree...
+Reading state information...
+Calculating upgrade...
+The following NEW packages will be installed:
+  linux-headers-7.0.0-48 linux-headers-7.0.0-48-generic linux-image-7.0.0-48-generic
+  linux-modules-7.0.0-48-generic
+The following packages have been kept back:
+  libnvidia-cfg1-595 libnvidia-common-595 libnvidia-compute-595 libnvidia-compute-595:i386
+  libnvidia-decode-595 libnvidia-decode-595:i386 libnvidia-encode-595 libnvidia-encode-595:i386
+  libnvidia-extra-595 libnvidia-fbc1-595 libnvidia-fbc1-595:i386 libnvidia-gl-595
+  libnvidia-gl-595:i386 linux-modules-nvidia-595-open-generic nvidia-compute-utils-595
+  nvidia-driver-595-open nvidia-kernel-common-595 nvidia-kernel-source-595-open
+  nvidia-utils-595 xserver-xorg-video-nvidia-595
+The following packages will be upgraded:
+  linux-image-generic
+1 upgraded, 4 newly installed, 0 to remove and 20 not upgraded.
+Inst linux-headers-7.0.0-48 (7.0.0-48.48 Ubuntu:26.04/resolute-updates [all])
+Inst linux-headers-7.0.0-48-generic (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-modules-7.0.0-48-generic (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-image-7.0.0-48-generic (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-image-generic [7.0.0-43.43] (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64]) []
+";
+        let full_out = "\
+Reading package lists...
+Building dependency tree...
+Reading state information...
+Calculating upgrade...
+The following packages will be REMOVED:
+  linux-modules-nvidia-595-open-7.0.0-43-generic
+The following NEW packages will be installed:
+  linux-headers-7.0.0-48 linux-headers-7.0.0-48-generic linux-image-7.0.0-48-generic
+  linux-modules-7.0.0-48-generic linux-modules-nvidia-595-open-7.0.0-48-generic
+  nvidia-firmware-595-595.112.07
+The following packages will be upgraded:
+  libnvidia-gl-595 libnvidia-gl-595:i386 linux-image-generic
+  linux-modules-nvidia-595-open-generic nvidia-driver-595-open nvidia-kernel-common-595
+6 upgraded, 6 newly installed, 1 to remove and 0 not upgraded.
+Remv linux-modules-nvidia-595-open-7.0.0-43-generic [7.0.0-43.43]
+Inst linux-headers-7.0.0-48 (7.0.0-48.48 Ubuntu:26.04/resolute-updates [all])
+Inst linux-headers-7.0.0-48-generic (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-modules-7.0.0-48-generic (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-image-7.0.0-48-generic (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-image-generic [7.0.0-43.43] (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64]) []
+Inst nvidia-firmware-595-595.112.07 (595.112.07-0ubuntu0.26.04.1 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-modules-nvidia-595-open-7.0.0-48-generic (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-modules-nvidia-595-open-generic [7.0.0-43.43] (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64]) []
+Inst nvidia-kernel-common-595 [595.99.02-0ubuntu0.26.04.1] (595.112.07-0ubuntu0.26.04.1 Ubuntu:26.04/resolute-updates [amd64])
+Inst libnvidia-gl-595 [595.99.02-0ubuntu0.26.04.1] (595.112.07-0ubuntu0.26.04.1 Ubuntu:26.04/resolute-updates [amd64])
+Inst libnvidia-gl-595:i386 [595.99.02-0ubuntu0.26.04.1] (595.112.07-0ubuntu0.26.04.1 Ubuntu:26.04/resolute-updates [i386])
+Inst nvidia-driver-595-open [595.99.02-0ubuntu0.26.04.1] (595.112.07-0ubuntu0.26.04.1 Ubuntu:26.04/resolute-updates [amd64])
+";
+        let mut up = aptplan::parse_simulation(upgrade_out, 0);
+        up.op = "update-all".to_string();
+        assert!(aptplan::should_probe_nvidia_full_upgrade(&up));
+
+        let promoted = aptplan::resolve_update_all_plan(up, || {
+            let mut fp = aptplan::parse_simulation(full_out, 0);
+            fp.op = "full-upgrade".to_string();
+            fp
+        });
+        assert!(promoted.ok);
+        assert!(promoted.nvidia_safe_promoted);
+        assert_eq!(promoted.op, "full-upgrade");
+        assert_eq!(promoted.updates_waiting(), 12);
+        assert_eq!(promoted.remove.len(), 1);
+        assert_eq!(promoted.remove[0].name, "linux-modules-nvidia-595-open-7.0.0-43-generic");
+        assert!(promoted.command.iter().any(|a| a == "full-upgrade"));
+        assert!(!promoted.command.iter().any(|a| a == "--no-remove"));
+        assert!(promoted
+            .install
+            .iter()
+            .any(|e| e.name == "linux-modules-nvidia-595-open-7.0.0-48-generic"));
+        assert!(promoted
+            .upgrade
+            .iter()
+            .any(|e| e.name == "linux-modules-nvidia-595-open-generic"));
+
+        // Verify UI modal carries promoted op="full-upgrade" and accept_remove into helper request.
+        let opts = LaunchOpts {
+            page: PageId::Updates,
+            initial_category: None,
+            initial_entry: None,
+            initial_package: None,
+            initial_search: None,
+            initial_select: Vec::new(),
+            initial_file: None,
+            install_ge_proton: false,
+            shot: None,
+            shot_demo: None,
+            standalone: true,
+            cfg_path: env::temp_dir().join("nfua-rust-lab-nvidia-test-cfg.json"),
+            sock_path: env::temp_dir().join("nfua-rust-lab-nvidia-test.sock"),
+            keys: build_key_table(),
+        };
+        let mut st = ui::AppState::new(&opts, 2.0);
+        let req = PlanRequest {
+            op: "update-all".to_string(),
+            ..Default::default()
+        };
+        st.present_plan_modal(req, promoted, String::new(), None, None, None);
+        let modal = st.modal.take().expect("confirm modal");
+        match modal.kind {
+            ui::ModalKind::Confirm {
+                pending_req,
+                needs_red_tick,
+                lines,
+                ..
+            } => {
+                let pr = pending_req.expect("pending_req");
+                assert_eq!(pr.op, "full-upgrade");
+                assert_eq!(pr.accept_remove, vec!["linux-modules-nvidia-595-open-7.0.0-43-generic"]);
+                assert!(needs_red_tick, "removal must still be shown for user confirmation");
+                assert!(lines.iter().any(|l| l.text.contains("NVIDIA kernel driver updates")));
+            }
+            other => panic!("expected Confirm modal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn nvidia_unsafe_full_upgrade_removals_are_strictly_blocked() {
+        let upgrade_out = "\
+The following NEW packages will be installed:
+  linux-image-7.0.0-48-generic
+The following packages have been kept back:
+  linux-modules-nvidia-595-open-generic nvidia-driver-595-open
+The following packages will be upgraded:
+  linux-image-generic
+1 upgraded, 1 newly installed, 0 to remove and 2 not upgraded.
+Inst linux-image-7.0.0-48-generic (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-image-generic [7.0.0-43.43] (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+";
+        for forbidden in [
+            "xfwm4",
+            "firefox",
+            "nfua-desktop",
+            "linux-modules-nvidia-595-open-generic",
+            "nvidia-driver-595-open",
+        ] {
+            let mut up = aptplan::parse_simulation(upgrade_out, 0);
+            up.op = "update-all".to_string();
+            let full_out = format!(
+                "\
+The following packages will be REMOVED:
+  linux-modules-nvidia-595-open-7.0.0-43-generic {forbidden}
+The following NEW packages will be installed:
+  linux-image-7.0.0-48-generic linux-modules-nvidia-595-open-7.0.0-48-generic
+The following packages will be upgraded:
+  linux-image-generic linux-modules-nvidia-595-open-generic nvidia-driver-595-open
+3 upgraded, 2 newly installed, 2 to remove and 0 not upgraded.
+Remv linux-modules-nvidia-595-open-7.0.0-43-generic [7.0.0-43.43]
+Remv {forbidden} [1.0]
+Inst linux-image-7.0.0-48-generic (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-image-generic [7.0.0-43.43] (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-modules-nvidia-595-open-7.0.0-48-generic (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-modules-nvidia-595-open-generic [7.0.0-43.43] (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst nvidia-driver-595-open [595.99.02] (595.112.07 Ubuntu:26.04/resolute-updates [amd64])
+"
+            );
+            let res = aptplan::resolve_update_all_plan(up, || aptplan::parse_simulation(&full_out, 0));
+            assert!(!res.nvidia_safe_promoted, "removing {forbidden} MUST block promotion");
+            assert_eq!(res.op, "update-all");
+            assert_eq!(res.updates_waiting(), 2, "must stay on safe upgrade --with-new-pkgs plan");
+            assert!(
+                res.warnings.iter().any(|w| w.contains(forbidden)),
+                "must record safety warning naming {forbidden}: {:?}",
+                res.warnings
+            );
+        }
+
+        // Removing linux-modules-nvidia-*-7.0.0-43-generic WITHOUT installing a replacement module is also blocked.
+        let mut up = aptplan::parse_simulation(upgrade_out, 0);
+        up.op = "update-all".to_string();
+        let no_replacement_full = "\
+The following packages will be REMOVED:
+  linux-modules-nvidia-595-open-7.0.0-43-generic
+The following NEW packages will be installed:
+  linux-image-7.0.0-48-generic
+The following packages will be upgraded:
+  linux-image-generic nvidia-driver-595-open
+2 upgraded, 1 newly installed, 1 to remove and 0 not upgraded.
+Remv linux-modules-nvidia-595-open-7.0.0-43-generic [7.0.0-43.43]
+Inst linux-image-7.0.0-48-generic (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-image-generic [7.0.0-43.43] (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst nvidia-driver-595-open [595.99.02] (595.112.07 Ubuntu:26.04/resolute-updates [amd64])
+";
+        let res = aptplan::resolve_update_all_plan(up, || {
+            aptplan::parse_simulation(no_replacement_full, 0)
+        });
+        assert!(!res.nvidia_safe_promoted, "removal without replacement module must be blocked");
+        assert_eq!(res.op, "update-all");
+    }
+
+    #[test]
+    fn normal_upgrade_without_held_nvidia_stays_upgrade_with_new_pkgs() {
+        let normal_out = "\
+The following packages will be upgraded:
+  eject fdisk
+2 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.
+Inst eject [2.41.3-3ubuntu2.2] (2.41.3-3ubuntu2.4 Ubuntu:26.04/resolute-updates [amd64])
+Inst fdisk [2.41.3-3ubuntu2.2] (2.41.3-3ubuntu2.4 Ubuntu:26.04/resolute-updates [amd64])
+";
+        let mut up = aptplan::parse_simulation(normal_out, 0);
+        up.op = "update-all".to_string();
+        assert!(!aptplan::should_probe_nvidia_full_upgrade(&up));
+        let mut full_called = false;
+        let res = aptplan::resolve_update_all_plan(up, || {
+            full_called = true;
+            aptplan::AptPlan::default()
+        });
+        assert!(!full_called, "normal upgrades must never run full-upgrade probe");
+        assert!(!res.nvidia_safe_promoted);
+        assert_eq!(res.op, "update-all");
+        assert_eq!(res.updates_waiting(), 2);
+    }
+
+    #[test]
+    fn safe_nvidia_removal_allowlist_checks_versioned_packages_only() {
+        assert!(aptplan::is_safe_nvidia_replacement_removal(
+            "linux-modules-nvidia-595-open-7.0.0-43-generic"
+        ));
+        assert!(aptplan::is_safe_nvidia_replacement_removal(
+            "linux-modules-nvidia-595-open-7.0.0-43-generic:amd64"
+        ));
+        assert!(aptplan::is_safe_nvidia_replacement_removal(
+            "linux-objects-nvidia-595-open-7.0.0-43-generic"
+        ));
+        assert!(aptplan::is_safe_nvidia_replacement_removal(
+            "linux-signatures-nvidia-7.0.0-43-generic"
+        ));
+        assert!(aptplan::is_safe_nvidia_replacement_removal(
+            "nvidia-firmware-595-595.99.02"
+        ));
+        assert!(!aptplan::is_safe_nvidia_replacement_removal(
+            "linux-modules-nvidia-595-open-generic"
+        ));
+        assert!(!aptplan::is_safe_nvidia_replacement_removal("nvidia-driver-595-open"));
+        assert!(!aptplan::is_safe_nvidia_replacement_removal("linux-image-7.0.0-43-generic"));
+        assert!(!aptplan::is_safe_nvidia_replacement_removal("xfwm4"));
+        assert!(!aptplan::is_safe_nvidia_replacement_removal("firefox"));
+        assert!(!aptplan::is_safe_nvidia_replacement_removal("nfua-desktop"));
     }
 }

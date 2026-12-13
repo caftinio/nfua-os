@@ -110,7 +110,7 @@ impl PtyPane {
 
         let mut env_entries: Vec<CString> = Vec::new();
         for (k, v) in env::vars() {
-            if k.starts_with("CLAUDE")
+            if nfua_common_rs::agent_gate::is_agent_env_key(k.as_bytes())
                 || k.starts_with("NFUA_TERMINAL_")
                 || k == "TERM"
                 || k == "COLORTERM"
@@ -138,9 +138,6 @@ impl PtyPane {
             return Err("fork failed".into());
         }
         if pid == 0 {
-            extern "C" {
-                static mut environ: *mut *mut libc::c_char;
-            }
             unsafe {
                 libc::signal(libc::SIGPIPE, libc::SIG_DFL);
                 libc::signal(libc::SIGINT, libc::SIG_DFL);
@@ -161,8 +158,9 @@ impl PtyPane {
                     libc::close(slave);
                 }
                 let _ = libc::chdir(work_dir_cstr.as_ptr());
-                environ = env_ptrs.as_mut_ptr();
-                libc::execvp(ptrs[0], ptrs.as_ptr());
+                // Pass pre-built envp directly via execvpe: zero allocations and zero mutation
+                // of global `environ` after fork().
+                libc::execvpe(ptrs[0], ptrs.as_ptr(), env_ptrs.as_ptr().cast());
                 libc::_exit(127);
             }
         }

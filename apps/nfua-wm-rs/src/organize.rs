@@ -11,7 +11,6 @@ use crate::snap::Zone;
 use nfua_common_rs::ipc;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
-use nfua_common_rs::theme;
 use std::ffi::CString;
 use std::mem;
 use std::path::Path;
@@ -862,8 +861,12 @@ pub fn flyout_geometry(anchor: (i32, i32), wa: Rect, scale: f32) -> CardGridGeom
     let total_w = pad * 2 + cols * card_w + (cols - 1) * col_gap;
     let total_h = pad * 2 + hdr_h + rows * (card_h + label_h) + (rows - 1) * row_gap;
 
-    let bx = (anchor.0 - total_w + px(36.0)).clamp(wa.x + px(6.0), (wa.right() - total_w - px(6.0)).max(wa.x));
-    let by = (anchor.1 + px(4.0)).clamp(wa.y + px(6.0), (wa.bottom() - total_h - px(6.0)).max(wa.y));
+    let lo_x = wa.x + px(6.0);
+    let hi_x = (wa.right() - total_w - px(6.0)).max(lo_x);
+    let bx = (anchor.0 - total_w + px(36.0)).clamp(lo_x, hi_x);
+    let lo_y = wa.y + px(6.0);
+    let hi_y = (wa.bottom() - total_h - px(6.0)).max(lo_y);
+    let by = (anchor.1 + px(4.0)).clamp(lo_y, hi_y);
     let bounds = Rect::new(bx, by, total_w, total_h);
 
     let slot_gap = px(3.0);
@@ -987,7 +990,7 @@ pub fn draw_card_grid(
 }
 
 fn current_accent(palette: &Palette) -> Rgb {
-    theme::hex_to_rgb(&theme::current_theme().accent).unwrap_or(palette.border_active)
+    palette.accent
 }
 
 fn current_dark(palette: &Palette) -> bool {
@@ -1005,6 +1008,8 @@ pub struct TopSnapBar {
     geom: Option<CardGridGeom>,
     pub hovered: Option<(LayoutId, usize)>,
     monitor: Option<Rect>,
+    /// Scale of that monitor.
+    scale: f32,
 }
 
 impl TopSnapBar {
@@ -1021,9 +1026,10 @@ impl TopSnapBar {
         x: i32,
         y: i32,
     ) -> Option<(LayoutId, usize)> {
-        let scale = renderer.metrics.scale;
-        if self.win.is_none() || self.monitor != Some(monitor) {
+        let scale = renderer.ui_scale;
+        if self.win.is_none() || self.monitor != Some(monitor) || self.scale != scale {
             self.hide(conn);
+            self.scale = scale;
             let geom = top_bar_geometry(monitor, scale);
             let Ok(win) = conn.generate_id() else { return None };
             let _ = conn.create_window(
@@ -1061,7 +1067,7 @@ impl TopSnapBar {
         let (Some(win), Some(geom)) = (self.win, self.geom.as_ref()) else { return };
         let accent = current_accent(&renderer.palette);
         let dark = current_dark(&renderer.palette);
-        let scale = renderer.metrics.scale;
+        let scale = self.scale;
         let hovered = self.hovered;
         let _ = renderer.paint_overlay(conn, win, geom.bounds.w, geom.bounds.h, |s, text| {
             draw_card_grid(s, text, geom, CardGridStyle { hovered, header: None, scale, accent, dark });
@@ -1090,6 +1096,8 @@ pub struct LayoutFlyout {
     pub hovered: Option<(LayoutId, usize)>,
     pub keyboard_mode: bool,
     pub flat_index: usize,
+    /// Scale of the monitor it opened on.
+    pub scale: f32,
 }
 
 impl LayoutFlyout {
@@ -1113,7 +1121,7 @@ impl LayoutFlyout {
         wa: Rect,
         keyboard_mode: bool,
     ) -> Option<Self> {
-        let scale = renderer.metrics.scale;
+        let scale = renderer.ui_scale;
         let geom = flyout_geometry(anchor, wa, scale);
         let win = conn.generate_id().ok()?;
         let mask = EventMask::BUTTON_PRESS
@@ -1137,7 +1145,7 @@ impl LayoutFlyout {
         )
         .ok()?;
         let hovered = keyboard_mode.then_some((LayoutId::FEATURED[0], 0));
-        let mut f = Self { win, target, geom, hovered, keyboard_mode, flat_index: 0 };
+        let mut f = Self { win, target, geom, hovered, keyboard_mode, flat_index: 0, scale };
         f.paint(conn, renderer);
         let _ = conn.configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
         let _ = conn.map_window(win);
@@ -1145,10 +1153,9 @@ impl LayoutFlyout {
     }
 
     pub fn paint(&mut self, conn: &RustConnection, renderer: &mut Renderer) {
-        nfua_common_rs::i18n::reload_active_locale();
         let accent = current_accent(&renderer.palette);
         let dark = current_dark(&renderer.palette);
-        let scale = renderer.metrics.scale;
+        let scale = self.scale;
         let hovered = self.hovered;
         let geom = &self.geom;
         let header = nfua_common_rs::i18n::tr("Snap Layout");
@@ -1289,7 +1296,7 @@ impl PowerZonesOverlay {
     ) {
         let (Some(wa), Some(preset)) = (self.wa, self.preset) else { return };
         let gap_px = self.gap_px;
-        let scale = renderer.metrics.scale;
+        let scale = renderer.ui_scale;
         let px = |l: f32| ((l * scale).round() as i32).max(1);
         let t = px(3.0);
         let badge_w = px(44.0);
@@ -1574,6 +1581,11 @@ mod tests {
         let fly = flyout_geometry((3600, 62), WA, 2.0);
         assert!(fly.bounds.right() <= WA.right());
         assert!(fly.bounds.x >= WA.x);
+        // Tiny workarea at 200% scale must never panic in clamp(min > max).
+        let tiny = Rect::new(100, 50, 200, 150);
+        let tiny_fly = flyout_geometry((150, 80), tiny, 2.0);
+        assert_eq!(tiny_fly.bounds.x, tiny.x + 12);
+        assert_eq!(tiny_fly.bounds.y, tiny.y + 12);
         let mut s = ShmSurface::new_offscreen(fly.bounds.w as u32, fly.bounds.h as u32);
         let mut te = TextEngine::new(None);
         draw_card_grid(

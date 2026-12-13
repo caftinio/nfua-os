@@ -3,7 +3,7 @@
 //! Reads `/etc/nfua-install/auto.json` and the systemd timer state (`nfua-update.timer`),
 //! validates schedule/what/mode settings, writes user-space preferences and the user-level
 //! `nfua-maker-check.timer`, and applies system settings via `io.github.nfuaos.Install1.SetAuto`.
-//! Strictly refuses live mutations inside automation sessions (`CLAUDE*` etc.).
+//! Strictly refuses live mutations inside automation sessions (agent-session env, see `agent_gate`).
 
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -11,10 +11,13 @@ use nfua_common_rs::icon_loader::IconPixmap;
 use nfua_common_rs::shm_surface::{self, ShmSurface};
 use nfua_common_rs::text::{FontRole, TextEngine};
 use x11rb::connection::Connection;
+use x11rb::protocol::shape::{self, SK, SO};
 use x11rb::protocol::xproto::{
-    ConfigureWindowAux, ConnectionExt, EventMask, MapState, StackMode, Window, WindowClass,
+    AtomEnum, ClipOrdering, ConfigureWindowAux, ConnectionExt, EventMask, MapState, PropMode,
+    StackMode, Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 use crate::icons::ExplorerIcons;
 use crate::render::sp;
@@ -51,6 +54,29 @@ pub struct PendingFileDrag {
     pub staged: bool,
 }
 
+/// Visual drag-action hint pill displayed on the floating drag ghost card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragActionHint {
+    None,
+    Copy,
+    Move,
+    Pin,
+    Trash,
+}
+
+impl DragActionHint {
+    fn label(self) -> Option<&'static str> {
+        let is_en = nfua_common_rs::i18n::active_locale() == "en";
+        match self {
+            Self::None => None,
+            Self::Copy => Some(if is_en { "+ Copy" } else { "+ Копіювати" }),
+            Self::Move => Some(if is_en { "\u{2192} Move" } else { "\u{2192} Перемістити" }),
+            Self::Pin => Some(if is_en { "+ Pin" } else { "+ Закріпити" }),
+            Self::Trash => Some(if is_en { "Recycle Bin" } else { "Кошик" }),
+        }
+    }
+}
+
 /// Override-redirect X11 popup card following the pointer during file drag-and-drop.
 pub struct FileDragGhost {
     win: Option<(Window, u32)>,
@@ -60,17 +86,28 @@ pub struct FileDragGhost {
     depth: u8,
     /// Last on-screen origin sent to the X server (skip redundant `ConfigureWindow`s).
     pos: Option<(i32, i32)>,
+    /// Last action hint rendered on the ghost card.
+    hint: DragActionHint,
 }
 
 /// Pointer offset of the ghost card's top-left corner.
 pub const GHOST_OFFSET: i32 = 14;
 
 /// Top-left of a `w`x`h` ghost following the pointer at `(rx, ry)`, kept fully on a
-/// `scr_w`x`scr_h` screen.
+/// `scr_w`x`scr_h` screen. Flips left/above the cursor near the right/bottom edges so the
+/// ghost card never clamps directly underneath the pointer and obscures the drop point.
 pub fn ghost_origin(rx: i32, ry: i32, w: i32, h: i32, scr_w: i32, scr_h: i32) -> (i32, i32) {
+    let mut x = rx + GHOST_OFFSET;
+    let mut y = ry + GHOST_OFFSET;
+    if x + w > scr_w {
+        x = rx - GHOST_OFFSET - w;
+    }
+    if y + h > scr_h {
+        y = ry - GHOST_OFFSET - h;
+    }
     (
-        (rx + GHOST_OFFSET).clamp(0, (scr_w - w).max(0)),
-        (ry + GHOST_OFFSET).clamp(0, (scr_h - h).max(0)),
+        x.clamp(0, (scr_w - w).max(0)),
+        y.clamp(0, (scr_h - h).max(0)),
     )
 }
 
@@ -83,11 +120,35 @@ impl FileDragGhost {
             h: 0,
             depth: 0,
             pos: None,
+            hint: DragActionHint::None,
         }
     }
 
     pub fn window(&self) -> Option<Window> {
         self.win.map(|(w, _)| w)
+    }
+
+    /// Update the Copy / Move / Pin / Trash indicator on an already-mapped ghost card.
+    /// No-op when `hint` matches the currently displayed badge.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_hint(
+        &mut self,
+        conn: &RustConnection,
+        screen_num: usize,
+        depth: u8,
+        text: &mut TextEngine,
+        icons: &mut ExplorerIcons,
+        pal: &ExplorerPalette,
+        drag: &PendingFileDrag,
+        hint: DragActionHint,
+        rx: i32,
+        ry: i32,
+        scale: f32,
+    ) {
+        if self.win.is_none() || self.hint == hint {
+            return;
+        }
+        self.show_with_hint(conn, screen_num, depth, text, icons, pal, drag, hint, rx, ry, scale);
     }
 
     /// Render and map the floating drag ghost at `(rx + 14, ry + 14)`, returning its X11 `Window`.
@@ -105,6 +166,37 @@ impl FileDragGhost {
         ry: i32,
         scale: f32,
     ) -> Option<Window> {
+        self.show_with_hint(
+            conn,
+            screen_num,
+            depth,
+            text,
+            icons,
+            pal,
+            drag,
+            DragActionHint::None,
+            rx,
+            ry,
+            scale,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show_with_hint(
+        &mut self,
+        conn: &RustConnection,
+        screen_num: usize,
+        depth: u8,
+        text: &mut TextEngine,
+        icons: &mut ExplorerIcons,
+        pal: &ExplorerPalette,
+        drag: &PendingFileDrag,
+        hint: DragActionHint,
+        rx: i32,
+        ry: i32,
+        scale: f32,
+    ) -> Option<Window> {
+        self.hint = hint;
         let count = drag.paths.len().max(1);
         let pad_x = sp(8, scale).max(6);
         let gap = sp(7, scale).max(5);
@@ -122,18 +214,26 @@ impl FileDragGhost {
 
         let label_font = 11.5_f32;
         let pill_font = 11.0_f32;
+        let badge_font = 10.0_f32;
         let pill_pad_x = sp(8, scale).max(6);
         let pill_h = sp(22, scale).max(18);
+        let badge_pad_x = sp(6, scale).max(4);
+        let badge_h = sp(20, scale).max(16);
+        let badge_lbl = hint.label();
+        let badge_w = badge_lbl
+            .map(|lbl| text.measure_width(lbl, badge_font, scale, FontRole::UiBold) + badge_pad_x * 2)
+            .unwrap_or(0);
+        let badge_extra = if badge_w > 0 { gap + badge_w } else { 0 };
 
         let (w, pill_text, pill_w, single_label) = if count > 1 {
             let pt = status_info::format_count_for(&nfua_common_rs::i18n::active_locale(), count);
             let tw = text.measure_width(&pt, pill_font, scale, FontRole::UiBold);
             let pw = tw + pill_pad_x * 2;
-            let total_w = (pad_x + ico_px as i32 + gap + pw + pad_x)
-                .clamp(sp(96, scale), sp(260, scale));
+            let total_w = (pad_x + ico_px as i32 + gap + pw + badge_extra + pad_x)
+                .clamp(sp(96, scale), sp(340, scale));
             (total_w, pt, pw, String::new())
         } else {
-            let max_label_w = sp(200, scale);
+            let max_label_w = sp(190, scale);
             let elided = text.elide_right(
                 &drag.primary_name,
                 max_label_w,
@@ -142,8 +242,8 @@ impl FileDragGhost {
                 FontRole::UiRegular,
             );
             let lw = text.measure_width(&elided, label_font, scale, FontRole::UiRegular);
-            let total_w = (pad_x + ico_px as i32 + gap + lw + pad_x + sp(2, scale))
-                .clamp(sp(96, scale), sp(280, scale));
+            let total_w = (pad_x + ico_px as i32 + gap + lw + badge_extra + pad_x + sp(2, scale))
+                .clamp(sp(96, scale), sp(360, scale));
             (total_w, String::new(), 0, elided)
         };
 
@@ -174,6 +274,30 @@ impl FileDragGhost {
             ) else {
                 return None;
             };
+            // Mark as EWMH DnD popup and make 100% click-through via empty SK::INPUT shape
+            // so X11 pointer hit-testing and XdndSource::find_xdnd_target_rec always pass through.
+            if let (Ok(Ok(wm_type)), Ok(Ok(dnd_type))) = (
+                conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE").map(|c| c.reply()),
+                conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE_DND").map(|c| c.reply()),
+            ) {
+                let _ = conn.change_property32(
+                    PropMode::REPLACE,
+                    win,
+                    wm_type.atom,
+                    AtomEnum::ATOM,
+                    &[dnd_type.atom],
+                );
+            }
+            let _ = shape::rectangles(
+                conn,
+                SO::SET,
+                SK::INPUT,
+                ClipOrdering::UNSORTED,
+                win,
+                0,
+                0,
+                &[],
+            );
             self.win = Some((win, gc));
             self.surf = Some(ShmSurface::new(conn));
         }
@@ -191,7 +315,7 @@ impl FileDragGhost {
             }
 
             let content_x = pad_x + ico_px as i32 + gap;
-            let clip_x = (w - pad_x).max(content_x);
+            let clip_x = (w - pad_x - badge_extra).max(content_x);
             if count > 1 {
                 let py = (h - pill_h) / 2;
                 let clamped_pw = pill_w.min((clip_x - content_x).max(1));
@@ -222,6 +346,31 @@ impl FileDragGhost {
                     scale,
                     FontRole::UiRegular,
                     pal.text,
+                );
+            }
+
+            if let Some(lbl) = badge_lbl {
+                let bx = (w - pad_x - badge_w).max(content_x);
+                let by = (h - badge_h) / 2;
+                let (bg_col, fg_col) = match hint {
+                    DragActionHint::Copy | DragActionHint::Pin => (pal.accent, pal.on_accent),
+                    DragActionHint::Trash => (pal.close_hover, (0xff, 0xff, 0xff)),
+                    _ => (pal.button_hover, pal.text),
+                };
+                surf.fill_rect(bx, by, badge_w, badge_h, bg_col);
+                surf.stroke_rect(bx, by, badge_w, badge_h, border_t, pal.border);
+                let (asc, desc, _) = text.line_metrics(badge_font, scale, FontRole::UiBold);
+                let baseline = by + (badge_h + asc - desc) / 2;
+                surf.draw_text(
+                    text,
+                    bx + badge_pad_x,
+                    baseline,
+                    bx + badge_w - sp(2, scale),
+                    lbl,
+                    badge_font,
+                    scale,
+                    FontRole::UiBold,
+                    fg_col,
                 );
             }
         }
@@ -296,6 +445,7 @@ impl FileDragGhost {
         self.w = 0;
         self.h = 0;
         self.pos = None;
+        self.hint = DragActionHint::None;
     }
 }
 
@@ -392,10 +542,24 @@ mod tests {
 
     #[test]
     fn ghost_origin_stays_fully_on_screen() {
-        // Bottom-right corner: card pinned inside the screen, never negative or overflowing.
+        // Bottom-right corner: card flips left & above pointer, stays fully on screen,
+        // and NEVER places the pointer inside the ghost rect!
         let (x, y) = ghost_origin(1919, 1079, 120, 36, 1920, 1080);
-        assert_eq!((x, y), (1800, 1044));
-        assert!(x + 120 <= 1920 && y + 36 <= 1080);
+        assert_eq!((x, y), (1919 - GHOST_OFFSET - 120, 1079 - GHOST_OFFSET - 36));
+        assert!(x >= 0 && y >= 0 && x + 120 <= 1920 && y + 36 <= 1080);
+        let ptr_inside = 1919 >= x && 1919 < x + 120 && 1079 >= y && 1079 < y + 36;
+        assert!(!ptr_inside, "pointer must never be occluded by ghost card at corner");
+
+        // Near right edge only: flips horizontally left while staying below cursor.
+        let (rx, ry) = ghost_origin(1880, 400, 120, 36, 1920, 1080);
+        assert_eq!((rx, ry), (1880 - GHOST_OFFSET - 120, 400 + GHOST_OFFSET));
+        assert!(1880 < rx || 1880 >= rx + 120);
+
+        // Near bottom edge only: flips vertically above while staying right of cursor.
+        let (bx, by) = ghost_origin(500, 1060, 120, 36, 1920, 1080);
+        assert_eq!((bx, by), (500 + GHOST_OFFSET, 1060 - GHOST_OFFSET - 36));
+        assert!(1060 < by || 1060 >= by + 36);
+
         // Off-screen negative pointer (multi-head edge) clamps to 0.
         assert_eq!(ghost_origin(-500, -500, 120, 36, 1920, 1080), (0, 0));
         // Card bigger than the screen never yields a negative origin.

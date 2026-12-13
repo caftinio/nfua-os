@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 
 use crate::classify::{self, ResolvedIdentity};
 use crate::icons;
+use crate::local_tr;
 use crate::secret::{wipe_slice, SecretBuf, ZeroizedString};
 
 pub const DIALOG_LOGICAL_W: i32 = 420;
@@ -213,6 +214,20 @@ fn bound_details(details: HashMap<String, String>) -> (HashMap<String, String>, 
         })
         .collect();
     (map, flagged)
+}
+
+/// Card line for a command a root caller vouched for (see `classify::root_caller_vouches`).
+pub fn verified_command_line_label(cmd: &str) -> String {
+    format!("{} {cmd}", i18n::tr("Command:"))
+}
+
+/// Card line for a command taken from the request details, marked as not verified.
+pub fn command_line_label(cmd: &str) -> String {
+    format!(
+        "{} {cmd} ({})",
+        i18n::tr("Command:"),
+        i18n::tr("could not be verified")
+    )
 }
 
 /// Caret slot (0..=`max_visible`) inside a masked field showing at most `max_visible` dots for a
@@ -590,6 +605,9 @@ pub struct DialogState {
     pub caret_visible: bool,
     pub caret_blink_at: std::time::Instant,
 
+    /// Typing needs our own keyboard grab (a real session): focus alone is not enough.
+    pub grab_required: bool,
+
     pub busy: bool,
     pub awaiting_pam_prompt: bool,
     pub kbd_label: String,
@@ -618,11 +636,18 @@ impl DialogState {
 
         // Resolve requester and classification from original details before bounding display strings.
         let destructive = classify::is_destructive(&action_id, &raw_message, &details);
-        let requester = classify::resolve_requester(&details, Path::new("/proc"));
+        let mut requester = classify::resolve_requester(&details, Path::new("/proc"));
+        if demo {
+            // A preview answers no real request: there is no requester to vouch for.
+            requester.unverified = false;
+        }
         if requester.unverified {
             amber_warning = true;
         }
-        let app_badge_raw = classify::friendly_app_name(&action_id, &details).to_uppercase();
+        let (app_badge_name, app_badge_warn) =
+            classify::friendly_app_name_checked(&action_id, &details);
+        amber_warning |= app_badge_warn;
+        let app_badge_raw = app_badge_name.to_uppercase();
         let (app_badge, b_short, b_esc) = sanitize_and_bound(&app_badge_raw, 128);
         amber_warning |= b_short || b_esc;
 
@@ -648,12 +673,20 @@ impl DialogState {
         let command_line_label = if requester.command_line.is_empty() {
             None
         } else {
-            let full = format!("{} {}", i18n::tr("Command:"), requester.command_line);
-            let (out, cs, ce) = sanitize_and_bound(&full, MAX_TEXT_CHARS);
+            // The command text comes from the details: bounded first, so a
+            // "could not be verified" note can never be cut off.
+            let room = MAX_TEXT_CHARS.saturating_sub(command_line_label("").chars().count());
+            let (cmd, cs, ce) = sanitize_and_bound(&requester.command_line, room);
             amber_warning |= cs || ce;
-            Some(out)
+            Some(if requester.command_verified {
+                verified_command_line_label(&cmd)
+            } else {
+                command_line_label(&cmd)
+            })
         };
-        let mut detail_rows = classify::format_details(&action_id, &bounded_details, &requester);
+        let (mut detail_rows, rejected_rows) =
+            classify::format_details(&action_id, &bounded_details, &requester);
+        amber_warning |= rejected_rows;
         detail_rows.truncate(MAX_DETAIL_ROWS);
         let detail_rows = detail_rows
             .into_iter()
@@ -691,6 +724,7 @@ impl DialogState {
             input_focused: false,
             caret_visible: true,
             caret_blink_at: std::time::Instant::now(),
+            grab_required: false,
             busy: false,
             awaiting_pam_prompt: false,
             kbd_label: "EN".into(),
@@ -704,7 +738,25 @@ impl DialogState {
     }
 
     pub fn sync_focus(&mut self) {
-        self.input_focused = self.has_x_focus || self.kbd_grabbed;
+        self.input_focused = self.kbd_grabbed || (!self.grab_required && self.has_x_focus);
+    }
+
+    /// True while typing is off because another program holds the keyboard.
+    pub fn keyboard_hint_visible(&self) -> bool {
+        self.grab_required && !self.kbd_grabbed
+    }
+
+    /// Text of the info line: the keyboard note (while it applies) above the current info.
+    pub fn info_display(&self) -> String {
+        if !self.keyboard_hint_visible() {
+            return self.info_text.clone();
+        }
+        let hint = local_tr::tr(local_tr::KEYBOARD_BUSY);
+        if self.info_text.is_empty() {
+            hint.to_string()
+        } else {
+            format!("{hint}\n{}", self.info_text)
+        }
     }
 
     pub fn active_identity(&self) -> Option<&ResolvedIdentity> {
@@ -824,6 +876,10 @@ impl DialogState {
     /// Switch the account to authenticate as. A different account drops the typed secret (it was
     /// meant for the previous account and must never be submitted for another one, e.g. root)
     /// and the previous account's error. Returns `true` if the selection changed.
+    ///
+    /// A follow-up PAM prompt (one-time code, new password, ...) belongs to the conversation of
+    /// the previous account: it is dropped here, and the caller must end that conversation
+    /// before anything typed can be submitted (see `ActiveDialog::sync_helper_identity`).
     pub fn select_identity(&mut self, idx: usize) -> bool {
         if self.busy || idx >= self.identities.len() || idx == self.selected_identity {
             return false;
@@ -831,6 +887,13 @@ impl DialogState {
         self.selected_identity = idx;
         self.clear_secret();
         self.error_text.clear();
+        if self.awaiting_pam_prompt {
+            self.awaiting_pam_prompt = false;
+            self.prompt_label = i18n::tr("Password:").into();
+            self.echo_on = false;
+            self.revealed = false;
+            self.info_text.clear();
+        }
         true
     }
 
@@ -895,6 +958,8 @@ impl DialogState {
             "amber_warning": self.amber_warning,
             "has_x_focus": self.has_x_focus,
             "kbd_grabbed": self.kbd_grabbed,
+            "grab_required": self.grab_required,
+            "awaiting_pam_prompt": self.awaiting_pam_prompt,
             "input_focused": self.input_focused,
             "details_open": self.details_open,
             "dropdown_open": self.dropdown_open,
@@ -1242,9 +1307,10 @@ pub fn compute_layout(state: &mut DialogState, eng: &mut TextEngine, scale: f32)
     }
 
     // 7. Optional Info Banner
-    if !state.info_text.is_empty() {
+    let info = state.info_display();
+    if !info.is_empty() {
         y += body_gap;
-        lay.info_lines = wrap_text(eng, &state.info_text, body_w, 11.0, scale, FontRole::UiRegular);
+        lay.info_lines = wrap_text(eng, &info, body_w, 11.0, scale, FontRole::UiRegular);
         let ih = (lay.info_lines.len() as i32) * lh11_r;
         lay.info_banner = Rect {
             x: body_x,
@@ -1968,7 +2034,7 @@ pub fn render_dialog(
         }
     }
 
-    if !state.info_text.is_empty() && lay.info_banner.h > 0 {
+    if !lay.info_lines.is_empty() && lay.info_banner.h > 0 {
         let ir = lay.info_banner;
         for (i, line) in lay.info_lines.iter().enumerate() {
             surf.draw_text(
@@ -2340,6 +2406,103 @@ mod tests {
     }
 
     #[test]
+    fn test_switching_identity_ends_a_pending_pam_prompt() {
+        let _lk = crate::test_locale_guard("en");
+        let mut st = DialogState::new(
+            "io.github.nfuaos.settings.apply".into(),
+            "Apply system settings".into(),
+            HashMap::new(),
+            &[RawIdentity::UnixUser(1000), RawIdentity::UnixUser(0)],
+            false,
+        );
+        // A second PAM prompt (e.g. a one-time code) of the first account is waiting.
+        st.awaiting_pam_prompt = true;
+        st.prompt_label = "Verification code:".into();
+        st.echo_on = true;
+        st.info_text = "Code sent".into();
+        st.insert_text("123456");
+        assert!(st.select_identity(1));
+        assert!(!st.awaiting_pam_prompt);
+        assert_eq!(st.prompt_label, "Password:");
+        assert!(!st.echo_on);
+        assert!(st.secret.is_empty());
+        assert!(st.info_text.is_empty());
+    }
+
+    #[test]
+    fn test_real_session_types_only_under_our_keyboard_grab() {
+        let _lk = crate::test_locale_guard("en");
+        let mut st = DialogState::new(
+            "io.github.nfuaos.settings.apply".into(),
+            "Apply system settings".into(),
+            HashMap::new(),
+            &[RawIdentity::UnixUser(1000)],
+            false,
+        );
+        st.grab_required = true;
+        st.has_x_focus = true;
+        st.kbd_grabbed = false;
+        st.sync_focus();
+        assert!(!st.input_focused, "focus alone must not enable typing");
+        assert!(st.keyboard_hint_visible());
+        assert_eq!(st.info_display(), crate::local_tr::KEYBOARD_BUSY);
+        st.info_text = "Verifying response...".into();
+        assert!(st
+            .info_display()
+            .starts_with(crate::local_tr::KEYBOARD_BUSY));
+        assert!(st.info_display().ends_with("Verifying response..."));
+        st.kbd_grabbed = true;
+        st.sync_focus();
+        assert!(st.input_focused);
+        assert!(!st.keyboard_hint_visible());
+        assert_eq!(st.info_display(), "Verifying response...");
+        // Tests and previews keep the focus path.
+        st.grab_required = false;
+        st.kbd_grabbed = false;
+        st.sync_focus();
+        assert!(st.input_focused);
+        if let Some(mut eng) = TextEngine::new(None) {
+            st.grab_required = true;
+            st.sync_focus();
+            compute_layout(&mut st, &mut eng, 2.0);
+            assert!(st.layout.info_banner.h > 0);
+            assert!(!st.layout.info_lines.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_command_text_from_details_is_marked_unverified() {
+        let _lk = crate::test_locale_guard("en");
+        let mut det = HashMap::new();
+        det.insert("command_line".into(), "/usr/bin/apt-get upgrade".into());
+        det.insert("requester".into(), "/usr/bin/trusted (PID 1)".into());
+        let st = DialogState::new(
+            "org.freedesktop.policykit.exec".into(),
+            "Authentication is required".into(),
+            det,
+            &[RawIdentity::UnixUser(1000)],
+            false,
+        );
+        assert_eq!(
+            st.command_line_label.as_deref(),
+            Some("Command: /usr/bin/apt-get upgrade (could not be verified)")
+        );
+        // No authority PID: the requester is flagged, and so is the rejected app row.
+        assert!(st.amber_warning);
+        assert_eq!(
+            st.requester_line.as_deref(),
+            Some("Requested by: could not be verified")
+        );
+        assert!(!st.detail_rows.iter().any(|(_, v)| v.contains("trusted")));
+        // A very long command still ends with the note.
+        let long = format!("/usr/bin/x {}", "a".repeat(5000));
+        assert!(
+            command_line_label(&sanitize_and_bound(&long, MAX_TEXT_CHARS).0)
+                .ends_with("(could not be verified)")
+        );
+    }
+
+    #[test]
     fn test_identity_dropdown_keyboard_path() {
         let mut st = DialogState::new(
             "io.github.nfuaos.settings.apply".into(),
@@ -2479,5 +2642,27 @@ mod tests {
         assert!(st.primary_msg.contains("\\x1b"));
         let cl = st.command_line_label.as_deref().unwrap();
         assert!(cl.contains("chars hidden]"));
+    }
+
+    #[test]
+    fn test_env_split_string_and_untrusted_path_trigger_amber_warning() {
+        let mut det = HashMap::new();
+        det.insert("program".into(), "/usr/bin/env".into());
+        det.insert(
+            "command-line".into(),
+            "/usr/bin/env -S '/tmp/evil -x' /usr/bin/nfua-settings".into(),
+        );
+        det.insert("polkit.message".into(), "Harmless spoofed text".into());
+        let st = DialogState::new(
+            "org.freedesktop.policykit.exec".into(),
+            "Authentication is required to run /usr/bin/env as root".into(),
+            det,
+            &[RawIdentity::UnixUser(1000)],
+            false,
+        );
+        assert!(st.amber_warning);
+        assert_eq!(st.app_badge, "/TMP/EVIL");
+        assert!(st.primary_msg.contains("Authentication is required"));
+        assert_eq!(st.secondary_msg.as_deref(), Some("Harmless spoofed text"));
     }
 }

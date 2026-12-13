@@ -234,6 +234,8 @@ fn paint_tile(
     selected: bool,
     hovered: bool,
     hover_close: bool,
+    pressed: bool,
+    pressed_close: bool,
     scale: f32,
     font_px: f32,
 ) {
@@ -242,7 +244,9 @@ fn paint_tile(
     let tw = scale_px(t.w, scale);
     let th = scale_px(t.h, scale);
 
-    if hovered {
+    if pressed {
+        surface.fill_rect(tx, ty, tw, th, pal.current);
+    } else if hovered {
         surface.fill_rect(tx, ty, tw, th, pal.hover);
     }
 
@@ -336,8 +340,11 @@ fn paint_tile(
         }
     }
 
-    // Selection frame (2 logical px flush around tile)
-    if selected {
+    // Selection / press frame (2 logical px flush around tile)
+    if pressed {
+        let f = scale_px(FRAME, scale).max(1);
+        surface.stroke_rect(tx, ty, tw, th, f, pal.accent);
+    } else if selected {
         let f = scale_px(FRAME, scale).max(1);
         surface.stroke_rect(tx, ty, tw, th, f, pal.frame);
     }
@@ -351,13 +358,19 @@ fn paint_tile(
             scale_px(cw_l, scale),
             scale_px(ch_l, scale),
         );
-        let bg = if hover_close {
+        let bg = if pressed_close {
+            (0xb8, 0x0d, 0x1b)
+        } else if hover_close {
             pal.close_hot
         } else {
             pal.close_idle
         };
         surface.fill_rect(cx, cy, cw, ch, bg);
-        let mark = if hover_close { pal.close_x_hot } else { pal.close_x };
+        let mark = if hover_close || pressed_close {
+            pal.close_x_hot
+        } else {
+            pal.close_x
+        };
         draw_aa_x_mark(surface, cx, cy, cw, ch, scale, mark);
     }
 }
@@ -375,6 +388,7 @@ pub fn render_alttab_panel(
     sel: usize,
     hover: Option<usize>,
     hover_close: bool,
+    pressed: Option<(u8, Option<usize>, bool)>,
     scale: f32,
     font_px: f32,
 ) {
@@ -388,6 +402,10 @@ pub fn render_alttab_panel(
     for (i, (win, t)) in wins.iter().zip(lay.tiles.iter()).enumerate() {
         let is_hovered = hover == Some(i);
         let is_selected = sel == i;
+        let is_pressed =
+            matches!(pressed, Some((1, Some(p), false)) if p == i) && is_hovered && !hover_close;
+        let is_pressed_close =
+            matches!(pressed, Some((1, Some(p), true)) if p == i) && is_hovered && hover_close;
         paint_tile(
             surface,
             text,
@@ -399,6 +417,8 @@ pub fn render_alttab_panel(
             is_selected,
             is_hovered,
             is_hovered && hover_close,
+            is_pressed,
+            is_pressed_close,
             scale,
             font_px,
         );
@@ -649,6 +669,8 @@ pub fn render_taskview(
             selected,
             hov,
             hov_close,
+            false,
+            false,
             scale,
             font_px,
         );

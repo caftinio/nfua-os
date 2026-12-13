@@ -388,7 +388,8 @@ impl CursorManager {
                     }
                     if elts.len() > 1 {
                         if let Ok(anim_id) = conn.generate_id() {
-                            if render::create_anim_cursor(conn, anim_id, &elts).is_ok() {
+                            // Checked: an ID is cached only once the server made the cursor.
+                            if render::create_anim_cursor(conn, anim_id, &elts).ok().is_some_and(|c| c.check().is_ok()) {
                                 for fid in child_ids {
                                     let _ = conn.free_cursor(fid);
                                 }
@@ -475,6 +476,14 @@ impl CursorManager {
         self.current = kind;
         self.current_win = Some(win);
         let _ = conn.change_window_attributes(win, &ChangeWindowAttributesAux::new().cursor(cid));
+    }
+
+    /// Another manager (another scale) has set the cursor of `win` since: the next [`Self::set`]
+    /// for it must not be skipped as unchanged.
+    pub fn forget(&mut self, win: Window) {
+        if self.current_win == Some(win) {
+            self.current_win = None;
+        }
     }
 
     /// Free all cached X11 cursor resources on the server and reset state.
@@ -738,7 +747,10 @@ fn upload_argb32_cursor<C: Connection>(
         .is_ok();
     let pic_ok = put_ok
         && render::create_picture(conn, pic, pixmap, argb32_fmt, &CreatePictureAux::new()).is_ok();
-    let cur_ok = pic_ok && render::create_cursor(conn, cursor_id, pic, xhot, yhot).is_ok();
+    // Checked (one round trip per cursor kind and scale, made once): a cursor the server refused
+    // (an asynchronous error after the request was queued) must never be cached and handed out.
+    let cur_ok = pic_ok
+        && render::create_cursor(conn, cursor_id, pic, xhot, yhot).ok().is_some_and(|c| c.check().is_ok());
 
     if pic_ok {
         let _ = render::free_picture(conn, pic);

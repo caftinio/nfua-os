@@ -344,6 +344,19 @@ fn capitalize_first(s: &str) -> String {
     }
 }
 
+fn format_os_manufacturer(id: &str) -> String {
+    if id.is_empty() {
+        NOT_AVAILABLE.to_string()
+    } else if id.eq_ignore_ascii_case("nfuaos")
+        || id.eq_ignore_ascii_case("nfua-os")
+        || id.eq_ignore_ascii_case("nfua")
+    {
+        "NFUA OS".to_string()
+    } else {
+        capitalize_first(id)
+    }
+}
+
 fn uname_fields() -> (String, String, String) {
     // (nodename, release, machine)
     unsafe {
@@ -1021,14 +1034,7 @@ fn summary(s: &mut Src) -> Vec<Vec<String>> {
             format!("{n} GNU/Linux")
         }
     };
-    let os_mfr = {
-        let id = unq(osr.get("ID"));
-        if id.is_empty() {
-            NOT_AVAILABLE.to_string()
-        } else {
-            capitalize_first(&id)
-        }
-    };
+    let os_mfr = format_os_manufacturer(&unq(osr.get("ID")));
     let total_virt = total.unwrap_or(0) + mem.get("SwapTotal").copied().unwrap_or(0);
     let avail_virt =
         mem.get("MemAvailable").copied().unwrap_or(0) + mem.get("SwapFree").copied().unwrap_or(0);
@@ -2515,5 +2521,14 @@ mod tests {
         assert_eq!(decode_hex_addr(":"), ":0");
         let v6 = decode_hex_addr("00000000000000000000000001000000:0035");
         assert!(v6.contains("53"), "{v6}");
+    }
+
+    #[test]
+    fn test_format_os_manufacturer_nfua_os() {
+        assert_eq!(format_os_manufacturer("nfuaos"), "NFUA OS");
+        assert_eq!(format_os_manufacturer("nfua-os"), "NFUA OS");
+        assert_eq!(format_os_manufacturer("nfua"), "NFUA OS");
+        assert_eq!(format_os_manufacturer("ubuntu"), "Ubuntu");
+        assert_eq!(format_os_manufacturer(""), NOT_AVAILABLE);
     }
 }

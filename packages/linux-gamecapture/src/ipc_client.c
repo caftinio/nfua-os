@@ -22,6 +22,8 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#define GC_ABSTRACT_RETRY_MS 2000
+
 static struct {
     pthread_mutex_t mutex;
     pthread_t thread;
@@ -57,29 +59,20 @@ static void wakeup_thread_locked(void)
     }
 }
 
-static int try_connect_socket(void)
+static int try_connect_addr(const struct sockaddr_un *addr, socklen_t addrlen)
 {
-    char sockpath[sizeof(((struct sockaddr_un *)0)->sun_path)];
-    if (!gc_get_socket_path(sockpath, sizeof(sockpath))) {
-        return -1;
-    }
-
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_LOCAL;
-    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sockpath);
-
     int sock = socket(PF_LOCAL, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (sock < 0) {
         return -1;
     }
 
-    socklen_t addrlen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + strlen(addr.sun_path) + 1);
-    if (connect(sock, (const struct sockaddr *)&addr, addrlen) == -1) {
+    if (connect(sock, (const struct sockaddr *)addr, addrlen) == -1) {
         close(sock);
         return -1;
     }
 
+    // Mandatory on both transports; the abstract socket has no file mode, so a
+    // foreign user could squat its name.
     struct ucred cred = {0};
     socklen_t cred_len = sizeof(cred);
     if (getsockopt(sock, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) != 0 ||
@@ -91,6 +84,47 @@ static int try_connect_socket(void)
     }
 
     return sock;
+}
+
+static int try_connect_filesystem(void)
+{
+    char sockpath[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    if (!gc_get_socket_path(sockpath, sizeof(sockpath))) {
+        return -1;
+    }
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_LOCAL;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sockpath);
+    socklen_t addrlen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + strlen(addr.sun_path) + 1);
+    return try_connect_addr(&addr, addrlen);
+}
+
+static int try_connect_abstract(void)
+{
+    char name[GC_ABSTRACT_NAME_MAX + 1];
+    if (!gc_get_abstract_name(name, sizeof(name))) {
+        return -1;
+    }
+    struct sockaddr_un addr;
+    socklen_t addrlen = gc_abstract_sockaddr(name, &addr);
+    int fd = try_connect_addr(&addr, addrlen);
+    if (fd >= 0) {
+        gc_log("Connected over abstract socket @%s", name);
+    }
+    return fd;
+}
+
+// $XDG_RUNTIME_DIR/gamecapture.sock first, then the abstract socket (sandboxed
+// games whose runtime dir is a private mount never see the filesystem socket).
+static int try_connect_socket(void)
+{
+    int fd = try_connect_filesystem();
+    if (fd >= 0) {
+        return fd;
+    }
+    return try_connect_abstract();
 }
 
 static bool send_client_info_fd(int fd, const struct gc_client_info *info)
@@ -180,6 +214,8 @@ static bool drain_inotify_for_socket(int ifd, bool *watch_lost)
 
 static int wait_for_socket_or_quit(int efd)
 {
+    char abs_name[GC_ABSTRACT_NAME_MAX + 1];
+    const bool abstract_enabled = gc_get_abstract_name(abs_name, sizeof(abs_name));
     int ifd = setup_runtime_inotify();
     int fd = try_connect_socket();
     if (fd >= 0) {
@@ -200,10 +236,20 @@ static int wait_for_socket_or_quit(int efd)
             {.fd = ifd, .events = POLLIN},
         };
         nfds_t nfds = (ifd >= 0) ? 2 : 1;
-        int pr = poll(pfds, nfds, -1);
+        int pr = poll(pfds, nfds, abstract_enabled ? GC_ABSTRACT_RETRY_MS : -1);
         if (pr < 0) {
             if (errno == EINTR) continue;
             break;
+        }
+        if (pr == 0) {
+            // inotify cannot see a server that appears outside a sandbox's private
+            // runtime dir (OBS started after the game): retry the abstract socket.
+            // Background IPC thread only, once per GC_ABSTRACT_RETRY_MS.
+            fd = (ifd >= 0) ? try_connect_abstract() : try_connect_socket();
+            if (fd >= 0) {
+                break;
+            }
+            continue;
         }
 
         if (pfds[0].revents & POLLIN) {

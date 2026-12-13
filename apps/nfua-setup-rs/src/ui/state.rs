@@ -49,24 +49,58 @@ pub const LANG_LIST_VISIBLE_ROWS: usize = 4;
 pub const REQ_DISK_GB: f64 = 18.0;
 pub const REQ_RAM_GIB: f64 = 2.8;
 
-/// A one-line text input.
+/// Character range `[lo, hi)` of the word (or whitespace / punctuation run) containing `char_idx`.
+pub fn word_bounds_at(s: &str, char_idx: usize) -> (usize, usize) {
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len();
+    if n == 0 {
+        return (0, 0);
+    }
+    let idx = char_idx.min(n - 1);
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let target_word = is_word(chars[idx]);
+    let target_ws = chars[idx].is_whitespace();
+    let same_class = |c: char| {
+        if target_word {
+            is_word(c)
+        } else if target_ws {
+            c.is_whitespace()
+        } else {
+            !is_word(c) && !c.is_whitespace()
+        }
+    };
+    let mut lo = idx;
+    while lo > 0 && same_class(chars[lo - 1]) {
+        lo -= 1;
+    }
+    let mut hi = idx + 1;
+    while hi < n && same_class(chars[hi]) {
+        hi += 1;
+    }
+    (lo, hi)
+}
+
+/// A one-line text input with caret and selection support.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TextField {
     pub text: String,
     /// Caret position in characters.
     pub cursor: usize,
-    /// Ctrl+A: the next key replaces everything.
+    /// Selection anchor in characters when a selection or mouse drag is active.
+    pub sel_anchor: Option<usize>,
+    /// True when the entire non-empty text is selected (kept in sync with `sel_anchor`).
     pub all: bool,
 }
 
 impl TextField {
     pub fn with(t: &str) -> Self {
-        TextField { text: t.into(), cursor: t.chars().count(), all: false }
+        TextField { text: t.into(), cursor: t.chars().count(), sel_anchor: None, all: false }
     }
 
     pub fn set(&mut self, t: &str) {
         self.text = t.into();
         self.cursor = t.chars().count();
+        self.sel_anchor = None;
         self.all = false;
     }
 
@@ -82,75 +116,329 @@ impl TextField {
         self.text.is_empty()
     }
 
-    pub fn insert(&mut self, ch: char) {
-        if self.all {
-            self.text.clear();
-            self.cursor = 0;
-            self.all = false;
+    /// Active selection range `(lo, hi)` in characters, if non-empty.
+    pub fn sel_range(&self) -> Option<(usize, usize)> {
+        let n = self.len();
+        let cur = self.cursor.min(n);
+        if let Some(a) = self.sel_anchor {
+            let a = a.min(n);
+            if a != cur {
+                return Some((a.min(cur), a.max(cur)));
+            }
         }
-        if ch.is_control() || self.len() >= 128 {
+        if self.all && n > 0 {
+            return Some((0, n));
+        }
+        None
+    }
+
+    fn sync_all(&mut self) {
+        let n = self.len();
+        self.cursor = self.cursor.min(n);
+        if let Some(a) = self.sel_anchor {
+            self.sel_anchor = Some(a.min(n));
+        }
+        self.all = n > 0 && self.sel_range() == Some((0, n));
+    }
+
+    /// Currently selected slice, if any.
+    pub fn selected_text(&self) -> Option<&str> {
+        let (lo, hi) = self.sel_range()?;
+        let lo_b = self.byte(lo);
+        let hi_b = self.byte(hi);
+        Some(&self.text[lo_b..hi_b])
+    }
+
+    /// Clear any active selection without moving the caret.
+    pub fn clear_selection(&mut self) {
+        self.sel_anchor = None;
+        self.all = false;
+    }
+
+    /// Delete the active selection and place the caret at its start. Returns `true` if deleted.
+    pub fn delete_selection(&mut self) -> bool {
+        let Some((lo, hi)) = self.sel_range() else {
+            return false;
+        };
+        let lo_b = self.byte(lo);
+        let hi_b = self.byte(hi);
+        self.text.replace_range(lo_b..hi_b, "");
+        self.cursor = lo;
+        self.sel_anchor = None;
+        self.all = false;
+        true
+    }
+
+    pub fn insert(&mut self, ch: char) {
+        if ch.is_control() {
             return;
         }
-        let b = self.byte(self.cursor);
+        self.delete_selection();
+        if self.len() >= 128 {
+            return;
+        }
+        let cur = self.cursor.min(self.len());
+        let b = self.byte(cur);
         self.text.insert(b, ch);
-        self.cursor += 1;
+        self.cursor = cur + 1;
+        self.clear_selection();
+    }
+
+    /// Insert a single-line string (replaces selection, drops control chars, obeys 128-char cap).
+    pub fn insert_str(&mut self, s: &str) {
+        let filtered: String = s.chars().filter(|c| !c.is_control()).collect();
+        if filtered.is_empty() && !s.is_empty() {
+            return;
+        }
+        self.delete_selection();
+        let mut cur = self.cursor.min(self.len());
+        for ch in filtered.chars() {
+            if self.len() >= 128 {
+                break;
+            }
+            let b = self.byte(cur);
+            self.text.insert(b, ch);
+            cur += 1;
+        }
+        self.cursor = cur;
+        self.clear_selection();
     }
 
     pub fn backspace(&mut self) {
-        if self.all {
-            self.set("");
+        if self.delete_selection() {
             return;
         }
-        if self.cursor > 0 {
-            let b = self.byte(self.cursor - 1);
+        let cur = self.cursor.min(self.len());
+        if cur > 0 {
+            let b = self.byte(cur - 1);
             self.text.remove(b);
-            self.cursor -= 1;
+            self.cursor = cur - 1;
+            self.clear_selection();
         }
     }
 
     pub fn delete(&mut self) {
-        if self.all {
-            self.set("");
+        if self.delete_selection() {
             return;
         }
-        if self.cursor < self.len() {
-            let b = self.byte(self.cursor);
+        let n = self.len();
+        let cur = self.cursor.min(n);
+        if cur < n {
+            let b = self.byte(cur);
             self.text.remove(b);
+            self.cursor = cur;
+            self.clear_selection();
         }
+    }
+
+    /// Move the caret to `pos` (in characters), optionally extending the selection.
+    pub fn move_cursor(&mut self, pos: usize, extend_sel: bool) {
+        let n = self.len();
+        let cur = self.cursor.min(n);
+        let next = pos.min(n);
+        if extend_sel {
+            if self.sel_anchor.is_none() {
+                let anchor = if self.all && n > 0 {
+                    if next == 0 { n } else { 0 }
+                } else {
+                    cur
+                };
+                self.sel_anchor = Some(anchor);
+            }
+            self.cursor = next;
+            if self.sel_anchor == Some(self.cursor) {
+                self.sel_anchor = None;
+            }
+            self.sync_all();
+        } else {
+            self.cursor = next;
+            self.clear_selection();
+        }
+    }
+
+    pub fn move_left(&mut self, extend_sel: bool) {
+        let cur = self.cursor.min(self.len());
+        if extend_sel {
+            self.move_cursor(cur.saturating_sub(1), true);
+        } else if let Some((lo, _)) = self.sel_range() {
+            self.move_cursor(lo, false);
+        } else {
+            self.move_cursor(cur.saturating_sub(1), false);
+        }
+    }
+
+    pub fn move_right(&mut self, extend_sel: bool) {
+        let n = self.len();
+        let cur = self.cursor.min(n);
+        if extend_sel {
+            self.move_cursor((cur + 1).min(n), true);
+        } else if let Some((_, hi)) = self.sel_range() {
+            self.move_cursor(hi, false);
+        } else {
+            self.move_cursor((cur + 1).min(n), false);
+        }
+    }
+
+    pub fn move_home(&mut self, extend_sel: bool) {
+        self.move_cursor(0, extend_sel);
+    }
+
+    pub fn move_end(&mut self, extend_sel: bool) {
+        self.move_cursor(self.len(), extend_sel);
+    }
+
+    /// Jump one word left (`dir < 0`) or right (`dir > 0`), optionally extending the selection.
+    pub fn move_word(&mut self, dir: i32, extend_sel: bool) {
+        let chars: Vec<char> = self.text.chars().collect();
+        let n = chars.len();
+        let mut target = self.cursor.min(n);
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        if dir < 0 {
+            while target > 0 && chars[target - 1].is_whitespace() {
+                target -= 1;
+            }
+            if target > 0 {
+                let start_word = is_word(chars[target - 1]);
+                while target > 0 && !chars[target - 1].is_whitespace() && is_word(chars[target - 1]) == start_word {
+                    target -= 1;
+                }
+            }
+        } else if dir > 0 {
+            while target < n && chars[target].is_whitespace() {
+                target += 1;
+            }
+            if target < n {
+                let start_word = is_word(chars[target]);
+                while target < n && !chars[target].is_whitespace() && is_word(chars[target]) == start_word {
+                    target += 1;
+                }
+            }
+        }
+        self.move_cursor(target, extend_sel);
     }
 
     pub fn left(&mut self) {
-        if self.all {
-            self.all = false;
-            self.cursor = 0;
-        } else {
-            self.cursor = self.cursor.saturating_sub(1);
-        }
+        self.move_left(false);
     }
 
     pub fn right(&mut self) {
-        self.all = false;
-        self.cursor = (self.cursor + 1).min(self.len());
+        self.move_right(false);
     }
 
     pub fn home(&mut self) {
-        self.all = false;
-        self.cursor = 0;
+        self.move_home(false);
     }
 
     pub fn end(&mut self) {
-        self.all = false;
-        self.cursor = self.len();
+        self.move_end(false);
     }
 
     pub fn select_all(&mut self) {
-        self.all = !self.text.is_empty();
-        self.cursor = self.len();
+        let n = self.len();
+        self.cursor = n;
+        self.sel_anchor = (n > 0).then_some(0);
+        self.all = n > 0;
+    }
+
+    /// Select the word (or whitespace/punctuation run) containing character index `idx`.
+    pub fn select_word_at(&mut self, idx: usize) {
+        let (lo, hi) = word_bounds_at(&self.text, idx);
+        self.sel_anchor = (lo != hi).then_some(lo);
+        self.cursor = hi;
+        self.sync_all();
+    }
+
+    /// Begin a mouse click/drag at character index `idx`.
+    pub fn start_drag(&mut self, idx: usize, extend_sel: bool) {
+        let n = self.len();
+        let idx = idx.min(n);
+        if extend_sel {
+            let cur = self.cursor.min(n);
+            if self.sel_anchor.is_none() {
+                self.sel_anchor = Some(cur);
+            }
+            self.cursor = idx;
+            self.sync_all();
+        } else {
+            self.cursor = idx;
+            self.sel_anchor = Some(idx);
+            self.all = false;
+        }
+    }
+
+    /// Extend an active mouse drag to character index `idx`. Returns `true` if caret moved.
+    pub fn drag_to(&mut self, idx: usize) -> bool {
+        let idx = idx.min(self.len());
+        if idx != self.cursor {
+            self.cursor = idx;
+            self.sync_all();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Finish a mouse drag, collapsing a zero-width anchor.
+    pub fn end_drag(&mut self) {
+        if self.sel_anchor == Some(self.cursor) {
+            self.sel_anchor = None;
+        }
+        self.sync_all();
+    }
+
+    /// Insert clipboard text (single-line: drops control characters, obeys 128-char cap).
+    pub fn paste(&mut self, s: &str) {
+        self.insert_str(s);
+    }
+
+    /// Delete the word before the caret (`Ctrl+Backspace`), or active selection first.
+    pub fn backspace_word(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
+        if self.cursor == 0 {
+            return;
+        }
+        let end = self.cursor.min(self.len());
+        self.move_word(-1, false);
+        let start = self.cursor;
+        let start_b = self.byte(start);
+        let end_b = self.byte(end);
+        self.text.replace_range(start_b..end_b, "");
+        self.cursor = start;
+        self.clear_selection();
+    }
+
+    /// Delete the word after the caret (`Ctrl+Delete`), or active selection first.
+    pub fn delete_word(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
+        let n = self.len();
+        let start = self.cursor.min(n);
+        if start >= n {
+            return;
+        }
+        self.move_word(1, false);
+        let end = self.cursor;
+        let start_b = self.byte(start);
+        let end_b = self.byte(end);
+        self.text.replace_range(start_b..end_b, "");
+        self.cursor = start;
+        self.clear_selection();
     }
 
     /// The text before the caret (for placing it).
     pub fn before_cursor(&self) -> &str {
         &self.text[..self.byte(self.cursor)]
+    }
+
+    /// Slice `[lo..hi)` by character indices (clamped safely).
+    pub fn slice_chars(&self, lo: usize, hi: usize) -> &str {
+        let n = self.len();
+        let lo = lo.min(n);
+        let hi = hi.min(n).max(lo);
+        &self.text[self.byte(lo)..self.byte(hi)]
     }
 }
 
@@ -168,6 +456,17 @@ pub enum Field {
     Password,
     Confirm,
 }
+
+impl Field {
+    /// True for password and LUKS2 passphrase fields, which must never copy or cut plaintext to
+    /// the system clipboard.
+    pub fn is_secret(self) -> bool {
+        matches!(self, Field::Password | Field::Confirm | Field::LuksPassphrase | Field::LuksConfirm)
+    }
+}
+
+/// Tab order of the Region & Keyboard fields on Step 2.
+pub const REGION_FIELDS: [Field; 2] = [Field::TzFilter, Field::TestTyping];
 
 /// Tab order of the LUKS2 fields on the Disk page.
 pub const DISK_LUKS_FIELDS: [Field; 2] = [Field::LuksPassphrase, Field::LuksConfirm];
@@ -226,6 +525,10 @@ pub struct InstallView {
     pub log: Vec<String>,
     pub show_log: bool,
     pub log_scroll: usize,
+    /// Shown on the installing page when the user tries to close the window mid-install.
+    pub close_blocked_notice: bool,
+    /// Visual feedback after clicking "Copy log" on Failed / Done log views.
+    pub log_copied: bool,
 }
 
 impl Default for InstallView {
@@ -241,6 +544,8 @@ impl Default for InstallView {
             log: Vec::new(),
             show_log: false,
             log_scroll: 0,
+            close_blocked_notice: false,
+            log_copied: false,
         }
     }
 }
@@ -277,12 +582,16 @@ pub struct Wizard {
     pub test_typing: TextField,
     // page 3
     pub disk: Option<String>,
+    /// First visible disk index when `disks.len() >= 4`, clamped `0..=disks.len().saturating_sub(3)`.
+    pub disk_scroll: usize,
     pub mode: DiskMode,
     pub root_fs: RootFs,
     pub shrink_part: Option<String>,
     pub shrink_nfua_bytes: u64,
     pub shrink_efi: Option<String>,
     pub replace_part: Option<String>,
+    /// First visible Replace candidate index when `replace_candidates().len() > 4`.
+    pub replace_scroll: usize,
     pub efi_part: Option<String>,
     pub manual_root: Option<String>,
     pub manual_format_root: bool,
@@ -294,6 +603,9 @@ pub struct Wizard {
     pub luks_passphrase: TextField,
     pub luks_confirm: TextField,
     pub show_luks_passphrase: bool,
+    /// `true` while background `probe_enrich_slow` is in flight; cleared when matching enrichment
+    /// arrives or finishes.
+    pub probe_enriching: bool,
     /// A short note under the disk page's title (partition editor opened, disks refreshed).
     pub disk_status: Option<String>,
     // page 4
@@ -315,6 +627,12 @@ pub struct Wizard {
     pub focus: Option<Field>,
     pub dropdown: Option<Dropdown>,
     pub dd_scroll: usize,
+    /// Two-click confirmation state for "Cancel" on Steps 2–5.
+    pub confirm_cancel: bool,
+    /// Two-click confirmation state for "Restart now" on the Done page.
+    pub confirm_restart: bool,
+    /// Live Caps Lock modifier state (updated from X11 events) for password/LUKS warnings.
+    pub caps_lock: bool,
     all_zones: Vec<String>,
 }
 
@@ -399,7 +717,32 @@ pub fn part_kind(p: &PartInfo) -> &'static str {
     }
 }
 
-/// Short badges for what a disk holds (`NTFS`, `Linux`, `EFI`).
+const GENERIC_OS_HINTS: &[&str] = &[
+    "EFI system",
+    "Reserved (other system)",
+    "Recovery",
+    "BIOS boot",
+    "NTFS data / other system",
+    "exFAT data",
+    "FAT data",
+    "Linux file system",
+    "Linux swap",
+    "Encrypted (LUKS)",
+    "LVM volume",
+    "Live medium",
+];
+
+/// Returns a specific detected OS name on `p` (e.g. from `os-prober`), ignoring generic filesystem descriptions.
+pub fn detected_os_hint(p: &PartInfo) -> Option<&str> {
+    let h = p.os_hint.as_deref()?.trim();
+    if h.is_empty() || h.eq_ignore_ascii_case(&p.fstype) || GENERIC_OS_HINTS.contains(&h) {
+        None
+    } else {
+        Some(h)
+    }
+}
+
+/// Short badges for what a disk holds: detected OS names first, falling back to `NTFS`, `Linux`, `EFI`, `Live`.
 pub fn disk_badges(d: &DiskInfo) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut push = |s: &str| {
@@ -408,8 +751,12 @@ pub fn disk_badges(d: &DiskInfo) -> Vec<String> {
         }
     };
     for p in &d.partitions {
+        if let Some(os) = detected_os_hint(p) {
+            push(os);
+            continue;
+        }
         let hint = p.os_hint.as_deref().unwrap_or("");
-        if p.fstype == "ntfs" {
+        if p.fstype == "ntfs" || p.fstype == "ntfs3" {
             push("NTFS");
         } else if hint.to_ascii_lowercase().contains("linux") || matches!(p.fstype.as_str(), "ext4" | "btrfs" | "xfs") {
             push("Linux");
@@ -459,12 +806,14 @@ impl Wizard {
             region_touched: false,
             test_typing: TextField::default(),
             disk: None,
+            disk_scroll: 0,
             mode: DiskMode::Erase,
             root_fs: RootFs::Btrfs,
             shrink_part: None,
             shrink_nfua_bytes: crate::shrink::MIN_NFUA_BYTES,
             shrink_efi: None,
             replace_part: None,
+            replace_scroll: 0,
             efi_part: None,
             manual_root: None,
             manual_format_root: true,
@@ -476,6 +825,7 @@ impl Wizard {
             luks_passphrase: TextField::default(),
             luks_confirm: TextField::default(),
             show_luks_passphrase: false,
+            probe_enriching: false,
             disk_status: None,
             full_name: TextField::default(),
             username: TextField::default(),
@@ -492,6 +842,9 @@ impl Wizard {
             focus: None,
             dropdown: None,
             dd_scroll: 0,
+            confirm_cancel: false,
+            confirm_restart: false,
+            caps_lock: false,
             all_zones: zones,
         };
         let first = w.selectable_disks().first().map(|d| d.path.clone());
@@ -581,9 +934,41 @@ impl Wizard {
         self.scroll_lang_to_selection();
     }
 
+    /// Commit Enter in `LangFilter`: keep current selection if still in the filtered list;
+    /// otherwise pick the first match. Returns `true` if the locale changed.
+    pub fn commit_lang_filter(&mut self) -> bool {
+        let langs = self.languages_filtered();
+        if langs.iter().any(|m| m.code == self.locale_code) {
+            self.scroll_lang_to_selection();
+            return false;
+        }
+        if let Some(code) = langs.first().map(|m| m.code) {
+            self.set_locale(code);
+            return true;
+        }
+        false
+    }
+
+    /// Commit Enter in `TzFilter`: keep current selection if still in the filtered list;
+    /// otherwise pick the first match. Returns `true` if the timezone changed.
+    pub fn commit_tz_filter(&mut self) -> bool {
+        let zones = self.zones_filtered();
+        if zones.iter().any(|z| *z == self.timezone) {
+            self.scroll_tz_to_selection();
+            return false;
+        }
+        if let Some(z) = zones.first().map(|z| z.to_string()) {
+            self.set_timezone(&z);
+            self.scroll_tz_to_selection();
+            return true;
+        }
+        false
+    }
+
     /// Toggle downloading optional CJK / complex-script IME & fonts extras on Step 1.
+    /// Disabled when offline (`!self.probe.online`).
     pub fn toggle_lang_extras(&mut self) {
-        if crate::system::language_extra_pack(&self.locale_code).is_some() {
+        if self.probe.online && crate::system::language_extra_pack(&self.locale_code).is_some() {
             self.install_lang_extras = !self.install_lang_extras;
             self.confirm_erase = false;
         }
@@ -725,6 +1110,37 @@ impl Wizard {
         self.disk.as_deref().and_then(|p| self.probe.disk(p))
     }
 
+    /// True when any non-selected, non-live disk appears to contain another OS
+    /// (either a detected `os_hint` or an NTFS / Linux partition).
+    pub fn other_disk_has_os(&self) -> bool {
+        let sel = self.disk.as_deref();
+        self.probe.disks.iter().any(|d| {
+            sel != Some(d.path.as_str())
+                && !d.is_live_media
+                && self.probe.live_disk.as_deref() != Some(d.path.as_str())
+                && d.partitions.iter().any(|p| {
+                    detected_os_hint(p).is_some()
+                        || matches!(p.fstype.as_str(), "ntfs" | "ntfs3" | "ext4" | "btrfs" | "xfs")
+                })
+        })
+    }
+
+    /// Move the Shrink split handle left (`delta_handle_right_gib < 0`, giving NFUA OS more space)
+    /// or right (`delta_handle_right_gib > 0`, giving the existing OS more space) by whole GiB steps.
+    pub fn step_shrink(&mut self, delta_handle_right_gib: i64) -> bool {
+        let Some(b) = self.selected_shrink_bounds() else { return false };
+        let cur = b.clamp_nfua(self.shrink_nfua_bytes) as i128;
+        let delta_nfua = -(delta_handle_right_gib as i128) * (crate::plan::GIB as i128);
+        let next = b.clamp_nfua((cur + delta_nfua).max(0) as u64);
+        if next != self.shrink_nfua_bytes {
+            self.shrink_nfua_bytes = next;
+            self.confirm_erase = false;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Partitions of the selected disk eligible for non-destructive dual-boot shrinking.
     pub fn shrink_candidates(&self) -> Vec<&PartInfo> {
         self.selected_disk()
@@ -821,9 +1237,52 @@ impl Wizard {
             .unwrap_or_default()
     }
 
-    /// ESPs that may be reused: unmounted, on a usable disk (never the live USB's).
+    /// Scroll the visible disk strip by `delta` cards when 4 or more disks are present.
+    pub fn scroll_disks(&mut self, delta: isize) {
+        let max = self.probe.disks.len().saturating_sub(3);
+        self.disk_scroll = (self.disk_scroll as isize + delta).clamp(0, max as isize) as usize;
+    }
+
+    fn scroll_disk_to_selection(&mut self) {
+        let max = self.probe.disks.len().saturating_sub(3);
+        self.disk_scroll = self.disk_scroll.min(max);
+        if let Some(sel) = self.disk.as_deref() {
+            if let Some(i) = self.probe.disks.iter().position(|d| d.path == sel) {
+                if i < self.disk_scroll {
+                    self.disk_scroll = i;
+                } else if i >= self.disk_scroll + 3 {
+                    self.disk_scroll = i.saturating_sub(2).min(max);
+                }
+            }
+        }
+    }
+
+    fn scroll_replace_to_selection(&mut self) {
+        let (max, sel_idx) = {
+            let cands = self.replace_candidates();
+            let max = cands.len().saturating_sub(4);
+            let idx = self
+                .replace_part
+                .as_deref()
+                .and_then(|sel| cands.iter().position(|p| p.path == sel));
+            (max, idx)
+        };
+        self.replace_scroll = self.replace_scroll.min(max);
+        if let Some(i) = sel_idx {
+            if i < self.replace_scroll {
+                self.replace_scroll = i;
+            } else if i >= self.replace_scroll + 4 {
+                self.replace_scroll = i.saturating_sub(3).min(max);
+            }
+        }
+    }
+
+    /// ESPs that may be reused: unmounted, at least `MIN_ESP_BYTES`, on a usable disk (never the live USB's).
     pub fn esp_choices(&self) -> Vec<&PartInfo> {
-        self.manual_parts().into_iter().filter(|p| p.is_esp).collect()
+        self.manual_parts()
+            .into_iter()
+            .filter(|p| p.is_esp && p.size_bytes >= plan::MIN_ESP_BYTES)
+            .collect()
     }
 
     /// The ESP to reuse for a system on `root` (a partition path): an ESP on the same disk as
@@ -849,6 +1308,32 @@ impl Wizard {
         self.replace_part = Some(path);
         self.efi_part = self.auto_esp();
         self.confirm_erase = false;
+        self.scroll_replace_to_selection();
+    }
+
+    /// Set the manual EFI partition. Whenever the path changes (including to `None`), reset
+    /// `manual_format_efi` so a prior unformatted ESP's format toggle never sticks onto an existing
+    /// shared ESP.
+    pub fn set_manual_efi(&mut self, path: Option<String>) {
+        if self.manual_efi != path {
+            self.manual_efi = path;
+            self.manual_format_efi = self
+                .manual_efi
+                .as_deref()
+                .and_then(|e| self.probe.partition(e))
+                .is_some_and(|(_, p)| p.fstype.is_empty());
+            self.confirm_erase = false;
+        }
+    }
+
+    /// Set the manual `/home` partition. Whenever the path changes (including to `None`), reset
+    /// `manual_format_home = false` so a prior format choice never sticks onto another partition.
+    pub fn set_manual_home(&mut self, path: Option<String>) {
+        if self.manual_home != path {
+            self.manual_home = path;
+            self.manual_format_home = false;
+            self.confirm_erase = false;
+        }
     }
 
     /// Pick the manual system partition; the EFI pick follows it when its disk has an ESP.
@@ -856,10 +1341,14 @@ impl Wizard {
         if let Some((d, _)) = self.probe.partition(&path) {
             let same_disk = self.esp_choices().into_iter().find(|e| d.partitions.iter().any(|q| q.path == e.path)).map(|e| e.path.clone());
             if same_disk.is_some() {
-                self.manual_efi = same_disk;
+                self.set_manual_efi(same_disk);
             }
         }
+        if self.manual_home.as_deref() == Some(path.as_str()) {
+            self.set_manual_home(None);
+        }
         self.manual_root = Some(path);
+        self.confirm_erase = false;
     }
 
     /// Partitions on usable disks, for the manual pickers.
@@ -867,7 +1356,12 @@ impl Wizard {
         self.probe
             .disks
             .iter()
-            .filter(|d| !d.is_live_media && !d.is_active_root && self.probe.live_disk.as_deref() != Some(d.path.as_str()))
+            .filter(|d| {
+                !d.is_live_media
+                    && !d.is_active_root
+                    && self.probe.live_disk.as_deref() != Some(d.path.as_str())
+                    && self.probe.active_root_disk.as_deref() != Some(d.path.as_str())
+            })
             .flat_map(|d| &d.partitions)
             .filter(|p| p.mountpoint.is_none() && p.parttype != crate::probe::BIOS_GRUB_PARTTYPE)
             .collect()
@@ -880,6 +1374,7 @@ impl Wizard {
         }
         self.disk = Some(path.into());
         self.confirm_erase = false;
+        self.scroll_disk_to_selection();
         // shrink defaults (largest eligible partition on this disk, Balanced split)
         let shrinks = self.shrink_candidates();
         self.shrink_part = shrinks.iter().max_by_key(|p| p.size_bytes).map(|p| p.path.clone());
@@ -887,42 +1382,130 @@ impl Wizard {
         if let Some(b) = self.selected_shrink_bounds() {
             self.shrink_nfua_bytes = b.preset_nfua(crate::shrink::ShrinkPreset::Balanced);
         }
-        if self.mode == DiskMode::Shrink && self.shrink_part.is_none() {
-            self.mode = DiskMode::Erase;
-        }
-        // never preselect another system's partition: only Linux or empty ones; otherwise the
-        // user picks one by hand
-        self.replace_part = safe_default(&self.replace_candidates());
+        // Never silently escalate Shrink / Replace / Manual into DiskMode::Erase:
+        // keep the user's chosen mode and let blocker() show a clear message when a disk
+        // has no eligible candidates for the current mode.
+        let replace_cands = self.replace_candidates();
+        self.replace_part = if replace_cands.is_empty() { None } else { safe_default(&replace_cands) };
+        self.replace_scroll = 0;
+        self.scroll_replace_to_selection();
         self.efi_part = self.auto_esp();
-        if self.mode == DiskMode::Replace && self.replace_part.is_none() {
-            self.mode = DiskMode::Erase;
-        }
         let parts: Vec<&PartInfo> = self.selected_disk().map(|d| d.partitions.iter().collect()).unwrap_or_default();
         let roots: Vec<&PartInfo> = parts.into_iter().filter(|p| !p.is_esp && p.size_bytes >= MIN_ROOT_PART_BYTES && p.mountpoint.is_none()).collect();
         self.manual_root = safe_default(&roots);
-        self.manual_efi = self.esp_for(self.manual_root.as_deref());
-        self.manual_home = None;
+        let manual_efi = self.esp_for(self.manual_root.as_deref());
+        self.set_manual_efi(manual_efi);
+        self.set_manual_home(None);
+    }
+
+    fn selected_target_os_hints(&self) -> Vec<(String, Option<String>)> {
+        let mut paths: Vec<&str> = Vec::new();
+        for p in [
+            self.shrink_part.as_deref(),
+            self.replace_part.as_deref(),
+            self.manual_root.as_deref(),
+            self.manual_home.as_deref(),
+            self.efi_part.as_deref(),
+            self.shrink_efi.as_deref(),
+            self.manual_efi.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !paths.contains(&p) {
+                paths.push(p);
+            }
+        }
+        if self.mode == DiskMode::Erase {
+            if let Some(d) = self.selected_disk() {
+                for q in &d.partitions {
+                    if !paths.contains(&q.path.as_str()) {
+                        paths.push(&q.path);
+                    }
+                }
+            }
+        }
+        paths
+            .into_iter()
+            .map(|p| (p.to_string(), self.probe.partition(p).and_then(|(_, q)| q.os_hint.clone())))
+            .collect()
+    }
+
+    /// Apply background slow enrichment (`os-prober` hints + unmounted `used_bytes`) in-place
+    /// without resetting the user's disk or mode. Clears `confirm_erase` if any selected target
+    /// partition's `os_hint` changed.
+    pub fn apply_probe_enrichment(&mut self, enrichment: &crate::probe::ProbeEnrichment) {
+        let hints_before = self.selected_target_os_hints();
+        crate::probe::apply_enrichment(&mut self.probe, enrichment);
+        let hints_after = self.selected_target_os_hints();
+        if hints_before != hints_after {
+            self.confirm_erase = false;
+        }
+        if self.shrink_part.is_none() {
+            let shrinks: Vec<&PartInfo> = self.shrink_candidates();
+            self.shrink_part = shrinks.iter().max_by_key(|p| p.size_bytes).map(|p| p.path.clone());
+            if self.shrink_part.is_some() {
+                let esps: Vec<String> = self.esp_choices().iter().map(|p| p.path.clone()).collect();
+                self.shrink_efi = self
+                    .shrink_efi
+                    .clone()
+                    .filter(|e| esps.contains(e))
+                    .or_else(|| self.esp_for(self.shrink_part.as_deref()));
+                if let Some(b) = self.selected_shrink_bounds() {
+                    self.shrink_nfua_bytes = b.preset_nfua(crate::shrink::ShrinkPreset::Balanced);
+                }
+            }
+        }
     }
 
     /// Take a fresh probe (after the partition editor changed the disks). Picks that still exist
     /// and still fit stay; picks whose partition is gone (or changed kind) fall back to the safe
     /// defaults, so new partitions, including new EFI ones, show up at once.
-    pub fn refresh_probe(&mut self, probe: SystemProbe) {
+    ///
+    /// Carries forward cached `(used_bytes, os_hint)` from the prior probe for unchanged
+    /// partitions while slow enrichment runs, and NEVER silently escalates into `DiskMode::Erase`.
+    pub fn refresh_probe(&mut self, mut probe: SystemProbe) {
+        for d in &mut probe.disks {
+            for p in &mut d.partitions {
+                if let Some((_, old)) = self.probe.partition(&p.path) {
+                    if old.uuid == p.uuid && old.size_bytes == p.size_bytes && old.fstype == p.fstype {
+                        if p.used_bytes.is_none() {
+                            p.used_bytes = old.used_bytes;
+                        }
+                        if old.os_hint.is_some() {
+                            p.os_hint = old.os_hint.clone();
+                        }
+                    }
+                }
+            }
+        }
         self.probe = probe;
+        self.probe_enriching = true;
         self.confirm_erase = false;
         self.dropdown = None;
         self.dd_scroll = 0;
         let keep_disk = self.disk.clone().filter(|d| self.probe.disk(d).is_some_and(|d| self.disk_locked(d).is_none()));
         let Some(disk) = keep_disk else {
-            // the disk is gone or locked now: start over on the first usable one
+            // the disk is gone or locked now: start over on the first usable one (never auto-escalate mode)
             self.disk = None;
             match self.selectable_disks().first().map(|d| d.path.clone()) {
                 Some(d) => self.select_disk(&d),
-                None => self.mode = DiskMode::Erase,
+                None => {
+                    self.shrink_part = None;
+                    self.shrink_efi = None;
+                    self.replace_part = None;
+                    self.efi_part = None;
+                    self.manual_root = None;
+                    self.set_manual_efi(None);
+                    self.set_manual_home(None);
+                    self.disk_scroll = 0;
+                    self.replace_scroll = 0;
+                }
             }
             return;
         };
         self.disk = Some(disk);
+        self.scroll_disk_to_selection();
         let esps: Vec<String> = self.esp_choices().iter().map(|p| p.path.clone()).collect();
         // shrink
         let shrinks: Vec<&PartInfo> = self.shrink_candidates();
@@ -940,6 +1523,7 @@ impl Wizard {
         let cands: Vec<&PartInfo> = self.replace_candidates();
         let replace = self.replace_part.clone().filter(|r| cands.iter().any(|c| c.path == *r)).or_else(|| safe_default(&cands));
         self.replace_part = replace;
+        self.scroll_replace_to_selection();
         let efi = self.efi_part.clone().filter(|e| esps.contains(e)).or_else(|| self.auto_esp());
         self.efi_part = efi;
         // manual
@@ -957,19 +1541,12 @@ impl Wizard {
         };
         let home = self.manual_home.clone().filter(|h| root_ok(h) && Some(h) != root.as_ref());
         self.manual_root = root;
-        self.manual_home = home;
+        self.set_manual_home(home);
         let efi = self.manual_efi.clone().filter(|e| esps.contains(e)).or_else(|| self.esp_for(self.manual_root.as_deref()));
-        self.manual_efi = efi;
+        self.set_manual_efi(efi);
         // an EFI partition without a file system has to be formatted
         if self.manual_efi.as_deref().and_then(|e| self.probe.partition(e)).is_some_and(|(_, q)| q.fstype.is_empty()) {
             self.manual_format_efi = true;
-        }
-        // the mode stays when it is still possible
-        if (self.mode == DiskMode::Shrink && self.shrink_candidates().is_empty())
-            || (self.mode == DiskMode::Replace && self.replace_candidates().is_empty())
-            || (self.mode == DiskMode::Manual && self.manual_parts().is_empty())
-        {
-            self.mode = DiskMode::Erase;
         }
     }
 
@@ -1083,6 +1660,28 @@ impl Wizard {
         }
     }
 
+    /// Copy the active selection from `f`. Returns `None` for secret password/LUKS fields so
+    /// plaintext secrets are never copied to the clipboard.
+    pub fn copy_field_selection(&self, f: Field) -> Option<String> {
+        if f.is_secret() {
+            return None;
+        }
+        self.field(f).selected_text().map(str::to_string)
+    }
+
+    /// Cut the active selection from `f`. Returns `None` (without modifying the field) for secret
+    /// password/LUKS fields so plaintext secrets are never copied to the clipboard.
+    pub fn cut_field_selection(&mut self, f: Field) -> Option<String> {
+        if f.is_secret() {
+            return None;
+        }
+        let text = self.field(f).selected_text()?.to_string();
+        self.edit(f, |t| {
+            t.delete_selection();
+        });
+        Some(text)
+    }
+
     /// Apply an edit to a field, with the side effects (auto-filled names, list filter).
     pub fn edit(&mut self, f: Field, op: impl FnOnce(&mut TextField)) {
         let before = self.field(f).text.clone();
@@ -1124,7 +1723,7 @@ impl Wizard {
             return Err(String::new());
         }
         if !plan::username_valid(u) {
-            return Err("Use a–z, 0–9, '-' or '_', starting with a letter".into());
+            return Err("Lowercase a–z, 0–9, '-' or '_' (no capitals, max 32)".into());
         }
         if plan::RESERVED_USERNAMES.contains(&u.as_str()) || u.starts_with("systemd-") {
             return Err("This name is reserved by the system".into());
@@ -1233,6 +1832,9 @@ impl Wizard {
                 match self.mode {
                     DiskMode::Erase => {}
                     DiskMode::Shrink => {
+                        if self.shrink_candidates().is_empty() {
+                            return Some("No resizable partition on this disk".into());
+                        }
                         if self.selected_shrink_plan().is_none() {
                             return Some("Choose a valid partition split".into());
                         }
@@ -1240,8 +1842,14 @@ impl Wizard {
                             return Some("No EFI partition to start from".into());
                         }
                     }
+                    DiskMode::Replace if self.replace_candidates().is_empty() => {
+                        return Some("No eligible partition on this disk".into());
+                    }
                     DiskMode::Replace if self.replace_part.is_none() => return Some("Choose a partition".into()),
                     DiskMode::Replace if self.probe.uefi && self.efi_part.is_none() => return Some("No EFI partition to start from".into()),
+                    DiskMode::Manual if self.manual_parts().is_empty() => {
+                        return Some("No usable partitions on this disk".into());
+                    }
                     DiskMode::Manual if self.manual_root.is_none() => return Some("Choose the system partition".into()),
                     DiskMode::Manual if self.probe.uefi && self.manual_efi.is_none() => return Some("Choose an EFI partition".into()),
                     _ => {}
@@ -1297,9 +1905,16 @@ impl Wizard {
         if !self.can_go(step) {
             return;
         }
+        if matches!(self.install.phase, Phase::Failed { .. }) && step < STEP_INSTALL {
+            self.install = InstallView::default();
+            self.confirm_erase = false;
+            self.reached = STEP_REVIEW;
+        }
         self.step = step;
         self.dropdown = None;
         self.disk_status = None;
+        self.confirm_cancel = false;
+        self.confirm_restart = false;
         self.focus = match step {
             STEP_ACCOUNT => Some(if self.full_name.is_empty() { Field::FullName } else { Field::Password }),
             _ => None,
@@ -1387,6 +2002,7 @@ impl Wizard {
             self.confirm_erase = false;
             self.reached = STEP_REVIEW;
             self.step = STEP_REVIEW;
+            self.review_scroll = 0;
         }
     }
 }
@@ -1404,11 +2020,13 @@ pub fn lang_display(l: &system::LocaleChoice) -> (String, String) {
     }
 }
 
-/// The partition to preselect: the largest Linux or empty one (never another system's).
+/// The partition to preselect: ONLY genuinely unformatted partitions (`fstype.is_empty()`).
+/// Never auto-select any populated filesystem (ext4/btrfs/xfs/ntfs) for formatting — require a
+/// deliberate user click.
 pub fn safe_default(parts: &[&PartInfo]) -> Option<String> {
     parts
         .iter()
-        .filter(|p| p.fstype.is_empty() || matches!(p.fstype.as_str(), "ext4" | "ext3" | "ext2" | "btrfs" | "xfs" | "f2fs"))
+        .filter(|p| p.fstype.is_empty())
         .max_by_key(|p| p.size_bytes)
         .map(|p| p.path.clone())
 }
@@ -1561,25 +2179,29 @@ pub(crate) mod tests {
         p.disks[1].partitions.retain(|q| q.path == "/dev/sdb3");
         w.refresh_probe(p);
         assert_eq!(w.mode, DiskMode::Manual, "still possible");
-        assert_eq!(w.replace_part.as_deref(), Some("/dev/sdb3"), "safe default on the same disk");
+        assert_eq!(w.replace_part, None, "populated ext4 partition is never auto-selected");
         assert_eq!(w.efi_part.as_deref(), Some("/dev/sdd3"), "the remaining ESP");
-        assert_eq!(w.manual_root.as_deref(), Some("/dev/sdb3"));
-        assert_eq!(w.manual_home, None, "home cannot be the new system partition");
+        assert_eq!(w.manual_root, None, "populated ext4 partition is never auto-selected");
+        assert_eq!(w.manual_home.as_deref(), Some("/dev/sdb3"), "still-existing /home stays selected");
         assert_eq!(w.manual_efi.as_deref(), Some("/dev/sdd3"));
+        assert_eq!(w.blocker(STEP_DISK).as_deref(), Some("Choose the system partition"));
+        w.set_manual_root("/dev/sdb3".into());
+        assert_eq!(w.manual_home, None, "picking sdb3 as root clears colliding /home");
         assert!(w.blocker(STEP_DISK).is_none());
         // the chosen disk itself is gone: start over on the first usable one
         let mut p = arena_probe();
         p.disks.remove(1);
         w.refresh_probe(p);
         assert_eq!(w.disk.as_deref(), Some("/dev/sdd"));
-        assert_eq!(w.manual_root.as_deref(), Some("/dev/sdd4"));
+        assert_eq!(w.manual_root, None, "populated ext4 on new disk is never auto-selected");
         assert_eq!(w.manual_efi.as_deref(), Some("/dev/sdd3"));
-        // nothing usable is left
+        // nothing usable is left: NEVER silently escalate Manual into Erase
         let mut p = arena_probe();
         p.disks.retain(|d| d.is_live_media);
         w.set_mode(DiskMode::Manual);
         w.refresh_probe(p);
-        assert_eq!((w.disk.as_deref(), w.mode), (None, DiskMode::Erase));
+        assert_eq!((w.disk.as_deref(), w.mode), (None, DiskMode::Manual));
+        assert_eq!(w.blocker(STEP_DISK).as_deref(), Some("No disk can take NFUA OS"));
     }
 
     /// A blank disk: the user creates an EFI partition and a system partition, then Refresh.
@@ -1653,6 +2275,78 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn text_field_selection_word_jump_and_drag() {
+        let mut t = TextField::with("Привіт світ 2026");
+        // Shift+Left selects trailing digits
+        t.move_left(true);
+        t.move_left(true);
+        assert_eq!(t.selected_text(), Some("26"));
+        // Ctrl+Shift+Left extends to start of word
+        t.move_word(-1, true);
+        assert_eq!(t.selected_text(), Some("2026"));
+        // Typing replaces selection
+        t.insert_str("2027");
+        assert_eq!(t.text, "Привіт світ 2027");
+        assert_eq!(t.sel_range(), None);
+
+        // Double-click word selection (including Ukrainian word)
+        t.select_word_at(8); // inside "світ"
+        assert_eq!(t.selected_text(), Some("світ"));
+        t.backspace();
+        assert_eq!(t.text, "Привіт  2027");
+        assert_eq!(t.cursor, 7);
+
+        // Mouse drag selection + end_drag
+        t.start_drag(0, false);
+        assert!(t.drag_to(6));
+        t.end_drag();
+        assert_eq!(t.selected_text(), Some("Привіт"));
+        // Collapse right puts caret at selection end
+        t.move_right(false);
+        assert_eq!(t.cursor, 6);
+        assert_eq!(t.sel_range(), None);
+
+        // Ctrl+Right word jump + Shift+Home select to start
+        t.home();
+        t.move_word(1, false);
+        assert_eq!(t.cursor, 6);
+        t.move_home(true);
+        assert_eq!(t.selected_text(), Some("Привіт"));
+        t.move_end(true);
+        assert_eq!(t.selected_text(), Some("  2027"));
+
+        // Ctrl+Delete removes next word
+        t.home();
+        t.delete_word();
+        assert_eq!(t.text, "  2027");
+    }
+
+    #[test]
+    fn secret_fields_refuse_copy_and_cut_but_allow_paste_and_editing() {
+        let mut w = demo();
+        for secret in [Field::Password, Field::Confirm, Field::LuksPassphrase, Field::LuksConfirm] {
+            assert!(secret.is_secret(), "{secret:?} must be secret");
+            w.field_mut(secret).set("TopSecret!42");
+            w.field_mut(secret).select_all();
+            assert_eq!(w.copy_field_selection(secret), None, "{secret:?} must refuse copy");
+            assert_eq!(w.cut_field_selection(secret), None, "{secret:?} must refuse cut");
+            assert_eq!(w.field(secret).text, "TopSecret!42", "cut refusal must keep text intact");
+            // Paste still replaces selection in password/LUKS fields
+            w.edit(secret, |t| t.paste("NewPass#2026"));
+            assert_eq!(w.field(secret).text, "NewPass#2026");
+        }
+        // Non-secret fields allow copy and cut
+        for plain in [Field::FullName, Field::Username, Field::Hostname, Field::TestTyping, Field::LangFilter, Field::TzFilter] {
+            assert!(!plain.is_secret(), "{plain:?} should not be secret");
+        }
+        w.field_mut(Field::TestTyping).set("Привіт world");
+        w.field_mut(Field::TestTyping).select_word_at(1);
+        assert_eq!(w.copy_field_selection(Field::TestTyping).as_deref(), Some("Привіт"));
+        assert_eq!(w.cut_field_selection(Field::TestTyping).as_deref(), Some("Привіт"));
+        assert_eq!(w.field(Field::TestTyping).text, " world");
+    }
+
+    #[test]
     fn defaults_and_recommended_scale() {
         let w = demo();
         assert_eq!(w.recommended_scale, 2.0);
@@ -1662,8 +2356,8 @@ pub(crate) mod tests {
         assert_eq!(w.kb_switch, "ctrl_shift_release");
         assert_eq!(w.disk.as_deref(), Some("/dev/nvme0n1"), "the live USB is never preselected");
         assert_eq!(w.efi_part.as_deref(), Some("/dev/nvme0n1p1"));
-        assert_eq!(w.replace_part.as_deref(), Some("/dev/nvme0n1p4"), "the Linux partition, never the NTFS one");
-        assert_eq!(w.manual_root.as_deref(), Some("/dev/nvme0n1p4"));
+        assert_eq!(w.replace_part, None, "populated partitions are never auto-selected for formatting");
+        assert_eq!(w.manual_root, None, "populated partitions are never auto-selected for formatting");
         let w2 = Wizard::new(demo_probe(), true, Vec::new(), 1.5);
         assert_eq!(w2.scale, 1.5, "a scaled session keeps its scale");
         assert!(!w2.apply_live_display);
@@ -1744,6 +2438,8 @@ pub(crate) mod tests {
         assert_eq!(w.erased_paths(), ["/dev/nvme0n1"]);
         w.set_mode(DiskMode::Replace);
         assert_eq!(w.mode, DiskMode::Replace);
+        assert_eq!(w.replace_part, None);
+        w.select_replace("/dev/nvme0n1p4".into());
         assert_eq!(w.erased_paths(), ["/dev/nvme0n1p4"]);
         assert_eq!(w.target_mode(), Some(TargetMode::ReplacePartition { root_part: "/dev/nvme0n1p4".into(), efi_part: Some("/dev/nvme0n1p1".into()) }));
         w.set_mode(DiskMode::Manual);
@@ -1760,7 +2456,7 @@ pub(crate) mod tests {
     #[test]
     fn other_systems_partitions_are_never_preselected() {
         let mut p = demo_probe();
-        // only the NTFS partition is big enough
+        // NTFS-only disk: never preselected
         p.disks[0].partitions.retain(|q| q.fstype != "ext4");
         let mut w = Wizard::new(p, true, Vec::new(), 1.0);
         assert_eq!(w.replace_candidates().len(), 1);
@@ -1768,8 +2464,22 @@ pub(crate) mod tests {
         assert_eq!(w.manual_root, None);
         w.set_mode(DiskMode::Replace);
         assert_eq!(w.blocker(STEP_DISK).as_deref(), Some("Choose a partition"));
-        w.replace_part = Some("/dev/nvme0n1p3".into());
+        w.select_replace("/dev/nvme0n1p3".into());
         assert!(w.blocker(STEP_DISK).is_none(), "a deliberate pick is allowed");
+
+        // Ubuntu / CachyOS ext4 + btrfs drives: also NEVER preselected for formatting
+        let mut p2 = demo_probe();
+        p2.disks[0].partitions.push(PartInfo {
+            path: "/dev/nvme0n1p5".into(),
+            name: "nvme0n1p5".into(),
+            size_bytes: 200 * crate::plan::GIB,
+            fstype: "btrfs".into(),
+            os_hint: Some("CachyOS".into()),
+            ..Default::default()
+        });
+        let w2 = Wizard::new(p2, true, Vec::new(), 1.0);
+        assert_eq!(w2.replace_part, None, "Ubuntu ext4 / CachyOS btrfs must never be preselected");
+        assert_eq!(w2.manual_root, None, "Ubuntu ext4 / CachyOS btrfs must never be preselected");
     }
 
     #[test]
@@ -1830,7 +2540,7 @@ pub(crate) mod tests {
         assert!(!w.can_go(STEP_REVIEW), "no going back while it runs");
         // stream a real dry run
         let (tx, rx) = std::sync::mpsc::channel();
-        let opts = crate::runner::RunOptions { dry_run: true, target_dir: "/tmp/nfua-setup-root-ui-test".into(), ..Default::default() };
+        let opts = crate::runner::RunOptions { dry_run: true, target_dir: "/tmp/nfua-setup-root-ui-test/target".into(), ..Default::default() };
         let probe = w.probe.clone();
         crate::runner::run_install_with(&plan, &probe, &opts, tx).unwrap();
         for ev in rx {
@@ -1919,14 +2629,22 @@ pub(crate) mod tests {
         assert_eq!(w.shrink_part.as_deref(), Some("/dev/nvme0n1p3"));
         assert_eq!(w.mode, DiskMode::Shrink);
 
-        // When no eligible partition remains, mode drops back to Erase
+        // Refreshing with a fast probe (used_bytes = None on unchanged partitions) preserves cached used_bytes and Shrink mode
         let mut p2 = demo_probe();
         for q in &mut p2.disks[0].partitions {
             q.used_bytes = None;
         }
         w.refresh_probe(p2);
+        assert!(!w.shrink_candidates().is_empty(), "cached used_bytes carried forward for unchanged partitions");
+        assert_eq!(w.mode, DiskMode::Shrink, "Refresh in Shrink must never silently escalate to Erase");
+
+        // Even when no eligible partition actually remains, mode stays Shrink (NEVER silently escalates to Erase)
+        let mut p3 = demo_probe();
+        p3.disks[0].partitions.retain(|q| q.is_esp);
+        w.refresh_probe(p3);
         assert!(w.shrink_candidates().is_empty());
-        assert_eq!(w.mode, DiskMode::Erase);
+        assert_eq!(w.mode, DiskMode::Shrink, "must never silently escalate Shrink into Erase");
+        assert!(w.blocker(STEP_DISK).is_some());
     }
 
     #[test]
@@ -2078,7 +2796,7 @@ pub(crate) mod tests {
 
     #[test]
     fn step1_auto_suggests_lang_extras_for_cjk_and_complex_only_when_online() {
-        // Offline: CJK leaves install_lang_extras = false by default, but user can toggle it on
+        // Offline: CJK leaves install_lang_extras = false and checkbox is disabled (toggle is a no-op)
         let mut off_probe = demo_probe();
         off_probe.online = false;
         let mut w_off = Wizard::new(off_probe, true, Vec::new(), 1.0);
@@ -2086,7 +2804,7 @@ pub(crate) mod tests {
         w_off.set_locale("ja");
         assert!(!w_off.install_lang_extras, "offline should not auto-check download extras");
         w_off.toggle_lang_extras();
-        assert!(w_off.install_lang_extras);
+        assert!(!w_off.install_lang_extras, "offline toggle must stay disabled");
 
         // Online: CJK / Vietnamese / complex scripts auto-suggest true; Latin/Cyrillic stay false
         let mut on_probe = demo_probe();
@@ -2108,5 +2826,352 @@ pub(crate) mod tests {
             assert!(!w_on.install_lang_extras, "toggle must be a no-op for {std_code}");
             assert!(!w_on.build_plan().unwrap().install_lang_extras);
         }
+    }
+
+    #[test]
+    fn refresh_in_shrink_never_escalates_to_erase_and_preserves_cached_used_bytes() {
+        let mut w = demo();
+        w.set_mode(DiskMode::Shrink);
+        assert_eq!(w.mode, DiskMode::Shrink);
+        let orig_used = w.probe.partition("/dev/nvme0n1p3").unwrap().1.used_bytes;
+        assert!(orig_used.is_some());
+        // Simulate fast probe after Refresh (no used_bytes, generic os_hint)
+        let mut fast = demo_probe();
+        for q in &mut fast.disks[0].partitions {
+            q.used_bytes = None;
+            q.os_hint = Some("NTFS data / other system".into());
+        }
+        // Give prior probe an enriched os_hint to verify it carries forward too
+        w.probe.disks[0].partitions.iter_mut().find(|q| q.path == "/dev/nvme0n1p3").unwrap().os_hint = Some("Windows 11".into());
+        w.refresh_probe(fast);
+        assert_eq!(w.mode, DiskMode::Shrink, "Refresh in Shrink must NEVER escalate to Erase");
+        assert!(w.probe_enriching, "refresh_probe marks probe_enriching = true");
+        let p3 = w.probe.partition("/dev/nvme0n1p3").unwrap().1;
+        assert_eq!(p3.used_bytes, orig_used, "cached used_bytes preserved for matching partition");
+        assert_eq!(p3.os_hint.as_deref(), Some("Windows 11"), "cached enriched os_hint preserved");
+    }
+
+    #[test]
+    fn select_disk_in_replace_on_ntfs_only_disk_never_escalates_to_erase() {
+        const G: u64 = crate::plan::GIB;
+        let mut probe = arena_probe();
+        // Add an NTFS-only second disk with a single Windows partition + ESP
+        probe.disks.push(DiskInfo {
+            path: "/dev/nvme1n1".into(),
+            name: "nvme1n1".into(),
+            size_bytes: 500 * G,
+            pttype: "gpt".into(),
+            partitions: vec![
+                PartInfo {
+                    path: "/dev/nvme1n1p1".into(),
+                    name: "nvme1n1p1".into(),
+                    size_bytes: 512 << 20,
+                    fstype: "vfat".into(),
+                    is_esp: true,
+                    parttype: crate::probe::ESP_PARTTYPE.into(),
+                    ..Default::default()
+                },
+                PartInfo {
+                    path: "/dev/nvme1n1p2".into(),
+                    name: "nvme1n1p2".into(),
+                    size_bytes: 400 * G,
+                    fstype: "ntfs".into(),
+                    os_hint: Some("Windows 11".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        let mut w = Wizard::new(probe, true, Vec::new(), 1.0);
+        w.select_disk("/dev/sdb");
+        w.set_mode(DiskMode::Replace);
+        assert_eq!(w.mode, DiskMode::Replace);
+        w.select_disk("/dev/nvme1n1");
+        assert_eq!(w.mode, DiskMode::Replace, "select_disk on NTFS-only disk must NEVER escalate to Erase");
+        assert_eq!(w.replace_part, None, "NTFS partition must not be auto-selected");
+        assert_eq!(w.blocker(STEP_DISK).as_deref(), Some("Choose a partition"));
+    }
+
+    #[test]
+    fn sticky_manual_format_efi_and_home_reset_on_switch_and_refresh() {
+        const G: u64 = crate::plan::GIB;
+        let mut p = arena_probe();
+        // Add an unformatted ESP on sdb
+        p.disks[1].partitions.push(PartInfo {
+            path: "/dev/sdb9".into(),
+            name: "sdb9".into(),
+            size_bytes: 512 << 20,
+            fstype: String::new(),
+            is_esp: true,
+            parttype: crate::probe::ESP_PARTTYPE.into(),
+            ..Default::default()
+        });
+        let mut w = Wizard::new(p, true, Vec::new(), 1.0);
+        w.select_disk("/dev/sdb");
+        w.set_mode(DiskMode::Manual);
+        // Switching to unformatted ESP sets manual_format_efi = true
+        w.set_manual_efi(Some("/dev/sdb9".into()));
+        assert!(w.manual_format_efi);
+        // Switching to existing formatted ESP resets manual_format_efi = false
+        w.set_manual_efi(Some("/dev/sdb2".into()));
+        assert!(!w.manual_format_efi, "format flag must NOT stick onto an existing shared ESP");
+        // User checks Format on /dev/sdb2, then switches root to another disk whose ESP is /dev/sdd3
+        w.toggle_manual_format(ManualSlot::Efi);
+        assert!(w.manual_format_efi);
+        w.set_manual_root("/dev/sdd4".into());
+        assert_eq!(w.manual_efi.as_deref(), Some("/dev/sdd3"));
+        assert!(!w.manual_format_efi, "set_manual_root switching ESP must reset manual_format_efi");
+        // Switching manual_efi to None also clears manual_format_efi
+        w.toggle_manual_format(ManualSlot::Efi);
+        assert!(w.manual_format_efi);
+        w.set_manual_efi(None);
+        assert!(!w.manual_format_efi);
+
+        // Home format flag resets when switching home partition or clearing it
+        w.set_manual_home(Some("/dev/sdb3".into()));
+        assert!(!w.manual_format_home);
+        w.toggle_manual_format(ManualSlot::Home);
+        assert!(w.manual_format_home);
+        w.set_manual_home(Some("/dev/sdb4".into()));
+        assert!(!w.manual_format_home, "manual_format_home must reset on partition change");
+        w.toggle_manual_format(ManualSlot::Home);
+        assert!(w.manual_format_home);
+        // Refreshing when home partition was deleted resets manual_format_home
+        let mut p2 = arena_probe();
+        p2.disks[1].partitions.retain(|q| q.path != "/dev/sdb4");
+        w.refresh_probe(p2);
+        assert_eq!(w.manual_home, None);
+        assert!(!w.manual_format_home, "manual_format_home must reset when home becomes None on refresh");
+        let _ = G;
+    }
+
+    #[test]
+    fn safe_default_only_preselects_unformatted_never_populated_fs() {
+        const G: u64 = crate::plan::GIB;
+        let mk = |path: &str, fs: &str, size: u64| PartInfo {
+            path: path.into(),
+            name: path.trim_start_matches("/dev/").into(),
+            size_bytes: size,
+            fstype: fs.into(),
+            ..Default::default()
+        };
+        let ext4 = mk("/dev/sda1", "ext4", 200 * G);
+        let btrfs = mk("/dev/sda2", "btrfs", 300 * G);
+        let xfs = mk("/dev/sda3", "xfs", 150 * G);
+        let ntfs = mk("/dev/sda4", "ntfs", 500 * G);
+        let empty_small = mk("/dev/sda5", "", 50 * G);
+        let empty_big = mk("/dev/sda6", "", 120 * G);
+
+        assert_eq!(safe_default(&[&ext4, &btrfs, &xfs, &ntfs]), None, "never preselect populated filesystems");
+        assert_eq!(
+            safe_default(&[&ext4, &btrfs, &ntfs, &empty_small, &empty_big]).as_deref(),
+            Some("/dev/sda6"),
+            "picks largest unformatted partition only"
+        );
+    }
+
+    #[test]
+    fn apply_probe_enrichment_sets_balanced_and_clears_confirm_on_os_hint_change() {
+        let mut p = demo_probe();
+        for q in &mut p.disks[0].partitions {
+            q.used_bytes = None;
+            q.os_hint = Some("NTFS data / other system".into());
+        }
+        let mut w = Wizard::new(p, true, Vec::new(), 1.0);
+        assert_eq!(w.shrink_part, None);
+        w.confirm_erase = true;
+
+        let p3 = w.probe.partition("/dev/nvme0n1p3").unwrap().1;
+        let mut part_identities = std::collections::HashMap::new();
+        part_identities.insert(
+            p3.path.clone(),
+            crate::probe::PartIdentity {
+                uuid: p3.uuid.clone(),
+                size_bytes: p3.size_bytes,
+                fstype: p3.fstype.clone(),
+                ..Default::default()
+            },
+        );
+        let enr = crate::probe::ProbeEnrichment {
+            os_entries: vec![crate::probe::OsProberEntry {
+                device: "/dev/nvme0n1p3".into(),
+                long_name: "Windows 11".into(),
+                short_name: "Windows".into(),
+                kind: "efi".into(),
+            }],
+            used_bytes: vec![("/dev/nvme0n1p3".into(), 60 * crate::plan::GIB)],
+            part_identities,
+        };
+        w.apply_probe_enrichment(&enr);
+        assert_eq!(w.shrink_part.as_deref(), Some("/dev/nvme0n1p3"));
+        let b = w.selected_shrink_bounds().unwrap();
+        assert_eq!(
+            w.shrink_nfua_bytes,
+            b.preset_nfua(crate::shrink::ShrinkPreset::Balanced),
+            "None -> Some shrink transition must pick Balanced preset"
+        );
+        assert!(!w.confirm_erase, "os_hint change on target disk/partition must clear confirm_erase");
+    }
+
+    #[test]
+    fn wizard_go_leaving_failed_resets_confirm_and_install_phase() {
+        let mut w = filled();
+        for _ in 0..4 {
+            assert!(w.next());
+        }
+        w.confirm_erase = true;
+        w.start_install().unwrap();
+        w.apply_event(&ProgressEvent {
+            step_idx: 2,
+            step_count: 12,
+            stage: "Formatting".into(),
+            detail: "boom".into(),
+            percent: 5.0,
+            speed_mbs: None,
+            eta_secs: None,
+            done: true,
+            error: Some("boom".into()),
+        });
+        assert!(matches!(w.install.phase, Phase::Failed { .. }));
+        w.confirm_erase = true;
+        w.go(STEP_DISK);
+        assert_eq!(w.step, STEP_DISK);
+        assert_eq!(w.install.phase, Phase::NotStarted);
+        assert!(!w.confirm_erase);
+        assert_eq!(w.reached, STEP_REVIEW);
+    }
+
+    #[test]
+    fn esp_choices_filters_small_esps_and_manual_parts_skips_active_root_disk() {
+        const G: u64 = crate::plan::GIB;
+        let mut p = arena_probe();
+        // Tiny 32 MiB ESP must be filtered out of esp_choices()
+        p.disks[1].partitions.push(PartInfo {
+            path: "/dev/sdb8".into(),
+            name: "sdb8".into(),
+            size_bytes: 32 << 20,
+            fstype: "vfat".into(),
+            is_esp: true,
+            parttype: crate::probe::ESP_PARTTYPE.into(),
+            ..Default::default()
+        });
+        // Mark /dev/sdd as active_root_disk via probe.active_root_disk only
+        p.active_root_disk = Some("/dev/sdd".into());
+        let w = Wizard::new(p, true, Vec::new(), 1.0);
+        let esps: Vec<&str> = w.esp_choices().iter().map(|q| q.path.as_str()).collect();
+        assert_eq!(esps, vec!["/dev/sdb2"], "tiny ESP and active_root_disk ESP must be excluded");
+        assert!(w.manual_parts().iter().all(|q| !q.path.starts_with("/dev/sdd")), "active_root_disk excluded from manual_parts");
+        let _ = G;
+    }
+
+    #[test]
+    fn disk_and_replace_scroll_clamping_and_auto_scroll() {
+        const G: u64 = crate::plan::GIB;
+        let mut p = arena_probe();
+        for idx in 0..4 {
+            let path = format!("/dev/sd{}", (b'e' + idx) as char);
+            p.disks.push(DiskInfo {
+                path: path.clone(),
+                name: path.trim_start_matches("/dev/").into(),
+                size_bytes: 200 * G,
+                pttype: "gpt".into(),
+                partitions: (1..=6)
+                    .map(|n| PartInfo {
+                        path: format!("{path}{n}"),
+                        name: format!("sd{}{n}", (b'e' + idx) as char),
+                        size_bytes: 30 * G,
+                        fstype: "ext4".into(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            });
+        }
+        let mut w = Wizard::new(p, true, Vec::new(), 1.0);
+        assert_eq!(w.disk_scroll, 0);
+        w.scroll_disks(100);
+        assert_eq!(w.disk_scroll, w.probe.disks.len() - 3);
+        w.scroll_disks(-100);
+        assert_eq!(w.disk_scroll, 0);
+        // Selecting the last disk auto-scrolls disk_scroll so it's visible
+        w.select_disk("/dev/sdh");
+        let last_idx = w.probe.disks.iter().position(|d| d.path == "/dev/sdh").unwrap();
+        assert!(last_idx >= w.disk_scroll && last_idx < w.disk_scroll + 3);
+        // Selecting the 6th replace candidate auto-scrolls replace_scroll
+        w.select_replace("/dev/sdh6".into());
+        assert_eq!(w.replace_scroll, 2);
+        w.select_replace("/dev/sdh1".into());
+        assert_eq!(w.replace_scroll, 0);
+    }
+
+    #[test]
+    fn textfield_paste_and_ctrl_backspace() {
+        let mut tf = TextField::with("hello world  ");
+        tf.backspace_word();
+        assert_eq!(tf.text, "hello ");
+        tf.backspace_word();
+        assert_eq!(tf.text, "");
+        tf.paste("alpha\nbeta\tgamma");
+        assert_eq!(tf.text, "alphabetagamma");
+        tf.select_all();
+        tf.paste("replaced");
+        assert_eq!(tf.text, "replaced");
+        assert!(!tf.all);
+    }
+
+    #[test]
+    fn disk_badges_show_detected_os_hint_and_other_disk_reassurance() {
+        let mut p = demo_probe();
+        p.disks[0].partitions[1].os_hint = Some("Ubuntu 24.04".into());
+        let badges = disk_badges(&p.disks[0]);
+        assert!(badges.iter().any(|b| b == "Ubuntu 24.04"), "badges={badges:?}");
+        assert!(!badges.iter().any(|b| b == "NTFS"), "detected OS replaces bare NTFS: {badges:?}");
+
+        // Second non-live disk with another OS triggers reassurance line
+        p.disks.push(DiskInfo {
+            path: "/dev/nvme1n1".into(),
+            name: "nvme1n1".into(),
+            model: "Secondary NVMe".into(),
+            size_bytes: 500_000_000_000,
+            transport: "nvme".into(),
+            pttype: "gpt".into(),
+            partitions: vec![PartInfo {
+                path: "/dev/nvme1n1p1".into(),
+                name: "nvme1n1p1".into(),
+                size_bytes: 499_000_000_000,
+                fstype: "ext4".into(),
+                os_hint: Some("Fedora 41".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let w = Wizard::new(p, true, Vec::new(), 1.0);
+        assert!(w.other_disk_has_os());
+    }
+
+    #[test]
+    fn filter_commit_preserves_current_selection_and_shrink_steps_5gib() {
+        let mut w = demo();
+        w.set_locale("uk");
+        w.edit(Field::LangFilter, |t| t.set("u"));
+        // "uk" (Ukrainian) is still in the filtered list for "u": Enter must NOT snap to first
+        assert!(!w.commit_lang_filter());
+        assert_eq!(w.locale_code, "uk");
+        // Filter out Ukrainian: Enter picks the first matching locale
+        w.edit(Field::LangFilter, |t| t.set("ja"));
+        assert!(w.commit_lang_filter());
+        assert_eq!(w.locale_code, "ja");
+
+        w.set_timezone("Europe/Kyiv");
+        w.edit(Field::TzFilter, |t| t.set("Europe"));
+        assert!(!w.commit_tz_filter());
+        assert_eq!(w.timezone, "Europe/Kyiv");
+
+        w.set_mode(DiskMode::Shrink);
+        let before = w.shrink_nfua_bytes;
+        assert!(w.step_shrink(-5));
+        assert_eq!(w.shrink_nfua_bytes, before + 5 * crate::plan::GIB);
+        assert!(w.step_shrink(5));
+        assert_eq!(w.shrink_nfua_bytes, before);
     }
 }

@@ -129,6 +129,10 @@ pub struct XGrabProbe {
 
 impl XGrabProbe {
     pub fn open(display: Option<&str>) -> Option<Self> {
+        #[cfg(test)]
+        if !crate::settings::test_fence::hidden_display(display) {
+            return None;
+        }
         let (conn, screen_num) = RustConnection::connect(display).ok()?;
         let root = conn.setup().roots.get(screen_num)?.root;
         Some(Self { conn, root })

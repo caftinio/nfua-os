@@ -72,7 +72,7 @@ pub struct HueBboxCache {
 }
 
 impl HueBboxCache {
-    /// Extract non-black bounding box (any pixel with R|G|B >= 8) from a BGRA32 surface.
+    /// Extract non-black bounding box (any pixel with R|G|B >= 2) from a BGRA32 surface.
     pub fn extract_from_bgra(bgra: &[u8], full_w: u32, full_h: u32) -> Option<Self> {
         let mut min_x = full_w;
         let mut min_y = full_h;
@@ -83,7 +83,7 @@ impl HueBboxCache {
             let row = &bgra[(y as usize) * stride..(y as usize + 1) * stride];
             for x in 0..full_w {
                 let off = (x as usize) * 4;
-                if row[off] >= 8 || row[off + 1] >= 8 || row[off + 2] >= 8 {
+                if row[off] >= 2 || row[off + 1] >= 2 || row[off + 2] >= 2 {
                     if x < min_x {
                         min_x = x;
                     }
@@ -508,12 +508,13 @@ pub fn decode_thumbnail_rgba_box(path: &Path, max_w: u32, max_h: u32) -> Option<
     let bh = max_h.clamp(16, 512) as libc::c_int;
     let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
     unsafe {
-        let lib = libc::dlopen(c"libgdk_pixbuf-2.0.so.0".as_ptr(), libc::RTLD_LAZY);
+        let flags = libc::RTLD_LAZY | libc::RTLD_NODELETE;
+        let lib = libc::dlopen(c"libgdk_pixbuf-2.0.so.0".as_ptr(), flags);
         if lib.is_null() {
             return None;
         }
-        let gobj = libc::dlopen(c"libgobject-2.0.so.0".as_ptr(), libc::RTLD_LAZY);
-        let glib = libc::dlopen(c"libglib-2.0.so.0".as_ptr(), libc::RTLD_LAZY);
+        let gobj = libc::dlopen(c"libgobject-2.0.so.0".as_ptr(), flags);
+        let glib = libc::dlopen(c"libglib-2.0.so.0".as_ptr(), flags);
 
         type NewAtScaleFn = unsafe extern "C" fn(
             *const libc::c_char,
@@ -604,12 +605,13 @@ pub fn decode_thumbnail_rgba_box(path: &Path, max_w: u32, max_h: u32) -> Option<
 fn decode_via_gdk_pixbuf(surface: &mut ShmSurface, path: &Path, style: &str) -> Result<bool, String> {
     let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| "bad path".to_string())?;
     unsafe {
-        let lib = libc::dlopen(c"libgdk_pixbuf-2.0.so.0".as_ptr(), libc::RTLD_LAZY);
+        let flags = libc::RTLD_LAZY | libc::RTLD_NODELETE;
+        let lib = libc::dlopen(c"libgdk_pixbuf-2.0.so.0".as_ptr(), flags);
         if lib.is_null() {
             return Err("libgdk_pixbuf-2.0.so.0 not available".into());
         }
-        let gobj = libc::dlopen(c"libgobject-2.0.so.0".as_ptr(), libc::RTLD_LAZY);
-        let glib = libc::dlopen(c"libglib-2.0.so.0".as_ptr(), libc::RTLD_LAZY);
+        let gobj = libc::dlopen(c"libgobject-2.0.so.0".as_ptr(), flags);
+        let glib = libc::dlopen(c"libglib-2.0.so.0".as_ptr(), flags);
 
         type NewFromFileFn =
             unsafe extern "C" fn(*const libc::c_char, *mut *mut libc::c_void) -> *mut libc::c_void;

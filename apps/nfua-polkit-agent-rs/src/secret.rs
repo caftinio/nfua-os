@@ -121,8 +121,23 @@ impl Drop for SecretBuf {
 pub struct ZeroizedString(String);
 
 impl ZeroizedString {
+    #[cfg(test)]
     pub fn from_string(s: String) -> Self {
         Self(s)
+    }
+}
+
+/// Pasted bytes as a wiped-on-drop string, reusing the buffer when it is valid UTF-8 and wiping
+/// it right away when it has to be converted, so no plain copy is left behind.
+pub fn zeroized_from_bytes(bytes: Vec<u8>) -> ZeroizedString {
+    match String::from_utf8(bytes) {
+        Ok(s) => ZeroizedString(s),
+        Err(e) => {
+            let mut raw = e.into_bytes();
+            let s = String::from_utf8_lossy(&raw).into_owned();
+            wipe_vec_full(&mut raw);
+            ZeroizedString(s)
+        }
     }
 }
 
@@ -209,63 +224,132 @@ pub fn has_bad_wire_chars(bytes: &[u8]) -> bool {
     bytes.iter().any(|&b| b == b'\n' || b == b'\r' || b == 0)
 }
 
-/// True when test-only overrides are permitted (requires explicit test env + non-`/usr/` binary).
-pub fn is_test_mode() -> bool {
-    if let Ok(exe) = std::env::current_exe() {
-        if exe.starts_with("/usr/") {
+/// True when `disp` names an isolated hidden X11 display (`:100` or higher).
+pub fn is_isolated_display(disp: &str) -> bool {
+    let base = disp.trim().split('.').next().unwrap_or("");
+    base.strip_prefix(':')
+        .and_then(|num_s| num_s.parse::<u32>().ok())
+        .is_some_and(|n| n >= 100)
+}
+
+/// Pure helper backing [`is_test_mode`] so live `:0` / `:1`..`:99` displays can never
+/// activate test-mode overrides even when harness env flags are set.
+pub fn test_mode_allowed(
+    exe_in_usr: bool,
+    polkit_test_env: bool,
+    display: Option<&str>,
+    hidden_display: Option<&str>,
+    in_unit_test: bool,
+) -> bool {
+    if exe_in_usr || !polkit_test_env {
+        return false;
+    }
+    let disp_isolated = display.is_some_and(is_isolated_display);
+    let hidden_isolated = hidden_display.is_some_and(is_isolated_display);
+    // Reject if DISPLAY is explicitly a live/non-isolated screen (< :100), even with harness flags.
+    if let Some(d) = display {
+        if !d.trim().is_empty() && !disp_isolated {
             return false;
         }
     }
-    if std::env::var("NFUA_POLKIT_TEST").as_deref() != Ok("1") {
-        return false;
-    }
-    if std::env::var("NFUA_HARNESS")
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false)
-    {
-        return true;
-    }
-    if let Ok(disp) = std::env::var("NFUA_HIDDEN_DISPLAY") {
-        let base = disp.trim().split('.').next().unwrap_or("");
-        if !base.is_empty() && base != ":" && base != ":0" {
-            return true;
-        }
-    }
-    if let Ok(disp) = std::env::var("DISPLAY") {
-        let base = disp.trim().split('.').next().unwrap_or("");
-        if let Some(num_s) = base.strip_prefix(':') {
-            if let Ok(n) = num_s.parse::<u32>() {
-                if n >= 100 {
-                    return true;
-                }
-            }
-        }
-    }
-    // Also allow explicit unit/integration test harness marker
-    std::env::var("NFUA_POLKIT_USE_SESSION_BUS").as_deref() == Ok("1")
+    disp_isolated || hidden_isolated || in_unit_test
 }
 
-/// Disable core dumps (`RLIMIT_CORE = 0`) and ptrace/dumpability (`PR_SET_DUMPABLE = 0`)
-/// when handling secrets outside a test harness.
-pub fn harden_memory(force: bool) -> bool {
-    if !force && is_test_mode() {
-        return false;
-    }
-    let mut ok = true;
-    let lim = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: `setrlimit` with a valid `rlimit` struct pointer.
-    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &lim) } != 0 {
-        ok = false;
-    }
-    // SAFETY: `prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)` is a standard Linux syscall.
-    if unsafe { libc::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
-        ok = false;
-    }
-    ok
+/// True when test-only overrides are permitted (requires explicit test env + non-`/usr/` binary
+/// + isolated hidden display `>= :100`, or unit-test binary without a live display).
+pub fn is_test_mode() -> bool {
+    let exe_in_usr = std::env::current_exe()
+        .map(|p| p.starts_with("/usr/"))
+        .unwrap_or(false);
+    let polkit_test_env = std::env::var("NFUA_POLKIT_TEST").as_deref() == Ok("1");
+    let display = std::env::var("DISPLAY").ok();
+    let hidden_display = std::env::var("NFUA_HIDDEN_DISPLAY").ok();
+    test_mode_allowed(
+        exe_in_usr,
+        polkit_test_env,
+        display.as_deref(),
+        hidden_display.as_deref(),
+        cfg!(test),
+    )
 }
+
+const PR_GET_DUMPABLE: libc::c_int = 3;
+
+/// The process-level switches that keep a typed password out of core files and away from
+/// ptrace. A trait so the fail-closed logic can be tested without changing the test process.
+pub trait HardeningOps {
+    /// `setrlimit(RLIMIT_CORE, 0/0)`; `true` on success.
+    fn set_core_limit_zero(&self) -> bool;
+    /// Current `(soft, hard)` core limit, `None` when it cannot be read.
+    fn core_limit(&self) -> Option<(u64, u64)>;
+    /// `prctl(PR_SET_DUMPABLE, 0)`; `true` on success.
+    fn set_not_dumpable(&self) -> bool;
+    /// `prctl(PR_GET_DUMPABLE)`, `None` when it cannot be read.
+    fn dumpable(&self) -> Option<i32>;
+}
+
+/// The real switches of this process.
+pub struct ProcessHardening;
+
+impl HardeningOps for ProcessHardening {
+    fn set_core_limit_zero(&self) -> bool {
+        let lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `setrlimit` with a valid `rlimit` struct pointer.
+        unsafe { libc::setrlimit(libc::RLIMIT_CORE, &lim) == 0 }
+    }
+
+    fn core_limit(&self) -> Option<(u64, u64)> {
+        let mut lim = libc::rlimit {
+            rlim_cur: libc::RLIM_INFINITY,
+            rlim_max: libc::RLIM_INFINITY,
+        };
+        // SAFETY: `getrlimit` writes into our valid `rlimit` struct.
+        if unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut lim) } != 0 {
+            return None;
+        }
+        Some((lim.rlim_cur, lim.rlim_max))
+    }
+
+    fn set_not_dumpable(&self) -> bool {
+        // SAFETY: `prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)` is a standard Linux syscall.
+        unsafe { libc::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) == 0 }
+    }
+
+    fn dumpable(&self) -> Option<i32> {
+        // SAFETY: `prctl(PR_GET_DUMPABLE)` takes no pointers and returns the flag.
+        let v = unsafe { libc::prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) };
+        (v >= 0).then_some(v)
+    }
+}
+
+/// Apply both switches, then read them back: `true` only when core files are off (0/0) and the
+/// process is not dumpable. A call that reports success but leaves the old value counts as failed.
+pub fn apply_hardening(ops: &dyn HardeningOps) -> bool {
+    let core_set = ops.set_core_limit_zero();
+    let dump_set = ops.set_not_dumpable();
+    let core_ok = core_set && ops.core_limit() == Some((0, 0));
+    let dump_ok = dump_set && ops.dumpable() == Some(0);
+    core_ok && dump_ok
+}
+
+/// Whether this process may ask for a password at all: test harnesses skip the hardening, a real
+/// session needs core dumps (`RLIMIT_CORE = 0`) and ptrace/dumpability (`PR_SET_DUMPABLE = 0`)
+/// both verified off. Fails closed.
+pub fn secrets_allowed_with(test_mode: bool, ops: &dyn HardeningOps) -> bool {
+    test_mode || apply_hardening(ops)
+}
+
+/// [`secrets_allowed_with`] for this process.
+pub fn secrets_allowed() -> bool {
+    secrets_allowed_with(is_test_mode(), &ProcessHardening)
+}
+
+/// Text when password prompts are refused because the memory hardening failed.
+pub const HARDENING_FAILED_LOG: &str = "memory hardening failed (RLIMIT_CORE=0 or \
+     PR_SET_DUMPABLE=0 could not be set and verified); refusing password prompts";
 
 #[cfg(test)]
 mod tests {
@@ -305,6 +389,74 @@ mod tests {
         assert!(arr.iter().all(|&b| b == 0));
     }
 
+    struct FakeOps {
+        core_set: bool,
+        core_after: Option<(u64, u64)>,
+        dump_set: bool,
+        dump_after: Option<i32>,
+    }
+
+    impl HardeningOps for FakeOps {
+        fn set_core_limit_zero(&self) -> bool {
+            self.core_set
+        }
+        fn core_limit(&self) -> Option<(u64, u64)> {
+            self.core_after
+        }
+        fn set_not_dumpable(&self) -> bool {
+            self.dump_set
+        }
+        fn dumpable(&self) -> Option<i32> {
+            self.dump_after
+        }
+    }
+
+    const GOOD: FakeOps = FakeOps {
+        core_set: true,
+        core_after: Some((0, 0)),
+        dump_set: true,
+        dump_after: Some(0),
+    };
+
+    #[test]
+    fn test_hardening_is_verified_and_fails_closed() {
+        assert!(apply_hardening(&GOOD));
+        // Each failed or unverified switch refuses secrets outside tests.
+        let bad = [
+            FakeOps {
+                core_set: false,
+                ..GOOD
+            },
+            FakeOps {
+                core_after: Some((0, 4096)),
+                ..GOOD
+            },
+            FakeOps {
+                core_after: None,
+                ..GOOD
+            },
+            FakeOps {
+                dump_set: false,
+                ..GOOD
+            },
+            FakeOps {
+                dump_after: Some(1),
+                ..GOOD
+            },
+            FakeOps {
+                dump_after: None,
+                ..GOOD
+            },
+        ];
+        for ops in &bad {
+            assert!(!apply_hardening(ops));
+            assert!(!secrets_allowed_with(false, ops));
+            // Test harnesses still work (they never hold a real password).
+            assert!(secrets_allowed_with(true, ops));
+        }
+        assert!(secrets_allowed_with(false, &GOOD));
+    }
+
     #[test]
     fn test_zeroized_string_wipes_capacity_on_drop() {
         let mut raw = String::with_capacity(64);
@@ -315,5 +467,33 @@ mod tests {
         assert_eq!(format!("{zs:?}"), "ZeroizedString([REDACTED])");
         assert!(cap >= 64);
         drop(zs);
+    }
+
+    #[test]
+    fn test_zeroized_from_bytes_keeps_text_and_replaces_bad_utf8() {
+        let ok = zeroized_from_bytes(b"pa\xd1\x97ss".to_vec());
+        assert_eq!(&*ok, "paїss");
+        let bad = zeroized_from_bytes(b"ab\xffcd".to_vec());
+        assert_eq!(&*bad, "ab\u{FFFD}cd");
+    }
+
+    #[test]
+    fn test_polkit_test_mode_requires_isolated_display_ge_100() {
+        assert!(!is_isolated_display(":0"));
+        assert!(!is_isolated_display(":1"));
+        assert!(!is_isolated_display(":99"));
+        assert!(is_isolated_display(":100"));
+        assert!(is_isolated_display(":142.0"));
+
+        // Live :0 or :99 MUST NEVER enable test mode even with NFUA_POLKIT_TEST=1.
+        assert!(!test_mode_allowed(false, true, Some(":0"), Some(":100"), false));
+        assert!(!test_mode_allowed(false, true, Some(":99"), None, false));
+        // /usr binary never enables test mode.
+        assert!(!test_mode_allowed(true, true, Some(":100"), None, false));
+        // Isolated :100+ succeeds.
+        assert!(test_mode_allowed(false, true, Some(":100"), None, false));
+        assert!(test_mode_allowed(false, true, None, Some(":105"), false));
+        // Without DISPLAY/hidden_display, non-unit-test runtime fails closed.
+        assert!(!test_mode_allowed(false, true, None, None, false));
     }
 }

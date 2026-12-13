@@ -10,13 +10,13 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
-use std::io::{BufWriter, Read};
+use std::io::{BufWriter, Cursor, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::store::{trim_clean, MAX_ACTIONS, MAX_ACTION_CHARS, MAX_APP_CHARS, MAX_ICON_CHARS};
 use zbus::blocking::Connection as DbusConnection;
@@ -29,9 +29,14 @@ pub const MAX_EVENT_QUEUE: usize = 512;
 pub const MAX_COOKIES_TOTAL: usize = 32;
 pub const MAX_COOKIES_PER_CALLER: usize = 4;
 pub const MAX_IMAGE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_QUEUED_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_IMAGE_SIDE: u32 = 96;
 pub const MAX_PNG_DIM: u32 = 4096;
 pub const MAX_RAW_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_IMAGE_PATH_CHARS: usize = 4096;
+pub const MAX_NID_OWNERS: usize = 4096;
+pub const MAX_BURST_PER_SENDER: usize = 30;
+pub const BURST_WINDOW: Duration = Duration::from_secs(5);
 
 pub const NOTIF_SERVICE: &str = "org.freedesktop.Notifications";
 pub const NOTIF_PATH: &str = "/org/freedesktop/Notifications";
@@ -77,7 +82,7 @@ pub struct RawImageData {
 
 pub enum DbusToMain {
     Notify(Box<IncomingNotification>),
-    CloseByApp(u32),
+    CloseByApp { nid: u32, caller: String },
     InhibitChanged(bool),
     AcToggle,
     AcShow,
@@ -109,8 +114,11 @@ pub struct SharedQueue {
     wake_fd: libc::c_int,
     next_id: AtomicU32,
     next_cookie: AtomicU32,
+    queued_image_bytes: AtomicUsize,
     inhibits: Mutex<HashMap<u32, CookieEntry>>,
     holds: Mutex<HashMap<u32, CookieEntry>>,
+    nid_owners: Mutex<(HashMap<u32, String>, VecDeque<u32>)>,
+    sender_burst: Mutex<HashMap<String, VecDeque<Instant>>>,
     owner: Mutex<String>,
     props: Mutex<AcProps>,
 }
@@ -130,10 +138,127 @@ impl SharedQueue {
             wake_fd,
             next_id: AtomicU32::new(1),
             next_cookie: AtomicU32::new(1),
+            queued_image_bytes: AtomicUsize::new(0),
             inhibits: Mutex::new(HashMap::new()),
             holds: Mutex::new(HashMap::new()),
+            nid_owners: Mutex::new((HashMap::new(), VecDeque::new())),
+            sender_burst: Mutex::new(HashMap::new()),
             owner: Mutex::new(String::new()),
             props: Mutex::new(AcProps::default()),
+        }
+    }
+
+    pub fn allow_sender_burst(&self, caller: &str) -> bool {
+        if caller.is_empty() {
+            return true;
+        }
+        let Ok(mut map) = self.sender_burst.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        if map.len() > 512 && !map.contains_key(caller) {
+            map.retain(|_, q| {
+                while q.front().is_some_and(|t| now.duration_since(*t) > BURST_WINDOW) {
+                    q.pop_front();
+                }
+                !q.is_empty()
+            });
+            if map.len() > 512 {
+                return false;
+            }
+        }
+        let q = map.entry(caller.to_string()).or_default();
+        while q.front().is_some_and(|t| now.duration_since(*t) > BURST_WINDOW) {
+            q.pop_front();
+        }
+        if q.len() >= MAX_BURST_PER_SENDER {
+            return false;
+        }
+        q.push_back(now);
+        true
+    }
+
+    pub fn register_nid_owner(&self, nid: u32, caller: &str) {
+        if nid == 0 || caller.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.nid_owners.lock() {
+            let (ref mut map, ref mut order) = *g;
+            if !map.contains_key(&nid) {
+                order.push_back(nid);
+            }
+            map.insert(nid, caller.to_string());
+            while map.len() > MAX_NID_OWNERS {
+                if let Some(old) = order.pop_front() {
+                    map.remove(&old);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    pub fn nid_owned_by(&self, nid: u32, caller: &str) -> bool {
+        if nid == 0 || caller.is_empty() {
+            return false;
+        }
+        self.nid_owners
+            .lock()
+            .ok()
+            .and_then(|g| g.0.get(&nid).map(|own| own == caller))
+            .unwrap_or(false)
+    }
+
+    pub fn reserve_image_bytes(&self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let mut cur = self.queued_image_bytes.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = cur.checked_add(bytes) else {
+                return false;
+            };
+            if next > MAX_QUEUED_IMAGE_BYTES {
+                return false;
+            }
+            match self.queued_image_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn release_image_bytes(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let mut cur = self.queued_image_bytes.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_sub(bytes);
+            match self.queued_image_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn notif_image_bytes(ev: &DbusToMain) -> usize {
+        match ev {
+            DbusToMain::Notify(n) => {
+                n.image_bytes.as_ref().map_or(0, Vec::len)
+                    + n.image_data.as_ref().map_or(0, |d| d.data.len())
+            }
+            _ => 0,
         }
     }
 
@@ -151,7 +276,9 @@ impl SharedQueue {
                     DbusToMain::Notify(_) => return false,
                     _ => {
                         if let Some(pos) = q.iter().position(|x| matches!(x, DbusToMain::Notify(_))) {
-                            q.remove(pos);
+                            if let Some(dropped) = q.remove(pos) {
+                                self.release_image_bytes(Self::notif_image_bytes(&dropped));
+                            }
                         } else {
                             return false;
                         }
@@ -173,11 +300,14 @@ impl SharedQueue {
 
     pub fn drain(&self) -> Vec<DbusToMain> {
         let mut out = Vec::new();
+        let mut released = 0usize;
         if let Ok(mut q) = self.events.lock() {
             while let Some(ev) = q.pop_front() {
+                released = released.saturating_add(Self::notif_image_bytes(&ev));
                 out.push(ev);
             }
         }
+        self.release_image_bytes(released);
         out
     }
 
@@ -496,13 +626,50 @@ fn parse_raw_image(hints: &HashMap<String, OwnedValue>) -> Option<RawImageData> 
     })
 }
 
-/// Save raw notification `image-data` to `dest_png` (downscaled to max 96px side).
-pub fn save_raw_image_png(raw: &RawImageData, dest_png: &Path) -> bool {
+fn encode_rgba_downscaled_png(w: usize, h: usize, rgba: &[u8]) -> Option<Vec<u8>> {
+    if w == 0 || h == 0 || rgba.len() < w.checked_mul(h)?.checked_mul(4)? {
+        return None;
+    }
+    let max_side = MAX_IMAGE_SIDE as usize;
+    let (ow, oh, out_buf) = if w > max_side || h > max_side {
+        let scale = (max_side as f32 / w as f32).min(max_side as f32 / h as f32);
+        let nw = ((w as f32 * scale).round() as usize).clamp(1, max_side);
+        let nh = ((h as f32 * scale).round() as usize).clamp(1, max_side);
+        let mut scaled = vec![0u8; nw * nh * 4];
+        for dy in 0..nh {
+            let sy = (dy * h / nh).min(h - 1);
+            for dx in 0..nw {
+                let sx = (dx * w / nw).min(w - 1);
+                let si = (sy * w + sx) * 4;
+                let di = (dy * nw + dx) * 4;
+                scaled[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
+            }
+        }
+        (nw as u32, nh as u32, scaled)
+    } else {
+        (w as u32, h as u32, rgba[..w * h * 4].to_vec())
+    };
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, ow, oh);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().ok()?;
+        writer.write_image_data(&out_buf).ok()?;
+    }
+    Some(out)
+}
+
+/// Convert raw notification `image-data` directly to a compact `<= 96x96` PNG byte buffer.
+pub fn encode_raw_image_png_96(raw: &RawImageData) -> Option<Vec<u8>> {
     let w = raw.width as usize;
     let h = raw.height as usize;
     let stride = raw.rowstride as usize;
     let ch = raw.channels as usize;
-    let mut rgba = vec![255u8; w * h * 4];
+    if w == 0 || h == 0 || w > MAX_PNG_DIM as usize || h > MAX_PNG_DIM as usize {
+        return None;
+    }
+    let mut rgba = vec![255u8; w.checked_mul(h)?.checked_mul(4)?];
     for y in 0..h {
         for x in 0..w {
             let si = y * stride + x * ch;
@@ -520,28 +687,92 @@ pub fn save_raw_image_png(raw: &RawImageData, dest_png: &Path) -> bool {
             };
         }
     }
-    let (ow, oh, out_buf) = if w > 96 || h > 96 {
-        let scale = (96.0 / w as f32).min(96.0 / h as f32);
-        let nw = ((w as f32 * scale).round() as usize).max(1);
-        let nh = ((h as f32 * scale).round() as usize).max(1);
-        let mut scaled = vec![0u8; nw * nh * 4];
-        for dy in 0..nh {
-            let sy = (dy * h / nh).min(h - 1);
-            for dx in 0..nw {
-                let sx = (dx * w / nw).min(w - 1);
-                let si = (sy * w + sx) * 4;
-                let di = (dy * nw + dx) * 4;
-                scaled[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
+    encode_rgba_downscaled_png(w, h, &rgba)
+}
+
+/// Decode a validated PNG and downscale it to `<= 96x96` PNG bytes before queuing or disk save.
+pub fn downscale_png_bytes_96(bytes: &[u8]) -> Option<Vec<u8>> {
+    let (w, h) = parse_png_dims(bytes)?;
+    if w <= MAX_IMAGE_SIDE && h <= MAX_IMAGE_SIDE && bytes.len() <= 128 * 1024 {
+        return Some(bytes.to_vec());
+    }
+    let mut dec = png::Decoder::new(Cursor::new(bytes));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = dec.read_info().ok()?;
+    let info = reader.info();
+    let iw = info.width as usize;
+    let ih = info.height as usize;
+    if iw == 0 || ih == 0 || iw > MAX_PNG_DIM as usize || ih > MAX_PNG_DIM as usize {
+        return None;
+    }
+    let buf_size = reader.output_buffer_size();
+    if buf_size > MAX_RAW_IMAGE_BYTES {
+        return None;
+    }
+    let mut raw = vec![0u8; buf_size];
+    let frame = reader.next_frame(&mut raw).ok()?;
+    let slice = &raw[..frame.buffer_size()];
+    let mut rgba = vec![255u8; iw.checked_mul(ih)?.checked_mul(4)?];
+    match frame.color_type {
+        png::ColorType::Rgba => {
+            let n = rgba.len();
+            if slice.len() < n {
+                return None;
+            }
+            rgba.copy_from_slice(&slice[..n]);
+        }
+        png::ColorType::Rgb => {
+            let need = iw * ih * 3;
+            if slice.len() < need {
+                return None;
+            }
+            for i in 0..(iw * ih) {
+                rgba[i * 4] = slice[i * 3];
+                rgba[i * 4 + 1] = slice[i * 3 + 1];
+                rgba[i * 4 + 2] = slice[i * 3 + 2];
+                rgba[i * 4 + 3] = 255;
             }
         }
-        (nw as u32, nh as u32, scaled)
-    } else {
-        (w as u32, h as u32, rgba)
+        png::ColorType::GrayscaleAlpha => {
+            let need = iw * ih * 2;
+            if slice.len() < need {
+                return None;
+            }
+            for i in 0..(iw * ih) {
+                let g = slice[i * 2];
+                rgba[i * 4] = g;
+                rgba[i * 4 + 1] = g;
+                rgba[i * 4 + 2] = g;
+                rgba[i * 4 + 3] = slice[i * 2 + 1];
+            }
+        }
+        png::ColorType::Grayscale => {
+            let need = iw * ih;
+            if slice.len() < need {
+                return None;
+            }
+            for i in 0..(iw * ih) {
+                let g = slice[i];
+                rgba[i * 4] = g;
+                rgba[i * 4 + 1] = g;
+                rgba[i * 4 + 2] = g;
+                rgba[i * 4 + 3] = 255;
+            }
+        }
+        _ => return None,
+    }
+    encode_rgba_downscaled_png(iw, ih, &rgba)
+}
+
+/// Save raw notification `image-data` to `dest_png` (downscaled to max 96px side).
+pub fn save_raw_image_png(raw: &RawImageData, dest_png: &Path) -> bool {
+    let Some(png_bytes) = encode_raw_image_png_96(raw) else {
+        return false;
     };
     if let Some(p) = dest_png.parent() {
         let _ = fs::create_dir_all(p);
     }
-    let Ok(f) = OpenOptions::new()
+    let Ok(mut f) = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
@@ -551,13 +782,9 @@ pub fn save_raw_image_png(raw: &RawImageData, dest_png: &Path) -> bool {
     else {
         return false;
     };
-    let mut enc = png::Encoder::new(BufWriter::new(f), ow, oh);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    let Ok(mut writer) = enc.write_header() else {
-        return false;
-    };
-    writer.write_image_data(&out_buf).is_ok()
+    use std::io::Write;
+    let mut bw = BufWriter::new(&mut f);
+    bw.write_all(&png_bytes).is_ok() && bw.flush().is_ok()
 }
 
 fn caller_bus_name(hdr: &DbusHeader<'_>) -> String {
@@ -592,6 +819,7 @@ impl NotifServer {
     #[allow(clippy::too_many_arguments)]
     fn notify(
         &self,
+        #[zbus(header)] hdr: DbusHeader<'_>,
         app_name: String,
         replaces_id: u32,
         app_icon: String,
@@ -601,19 +829,22 @@ impl NotifServer {
         hints: HashMap<String, OwnedValue>,
         expire_timeout: i32,
     ) -> u32 {
-        if self.queue.is_notify_full() {
+        let caller = caller_bus_name(&hdr);
+        if self.queue.is_notify_full() || !self.queue.allow_sender_burst(&caller) {
             return 0;
         }
-        let nid = if replaces_id != 0 {
-            replaces_id
-        } else {
-            let mut id = self.queue.next_id.fetch_add(1, Ordering::Relaxed);
-            if id == 0 || id >= 0xFFFF_FFF0 {
-                self.queue.next_id.store(2, Ordering::Relaxed);
-                id = 1;
-            }
-            id
-        };
+        // Only the original D-Bus sender may replace an existing notification ID.
+        let (nid, effective_replaces_id) =
+            if replaces_id != 0 && self.queue.nid_owned_by(replaces_id, &caller) {
+                (replaces_id, replaces_id)
+            } else {
+                let mut id = self.queue.next_id.fetch_add(1, Ordering::Relaxed);
+                if id == 0 || id >= 0xFFFF_FFF0 {
+                    self.queue.next_id.store(2, Ordering::Relaxed);
+                    id = 1;
+                }
+                (id, 0)
+            };
         let app_name = trim_clean(&app_name, MAX_APP_CHARS, true);
         let app_icon = trim_clean(&app_icon, MAX_ICON_CHARS, true);
         let summary = trim_clean(&summary, 4096, false);
@@ -633,17 +864,28 @@ impl NotifServer {
             }
         };
         let image_path = trim_clean(&raw_img_path, MAX_IMAGE_PATH_CHARS, true);
-        let image_data = parse_raw_image(&hints);
-        let mut image_bytes = None;
+        // Downscale image-data / image-path to <= 96x96 PNG BEFORE queuing to cap RAM & disk.
+        let mut image_bytes = parse_raw_image(&hints).and_then(|raw| encode_raw_image_png_96(&raw));
         let mut image_icon = String::new();
-        if image_data.is_none() && !image_path.is_empty() {
+        if image_bytes.is_none() && !image_path.is_empty() {
             let p = image_path.strip_prefix("file://").unwrap_or(&image_path);
             if p.starts_with('/') {
-                image_bytes = read_image_file_bounded(Path::new(p));
+                image_bytes = read_image_file_bounded(Path::new(p))
+                    .and_then(|b| downscale_png_bytes_96(&b));
             } else {
                 image_icon = trim_clean(p, MAX_ICON_CHARS, true);
             }
         }
+        let reserved_bytes = if let Some(ref b) = image_bytes {
+            if self.queue.reserve_image_bytes(b.len()) {
+                b.len()
+            } else {
+                image_bytes = None;
+                0
+            }
+        } else {
+            0
+        };
 
         let mut act_pairs = Vec::new();
         let mut it = actions.into_iter();
@@ -658,10 +900,15 @@ impl NotifServer {
             }
         }
 
+        let owner_for_entry = if caller.is_empty() {
+            self.queue.owner_name()
+        } else {
+            caller.clone()
+        };
         if self.queue.push(DbusToMain::Notify(Box::new(IncomingNotification {
             nid,
-            replaces_id,
-            owner: self.queue.owner_name(),
+            replaces_id: effective_replaces_id,
+            owner: owner_for_entry,
             app_name,
             app_icon,
             desktop_entry,
@@ -676,21 +923,31 @@ impl NotifServer {
             image_path,
             image_icon,
             image_bytes,
-            image_data,
+            image_data: None,
             expire_timeout,
         }))) {
+            self.queue.register_nid_owner(nid, &caller);
             nid
         } else {
+            self.queue.release_image_bytes(reserved_bytes);
             0
         }
     }
 
     async fn close_notification(
         &self,
+        #[zbus(header)] hdr: DbusHeader<'_>,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
         id: u32,
     ) {
-        self.queue.push(DbusToMain::CloseByApp(id));
+        let caller = caller_bus_name(&hdr);
+        if !self.queue.nid_owned_by(id, &caller) {
+            return;
+        }
+        self.queue.push(DbusToMain::CloseByApp {
+            nid: id,
+            caller,
+        });
         let _ = Self::notification_closed(&emitter, id, 3).await;
     }
 
@@ -850,26 +1107,31 @@ pub fn spawn_dbus_thread(
             }
         }
 
-        // 2. Register io.github.nfuaos.ActionCenter1 (and legacy net.local.ActionCenter)
-        let ok_new = bus
-            .object_server()
-            .at(
-                AC_NEW_PATH,
+        // 2. Register io.github.nfuaos.ActionCenter1 (and legacy net.local.ActionCenter) on a
+        //    SEPARATE D-Bus connection from org.freedesktop.Notifications so Flatpak sandboxes
+        //    granted --talk-name=org.freedesktop.Notifications cannot invoke ActionCenter1.
+        let ac_bus = DbusConnection::session().ok();
+        if let Some(ref ac) = ac_bus {
+            let ok_new = ac
+                .object_server()
+                .at(
+                    AC_NEW_PATH,
+                    AcControlService {
+                        queue: Arc::clone(&queue),
+                    },
+                )
+                .is_ok()
+                && ac.request_name(AC_NEW_SERVICE).is_ok();
+            let _ = ac.object_server().at(
+                AC_OLD_PATH,
                 AcControlService {
                     queue: Arc::clone(&queue),
                 },
-            )
-            .is_ok()
-            && bus.request_name(AC_NEW_SERVICE).is_ok();
-        let _ = bus.object_server().at(
-            AC_OLD_PATH,
-            AcControlService {
-                queue: Arc::clone(&queue),
-            },
-        );
-        let _ = bus.request_name(AC_OLD_SERVICE);
-        if ok_new {
-            ac_ok_c.store(true, Ordering::SeqCst);
+            );
+            let _ = ac.request_name(AC_OLD_SERVICE);
+            if ok_new {
+                ac_ok_c.store(true, Ordering::SeqCst);
+            }
         }
 
         // 3. Reap Inhibit / FocusAssist cookies automatically when a caller disconnects.
@@ -952,19 +1214,21 @@ pub fn spawn_dbus_thread(
                             false
                         };
                         if changed {
-                            let mut map: HashMap<&str, ZValue<'_>> = HashMap::new();
-                            map.insert("Unseen", ZValue::I32(unseen));
-                            map.insert("Total", ZValue::I32(total));
-                            map.insert("FocusAssist", ZValue::Bool(focus_assist));
-                            map.insert("Visible", ZValue::Bool(visible));
-                            let empty: Vec<&str> = Vec::new();
-                            let _ = bus.emit_signal(
-                                None::<&str>,
-                                AC_NEW_PATH,
-                                "org.freedesktop.DBus.Properties",
-                                "PropertiesChanged",
-                                &(AC_NEW_SERVICE, map, empty),
-                            );
+                            if let Some(ref ac) = ac_bus {
+                                let mut map: HashMap<&str, ZValue<'_>> = HashMap::new();
+                                map.insert("Unseen", ZValue::I32(unseen));
+                                map.insert("Total", ZValue::I32(total));
+                                map.insert("FocusAssist", ZValue::Bool(focus_assist));
+                                map.insert("Visible", ZValue::Bool(visible));
+                                let empty: Vec<&str> = Vec::new();
+                                let _ = ac.emit_signal(
+                                    None::<&str>,
+                                    AC_NEW_PATH,
+                                    "org.freedesktop.DBus.Properties",
+                                    "PropertiesChanged",
+                                    &(AC_NEW_SERVICE, map, empty),
+                                );
+                            }
                         }
                     }
                 },
@@ -1159,5 +1423,42 @@ mod tests {
         assert_eq!(q.hold_names().len(), 4);
         q.drop_caller(":1.50");
         assert!(q.hold_names().is_empty());
+    }
+
+    #[test]
+    fn nid_ownership_burst_limit_and_image_budget_enforced() {
+        let q = SharedQueue::new(-1);
+        q.register_nid_owner(42, ":1.10");
+        assert!(q.nid_owned_by(42, ":1.10"));
+        assert!(!q.nid_owned_by(42, ":1.20"));
+        assert!(!q.nid_owned_by(42, ""));
+
+        // Burst rate cap per sender
+        for _ in 0..MAX_BURST_PER_SENDER {
+            assert!(q.allow_sender_burst(":1.77"));
+        }
+        assert!(!q.allow_sender_burst(":1.77"));
+        // Different sender is unaffected
+        assert!(q.allow_sender_burst(":1.78"));
+
+        // Queued image byte budget (16 MiB cap)
+        assert!(q.reserve_image_bytes(10 * 1024 * 1024));
+        assert!(!q.reserve_image_bytes(7 * 1024 * 1024));
+        assert!(q.reserve_image_bytes(6 * 1024 * 1024));
+        q.release_image_bytes(16 * 1024 * 1024);
+        assert!(q.reserve_image_bytes(1024));
+
+        // Downscaling PNG larger than 96x96 produces <= 96x96 PNG
+        let mut big_png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut big_png, 256, 128);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&vec![200u8; 256 * 128 * 4]).unwrap();
+        }
+        let small = downscale_png_bytes_96(&big_png).expect("downscaled");
+        let (sw, sh) = parse_png_dims(&small).expect("dims");
+        assert!(sw <= MAX_IMAGE_SIDE && sh <= MAX_IMAGE_SIDE);
     }
 }

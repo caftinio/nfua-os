@@ -11,5 +11,6 @@ nfua-ui = { path = "../../crates/nfua-ui" }
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-x11rb.workspace = true
+# `sync`: typed XSync AlarmNotify (idle display-off / sleep / wake alarms).
+x11rb = { workspace = true, features = ["dpms", "sync"] }
 zbus.workspace = true

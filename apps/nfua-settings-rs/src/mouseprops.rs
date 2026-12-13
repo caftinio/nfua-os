@@ -39,7 +39,8 @@ use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::scrollbar::VScrollbar;
-use nfua_common_rs::shm_surface::{self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_ESCAPE};
+use nfua_common_rs::monitor_scale::WindowScale;
+use nfua_common_rs::shm_surface::{self, PhysicalKeys, ShmSurface, XK_ESCAPE};
 use nfua_common_rs::text::{FontRole, TextEngine, TextMode};
 use nfua_common_rs::theme::{self, FontSmoothing, ThemeMode};
 use nfua_common_rs::wheel::WheelCoalescer;
@@ -61,7 +62,10 @@ use crate::sys_backends::{self, MOUSE_NOTCHES, PROFILE_PROP, SPEED_PROP};
 
 pub const MP_APP_ID: &str = "nfua-mouseprops";
 pub const MP_WIN_W: i32 = 480;
-pub const MP_WIN_H: i32 = 504;
+/// Tall enough for the Esports Pro tab at the narrowest window (420 px), where `[ Reset Test ]`
+/// and `[ Full proof tool... ]` stack on two rows and the verifier box grows to keep its verdict
+/// badge under them (the tab then needs 553 px; a few px of headroom for font metrics).
+pub const MP_WIN_H: i32 = 556;
 
 pub const DCLICK_MIN: i64 = 200;
 pub const DCLICK_MAX: i64 = 900;
@@ -1054,6 +1058,8 @@ pub struct MousePropsCapabilities {
     pub find_cursor_ok: bool,
     pub find_cursor_note: String,
     pub scroll_ok: bool,
+    /// The wheel helper is running and scaling the wheel right now.
+    pub scroll_active: bool,
     pub scroll_status: String,
     pub devmgr_available: bool,
 }
@@ -1066,7 +1072,8 @@ impl Default for MousePropsCapabilities {
             find_cursor_ok: false,
             find_cursor_note: String::new(),
             scroll_ok: false,
-            scroll_status: "nfua-scroll is not installed".into(),
+            scroll_active: false,
+            scroll_status: "Wheel helper (nfua-scroll-watch) is not installed".into(),
             devmgr_available: false,
         }
     }
@@ -1176,6 +1183,7 @@ impl MousePropsModel {
             find_cursor_ok,
             find_cursor_note,
             scroll_ok: ms.scroll_available,
+            scroll_active: ms.scroll_active,
             scroll_status: ms.scroll_status,
             devmgr_available: sys_backends::has_tool("nfua-devmgr"),
         };
@@ -1215,6 +1223,7 @@ impl MousePropsModel {
                 find_cursor_ok: false,
                 find_cursor_note: String::new(),
                 scroll_ok: true,
+                scroll_active: true,
                 scroll_status: "Helper running · 3 lines/notch · driver patched".into(),
                 devmgr_available: false,
             },
@@ -1839,6 +1848,7 @@ struct MpOpenDropdown {
     scroll: i32,
     options: Vec<(String, String)>,
     current: String,
+    selected: usize,
 }
 
 #[derive(Default)]
@@ -1851,6 +1861,8 @@ struct MpLayout {
     hw_sb: Option<VScrollbar>,
     dd_rect: Option<(i32, i32, i32, i32)>,
     dd_sb: Option<VScrollbar>,
+    /// Esports Pro tab geometry (set while that tab is shown).
+    esports: Option<mouse_esports::EspGeom>,
 }
 
 pub(crate) struct MpUiState {
@@ -2394,6 +2406,7 @@ fn draw_checkbox(
     checked: bool,
     enabled: bool,
     hovered: bool,
+    pressed: bool,
     x: i32,
     y: i32,
     max_w: i32,
@@ -2406,7 +2419,16 @@ fn draw_checkbox(
     let by = y + (row_h - box_sz) / 2;
 
     if checked && enabled {
-        surf.fill_rect(x, by, box_sz, box_sz, pal.accent);
+        let fill = if pressed {
+            (
+                ((pal.accent.0 as u16) * 4 / 5) as u8,
+                ((pal.accent.1 as u16) * 4 / 5) as u8,
+                ((pal.accent.2 as u16) * 4 / 5) as u8,
+            )
+        } else {
+            pal.accent
+        };
+        surf.fill_rect(x, by, box_sz, box_sz, fill);
         // Crisp checkmark inside box
         let mut pb = PathBuilder::new();
         let s = box_sz as f32;
@@ -2435,10 +2457,11 @@ fn draw_checkbox(
             blit_skia_pixmap_clipped(surf, x, by, &pm, None);
         }
     } else {
-        surf.fill_rect(x, by, box_sz, box_sz, pal.field);
+        let fill = if pressed && enabled { pal.tab_hover } else { pal.field };
+        surf.fill_rect(x, by, box_sz, box_sz, fill);
         let bc = if !enabled {
             pal.button_disabled_border
-        } else if hovered {
+        } else if pressed || hovered {
             pal.accent
         } else {
             pal.field_border
@@ -2989,6 +3012,7 @@ fn render_tab_buttons(
         st.model.draft.left_handed,
         st.model.caps.pointer_ok,
         st.hover_id.as_deref() == Some("chk:left_handed"),
+        st.pressed_btn.as_deref() == Some("chk:left_handed") && st.hover_id.as_deref() == Some("chk:left_handed"),
         x + pad,
         ly,
         left_w,
@@ -3148,6 +3172,7 @@ fn render_tab_buttons(
         st.model.draft.middle_paste,
         true,
         st.hover_id.as_deref() == Some("chk:middle_paste"),
+        st.pressed_btn.as_deref() == Some("chk:middle_paste") && st.hover_id.as_deref() == Some("chk:middle_paste"),
         x + pad,
         g3_y + sc(20, scale),
         w - pad * 2,
@@ -3575,6 +3600,7 @@ fn render_tab_options(
         st.model.draft.adaptive_profile,
         st.model.caps.pointer_ok,
         st.hover_id.as_deref() == Some("chk:precision"),
+        st.pressed_btn.as_deref() == Some("chk:precision") && st.hover_id.as_deref() == Some("chk:precision"),
         x + pad,
         cy,
         w - pad * 2,
@@ -3655,7 +3681,7 @@ fn render_tab_options(
     let g3_y = g2_y + g2_h + gap;
     let show_find = st.model.caps.find_cursor_ok;
     let g3_h = sc(if show_find { 150 } else { 124 }, scale);
-    draw_group_box(surf, text, pal, x, g3_y, w, g3_h, crate::l10n::tr_for(loc, "Quick Access"), scale);
+    draw_group_box(surf, text, pal, x, g3_y, w, g3_h, crate::l10n::tr_for(loc, "Fast Access"), scale);
     let mut qy = g3_y + sc(20, scale);
     let w_btn_lbl = crate::l10n::tr_for(loc, "Wheel...");
     let p_btn_lbl = crate::l10n::tr_for(loc, "Pointers...");
@@ -3722,6 +3748,7 @@ fn render_tab_options(
             st.model.draft.find_cursor,
             true,
             st.hover_id.as_deref() == Some("chk:find_cursor"),
+            st.pressed_btn.as_deref() == Some("chk:find_cursor") && st.hover_id.as_deref() == Some("chk:find_cursor"),
             x + pad,
             qy + sc(2, scale),
             w - pad * 2,
@@ -3812,6 +3839,7 @@ fn render_tab_wheel(
         st.model.draft.scroll_enabled,
         wheel_ok,
         st.hover_id.as_deref() == Some("chk:scroll_enabled"),
+        st.pressed_btn.as_deref() == Some("chk:scroll_enabled") && st.hover_id.as_deref() == Some("chk:scroll_enabled"),
         x + pad,
         cy,
         w - pad * 2,
@@ -3932,6 +3960,7 @@ fn render_tab_wheel(
         st.model.draft.scroll_modifier_once,
         sub_en,
         st.hover_id.as_deref() == Some("chk:scroll_mod_once"),
+        st.pressed_btn.as_deref() == Some("chk:scroll_mod_once") && st.hover_id.as_deref() == Some("chk:scroll_mod_once"),
         x + pad,
         cy,
         w - pad * 2,
@@ -4342,11 +4371,12 @@ fn render_open_dropdown(
             continue;
         }
         let oid = format!("ddopt:{idx}");
-        let selected = val == &dd.current;
+        let selected = idx == dd.selected;
+        let is_cur = val == &dd.current;
         let hov = hover_id == Some(oid.as_str());
         if selected {
             surf.fill_rect(dd.x + b, vis_top, content_w, vis_h, pal.accent);
-        } else if hov {
+        } else if hov || is_cur {
             surf.fill_rect(dd.x + b, vis_top, content_w, vis_h, pal.tab_hover);
         }
         let ty = ry + (row_h - lh) / 2 + asc;
@@ -4423,16 +4453,7 @@ fn handle_click(
                 .and_then(|s| s.parse::<usize>().ok())
             {
                 if let Some(dd) = st.open_dd.take() {
-                    if let Some((val, _)) = dd.options.get(idx) {
-                        match dd.kind {
-                            MpDropdownKind::Scheme => st.model.set_cursor_theme(val.clone()),
-                            MpDropdownKind::Size => {
-                                if let Ok(sz) = val.parse::<u32>() {
-                                    st.model.set_cursor_size(sz);
-                                }
-                            }
-                        }
-                    }
+                    apply_mp_dropdown_pick(st, &dd, idx);
                 }
                 return (true, false);
             }
@@ -4485,38 +4506,15 @@ fn handle_click(
         st.set_tab(t);
         return (true, false);
     }
-    // Buttons only arm on press; they run on release over the same button.
-    if id.starts_with("btn:") {
+    // Buttons and checkboxes arm on press; they run strictly on matching release.
+    if id.starts_with("btn:") || id.starts_with("chk:") {
         st.pressed_btn = Some(id.to_string());
+        st.hover_id = Some(id.to_string());
         return (true, false);
     }
     match id {
-        "chk:left_handed" => {
-            st.model.draft.left_handed = !st.model.draft.left_handed;
-            (true, false)
-        }
         "test:folder" => {
             st.folder.on_press(timestamp_ms, st.model.draft.double_click_ms);
-            (true, false)
-        }
-        "chk:middle_paste" => {
-            st.model.draft.middle_paste = !st.model.draft.middle_paste;
-            (true, false)
-        }
-        "chk:precision" => {
-            st.model.draft.adaptive_profile = !st.model.draft.adaptive_profile;
-            (true, false)
-        }
-        "chk:find_cursor" => {
-            st.model.draft.find_cursor = !st.model.draft.find_cursor;
-            (true, false)
-        }
-        "chk:scroll_enabled" => {
-            st.model.draft.scroll_enabled = !st.model.draft.scroll_enabled;
-            (true, false)
-        }
-        "chk:scroll_mod_once" => {
-            st.model.draft.scroll_modifier_once = !st.model.draft.scroll_modifier_once;
             (true, false)
         }
         "dd:scheme" => {
@@ -4551,6 +4549,7 @@ fn handle_click(
                 scroll,
                 options,
                 current: st.model.draft.cursor_theme.clone(),
+                selected: cur_idx,
             });
             (true, false)
         }
@@ -4573,6 +4572,7 @@ fn handle_click(
                 scroll,
                 options,
                 current: st.model.draft.cursor_size.to_string(),
+                selected: cur_idx,
             });
             (true, false)
         }
@@ -4617,12 +4617,64 @@ fn handle_release(st: &mut MpUiState, lay: &MpLayout, mx: i32, my: i32) -> (bool
     activate_button(st, &armed)
 }
 
-/// Run a `btn:` action. Returns `(need_repaint, should_close)`.
+fn apply_mp_dropdown_pick(st: &mut MpUiState, dd: &MpOpenDropdown, idx: usize) {
+    if let Some((val, _)) = dd.options.get(idx) {
+        match dd.kind {
+            MpDropdownKind::Scheme => st.model.set_cursor_theme(val.clone()),
+            MpDropdownKind::Size => {
+                if let Ok(sz) = val.parse::<u32>() {
+                    st.model.set_cursor_size(sz);
+                }
+            }
+        }
+    }
+}
+
+fn mp_dd_ensure_visible(dd: &mut MpOpenDropdown, scale: f32) {
+    let row_h = sc(24, scale).max(1);
+    let vis_rows = dd.options.len().clamp(1, DD_MAX_ROWS) as i32;
+    let vis_h = vis_rows * row_h;
+    let max_s = ((dd.options.len() as i32) * row_h - vis_h).max(0);
+    let sel_top = (dd.selected as i32) * row_h;
+    let sel_bot = sel_top + row_h;
+    if sel_top < dd.scroll {
+        dd.scroll = sel_top;
+    } else if sel_bot > dd.scroll + vis_h {
+        dd.scroll = sel_bot - vis_h;
+    }
+    dd.scroll = dd.scroll.clamp(0, max_s);
+}
+
+/// Run an armed `btn:` or `chk:` action. Returns `(need_repaint, should_close)`.
 fn activate_button(st: &mut MpUiState, id: &str) -> (bool, bool) {
     if let Some(r) = mouse_esports::activate(st, id) {
         return r;
     }
     match id {
+        "chk:left_handed" => {
+            st.model.draft.left_handed = !st.model.draft.left_handed;
+            (true, false)
+        }
+        "chk:middle_paste" => {
+            st.model.draft.middle_paste = !st.model.draft.middle_paste;
+            (true, false)
+        }
+        "chk:precision" => {
+            st.model.draft.adaptive_profile = !st.model.draft.adaptive_profile;
+            (true, false)
+        }
+        "chk:find_cursor" => {
+            st.model.draft.find_cursor = !st.model.draft.find_cursor;
+            (true, false)
+        }
+        "chk:scroll_enabled" => {
+            st.model.draft.scroll_enabled = !st.model.draft.scroll_enabled;
+            (true, false)
+        }
+        "chk:scroll_mod_once" => {
+            st.model.draft.scroll_modifier_once = !st.model.draft.scroll_modifier_once;
+            (true, false)
+        }
         "btn:open_esports" => {
             st.set_tab(MouseTab::Esports);
             (true, false)
@@ -4807,15 +4859,23 @@ pub fn run_mouseprops_gui(
             return 1;
         }
     };
-    let scale = detect_scale_strict(Some(&conn), screen_num);
+    let geom_store = WindowGeomStore::for_app("settings").ok();
+    let saved_centre = if shot_path.is_some() {
+        None
+    } else {
+        geom_store
+            .as_ref()
+            .and_then(|gs| gs.load("mouse-properties", 1.0))
+            .map(|g| (g.x + g.w as i32 / 2, g.y + g.h as i32 / 2))
+    };
+    let mut scale = WindowScale::guess(&conn, screen_num, saved_centre);
     let pkeys = PhysicalKeys::from_connection(&conn);
 
     let def_pw = sc(MP_WIN_W, scale).max(400) as u32;
     let def_ph = sc(MP_WIN_H, scale).max(440) as u32;
-    let min_pw = sc(420, scale).max(380) as u32;
-    let min_ph = sc(480, scale).max(420) as u32;
+    let mut min_pw = sc(420, scale).max(380) as u32;
+    let mut min_ph = sc(MP_WIN_H, scale).max(420) as u32;
 
-    let geom_store = WindowGeomStore::for_app("settings").ok();
     let saved = if shot_path.is_some() {
         SavedGeom::new(120, 90, def_pw, def_ph, false, scale)
     } else {
@@ -4840,6 +4900,7 @@ pub fn run_mouseprops_gui(
         None,
         EventMask::EXPOSURE
             | EventMask::STRUCTURE_NOTIFY
+            | EventMask::PROPERTY_CHANGE
             | EventMask::KEY_PRESS
             | EventMask::BUTTON_PRESS
             | EventMask::BUTTON_RELEASE
@@ -4854,6 +4915,7 @@ pub fn run_mouseprops_gui(
     let gc = win_ctx.gc;
     let depth = win_ctx.depth;
     let wm_delete = win_ctx.wm_delete_window;
+    let mut win_scale = WindowScale::attach(&conn, root, win, scale);
 
     let model = MousePropsModel::load_live();
     let mut state = MpUiState::new(initial_tab, model);
@@ -4992,7 +5054,21 @@ pub fn run_mouseprops_gui(
 
         // 2. Drain X11 events
         let mut last_motion: Option<(i32, i32)> = None;
-        while let Some(ev) = conn.poll_for_event().ok().flatten() {
+        let mut carry_ev: Option<Event> = None;
+        while let Some(ev) = carry_ev.take().or_else(|| conn.poll_for_event().ok().flatten()) {
+            if let Some(ch) = win_scale.on_event(&conn, &ev) {
+                scale = ch.new;
+                min_pw = sc(420, scale).max(380) as u32;
+                min_ph = sc(MP_WIN_H, scale).max(420) as u32;
+                window_geom::apply_min_size_hints(&conn, win, min_pw, min_ph);
+                cursors.release(&conn);
+                cursors = CursorManager::new(&conn, screen_num, scale);
+                need_repaint = true;
+                if matches!(ev, Event::ConfigureNotify(_)) {
+                    carry_ev = Some(ev);
+                }
+                continue;
+            }
             match ev {
                 Event::Expose(_) => need_repaint = true,
                 Event::ConfigureNotify(e) if e.window == win => {
@@ -5071,24 +5147,22 @@ pub fn run_mouseprops_gui(
                             MP_STOP.store(true, Ordering::SeqCst);
                         }
                     } else if sym == XK_RETURN || sym == XK_KP_ENTER {
-                        if state.open_dd.is_some() {
-                            state.open_dd = None;
+                        if let Some(dd) = state.open_dd.take() {
+                            apply_mp_dropdown_pick(&mut state, &dd, dd.selected);
                             need_repaint = true;
                         } else if state.do_apply() {
                             MP_STOP.store(true, Ordering::SeqCst);
                         } else {
                             need_repaint = true;
                         }
-                    } else if ctrl && sym == XK_TAB {
-                        let next = if shift {
-                            state.tab.prev()
-                        } else {
-                            state.tab.next()
-                        };
-                        state.set_tab(next);
-                        need_repaint = true;
                     } else if sym == XK_UP {
-                        if state.tab == MouseTab::Pointers && state.selected_role > 0 {
+                        if let Some(ref mut dd) = state.open_dd {
+                            if dd.selected > 0 {
+                                dd.selected -= 1;
+                                mp_dd_ensure_visible(dd, scale);
+                                need_repaint = true;
+                            }
+                        } else if state.tab == MouseTab::Pointers && state.selected_role > 0 {
                             state.selected_role -= 1;
                             need_repaint = true;
                         } else if state.tab == MouseTab::Hardware && state.selected_device > 0 {
@@ -5096,7 +5170,13 @@ pub fn run_mouseprops_gui(
                             need_repaint = true;
                         }
                     } else if sym == XK_DOWN {
-                        if state.tab == MouseTab::Pointers
+                        if let Some(ref mut dd) = state.open_dd {
+                            if dd.selected + 1 < dd.options.len() {
+                                dd.selected += 1;
+                                mp_dd_ensure_visible(dd, scale);
+                                need_repaint = true;
+                            }
+                        } else if state.tab == MouseTab::Pointers
                             && state.selected_role + 1 < state.model.roles.len()
                         {
                             state.selected_role += 1;
@@ -5107,6 +5187,14 @@ pub fn run_mouseprops_gui(
                             state.selected_device += 1;
                             need_repaint = true;
                         }
+                    } else if ctrl && sym == XK_TAB {
+                        let next = if shift {
+                            state.tab.prev()
+                        } else {
+                            state.tab.next()
+                        };
+                        state.set_tab(next);
+                        need_repaint = true;
                     } else if ctrl && sym == XK_LEFT {
                         state.set_tab(state.tab.prev());
                         need_repaint = true;
@@ -5185,6 +5273,18 @@ pub fn run_mouseprops_gui(
                 let new_hov = hit_opt.map(|h| h.id.clone());
                 let cur_kind = hit_opt.map(|h| h.cursor).unwrap_or(CursorKind::Arrow);
                 cursors.set(&conn, win, cur_kind);
+                if let (Some(ref mut dd), Some(idx)) = (
+                    &mut state.open_dd,
+                    new_hov
+                        .as_deref()
+                        .and_then(|s| s.strip_prefix("ddopt:"))
+                        .and_then(|s| s.parse::<usize>().ok()),
+                ) {
+                    if idx < dd.options.len() && dd.selected != idx {
+                        dd.selected = idx;
+                        need_repaint = true;
+                    }
+                }
                 if new_hov != state.hover_id {
                     state.hover_id = new_hov;
                     need_repaint = true;
@@ -6017,5 +6117,204 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_esports_spotter_buttons_non_overlapping_and_equal_width() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        for scale in [1.0_f32, 2.0] {
+            let mut surf = ShmSurface::new_offscreen(
+                (MP_WIN_W as f32 * scale) as u32,
+                (MP_WIN_H as f32 * scale) as u32,
+            );
+            let mut st = esports_state(false);
+            st.tab = MouseTab::Esports;
+            let lay = render_mouseprops(&mut surf, &mut text, &mut st, scale);
+            let usb_btn = lay
+                .hits
+                .iter()
+                .find(|h| h.id == mouse_esports::USB_PORTS_BTN)
+                .expect("USB Ports button");
+            let flat_btn = lay
+                .hits
+                .iter()
+                .find(|h| h.id == "btn:esp_flat")
+                .expect("Force Pure Flat 1:1 button");
+            assert_eq!(
+                usb_btn.w, flat_btn.w,
+                "USB Ports and Force Pure Flat 1:1 buttons must share width at {scale}x"
+            );
+            assert!(
+                flat_btn.y >= usb_btn.y + usb_btn.h + sc(4, scale),
+                "Esports Spotter buttons overlap at {scale}x: usb={usb_btn:?} flat={flat_btn:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_esports_full_proof_button_sits_beside_reset() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        for loc in ["en", "uk"] {
+            for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+                let mut surf = ShmSurface::new_offscreen(
+                    (MP_WIN_W as f32 * scale) as u32,
+                    (MP_WIN_H as f32 * scale) as u32,
+                );
+                let mut st = esports_state(false);
+                st.tab = MouseTab::Esports;
+                st.active_locale = loc.into();
+                let lay = render_mouseprops(&mut surf, &mut text, &mut st, scale);
+                let tag = format!("{loc} {scale}x");
+                let reset = lay.hits.iter().find(|h| h.id == "btn:esp_reset").expect("Reset Test");
+                let probe = lay.hits.iter().find(|h| h.id == mouse_esports::PROBE_BTN).unwrap_or_else(|| panic!("Full proof tool {tag}"));
+                let same_row = probe.y == reset.y && probe.x >= reset.x + reset.w;
+                let stacked = probe.x == reset.x && probe.y >= reset.y + reset.h;
+                assert!(same_row || stacked, "beside or under Reset, no overlap at {tag}: {reset:?} {probe:?}");
+                assert!(probe.x + probe.w <= surf.width() as i32, "inside the window at {tag}");
+                let (_, pad_y, _, pad_h) = st.esp.live.lock().unwrap().pad.expect("pad rect");
+                assert!(probe.y + probe.h <= pad_y + pad_h, "above the verdict badge at {tag}: {probe:?} {reset:?} pad {pad_y}+{pad_h}");
+                // Both labels are whole: the buttons are as wide as their text plus padding.
+                for (hit, en) in [(reset, "Reset Test"), (probe, "Full proof tool...")] {
+                    let lbl = crate::l10n::tr_for(loc, en);
+                    if loc == "uk" {
+                        assert_ne!(lbl, en, "{en:?} has no Ukrainian");
+                    }
+                    let need = text.measure_width(lbl, 12.0, scale, FontRole::UiRegular) + sc(16, scale);
+                    assert!(hit.w >= need, "{tag}: {lbl:?} needs {need} px, button is {} px", hit.w);
+                }
+            }
+        }
+        assert_eq!(mouse_esports::PROBE_ARGS, &["--tab", "input"]);
+    }
+
+    /// The verdict badge never lands on `[ Reset Test ]` / `[ Full proof tool... ]`, even when the
+    /// two buttons stack (narrow windows, long labels); the spotter box moves down and still fits.
+    #[test]
+    fn test_esports_verdict_below_stacked_buttons_at_every_window_size() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        for loc in ["en", "uk"] {
+            let mut stacked = 0;
+            for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+                // Smallest window the dialog allows, the default one, and a wide one.
+                let min_w = sc(420, scale).max(380);
+                let min_h = sc(MP_WIN_H, scale).max(420);
+                for (pw, ph) in [
+                    (min_w, min_h),
+                    (sc(MP_WIN_W, scale), sc(MP_WIN_H, scale)),
+                    (sc(900, scale), sc(760, scale)),
+                ] {
+                    let mut surf = ShmSurface::new_offscreen(pw as u32, ph as u32);
+                    let mut st = esports_state(false);
+                    st.tab = MouseTab::Esports;
+                    st.active_locale = loc.into();
+                    feed_live(&st);
+                    let lay = render_mouseprops(&mut surf, &mut text, &mut st, scale);
+                    let tag = format!("{loc} {scale}x {pw}x{ph}");
+                    let g = lay.esports.clone().unwrap_or_else(|| panic!("{tag}: no esports geometry"));
+                    let hit = |id: &str| {
+                        let h = lay.hits.iter().find(|h| h.id == id).unwrap_or_else(|| panic!("{tag}: {id}"));
+                        mouse_esports::EspRect { x: h.x, y: h.y, w: h.w, h: h.h }
+                    };
+                    let reset = hit("btn:esp_reset");
+                    let probe = hit(mouse_esports::PROBE_BTN);
+                    assert_eq!(reset, g.reset, "{tag}: Reset drawn where laid out");
+                    assert_eq!(Some(probe), g.probe, "{tag}: proof tool drawn where laid out");
+                    if !g.one_row {
+                        stacked += 1;
+                    }
+                    let gap = sc(6, scale);
+                    let v = g.verdict;
+                    assert!(
+                        v.y >= g.pad.bottom().max(reset.bottom()).max(probe.bottom()) + gap,
+                        "{tag}: verdict {v:?} under the buttons {reset:?} {probe:?}"
+                    );
+                    assert!(!v.overlaps(&reset) && !v.overlaps(&probe), "{tag}: verdict {v:?} covers a button");
+                    let vb = g.verifier_box;
+                    for r in [reset, probe, v, g.pad] {
+                        assert!(vb.contains(&r), "{tag}: {r:?} outside the verifier box {vb:?}");
+                    }
+                    assert!(vb.bottom() + gap <= g.spotter_box.y, "{tag}: verifier {vb:?} into spotter {:?}", g.spotter_box);
+                    // Nothing is clipped: the spotter and its buttons end inside the tab pane.
+                    assert!(
+                        g.spotter_box.bottom() <= g.content.bottom(),
+                        "{tag}: spotter {:?} past the tab {:?} by {} px",
+                        g.spotter_box,
+                        g.content,
+                        g.spotter_box.bottom() - g.content.bottom()
+                    );
+                    for id in [mouse_esports::USB_PORTS_BTN, "btn:esp_flat"] {
+                        assert!(g.spotter_box.contains(&hit(id)), "{tag}: {id} outside the spotter box");
+                    }
+                    if let Ok(dir) = env::var("NFUA_ESPORTS_TEST_SHOT_DIR") {
+                        let _ = surf.save_png(&PathBuf::from(dir).join(format!("esports-{loc}-{scale}x-{pw}x{ph}.png")));
+                    }
+                }
+            }
+            if loc == "uk" {
+                assert!(stacked > 0, "the long Ukrainian labels stack in the narrow window");
+            }
+        }
+    }
+
+    #[test]
+    fn test_mouseprops_checkboxes_run_on_release_and_dropdown_keyboard_nav() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut surf = ShmSurface::new_offscreen(MP_WIN_W as u32, MP_WIN_H as u32);
+        let mut st = esports_state(false);
+        st.tab = MouseTab::Buttons;
+        let lay = render_mouseprops(&mut surf, &mut text, &mut st, 1.0);
+        let chk = lay
+            .hits
+            .iter()
+            .find(|h| h.id == "chk:left_handed")
+            .expect("chk:left_handed")
+            .clone();
+        let before = st.model.draft.left_handed;
+
+        // Press only arms the checkbox; does NOT flip state yet.
+        let (rep, close) = handle_click(&mut st, &lay, chk.x + 4, chk.y + 4, 1, 1.0);
+        assert!(rep && !close);
+        assert_eq!(st.pressed_btn.as_deref(), Some("chk:left_handed"));
+        assert_eq!(st.model.draft.left_handed, before);
+
+        // Release off-target cancels without flipping.
+        let (rep_cancel, _) = handle_release(&mut st, &lay, 0, 0);
+        assert!(rep_cancel);
+        assert_eq!(st.model.draft.left_handed, before);
+
+        // Press + release on target flips state.
+        let _ = handle_click(&mut st, &lay, chk.x + 4, chk.y + 4, 2, 1.0);
+        let (rep_ok, _) = handle_release(&mut st, &lay, chk.x + 4, chk.y + 4);
+        assert!(rep_ok);
+        assert_eq!(st.model.draft.left_handed, !before);
+
+        // Dropdown Up/Down/Enter helper updates cursor size cleanly.
+        let mut dd = MpOpenDropdown {
+            kind: MpDropdownKind::Size,
+            x: 10,
+            y: 40,
+            w: 100,
+            scroll: 0,
+            options: vec![
+                ("24".into(), "24 px".into()),
+                ("32".into(), "32 px".into()),
+                ("48".into(), "48 px".into()),
+            ],
+            current: "24".into(),
+            selected: 0,
+        };
+        dd.selected = (dd.selected + 1).min(dd.options.len() - 1);
+        mp_dd_ensure_visible(&mut dd, 1.0);
+        assert_eq!(dd.selected, 1);
+        apply_mp_dropdown_pick(&mut st, &dd, dd.selected);
+        assert_eq!(st.model.draft.cursor_size, 32);
     }
 }

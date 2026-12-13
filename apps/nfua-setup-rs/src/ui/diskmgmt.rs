@@ -10,6 +10,8 @@
 pub const DISKMGMT_BIN: &str = "/usr/bin/nfua-diskmgmt";
 /// The command name when no user switch is needed (found on `PATH`).
 pub const DISKMGMT_NAME: &str = "nfua-diskmgmt";
+/// Fallback partition editor locations when `nfua-diskmgmt` is absent.
+pub const GPARTED_BINS: &[&str] = &["/usr/bin/gparted", "/usr/sbin/gparted"];
 
 /// The desktop user behind the root installer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +72,54 @@ pub fn live_user(env: &LaunchEnv, passwd: &str) -> Option<LiveUser> {
     found.filter(|e| e.1 != 0).map(|(name, uid, home)| LiveUser { name: name.into(), uid, home: home.into() })
 }
 
+/// True when `path` is a regular file readable by `uid` (rejects `/root/...`, missing files,
+/// and root-only `0600` authority files left behind by `sudo`).
+pub fn xauthority_readable_by_uid(path: &std::path::Path, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if path.starts_with("/root") {
+        return false;
+    }
+    let Ok(md) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !md.is_file() {
+        return false;
+    }
+    let mode = md.mode();
+    (md.uid() == uid && (mode & 0o400) != 0) || (mode & 0o004) != 0
+}
+
+fn find_on_path(name: &str) -> Option<String> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(name);
+        if cand.is_file() {
+            return Some(cand.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+/// Resolve an installed partition editor binary: `DISKMGMT_BIN` first, then `nfua-diskmgmt` on
+/// `PATH`, then `gparted` as a fallback, or a clear error if neither is installed.
+pub fn resolve_editor_bin() -> Result<String, String> {
+    if std::path::Path::new(DISKMGMT_BIN).is_file() {
+        return Ok(DISKMGMT_BIN.into());
+    }
+    if let Some(p) = find_on_path(DISKMGMT_NAME) {
+        return Ok(p);
+    }
+    for cand in GPARTED_BINS {
+        if std::path::Path::new(cand).is_file() {
+            return Ok((*cand).into());
+        }
+    }
+    if let Some(p) = find_on_path("gparted") {
+        return Ok(p);
+    }
+    Err(format!("no partition editor is installed (checked {DISKMGMT_BIN} and gparted)"))
+}
+
 /// The exact argv that opens the partition editor.
 ///
 /// As root with a known live user:
@@ -84,8 +134,13 @@ pub fn diskmgmt_command(env: &LaunchEnv, user: Option<&LiveUser>) -> Vec<String>
     if let Some(d) = &env.display {
         v.push(format!("DISPLAY={d}"));
     }
-    // sudo may keep root's own authority file: the user's one is what their session uses
-    let xauth = env.xauthority.clone().filter(|x| !x.starts_with("/root/")).unwrap_or_else(|| format!("{}/.Xauthority", u.home.trim_end_matches('/')));
+    // Only pass env.xauthority when it is actually readable by the live user; otherwise fall back
+    // to their home ~/.Xauthority so sudo/root-owned authority files never break X11 auth.
+    let xauth = env
+        .xauthority
+        .clone()
+        .filter(|x| xauthority_readable_by_uid(std::path::Path::new(x), u.uid))
+        .unwrap_or_else(|| format!("{}/.Xauthority", u.home.trim_end_matches('/')));
     v.push(format!("XAUTHORITY={xauth}"));
     v.push(format!("DBUS_SESSION_BUS_ADDRESS=unix:path={run}/bus"));
     v.push(format!("XDG_RUNTIME_DIR={run}"));
@@ -101,11 +156,30 @@ pub fn command_for_this_session() -> Vec<String> {
     diskmgmt_command(&env, user.as_ref())
 }
 
+/// Verify the target partition editor binary exists (falling back to `gparted` when
+/// `nfua-diskmgmt` is absent) before spawning so `runuser` never silently exits 127 in the reaper.
+fn resolve_argv_for_spawn(argv: &[String]) -> Result<Vec<String>, String> {
+    if argv.is_empty() {
+        return Err("empty command".into());
+    }
+    let mut out = argv.to_vec();
+    let target_idx = if out[0] == "runuser" { out.len() - 1 } else { 0 };
+    if matches!(out[target_idx].as_str(), DISKMGMT_BIN | DISKMGMT_NAME) {
+        if !std::path::Path::new(DISKMGMT_BIN).is_file() {
+            out[target_idx] = resolve_editor_bin()?;
+        } else {
+            out[target_idx] = DISKMGMT_BIN.into();
+        }
+    }
+    Ok(out)
+}
+
 /// Start the editor detached (own process group, no stdio); a thread reaps it when it exits.
 pub fn spawn_detached(argv: &[String]) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
-    let (bin, args) = argv.split_first().ok_or("empty command")?;
+    let resolved = resolve_argv_for_spawn(argv)?;
+    let (bin, args) = resolved.split_first().ok_or("empty command")?;
     let mut child = Command::new(bin)
         .args(args)
         .stdin(Stdio::null())
@@ -150,11 +224,29 @@ mod tests {
                 DISKMGMT_BIN,
             ]
         );
-        // the session's own authority file is kept; root's is not
-        let e2 = LaunchEnv { xauthority: Some("/run/user/1000/xauth_abc".into()), ..e.clone() };
-        assert!(diskmgmt_command(&e2, u.as_ref()).contains(&"XAUTHORITY=/run/user/1000/xauth_abc".to_string()));
-        let e3 = LaunchEnv { xauthority: Some("/root/.Xauthority".into()), ..e };
+        // an unreadable / missing / root authority file falls back to ~/.Xauthority;
+        // a real file readable by u.uid is kept
+        let e_missing = LaunchEnv { xauthority: Some("/run/user/1000/nonexistent_xauth_abc".into()), ..e.clone() };
+        assert!(diskmgmt_command(&e_missing, u.as_ref()).contains(&"XAUTHORITY=/home/live/.Xauthority".to_string()));
+        let e3 = LaunchEnv { xauthority: Some("/root/.Xauthority".into()), ..e.clone() };
         assert!(diskmgmt_command(&e3, u.as_ref()).contains(&"XAUTHORITY=/home/live/.Xauthority".to_string()));
+
+        // Create a real temp xauthority file owned by current uid and verify readability check
+        let my_uid = unsafe { libc::geteuid() };
+        let tmp_path = std::env::temp_dir().join(format!("nfua-setup-xauth-test-{}", std::process::id()));
+        std::fs::write(&tmp_path, b"xauth").unwrap();
+        let u_me = LiveUser { name: "live".into(), uid: my_uid, home: "/home/live".into() };
+        let e_real = LaunchEnv { xauthority: Some(tmp_path.to_string_lossy().into_owned()), ..e.clone() };
+        assert!(diskmgmt_command(&e_real, Some(&u_me)).contains(&format!("XAUTHORITY={}", tmp_path.display())));
+        // Make it unreadable by other uids (0600) and verify another uid falls back
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+            let u_other = LiveUser { name: "other".into(), uid: my_uid.wrapping_add(12345), home: "/home/other".into() };
+            assert!(diskmgmt_command(&e_real, Some(&u_other)).contains(&"XAUTHORITY=/home/other/.Xauthority".to_string()));
+        }
+        let _ = std::fs::remove_file(&tmp_path);
     }
 
     #[test]

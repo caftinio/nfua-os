@@ -1428,11 +1428,20 @@ pub fn apply_vpn_allow_lan_raw(raw: &mut RawProfile, on: bool) {
     );
 }
 
+/// Outcome of applying VPN DNS leak settings to a profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VpnDnsApplyOutcome {
+    SavedInactive,
+    Reapplied,
+    NeedsReconnect,
+}
+
 pub fn set_vpn_dns_leak(
     client: &mut NmClient,
+    snap: &NetworkSnapshot,
     profile_path: &str,
     on: bool,
-) -> Result<(), NmError> {
+) -> Result<VpnDnsApplyOutcome, NmError> {
     let mut raw = client.get_settings(profile_path)?;
     let id = raw
         .get("connection")
@@ -1447,8 +1456,24 @@ pub fn set_vpn_dns_leak(
     let _ = save_backup(&uuid, &raw);
     apply_vpn_dns_leak_raw(&mut raw, on);
     client.update_profile(profile_path, &raw)?;
+    let is_active = model::find_profile(snap, profile_path)
+        .and_then(|p| p.active.as_ref())
+        .is_some();
+    let outcome = if is_active {
+        if let Some(dev) = model::device_of_profile(snap, profile_path) {
+            match client.reapply(&dev.path) {
+                Ok(()) => VpnDnsApplyOutcome::Reapplied,
+                Err(e) if e.kind == "Refused" => return Err(e),
+                Err(_) => VpnDnsApplyOutcome::NeedsReconnect,
+            }
+        } else {
+            VpnDnsApplyOutcome::NeedsReconnect
+        }
+    } else {
+        VpnDnsApplyOutcome::SavedInactive
+    };
     log_change("vpn dns-leak", &id, if on { "on" } else { "off" }, "");
-    Ok(())
+    Ok(outcome)
 }
 
 pub fn set_vpn_allow_lan(
@@ -1760,6 +1785,131 @@ pub fn vpn_import_file(file: &str) -> Result<String, String> {
     }
 }
 
+fn is_safe_iface_name(iface: &str) -> bool {
+    let t = iface.trim();
+    !t.is_empty()
+        && t.len() <= 32
+        && !t.starts_with('-')
+        && !t.contains('/')
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// Disconnect a USB-tethered interface via `nmcli device disconnect <iface>` (gated).
+pub fn usb_tether_disconnect(iface: &str) -> Result<(), NmError> {
+    if let Some(why) = gate::gate() {
+        return Err(NmError::new("Refused", why));
+    }
+    let iface = iface.trim();
+    if !is_safe_iface_name(iface) {
+        return Err(NmError::new("Invalid", format!("Invalid interface name: {iface}")));
+    }
+    let out = Command::new("nmcli")
+        .args(["device", "disconnect", iface])
+        .output()
+        .map_err(|e| NmError::new("Failed", format!("Could not run nmcli: {e}")))?;
+    if out.status.success() {
+        log_change("usb tether disconnect", iface, "disconnected", "");
+        Ok(())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let msg = if err.is_empty() {
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        } else {
+            err
+        };
+        log_change("usb tether disconnect", iface, "failed", &msg);
+        Err(NmError::new(
+            "Failed",
+            if msg.is_empty() {
+                format!("Failed to disconnect {iface}.")
+            } else {
+                msg
+            },
+        ))
+    }
+}
+
+/// Connect a USB-tethered interface via `nmcli device connect <iface>` (gated).
+pub fn usb_tether_connect(iface: &str) -> Result<(), NmError> {
+    if let Some(why) = gate::gate() {
+        return Err(NmError::new("Refused", why));
+    }
+    let iface = iface.trim();
+    if !is_safe_iface_name(iface) {
+        return Err(NmError::new("Invalid", format!("Invalid interface name: {iface}")));
+    }
+    let out = Command::new("nmcli")
+        .args(["device", "connect", iface])
+        .output()
+        .map_err(|e| NmError::new("Failed", format!("Could not run nmcli: {e}")))?;
+    if out.status.success() {
+        log_change("usb tether connect", iface, "connected", "");
+        Ok(())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let msg = if err.is_empty() {
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        } else {
+            err
+        };
+        log_change("usb tether connect", iface, "failed", &msg);
+        Err(NmError::new(
+            "Failed",
+            if msg.is_empty() {
+                format!("Failed to connect {iface}.")
+            } else {
+                msg
+            },
+        ))
+    }
+}
+
+/// Initiate iPhone USB trust pairing via `idevicepair pair` (gated).
+/// Reports cleanly if `libimobiledevice-utils` is not installed.
+pub fn usb_trust_iphone() -> Result<String, NmError> {
+    if let Some(why) = gate::gate() {
+        return Err(NmError::new("Refused", why));
+    }
+    let out = match Command::new("idevicepair").arg("pair").output() {
+        Ok(o) => o,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(NmError::new(
+                "NotInstalled",
+                "libimobiledevice-utils (idevicepair) is not installed. Install it to pair an iPhone over USB.",
+            ));
+        }
+        Err(e) => {
+            return Err(NmError::new(
+                "Failed",
+                format!("Could not run idevicepair: {e}"),
+            ));
+        }
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if out.status.success() {
+        let msg = if stdout.is_empty() {
+            "iPhone paired. Turn on Personal Hotspot to connect.".to_string()
+        } else {
+            stdout
+        };
+        log_change("usb trust iphone", "idevicepair", "paired", &msg);
+        Ok(msg)
+    } else {
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        log_change("usb trust iphone", "idevicepair", "failed", &detail);
+        Err(NmError::new(
+            "Failed",
+            if detail.is_empty() {
+                "iPhone pairing failed. Unlock your iPhone, tap Trust, and try again.".to_string()
+            } else {
+                detail
+            },
+        ))
+    }
+}
+
 pub fn kill_switch_state(client: &mut NmClient) -> KillSwitchState {
     const FW_BUS: &str = "io.github.nfuaos.Firewall1";
     const FW_OBJ: &str = "/io/github/nfuaos/Firewall1";
@@ -1769,14 +1919,14 @@ pub fn kill_switch_state(client: &mut NmClient) -> KillSwitchState {
     }
     let mut ks = KillSwitchState {
         available: true,
-        allow_lan: true,
+        allow_lan: false,
         ..Default::default()
     };
     if let Ok(raw) = client.call_service_str(FW_BUS, FW_OBJ, FW_IFACE, "GetVpnKillSwitch", None, false)
     {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
             ks.active = v.get("active").and_then(|x| x.as_bool()).unwrap_or(false);
-            ks.allow_lan = v.get("allow_lan").and_then(|x| x.as_bool()).unwrap_or(true);
+            ks.allow_lan = v.get("allow_lan").and_then(|x| x.as_bool()).unwrap_or(false);
             ks.vpn_name = v
                 .get("vpn_name")
                 .and_then(|x| x.as_str())

@@ -429,6 +429,265 @@ impl Default for EventStore {
     }
 }
 
+/// True when a journal field name carries full process environment or credential blobs.
+pub fn is_redacted_field_name(key: &str) -> bool {
+    let up = key.trim().to_ascii_uppercase();
+    up == "COREDUMP_ENVIRON" || up.ends_with("_ENVIRON") || up == "ENVIRON"
+}
+
+fn is_tok_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+' | b'/' | b'=')
+}
+
+fn is_b64url_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+/// Redact PEM private keys, JWTs, Bearer/Basic auth headers, known API tokens,
+/// credentialed URLs, and key=value password/secret/token patterns from event text.
+pub fn redact_secrets(input: &str) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    // 1. Strip PEM private key blocks first (multi-line).
+    let mut text = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(begin_pos) = rest.find("-----BEGIN ") {
+        let after_begin = &rest[begin_pos..];
+        let header_end = after_begin.find("-----").map(|i| i + 5).unwrap_or(0);
+        let second_dash = after_begin[header_end..].find("-----");
+        if let Some(end_hdr) = second_dash {
+            let hdr = &after_begin[..header_end + end_hdr + 5];
+            if hdr.contains("PRIVATE KEY") {
+                text.push_str(&rest[..begin_pos]);
+                text.push_str("[REDACTED_PEM_KEY]");
+                let body = &after_begin[hdr.len()..];
+                if let Some(end_idx) = body.find("-----END ") {
+                    let tail = &body[end_idx..];
+                    if let Some(close_rel) = tail[9..].find("-----") {
+                        rest = &tail[9 + close_rel + 5..];
+                    } else {
+                        rest = "";
+                    }
+                } else {
+                    rest = "";
+                }
+                continue;
+            }
+        }
+        text.push_str(&rest[..begin_pos + 11]);
+        rest = &rest[begin_pos + 11..];
+    }
+    text.push_str(rest);
+
+    // 2. Redact JWTs (`eyJ... . eyJ... . ...`).
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"eyJ") {
+            let mut j = i;
+            let mut dots = 0usize;
+            let mut seg_lens = [0usize; 3];
+            let mut valid = true;
+            while j < bytes.len() {
+                if bytes[j] == b'.' {
+                    if dots >= 2 || seg_lens[dots] < 8 {
+                        valid = false;
+                        break;
+                    }
+                    dots += 1;
+                    j += 1;
+                    if dots == 1 && !bytes[j..].starts_with(b"eyJ") {
+                        valid = false;
+                        break;
+                    }
+                } else if is_b64url_byte(bytes[j]) {
+                    seg_lens[dots] += 1;
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if valid && dots == 2 && seg_lens[2] >= 8 {
+                out.push_str("[REDACTED_JWT]");
+                i = j;
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    // 3. Redact known API token prefixes, Bearer/Basic auth headers, credentialed URLs,
+    // and key=value password/secret/token pairs line-by-line.
+    // Split into halves so LTO `.rodata` packing never coalesces adjacent prefixes into
+    // a false-positive token run (e.g. `xoxb-xoxp-xoxa-...`).
+    const TOKEN_PREFIX_PARTS: &[(&str, &str)] = &[
+        ("github_", "pat_"), ("gh", "p_"), ("gh", "o_"), ("gh", "u_"), ("gh", "s_"), ("gh", "r_"), ("gl", "pat-"),
+        ("sk_", "live_"), ("sk_", "test_"), ("pk_", "live_"), ("sk", "-"), ("AK", "IA"), ("AS", "IA"), ("AI", "za"),
+        ("hf", "_"), ("npm", "_"), ("pypi", "-"), ("xox", "b-"), ("xox", "p-"), ("xox", "a-"), ("xox", "r-"), ("xox", "s-"),
+    ];
+    const SECRET_KV_KEYS: &[&str] = &[
+        "RESTIC_PASSWORD", "PASSWORD", "PASSWD", "PASSPHRASE", "CLIENT_SECRET",
+        "API_KEY", "APIKEY", "ACCESS_TOKEN", "REFRESH_TOKEN", "AUTH_TOKEN",
+        "PRIVATE_KEY", "DB_PASS", "MYSQL_PWD", "SECRET_KEY", "SECRET", "TOKEN",
+    ];
+
+    let mut final_lines: Vec<String> = Vec::new();
+    for line in out.split('\n') {
+        let mut s = line.to_string();
+
+        // Credentialed URLs: scheme://user:pass@host
+        let mut url_out = String::with_capacity(s.len());
+        let mut u_rest = s.as_str();
+        while let Some(pos) = u_rest.find("://") {
+            url_out.push_str(&u_rest[..pos + 3]);
+            let after = &u_rest[pos + 3..];
+            let end = after
+                .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')' | ']'))
+                .unwrap_or(after.len());
+            let auth_host = &after[..end];
+            if let Some(at) = auth_host.rfind('@') {
+                let creds = &auth_host[..at];
+                if let Some(colon) = creds.find(':') {
+                    url_out.push_str(&creds[..colon + 1]);
+                    url_out.push_str("[REDACTED]");
+                    url_out.push_str(&auth_host[at..]);
+                } else {
+                    url_out.push_str(auth_host);
+                }
+            } else {
+                url_out.push_str(auth_host);
+            }
+            u_rest = &after[end..];
+        }
+        url_out.push_str(u_rest);
+        s = url_out;
+
+        // Bearer / Basic <token>
+        for scheme in ["Bearer ", "bearer ", "BEARER ", "Basic ", "basic ", "BASIC "] {
+            let mut b_out = String::with_capacity(s.len());
+            let mut b_rest = s.as_str();
+            while let Some(pos) = b_rest.find(scheme) {
+                b_out.push_str(&b_rest[..pos + scheme.len()]);
+                let after = &b_rest[pos + scheme.len()..];
+                let tok_len = after
+                    .bytes()
+                    .take_while(|&b| is_tok_byte(b))
+                    .count();
+                if tok_len >= 8 {
+                    b_out.push_str("[REDACTED]");
+                    b_rest = &after[tok_len..];
+                } else {
+                    b_rest = after;
+                }
+            }
+            b_out.push_str(b_rest);
+            s = b_out;
+        }
+
+        // Known API token prefixes
+        for &(p0, p1) in TOKEN_PREFIX_PARTS {
+            let mut pref_buf = [0u8; 16];
+            pref_buf[..p0.len()].copy_from_slice(p0.as_bytes());
+            pref_buf[p0.len()..p0.len() + p1.len()].copy_from_slice(p1.as_bytes());
+            let pref = std::str::from_utf8(&pref_buf[..p0.len() + p1.len()]).unwrap_or("");
+            let mut t_out = String::with_capacity(s.len());
+            let mut t_rest = s.as_str();
+            while let Some(pos) = t_rest.find(pref) {
+                let before_ok = pos == 0
+                    || !t_rest.as_bytes()[pos - 1].is_ascii_alphanumeric();
+                let after = &t_rest[pos + pref.len()..];
+                let tail_len = after
+                    .bytes()
+                    .take_while(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                    .count();
+                if before_ok && tail_len >= 8 {
+                    t_out.push_str(&t_rest[..pos]);
+                    t_out.push_str("[REDACTED_TOKEN]");
+                    t_rest = &after[tail_len..];
+                } else {
+                    t_out.push_str(&t_rest[..pos + pref.len()]);
+                    t_rest = after;
+                }
+            }
+            t_out.push_str(t_rest);
+            s = t_out;
+        }
+
+        // Key=Value / Key: Value secret assignments
+        let mut kv_out = String::with_capacity(s.len());
+        let sb = s.as_bytes();
+        let mut k = 0usize;
+        while k < sb.len() {
+            let mut matched = false;
+            if sb[k].is_ascii_alphabetic() || sb[k] == b'_' {
+                let prev_ok = k == 0 || !(sb[k - 1].is_ascii_alphanumeric() || sb[k - 1] == b'_');
+                if prev_ok {
+                    let mut kend = k;
+                    while kend < sb.len() && (sb[kend].is_ascii_alphanumeric() || sb[kend] == b'_' || sb[kend] == b'-') {
+                        kend += 1;
+                    }
+                    let key_up = s[k..kend].to_ascii_uppercase().replace('-', "_");
+                    if SECRET_KV_KEYS.iter().any(|sk| key_up == *sk || key_up.ends_with(&format!("_{sk}"))) {
+                        let mut sep = kend;
+                        while sep < sb.len() && sb[sep] == b' ' {
+                            sep += 1;
+                        }
+                        if sep < sb.len() && (sb[sep] == b'=' || sb[sep] == b':') {
+                            let mut val_start = sep + 1;
+                            while val_start < sb.len() && sb[val_start] == b' ' {
+                                val_start += 1;
+                            }
+                            if val_start < sb.len() {
+                                let quote = matches!(sb[val_start], b'"' | b'\'');
+                                let qchar = sb[val_start];
+                                let mut val_end = if quote { val_start + 1 } else { val_start };
+                                while val_end < sb.len() {
+                                    if quote {
+                                        if sb[val_end] == qchar {
+                                            val_end += 1;
+                                            break;
+                                        }
+                                    } else if sb[val_end].is_ascii_whitespace()
+                                        || matches!(sb[val_end], b',' | b';' | b'&' | b')' | b']' | b'}')
+                                    {
+                                        break;
+                                    }
+                                    val_end += 1;
+                                }
+                                let raw_val = &s[val_start..val_end];
+                                if !raw_val.is_empty() && !raw_val.starts_with("[REDACTED") {
+                                    kv_out.push_str(&s[k..val_start]);
+                                    if quote {
+                                        kv_out.push(qchar as char);
+                                        kv_out.push_str("[REDACTED]");
+                                        kv_out.push(qchar as char);
+                                    } else {
+                                        kv_out.push_str("[REDACTED]");
+                                    }
+                                    k = val_end;
+                                    matched = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !matched {
+                let ch = s[k..].chars().next().unwrap();
+                kv_out.push(ch);
+                k += ch.len_utf8();
+            }
+        }
+
+        final_lines.push(kv_out);
+    }
+    final_lines.join("\n")
+}
+
 impl EventStore {
     pub fn new() -> Self {
         Self::with_cap(MAX_STORE_EVENTS)
@@ -529,12 +788,16 @@ impl EventStore {
             format!("Computer:      {host_disp}"),
             format!("Process:       {}", self.process_str(idx)),
             "Description:".to_string(),
-            ev.message.clone(),
+            redact_secrets(&ev.message),
         ];
         if !ev.fields.is_empty() {
             out.push("Event Fields:".to_string());
             for (k, v) in &ev.fields {
-                out.push(format!("  {k}={v}"));
+                if is_redacted_field_name(k) {
+                    out.push(format!("  {k}=[REDACTED: process environment]"));
+                } else {
+                    out.push(format!("  {k}={}", redact_secrets(v)));
+                }
             }
         }
         out.join("\n")
@@ -543,10 +806,20 @@ impl EventStore {
     pub fn fields_for(&self, idx: usize) -> Vec<(String, String)> {
         let ev = &self.events[idx];
         if !ev.fields.is_empty() {
-            return ev.fields.clone();
+            return ev
+                .fields
+                .iter()
+                .map(|(k, v)| {
+                    if is_redacted_field_name(k) {
+                        (k.clone(), "[REDACTED: process environment]".to_string())
+                    } else {
+                        (k.clone(), redact_secrets(v))
+                    }
+                })
+                .collect();
         }
         let mut out: Vec<(String, String)> = vec![
-            ("MESSAGE".into(), ev.message.clone()),
+            ("MESSAGE".into(), redact_secrets(&ev.message)),
             ("PRIORITY".into(), ev.prio.to_string()),
             ("SYSLOG_IDENTIFIER".into(), self.source(idx).to_string()),
             ("__REALTIME_TIMESTAMP".into(), ev.rt_usec.to_string()),
@@ -1424,6 +1697,7 @@ pub fn parse_json_event(line: &str, keep_all_fields: bool) -> Option<RawEvent> {
         )
     };
 
+    let message = redact_secrets(&message);
     let mut fields = Vec::new();
     if keep_all_fields {
         fields.reserve(obj.len().min(32));
@@ -1431,18 +1705,26 @@ pub fn parse_json_event(line: &str, keep_all_fields: bool) -> Option<RawEvent> {
             if k == "fields" {
                 if let Some(sub) = val.as_object() {
                     for (sk, sv) in sub {
+                        if is_redacted_field_name(sk) {
+                            fields.push((sk.clone(), "[REDACTED: process environment]".to_string()));
+                            continue;
+                        }
                         let s = match sv {
-                            Value::String(st) => st.clone(),
-                            other => other.to_string(),
+                            Value::String(st) => redact_secrets(st),
+                            other => redact_secrets(&other.to_string()),
                         };
                         fields.push((sk.clone(), s));
                     }
                 }
                 continue;
             }
+            if is_redacted_field_name(k) {
+                fields.push((k.clone(), "[REDACTED: process environment]".to_string()));
+                continue;
+            }
             let s = json_field_str(obj, k);
             if !s.is_empty() {
-                fields.push((k.clone(), s));
+                fields.push((k.clone(), redact_secrets(&s)));
             }
         }
         fields.sort_by(|a, b| a.0.cmp(&b.0));
@@ -2639,7 +2921,7 @@ fn export_events_impl(
                     ev.eid,
                     txt_cell(category_name(ev.cat)),
                     txt_cell(&user_name(ev.uid)),
-                    txt_cell(&ev.message)
+                    txt_cell(&redact_secrets(&ev.message))
                 )
                 .map_err(|e| e.to_string())?;
             }
@@ -2657,7 +2939,7 @@ fn export_events_impl(
                     ev.eid,
                     csv_escape(category_name(ev.cat)),
                     csv_escape(&user_name(ev.uid)),
-                    csv_escape(&ev.message),
+                    csv_escape(&redact_secrets(&ev.message)),
                 )
                 .map_err(|e| e.to_string())?;
             }
@@ -2671,7 +2953,7 @@ fn export_events_impl(
                 obj.insert("PRIORITY".into(), json!(ev.prio.to_string()));
                 obj.insert("LEVEL".into(), json!(level_name(ev.level)));
                 obj.insert("SYSLOG_IDENTIFIER".into(), json!(store.source(idx)));
-                obj.insert("MESSAGE".into(), json!(ev.message));
+                obj.insert("MESSAGE".into(), json!(redact_secrets(&ev.message)));
                 obj.insert("EVENT_ID".into(), json!(ev.eid));
                 obj.insert("CATEGORY".into(), json!(category_name(ev.cat)));
                 if ev.uid != NO_UID {
@@ -3458,6 +3740,67 @@ mod tests {
         assert!(body.contains("'=cmd|"));
         assert!(body.contains("'+1+1 @SUM(A1)"));
         assert!(export_events_exclusive(&exp, &[0], &p, false).is_err());
+        let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn redacts_coredump_environ_and_secret_patterns_in_parse_details_and_export() {
+        let raw_line = json!({
+            "__REALTIME_TIMESTAMP": "1764669627000000",
+            "PRIORITY": "3",
+            "SYSLOG_IDENTIFIER": "systemd-coredump",
+            "MESSAGE": "Authorization: Bearer superSecretBearerToken12345 failed for https://alice:topsecret@db.local/app with ghp_1234567890abcdef1234567890 and password=mySecretPass99 and eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            "COREDUMP_ENVIRON": "RESTIC_PASSWORD=ultra-secret-pw\nHOME=/home/user\n",
+            "EXTRA": "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAb3BlbnNzaC1rZXktdjE=\n-----END OPENSSH PRIVATE KEY-----"
+        })
+        .to_string();
+        let ev = parse_json_event(&raw_line, true).unwrap();
+        assert!(!ev.message.contains("superSecretBearerToken12345"));
+        assert!(!ev.message.contains("topsecret"));
+        assert!(!ev.message.contains("ghp_1234567890"));
+        assert!(!ev.message.contains("mySecretPass99"));
+        assert!(!ev.message.contains("SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"));
+        let env_field = ev.fields.iter().find(|(k, _)| k == "COREDUMP_ENVIRON").unwrap();
+        assert!(!env_field.1.contains("ultra-secret-pw"));
+        let extra = ev.fields.iter().find(|(k, _)| k == "EXTRA").unwrap();
+        assert!(!extra.1.contains("AAAAb3BlbnNzaC1rZXktdjE="));
+
+        let mut st = EventStore::new();
+        st.push_raw(ev);
+        let details = st.format_details_text(0, "Application", LogKind::Application);
+        assert!(!details.contains("ultra-secret-pw"));
+        assert!(!details.contains("superSecretBearerToken12345"));
+
+        // Direct unredacted RawEvent still gets redacted by format_details_text & export_events_impl.
+        st.push_raw(RawEvent {
+            rt_usec: 1_764_669_628_000_000,
+            prio: 3,
+            level: ERROR,
+            cat: 0,
+            eid: 9,
+            uid: NO_UID,
+            pid: 5,
+            source: "app".into(),
+            unit: String::new(),
+            comm: String::new(),
+            hostname: String::new(),
+            boot_id: String::new(),
+            transport: String::new(),
+            message_id: String::new(),
+            message: "token=secret_value_xyz Bearer abcdef1234567890".into(),
+            fields: vec![("COREDUMP_ENVIRON".into(), "API_KEY=leak123".into())],
+        });
+        let details2 = st.format_details_text(1, "Application", LogKind::Application);
+        assert!(!details2.contains("secret_value_xyz"));
+        assert!(!details2.contains("abcdef1234567890"));
+        assert!(!details2.contains("leak123"));
+
+        let p = env::temp_dir().join(format!("nfua-ev-redact-{}.json", std::process::id()));
+        let _ = fs::remove_file(&p);
+        export_events_exclusive(&st, &[1], &p, false).unwrap();
+        let body = fs::read_to_string(&p).unwrap();
+        assert!(!body.contains("secret_value_xyz"));
+        assert!(!body.contains("abcdef1234567890"));
         let _ = fs::remove_file(&p);
     }
 }

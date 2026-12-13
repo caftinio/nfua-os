@@ -1029,27 +1029,10 @@ pub fn draw_ui_icon(
             draw_diag_line(surf, x + sz / 6, y + sz / 6, x + sz - sz / 6, y + sz - sz / 6, st, rgb, cl);
         }
         UiIcon::Search => {
-            let r = (sz * 30) / 100;
-            let scx = x + (sz * 42) / 100;
-            let scy = y + (sz * 42) / 100;
-            draw_circle_outline(surf, scx, scy, r, st, rgb, cl);
-            draw_diag_line(
-                surf,
-                scx + (r * 7) / 10,
-                scy + (r * 7) / 10,
-                x + (sz * 85) / 100,
-                y + (sz * 85) / 100,
-                st,
-                rgb,
-                cl,
-            );
+            draw_search_sdf(surf, x, y, sz, rgb, scale, cl);
         }
         UiIcon::Refresh => {
-            let r = (sz * 38) / 100;
-            draw_circle_outline(surf, cx, cy, r, st, rgb, cl);
-            // Arrow notch at top-right
-            put_rect(surf, cx + r - st * 2, cy - r, st * 3, st);
-            put_rect(surf, cx + r - st, cy - r - st, st, st * 3);
+            draw_refresh_sdf(surf, x, y, sz, rgb, scale, cl);
         }
         UiIcon::Play => {
             draw_play_triangle(surf, cx, cy, (sz * 38) / 100, false, st, rgb, cl);
@@ -1082,6 +1065,203 @@ pub fn draw_ui_icon(
             let s1 = (sz * 58) / 100;
             put_outline(surf, x + sz / 8, y + sz / 8, s1, s1, st);
             put_outline(surf, x + (sz * 32) / 100, y + (sz * 32) / 100, s1, s1, st);
+        }
+    }
+}
+
+#[inline]
+fn blend_px_bgra(surf: &mut ShmSurface, x: i32, y: i32, col: Rgb, alpha: u8) {
+    if alpha == 0 || x < 0 || y < 0 {
+        return;
+    }
+    let w = surf.width() as i32;
+    let h = surf.height() as i32;
+    if x >= w || y >= h {
+        return;
+    }
+    let idx = ((y * w + x) * 4) as usize;
+    let pix = surf.pixels_mut();
+    if idx + 3 >= pix.len() {
+        return;
+    }
+    if alpha == 255 {
+        pix[idx] = col.2;
+        pix[idx + 1] = col.1;
+        pix[idx + 2] = col.0;
+        pix[idx + 3] = 255;
+        return;
+    }
+    let a = alpha as u32;
+    let inv = 255 - a;
+    pix[idx] = ((col.2 as u32 * a + pix[idx] as u32 * inv + 127) / 255) as u8;
+    pix[idx + 1] = ((col.1 as u32 * a + pix[idx + 1] as u32 * inv + 127) / 255) as u8;
+    pix[idx + 2] = ((col.0 as u32 * a + pix[idx + 2] as u32 * inv + 127) / 255) as u8;
+    pix[idx + 3] = 255;
+}
+
+/// Exact Euclidean distance from `(px, py)` to the line segment `(ax, ay)-(bx, by)`.
+#[inline]
+fn sdf_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let dx = bx - ax;
+    let dy = by - ay;
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 1e-6 {
+        (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (px - (ax + dx * t)).hypot(py - (ay + dy * t))
+}
+
+/// Exact signed distance from `(px, py)` to a filled triangle `(v0, v1, v2)` (negative inside).
+#[inline]
+fn sdf_triangle(
+    px: f32,
+    py: f32,
+    v0: (f32, f32),
+    v1: (f32, f32),
+    v2: (f32, f32),
+) -> f32 {
+    let d0 = sdf_segment(px, py, v0.0, v0.1, v1.0, v1.1);
+    let d1 = sdf_segment(px, py, v1.0, v1.1, v2.0, v2.1);
+    let d2 = sdf_segment(px, py, v2.0, v2.1, v0.0, v0.1);
+    let dist = d0.min(d1).min(d2);
+    let c0 = (v1.0 - v0.0) * (py - v0.1) - (v1.1 - v0.1) * (px - v0.0);
+    let c1 = (v2.0 - v1.0) * (py - v1.1) - (v2.1 - v1.1) * (px - v1.0);
+    let c2 = (v0.0 - v2.0) * (py - v2.1) - (v0.1 - v2.1) * (px - v2.0);
+    let inside = (c0 >= 0.0 && c1 >= 0.0 && c2 >= 0.0) || (c0 <= 0.0 && c1 <= 0.0 && c2 <= 0.0);
+    if inside { -dist } else { dist }
+}
+
+/// Exact distance from `(px, py)` to a clockwise circular arc starting at `start_ang`
+/// and sweeping `sweep` radians (`0 < sweep < TAU`), yielding circular round end-caps.
+#[inline]
+fn sdf_arc(
+    px: f32,
+    py: f32,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    start_ang: f32,
+    sweep: f32,
+) -> f32 {
+    let dx = px - cx;
+    let dy = py - cy;
+    let mut rel = (dy.atan2(dx) - start_ang) % std::f32::consts::TAU;
+    if rel < 0.0 {
+        rel += std::f32::consts::TAU;
+    }
+    if rel <= sweep {
+        (dx.hypot(dy) - r).abs()
+    } else {
+        let sx = cx + r * start_ang.cos();
+        let sy = cy + r * start_ang.sin();
+        let end_ang = start_ang + sweep;
+        let ex = cx + r * end_ang.cos();
+        let ey = cy + r * end_ang.sin();
+        (px - sx).hypot(py - sy).min((px - ex).hypot(py - ey))
+    }
+}
+
+/// Subpixel anti-aliased union-SDF clockwise 282-degree circular refresh arrow
+/// with round end-caps and a crisp tangent-aligned filled triangular arrowhead.
+#[allow(clippy::too_many_arguments)]
+fn draw_refresh_sdf(
+    surf: &mut ShmSurface,
+    x: i32,
+    y: i32,
+    sz: i32,
+    rgb: Rgb,
+    scale: f32,
+    cl: ClipRect,
+) {
+    let fr = (sz as f32 * 0.31).max(2.5);
+    let half_t = (scale * 0.85).max(0.68);
+    let fcx = x as f32 + sz as f32 * 0.5;
+    let fcy = y as f32 + sz as f32 * 0.5;
+    // Clockwise 282-degree arc from ~+29 deg (4 o'clock) to ~-49 deg (1:30 o'clock),
+    // leaving a crisp gap at the right/top-right with the arrowhead pointing along the clockwise tangent.
+    let start_ang = 0.50_f32;
+    let sweep = 4.92_f32;
+    let end_ang = start_ang + sweep;
+    let tip_x = fcx + fr * end_ang.cos();
+    let tip_y = fcy + fr * end_ang.sin();
+    // Unit clockwise tangent and outward radial normal at arc end
+    let tx = -end_ang.sin();
+    let ty = end_ang.cos();
+    let nx = end_ang.cos();
+    let ny = end_ang.sin();
+    let head_len = (fr * 0.54).max(2.6);
+    let head_half_w = (fr * 0.34).max(1.8);
+    let v0 = (tip_x + tx * (head_len * 0.62), tip_y + ty * (head_len * 0.62));
+    let v1 = (
+        tip_x - tx * (head_len * 0.38) - nx * head_half_w,
+        tip_y - ty * (head_len * 0.38) - ny * head_half_w,
+    );
+    let v2 = (
+        tip_x - tx * (head_len * 0.38) + nx * head_half_w,
+        tip_y - ty * (head_len * 0.38) + ny * head_half_w,
+    );
+
+    let min_x = x.max(cl.x0);
+    let max_x = (x + sz).min(cl.x1);
+    let min_y = y.max(cl.y0);
+    let max_y = (y + sz).min(cl.y1);
+    for py in min_y..max_y {
+        let fy = py as f32 + 0.5;
+        for px in min_x..max_x {
+            let fx = px as f32 + 0.5;
+            let d_arc = sdf_arc(fx, fy, fcx, fcy, fr, start_ang, sweep) - half_t;
+            let d_tri = sdf_triangle(fx, fy, v0, v1, v2);
+            let d = d_arc.min(d_tri);
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov > 0.004 {
+                blend_px_bgra(surf, px, py, rgb, (cov * 255.0).round() as u8);
+            }
+        }
+    }
+}
+
+/// Subpixel anti-aliased union-SDF magnifying glass (circular ring + 45-degree capsule handle).
+#[allow(clippy::too_many_arguments)]
+fn draw_search_sdf(
+    surf: &mut ShmSurface,
+    x: i32,
+    y: i32,
+    sz: i32,
+    rgb: Rgb,
+    scale: f32,
+    cl: ClipRect,
+) {
+    let fr = (sz as f32 * 0.31).max(2.5);
+    let half_t = (scale * 0.85).max(0.68);
+    let rad = fr * 0.88;
+    let fcx = x as f32 + sz as f32 * 0.5;
+    let fcy = y as f32 + sz as f32 * 0.5;
+    let ocx = fcx - fr * 0.24;
+    let ocy = fcy - fr * 0.24;
+    let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+    let hx0 = ocx + rad * inv_sqrt2;
+    let hy0 = ocy + rad * inv_sqrt2;
+    let handle_len = fr * 0.92;
+    let hx1 = hx0 + handle_len * inv_sqrt2;
+    let hy1 = hy0 + handle_len * inv_sqrt2;
+
+    let min_x = x.max(cl.x0);
+    let max_x = (x + sz).min(cl.x1);
+    let min_y = y.max(cl.y0);
+    let max_y = (y + sz).min(cl.y1);
+    for py in min_y..max_y {
+        let fy = py as f32 + 0.5;
+        for px in min_x..max_x {
+            let fx = px as f32 + 0.5;
+            let d_ring = ((fx - ocx).hypot(fy - ocy) - rad).abs() - half_t;
+            let d_handle = sdf_segment(fx, fy, hx0, hy0, hx1, hy1) - half_t;
+            let d = d_ring.min(d_handle);
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov > 0.004 {
+                blend_px_bgra(surf, px, py, rgb, (cov * 255.0).round() as u8);
+            }
         }
     }
 }
@@ -1654,5 +1834,66 @@ mod tests {
         // Center (50, 50) must be tinted brighter than background!
         let c_off = (50 * 100 + 50) * 4;
         assert!(px[c_off] > 21, "center blue channel should be glowing");
+    }
+
+    #[test]
+    fn sdf_refresh_and_search_icons_render_antialiased_inside_bounds() {
+        let bg = (10u8, 14u8, 21u8);
+        let fg = (230u8, 238u8, 248u8);
+        for (scale, sz) in [(1.0f32, 18i32), (2.0f32, 36i32)] {
+            for icon in [UiIcon::Refresh, UiIcon::Search] {
+                let mut surf = ShmSurface::new_offscreen(80, 80);
+                surf.clear(bg);
+                let clip = ClipRect::full(&surf);
+                let ox = 20;
+                let oy = 20;
+                draw_ui_icon(&mut surf, icon, ox, oy, sz, fg, scale, clip);
+
+                let px = surf.pixels();
+                let mut core_count = 0usize;
+                let mut aa_count = 0usize;
+                for py in 0..80 {
+                    for pxx in 0..80 {
+                        let off = ((py * 80 + pxx) * 4) as usize;
+                        let rgb = (px[off + 2], px[off + 1], px[off]);
+                        let inside = pxx >= ox && pxx < ox + sz && py >= oy && py < oy + sz;
+                        if !inside {
+                            assert_eq!(
+                                rgb, bg,
+                                "pixel ({pxx},{py}) outside bounding box for {icon:?} scale={scale}"
+                            );
+                        } else if rgb == fg {
+                            core_count += 1;
+                        } else if rgb != bg {
+                            // Anti-aliased fractional coverage pixel strictly between bg and fg
+                            assert!(rgb.0 >= bg.0 && rgb.0 <= fg.0);
+                            assert!(rgb.1 >= bg.1 && rgb.1 <= fg.1);
+                            assert!(rgb.2 >= bg.2 && rgb.2 <= fg.2);
+                            aa_count += 1;
+                        }
+                    }
+                }
+                assert!(
+                    core_count >= 12,
+                    "expected solid core pixels for {icon:?} scale={scale}, got {core_count}"
+                );
+                assert!(
+                    aa_count >= 12,
+                    "expected subpixel anti-aliased edge pixels for {icon:?} scale={scale}, got {aa_count}"
+                );
+
+                // For Refresh specifically, verify the 3 o'clock arc gap (no closed circle!)
+                if matches!(icon, UiIcon::Refresh) {
+                    let gap_x = ox + sz / 2 + ((sz as f32 * 0.31).round() as i32);
+                    let gap_y = oy + sz / 2 + ((sz as f32 * 0.04).round() as i32);
+                    let off = ((gap_y * 80 + gap_x) * 4) as usize;
+                    let gap_rgb = (px[off + 2], px[off + 1], px[off]);
+                    assert_eq!(
+                        gap_rgb, bg,
+                        "expected open clockwise arc gap at 3 o'clock for Refresh scale={scale}, got {gap_rgb:?}"
+                    );
+                }
+            }
+        }
     }
 }

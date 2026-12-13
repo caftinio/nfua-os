@@ -6,7 +6,7 @@
 //! - All CLI flags (`--printers`, `--list [--json]`, `--plan`, `--watch [--once]`,
 //!   `--status`, `--get`, `--set`, `--do refresh`, `--keys`, `--quit`, `--standalone`)
 //! - Dark & Light shell themes, 100–200% HiDPI zero-flicker MIT-SHM rendering
-//! - Fail-closed `CLAUDE*` / harness / `$NFUA_DEVICES_READONLY` safety gates
+//! - Fail-closed agent-session / harness / `$NFUA_DEVICES_READONLY` safety gates
 
 mod actions;
 mod cups;

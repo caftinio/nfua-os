@@ -114,13 +114,26 @@ impl Item {
     }
 }
 
+/// One open confirmation at a time: the size difference between the variants does not matter.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone)]
+pub enum ConfirmKind {
+    Process {
+        row: Row,
+        has_group: bool,
+        no_end: bool,
+    },
+    Action {
+        button_id: &'static str,
+        button_label: &'static str,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct ConfirmState {
-    pub row: Row,
+    pub kind: ConfirmKind,
     pub title: String,
     pub lines: Vec<String>,
-    pub has_group: bool,
-    pub no_end: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -147,6 +160,8 @@ pub struct Model {
     pub pressed: Option<String>,
     pub mods: HashSet<u32>,
     pub footer: bool,
+    /// "Switch user" can work (display manager probe said yes). Disabled until then.
+    pub switch_ok: bool,
 }
 
 impl Model {
@@ -174,6 +189,7 @@ impl Model {
             pressed: None,
             mods: HashSet::new(),
             footer: true,
+            switch_ok: false,
         };
         m.reset();
         m
@@ -339,14 +355,25 @@ impl Model {
             if let Some(ref c) = self.confirm {
                 let bh = self.px(36);
                 let gap = self.px(12);
-                let mut ids: Vec<(&str, &str)> = vec![
-                    ("confirm:end", "End task"),
-                    ("confirm:force", "Force kill"),
-                ];
-                if c.has_group {
-                    ids.push(("confirm:game", "Kill game"));
+                let mut ids: Vec<(&str, &str, bool)> = Vec::new();
+                match &c.kind {
+                    ConfirmKind::Process {
+                        has_group, no_end, ..
+                    } => {
+                        ids.push(("confirm:end", "End task", !*no_end));
+                        ids.push(("confirm:force", "Force kill", true));
+                        if *has_group {
+                            ids.push(("confirm:game", "Kill game", true));
+                        }
+                    }
+                    ConfirmKind::Action {
+                        button_id,
+                        button_label,
+                    } => {
+                        ids.push((button_id, button_label, true));
+                    }
                 }
-                ids.push(("confirm:cancel", "Cancel"));
+                ids.push(("confirm:cancel", "Cancel", true));
                 let bw = if i18n::current_locale() == "en" {
                     self.px(140)
                 } else {
@@ -356,14 +383,14 @@ impl Model {
                 let total = (ids.len() as i32) * bw + ((ids.len() as i32) - 1) * gap;
                 let x = mx + (mw - total) / 2;
                 let y = my + mh / 2 + self.px(40);
-                for (i, (iid, label)) in ids.into_iter().enumerate() {
+                for (i, (iid, label, enabled)) in ids.into_iter().enumerate() {
                     items.push(Item {
                         id: iid.to_string(),
                         kind: "button",
                         rect: (x + (i as i32) * (bw + gap), y, bw, bh),
                         label: i18n::tr(label).to_string(),
                         accel: None,
-                        enabled: !(iid == "confirm:end" && c.no_end),
+                        enabled,
                         row: None,
                     });
                 }
@@ -450,7 +477,7 @@ impl Model {
                 rect,
                 label: i18n::tr(label).to_string(),
                 accel: acc,
-                enabled: true,
+                enabled: iid != "switch" || self.switch_ok,
                 row: None,
             });
         }
@@ -678,16 +705,16 @@ impl Model {
         self.focus_visible = true;
     }
 
-    /// Switch to the confirm page for `cf`, focusing `primary`. Clears any status line
-    /// left by an earlier action: a stale "no process was signalled" / "Could not start"
-    /// under the new question read as if the pending choice had already run.
-    pub fn open_confirm(&mut self, cf: ConfirmState, primary: &str) {
+    /// Switch to the confirm page for `cf`, defaulting focus to `confirm:cancel` (safe `No`
+    /// default so accidental Enter/Space never confirms a destructive action). Clears any status
+    /// line left by an earlier action.
+    pub fn open_confirm(&mut self, cf: ConfirmState, _primary: &str) {
         self.confirm = Some(cf);
         self.page = "confirm";
         self.power_open = false;
         self.hover = None;
         self.status.clear();
-        self.focus_to(primary, true);
+        self.focus_to("confirm:cancel", true);
     }
 
     pub fn focus_to(&mut self, iid: &str, visible: bool) {
@@ -1139,20 +1166,46 @@ mod tests {
         m.hover = Some("lock".into());
         m.open_confirm(
             ConfirmState {
-                row,
+                kind: ConfirmKind::Process {
+                    row,
+                    has_group: false,
+                    no_end: false,
+                },
                 title: "End Hung App?".into(),
                 lines: vec![],
-                has_group: false,
-                no_end: false,
             },
             "confirm:force",
         );
         assert_eq!(m.page, "confirm");
         assert!(m.status.is_empty());
         assert_eq!(m.hover, None);
-        assert_eq!(m.focus, "confirm:force");
+        assert_eq!(m.focus, "confirm:cancel");
         assert!(m.focus_visible);
         assert!(m.find("confirm:force").is_some());
+        assert!(m.find("confirm:cancel").is_some());
+    }
+
+    #[test]
+    fn test_action_confirm_layout_and_safe_default_focus() {
+        let mut m = Model::new(3840, 2160, 2.0, None);
+        m.open_confirm(
+            ConfirmState {
+                kind: ConfirmKind::Action {
+                    button_id: "confirm:shutdown",
+                    button_label: "Shut down",
+                },
+                title: "Shut down?".into(),
+                lines: vec!["All open apps will be closed.".into()],
+            },
+            "confirm:shutdown",
+        );
+        assert_eq!(m.page, "confirm");
+        assert_eq!(m.focus, "confirm:cancel");
+        assert!(m.find("confirm:shutdown").is_some());
+        assert!(m.find("confirm:cancel").is_some());
+        assert!(m.find("confirm:end").is_none());
+        // Pressing Enter immediately activates safe Cancel, not Shut down.
+        assert_eq!(m.key(XK_RETURN, true), Some("confirm:cancel".to_string()));
     }
 
     #[test]

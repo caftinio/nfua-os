@@ -136,6 +136,8 @@ pub struct Painter<'a> {
     pub modern: bool,
     /// Pointer position (logical), for hover.
     pub pointer: Option<(f32, f32)>,
+    /// Pointer position where primary mouse button was pressed (logical), for pressed highlight.
+    pub pressed: Option<(f32, f32)>,
     /// Clip of the drawing (logical): `None` = whole window.
     pub clip_y: Option<(i32, i32)>,
 }
@@ -165,6 +167,10 @@ impl<'a> Painter<'a> {
 
     pub fn hovered(&self, r: Rect) -> bool {
         self.pointer.is_some_and(|(x, y)| r.contains(x, y))
+    }
+
+    pub fn is_pressed(&self, r: Rect) -> bool {
+        self.pressed.is_some_and(|(x, y)| r.contains(x, y)) && self.hovered(r)
     }
 
     pub fn fill(&mut self, x: i32, y: i32, w: i32, h: i32, c: Rgb) {
@@ -374,6 +380,28 @@ impl<'a> Painter<'a> {
         self.draw(x, cy, t, size, Self::role(bold), c, max_w)
     }
 
+    /// Text vertically centred on `cy`, hard-clipped to `max_w` without adding an ellipsis (for
+    /// active text inputs so caret & mouse coordinates map 1:1 to rendered glyph widths).
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_clipped(&mut self, x: f32, cy: f32, t: &str, size: f32, bold: bool, c: Rgb, max_w: f32) -> f32 {
+        if t.is_empty() {
+            return 0.0;
+        }
+        if let Some((y0, y1)) = self.clip_y {
+            if cy < y0 as f32 || cy > y1 as f32 {
+                return 0.0;
+            }
+        }
+        let role = Self::role(bold);
+        let (asc, desc, _) = self.text.line_metrics(size, self.s, role);
+        let base = (cy * self.s).round() as i32 + (asc - desc) / 2;
+        let ox = (x * self.s).round() as i32;
+        let maxp = ((max_w * self.s).round() as i32).max(1);
+        let clip = ox + maxp + 1;
+        let w = self.surf.draw_text(self.text, ox, base, clip, t, size, self.s, role, c);
+        w as f32 / self.s
+    }
+
     pub fn mono(&mut self, x: f32, cy: f32, t: &str, size: f32, c: Rgb, max_w: f32) -> f32 {
         self.draw(x, cy, t, size, FontRole::Mono, c, max_w)
     }
@@ -381,10 +409,16 @@ impl<'a> Painter<'a> {
     /// Text centred in `r` with inner horizontal padding so long labels never touch borders.
     pub fn text_center(&mut self, r: Rect, t: &str, size: f32, bold: bool, c: Rgb) {
         let pad = 8.0_f32.min((r.w as f32 * 0.15).max(0.0));
-        let avail = (r.w as f32 - pad * 2.0).max(1.0);
+        self.text_center_pad(r, t, size, bold, c, pad);
+    }
+
+    /// Text centred in `r` with explicit horizontal padding `pad` (e.g. `4.0` for compact pills/badges).
+    pub fn text_center_pad(&mut self, r: Rect, t: &str, size: f32, bold: bool, c: Rgb, pad: f32) {
+        let p = pad.max(0.0).min((r.w as f32 * 0.4).max(0.0));
+        let avail = (r.w as f32 - p * 2.0).max(1.0);
         let w = self.text_w(t, size, bold).min(avail);
         self.text(
-            r.x as f32 + pad + (avail - w) / 2.0,
+            r.x as f32 + p + (avail - w) / 2.0,
             r.y as f32 + r.h as f32 / 2.0,
             t,
             size,
@@ -410,22 +444,104 @@ impl<'a> Painter<'a> {
         w
     }
 
-    /// Word-wrap `t` to `max_w`.
-    pub fn wrap(&mut self, t: &str, size: f32, bold: bool, max_w: f32) -> Vec<String> {
+    fn role_w(&mut self, t: &str, size: f32, role: FontRole) -> f32 {
+        self.text.measure_width(t, size, self.s, role) as f32 / self.s
+    }
+
+    /// Push a single unspaced token that exceeds `max_w`, breaking cleanly at UTF-8 char boundaries
+    /// so long paths (`/tmp/...`), UUIDs, and CJK/Thai text never truncate.
+    fn push_long_token(&mut self, token: &str, size: f32, role: FontRole, max_w: f32, lines: &mut Vec<String>, cur: &mut String) {
+        for ch in token.chars() {
+            let prev_len = cur.len();
+            cur.push(ch);
+            if prev_len > 0 && self.role_w(cur, size, role) > max_w {
+                cur.truncate(prev_len);
+                lines.push(std::mem::take(cur));
+                cur.push(ch);
+            }
+        }
+    }
+
+    fn wrap_role(&mut self, t: &str, size: f32, role: FontRole, max_w: f32) -> Vec<String> {
+        let max_w = max_w.max(1.0);
+        if !t.contains('\n') && self.role_w(t, size, role) <= max_w {
+            return vec![t.to_string()];
+        }
         let mut lines = Vec::new();
         for para in t.split('\n') {
             let mut cur = String::new();
             for word in para.split(' ') {
-                let cand = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
-                if self.text_w(&cand, size, bold) <= max_w || cur.is_empty() {
-                    cur = cand;
+                if cur.is_empty() {
+                    if self.role_w(word, size, role) <= max_w {
+                        cur.push_str(word);
+                    } else {
+                        self.push_long_token(word, size, role, max_w, &mut lines, &mut cur);
+                    }
                 } else {
-                    lines.push(std::mem::take(&mut cur));
-                    cur = word.to_string();
+                    let cand = format!("{cur} {word}");
+                    if self.role_w(&cand, size, role) <= max_w {
+                        cur = cand;
+                    } else {
+                        lines.push(std::mem::take(&mut cur));
+                        if self.role_w(word, size, role) <= max_w {
+                            cur.push_str(word);
+                        } else {
+                            self.push_long_token(word, size, role, max_w, &mut lines, &mut cur);
+                        }
+                    }
                 }
             }
             lines.push(cur);
         }
         lines
+    }
+
+    /// Word-wrap `t` to `max_w`, breaking oversized unspaced tokens (paths, UUIDs, CJK) at char boundaries.
+    pub fn wrap(&mut self, t: &str, size: f32, bold: bool, max_w: f32) -> Vec<String> {
+        self.wrap_role(t, size, Self::role(bold), max_w)
+    }
+
+    /// Monospace wrap `t` to `max_w` (for install logs), breaking long unspaced tokens cleanly.
+    pub fn wrap_mono(&mut self, t: &str, size: f32, max_w: f32) -> Vec<String> {
+        self.wrap_role(t, size, FontRole::Mono, max_w)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_breaks_long_paths_and_cjk_without_truncation() {
+        let Some(mut text) = TextEngine::new(None) else { return };
+        let mut surf = ShmSurface::new_offscreen(400, 100);
+        let mut p = Painter {
+            surf: &mut surf,
+            text: &mut text,
+            s: 1.0,
+            pal: Palette::new(false),
+            modern: true,
+            pointer: None,
+            pressed: None,
+            clip_y: None,
+        };
+        let path = "/tmp/nfua-setup-root-0123456789abcdef/usr/lib/firmware/nvidia/595.45.04/gsp_tu10x.bin";
+        let max_w = 180.0;
+        let lines = p.wrap(path, 12.0, false, max_w);
+        assert!(lines.len() >= 3, "long path should wrap across multiple lines, got {lines:?}");
+        assert_eq!(lines.concat(), path, "every character of the path must be preserved");
+        for l in &lines {
+            assert!(p.text_w(l, 12.0, false) <= max_w + 1.0, "wrapped line {l:?} exceeds max_w={max_w}");
+        }
+
+        let prefixed = format!("Failed to write {path}");
+        let lines2 = p.wrap(&prefixed, 12.0, false, max_w);
+        assert!(lines2.len() >= 4, "prefixed long path should wrap cleanly: {lines2:?}");
+        assert!(lines2.join(" ").contains("gsp_tu10x.bin") || lines2.concat().contains("gsp_tu10x.bin"));
+
+        let cjk = "これはスペースを含まない長い日本語のエラーメッセージで文字境界で折り返されます";
+        let cjk_lines = p.wrap(cjk, 12.0, false, 120.0);
+        assert!(cjk_lines.len() >= 2, "unspaced CJK text must wrap across lines: {cjk_lines:?}");
+        assert_eq!(cjk_lines.concat(), cjk, "every CJK character must be preserved");
     }
 }

@@ -1371,9 +1371,29 @@ fn decode_ffmpeg_frame(src: &Path, sz: u32, vf: &str) -> Option<IconPixmap> {
 }
 
 /// One frame (at 1 s, else the first) of `src` through the filter `vf`, as PNG bytes.
+/// Verifies `src` is a regular file (never blocking on FIFOs/devices) and enforces a strict timeout.
 fn ffmpeg_frame_png(src: &Path, vf: &str) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    use std::time::{Duration, Instant};
+
+    // Guard against FIFOs, sockets, and devices before spawning ffmpeg.
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(src)
+        .ok()?;
+    if !f.metadata().ok()?.file_type().is_file() {
+        return None;
+    }
+    drop(f);
+
+    const MAX_THUMB_BYTES: usize = 16 * 1024 * 1024;
+    const FFMPEG_TIMEOUT: Duration = Duration::from_secs(5);
+
     let run_ffmpeg = |seek: &str| -> Option<Vec<u8>> {
-        let out = Command::new("ffmpeg")
+        let mut child = Command::new("ffmpeg")
             .args([
                 "-loglevel",
                 "error",
@@ -1399,12 +1419,58 @@ fn ffmpeg_frame_png(src: &Path, vf: &str) -> Option<Vec<u8>> {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .output()
+            .spawn()
             .ok()?;
-        if !out.status.success() || out.stdout.is_empty() {
+        let mut stdout = child.stdout.take()?;
+        let fd = stdout.as_raw_fd();
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+        let deadline = Instant::now() + FFMPEG_TIMEOUT;
+        let mut out = Vec::new();
+        let mut buf = [0u8; 32 * 1024];
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if out.len() + n > MAX_THUMB_BYTES {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return None;
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        let ok = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st.success(),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+            }
+        };
+        if !ok || out.is_empty() {
             return None;
         }
-        Some(out.stdout)
+        Some(out)
     };
     run_ffmpeg("00:00:01").or_else(|| run_ffmpeg("00:00:00"))
 }

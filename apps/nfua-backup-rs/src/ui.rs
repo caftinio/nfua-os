@@ -153,6 +153,7 @@ pub enum UiHit {
     BtnRestoreOriginal,
     BtnRestoreToFolder,
     BtnRestoreSettingsDate,
+    BtnCancelRestore,
     // Page: Versions
     VersionsSearchInput,
     VersionsSearchClear,
@@ -260,6 +261,8 @@ pub struct AppState {
     pub running_pid: Option<u32>,
     pub child_running: bool,
     pub busy_restore: bool,
+    /// A restore (unpack, plan or copy) runs on a worker and can be cancelled.
+    pub restore_job: bool,
     pub last_message: String,
 
     // Home page
@@ -352,6 +355,7 @@ impl AppState {
             running_pid: None,
             child_running: false,
             busy_restore: false,
+            restore_job: false,
             last_message: String::new(),
             home_scroll: 0,
             home_max_scroll: 0,
@@ -4012,11 +4016,27 @@ fn render_page_restore(
     let b_to = Rect::new(b_orig.x + b_orig.w + btn_gap, by, w_to, btn_h);
     let b_set = Rect::new(b_to.x + b_to.w + btn_gap, by, w_set, btn_h);
 
-    for (rect, label, is_primary, hit) in [
-        (b_orig, orig_lbl, true, UiHit::BtnRestoreOriginal),
-        (b_to, to_lbl, false, UiHit::BtnRestoreToFolder),
-        (b_set, set_lbl, false, UiHit::BtnRestoreSettingsDate),
-    ] {
+    // While a restore runs, its Cancel button takes the place of the three actions.
+    let cancel_lbl = i18n::t(MsgKey::Cancel);
+    let b_cancel = Rect::new(
+        bx,
+        by,
+        (text.measure_width(cancel_lbl, 11.5, scale, FontRole::UiBold) + px(22.0, scale))
+            .max(px(144.0, scale))
+            .min(bw),
+        btn_h,
+    );
+    let row: Vec<(Rect, &str, bool, UiHit)> = if state.restore_job {
+        vec![(b_cancel, cancel_lbl, true, UiHit::BtnCancelRestore)]
+    } else {
+        vec![
+            (b_orig, orig_lbl, true, UiHit::BtnRestoreOriginal),
+            (b_to, to_lbl, false, UiHit::BtnRestoreToFolder),
+            (b_set, set_lbl, false, UiHit::BtnRestoreSettingsDate),
+        ]
+    };
+    for (rect, label, is_primary, hit) in row {
+        let can_mut = can_mut || hit == UiHit::BtnCancelRestore;
         draw_button_sized(
             surf,
             text,
@@ -5029,18 +5049,22 @@ fn draw_text_input_placeholder(
         }
         return;
     }
-    let display = if password_mask {
-        "•".repeat(val.chars().count())
+    let bullets;
+    let display: &str = if password_mask {
+        bullets = "•".repeat(val.chars().count());
+        &bullets
     } else {
-        val.to_string()
+        val
     };
-    let shown = text.elide_right(&display, max_w, 11.5, scale, FontRole::UiRegular);
+    let mut shown = text.elide_right(display, max_w, 11.5, scale, FontRole::UiRegular);
     draw_text_vcenter(surf, text, &shown, tx, r.y, r.h, 11.5, scale, FontRole::UiRegular, pal.field_text);
     if focused {
         let cw = text.measure_width(&shown, 11.5, scale, FontRole::UiRegular);
         let cx = (tx + cw).min(r.x + r.w - px(6.0, scale));
         surf.fill_rect(cx, r.y + px(5.0, scale), b1.max(1), (r.h - px(10.0, scale)).max(4), pal.field_text);
     }
+    // A shown password must not linger in a freed buffer.
+    crate::secret::wipe_string(&mut shown);
 }
 
 #[allow(clippy::too_many_arguments)]

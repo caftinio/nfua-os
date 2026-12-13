@@ -1,5 +1,5 @@
 Package: nfua-os-nvidia
-Version: 26.04~beta5.0
+Version: 26.04~beta10.0
 Architecture: all
 Maintainer: NoobFromUA-YT <358082442+NoobFromUA-YT@users.noreply.github.com>
 Depends: @DEPENDS@

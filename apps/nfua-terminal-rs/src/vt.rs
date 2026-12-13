@@ -1799,7 +1799,6 @@ fn is_url_char(ch: char) -> bool {
 fn is_safe_open_uri(uri: &str) -> bool {
     uri.starts_with("http://")
         || uri.starts_with("https://")
-        || uri.starts_with("file://")
         || uri.starts_with("mailto:")
 }
 
@@ -2342,5 +2341,12 @@ mod tests {
             vt.feed(seq.as_bytes());
             assert_eq!(vt.cwd_uri.as_deref(), Some(format!("file://{host}/tmp").as_str()));
         }
+
+        // Security: OSC 8 must reject file:// URIs (preventing xdg-open execution of local files)
+        assert!(is_safe_open_uri("https://example.com"));
+        assert!(is_safe_open_uri("http://example.com"));
+        assert!(is_safe_open_uri("mailto:user@example.com"));
+        assert!(!is_safe_open_uri("file:///tmp/evil.desktop"));
+        assert!(!is_safe_open_uri("file:///tmp/evil.AppImage"));
     }
 }

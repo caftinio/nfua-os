@@ -23,8 +23,26 @@ use nfua_common_rs::xcursor::CursorKind;
 use std::borrow::Cow;
 
 #[inline]
+pub(crate) fn is_en() -> bool {
+    i18n::current_locale() == "en"
+}
+
+#[inline]
 pub(crate) fn is_uk() -> bool {
-    i18n::active_locale() == "uk"
+    i18n::current_locale() == "uk"
+}
+
+#[inline]
+fn tr_tpl(en: &'static str, uk_fallback: &'static str) -> &'static str {
+    let cat = i18n::tr(en);
+    if cat != en {
+        return cat;
+    }
+    if is_uk() {
+        uk_fallback
+    } else {
+        en
+    }
 }
 
 pub(crate) fn uk_plural(n: u32, one: &'static str, few: &'static str, many: &'static str) -> &'static str {
@@ -42,42 +60,54 @@ pub(crate) fn uk_plural(n: u32, one: &'static str, few: &'static str, many: &'st
 }
 
 pub(crate) fn tr_speed(s: &str) -> String {
-    if !is_uk() || s.is_empty() {
+    if is_en() || s.is_empty() {
         return s.to_string();
     }
-    s.replace(" Gbps", " Гбіт/с").replace(" Mbps", " Мбіт/с")
+    let gbps = format!(" {}", tr_tpl("Gbps", "Гбіт/с"));
+    let mbps = format!(" {}", tr_tpl("Mbps", "Мбіт/с"));
+    s.replace(" Gbps", &gbps).replace(" Mbps", &mbps)
 }
 
 pub(crate) fn tr_bytes(s: &str) -> String {
-    if !is_uk() || s.is_empty() {
+    if is_en() || s.is_empty() {
         return s.to_string();
     }
     if let Some(n) = s.strip_suffix(" TB") {
-        format!("{n} ТБ")
+        format!("{n} {}", tr_tpl("TB", "ТБ"))
     } else if let Some(n) = s.strip_suffix(" GB") {
-        format!("{n} ГБ")
+        format!("{n} {}", tr_tpl("GB", "ГБ"))
     } else if let Some(n) = s.strip_suffix(" MB") {
-        format!("{n} МБ")
+        format!("{n} {}", tr_tpl("MB", "МБ"))
     } else if let Some(n) = s.strip_suffix(" KB") {
-        format!("{n} КБ")
+        format!("{n} {}", tr_tpl("KB", "КБ"))
     } else if let Some(n) = s.strip_suffix(" B") {
-        format!("{n} Б")
+        format!("{n} {}", tr_tpl("B", "Б"))
     } else {
         s.to_string()
     }
 }
 
 pub(crate) fn tr_duration(s: &str) -> String {
-    if !is_uk() || s.is_empty() {
+    if is_en() || s.is_empty() {
         return s.to_string();
     }
     if let Some((d_str, rest)) = s.split_once(" days ") {
         if let Ok(d) = d_str.trim().parse::<u32>() {
-            return format!("{d} {} {rest}", uk_plural(d, "день", "дні", "днів"));
+            if is_uk() {
+                return format!("{d} {} {rest}", uk_plural(d, "день", "дні", "днів"));
+            }
+            return tr_tpl("{0} days {1}", "{0} днів {1}")
+                .replace("{0}", &d.to_string())
+                .replace("{1}", rest);
         }
     } else if let Some((d_str, rest)) = s.split_once(" day ") {
         if let Ok(d) = d_str.trim().parse::<u32>() {
-            return format!("{d} {} {rest}", uk_plural(d, "день", "дні", "днів"));
+            if is_uk() {
+                return format!("{d} {} {rest}", uk_plural(d, "день", "дні", "днів"));
+            }
+            return tr_tpl("{0} day {1}", "{0} день {1}")
+                .replace("{0}", &d.to_string())
+                .replace("{1}", rest);
         }
     }
     s.to_string()
@@ -90,6 +120,7 @@ pub(crate) fn tr_country_name<'a>(code: &str, english_name: &'a str) -> Cow<'a, 
     }
     if is_uk() {
         let uk = match code {
+            "00" => "Світ",
             "US" => "Сполучені Штати",
             "GB" => "Велика Британія",
             "DE" => "Німеччина",
@@ -124,7 +155,7 @@ pub(crate) fn tr_country_name<'a>(code: &str, english_name: &'a str) -> Cow<'a, 
 }
 
 pub(crate) fn tr_regdomain_summary(info: &regdomain::RegDomainInfo) -> String {
-    if !is_uk() {
+    if is_en() {
         return regdomain::summary(info);
     }
     if !info.available {
@@ -133,7 +164,7 @@ pub(crate) fn tr_regdomain_summary(info: &regdomain::RegDomainInfo) -> String {
         } else {
             &info.error
         };
-        return format!("Невідомо ({why})");
+        return tr_tpl("Unknown ({0})", "Невідомо ({0})").replace("{0}", why);
     }
     let mut codes: Vec<&str> = info.phys.iter().filter_map(|p| p.country.as_deref()).collect();
     if codes.is_empty() {
@@ -156,31 +187,51 @@ pub(crate) fn tr_regdomain_summary(info: &regdomain::RegDomainInfo) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     if info.world {
-        text.push_str(": глобальні правила обмежують канали та потужність сигналу");
+        text.push_str(": ");
+        text.push_str(tr_tpl(
+            "the world rules limit channels and signal strength",
+            "глобальні правила обмежують канали та потужність сигналу",
+        ));
     }
     text
 }
 
 pub(crate) fn tr_powersave_item(val: u32, cur: u32, raw: &str) -> String {
-    let cur_sfx = if cur == wifi::PS_ENABLE {
-        "Увімк."
-    } else if cur == wifi::PS_DISABLE {
-        "Вимк."
-    } else {
-        "без змін"
-    };
-    if !is_uk() {
+    if is_en() {
         return raw.to_string();
     }
+    let cur_sfx = if cur == wifi::PS_ENABLE {
+        tr_tpl("On", "Увімк.")
+    } else if cur == wifi::PS_DISABLE {
+        tr_tpl("Off", "Вимк.")
+    } else {
+        tr_tpl("unchanged", "без змін")
+    };
     let base = match val {
-        wifi::PS_DEFAULT => "Використовувати типове значення системи".to_string(),
-        wifi::PS_ENABLE => "Увімкнути енергозбереження".to_string(),
-        wifi::PS_DISABLE => "Вимкнути енергозбереження".to_string(),
-        wifi::PS_IGNORE => "Не змінювати енергозбереження (залишити значення драйвера)".to_string(),
-        other => format!("Значення {other} (задано в іншому місці)"),
+        wifi::PS_DEFAULT => {
+            tr_tpl("Use the system default", "Використовувати типове значення системи").to_string()
+        }
+        wifi::PS_ENABLE => {
+            tr_tpl("Turn power saving on", "Увімкнути енергозбереження").to_string()
+        }
+        wifi::PS_DISABLE => {
+            tr_tpl("Turn power saving off", "Вимкнути енергозбереження").to_string()
+        }
+        wifi::PS_IGNORE => tr_tpl(
+            "Don't change power saving (leave what the driver sets)",
+            "Не змінювати енергозбереження (залишити значення драйвера)",
+        )
+        .to_string(),
+        other => tr_tpl(
+            "Value {0} (set elsewhere)",
+            "Значення {0} (задано в іншому місці)",
+        )
+        .replace("{0}", &other.to_string()),
     };
     if raw.contains(" (here: ") {
-        format!("{base} (тут: {cur_sfx})")
+        tr_tpl("{0} (here: {1})", "{0} (тут: {1})")
+            .replace("{0}", &base)
+            .replace("{1}", cur_sfx)
     } else {
         base
     }
@@ -192,7 +243,7 @@ pub(crate) fn tr_window_title(st: &UiState) -> String {
         ViewMode::Adapters => i18n::tr(K::ADAPTERS_NAME).to_string(),
         ViewMode::StatusDialog { iface } => {
             let name = model::find_device(&st.snap, iface)
-                .map(|d| model::tile_name(&st.snap, d))
+                .map(|d| tr_text(&model::tile_name(&st.snap, d)).into_owned())
                 .unwrap_or_else(|| iface.clone());
             format!("{name} — {}", i18n::tr("Status"))
         }
@@ -211,29 +262,21 @@ pub(crate) fn tr_window_title(st: &UiState) -> String {
             }
         }
         ViewMode::AdvancedIpDialog { fam, .. } => {
-            if is_uk() {
-                format!("Додаткові параметри TCP/IPv{fam}")
-            } else {
-                format!("Advanced TCP/IPv{fam} Settings")
-            }
+            tr_tpl(
+                "Advanced TCP/IPv{0} Settings",
+                "Додаткові параметри TCP/IPv{0}",
+            )
+            .replace("{0}", &fam.to_string())
         }
         ViewMode::KnownNetworksDialog => i18n::tr("Manage known networks").to_string(),
         ViewMode::RegDomainDialog => {
-            if is_uk() {
-                "Країна або регіон Wi-Fi".to_string()
-            } else {
-                "Wi-Fi country or region".to_string()
-            }
+            tr_tpl("Wi-Fi country or region", "Країна або регіон Wi-Fi").to_string()
         }
         ViewMode::ConfigureDialog { profile_path } => {
             let name = model::find_profile(&st.snap, profile_path)
                 .map(|p| p.id.clone())
                 .unwrap_or_else(|| i18n::tr("Adapter").to_string());
-            if is_uk() {
-                format!("{name} — параметри каналу")
-            } else {
-                format!("{name} link settings")
-            }
+            tr_tpl("{0} link settings", "{0} — параметри каналу").replace("{0}", &name)
         }
         ViewMode::DiagnoseDialog { .. } => i18n::tr("Network troubleshooter").to_string(),
         ViewMode::ResetDialog => i18n::tr("Network reset").to_string(),
@@ -243,16 +286,17 @@ pub(crate) fn tr_window_title(st: &UiState) -> String {
 }
 
 pub(crate) fn tr_text<'a>(s: &'a str) -> Cow<'a, str> {
+    if is_en() {
+        return Cow::Borrowed(s);
+    }
     let cat = i18n::tr_dyn(s);
     if cat.as_ref() != s {
         return cat;
     }
-    if !is_uk() {
-        return Cow::Borrowed(s);
-    }
 
-    // Exact UI strings & helper constants not present in shared catalog
-    let exact: Option<&'static str> = match s {
+    // Exact UI strings & helper constants not yet present in shared catalog (UK fallback)
+    if is_uk() {
+        let exact: Option<&'static str> = match s {
         "Half" => Some("Напівдуплекс"),
         "half" => Some("напівдуплекс"),
         "full" => Some("повний"),
@@ -395,305 +439,630 @@ pub(crate) fn tr_text<'a>(s: &'a str) -> Cow<'a, str> {
         "The connection drops for a moment. Every connection is saved first, without its password. For 60 seconds you can keep the result or go back: then everything comes back as it was, passwords included (held in memory for that minute only, never written to disk). Later the saved copy can be restored from here, without passwords." => Some("З'єднання ненадовго перерветься. Усі підключення спершу зберігаються без паролів. Протягом 60 секунд ви можете залишити зміни або скасувати їх — тоді все повернеться, включно з паролями (вони зберігаються лише в пам'яті на цю хвилину й не записуються на диск). Згодом збережену копію можна відновити звідси без паролів."),
         "DNS search domains & interface metric" => Some("Пошукові домени DNS та метрика інтерфейсу"),
         "The interface route metric must be 0 to 4294967295 (or blank for automatic)." => Some("Метрика маршруту інтерфейсу має бути від 0 до 4294967295 (або порожньою для автовибору)."),
-        _ => None,
-    };
-    if let Some(t) = exact {
-        return Cow::Borrowed(t);
+        // USB Tethering (iPhone & Android)
+        "iPhone USB Tethering" => Some("iPhone USB-модем"),
+        "Android USB Tethering" => Some("Android USB-модем"),
+        "Cellular · Metered" => Some("Мобільна мережа · Лімітоване"),
+        "USB Tethering (iPhone & Android)" => Some("USB-модем (iPhone та Android)"),
+        "USB Tethering" => Some("USB-модем"),
+        "USB Detected" => Some("Виявлено USB"),
+        "iPhone USB Tethering — Connected" => Some("iPhone USB-модем — Підключено"),
+        "Android USB Tethering — Connected" => Some("Android USB-модем — Підключено"),
+        "iPhone USB Tethering — Disconnected" => Some("iPhone USB-модем — Відключено"),
+        "Android USB Tethering — Disconnected" => Some("Android USB-модем — Відключено"),
+        "iPhone USB Tethering — Connecting…" => Some("iPhone USB-модем — Підключення…"),
+        "Android USB Tethering — Connecting…" => Some("Android USB-модем — Підключення…"),
+        "Using phone cellular data (takes priority over Wi-Fi)" => Some("Використовується мобільний інтернет телефона (має пріоритет над Wi-Fi)"),
+        "Ready to share your phone's cellular connection over USB." => Some("Готово до використання мобільного інтернету телефона через USB."),
+        "Turn on Personal Hotspot on your iPhone to connect." => Some("Увімкніть «Власний хот-спот» на iPhone для підключення."),
+        "iPhone plugged in via USB — tap Trust on your iPhone and turn on Personal Hotspot." => Some("iPhone підключено через USB — натисніть «Довіряти» на iPhone та увімкніть «Власний хот-спот»."),
+        "Trust iPhone" => Some("Довіряти iPhone"),
+        "libimobiledevice-utils (idevicepair) is not installed. Install it to pair an iPhone over USB." => Some("Пакет libimobiledevice-utils (idevicepair) не встановлено. Встановіть його для сполучення з iPhone через USB."),
+        "iPhone paired. Turn on Personal Hotspot to connect." => Some("iPhone сполучено. Увімкніть «Власний хот-спот» для підключення."),
+        "iPhone pairing failed. Unlock your iPhone, tap Trust, and try again." => Some("Не вдалося сполучити iPhone. Розблокуйте iPhone, натисніть «Довіряти» та спробуйте ще раз."),
+            _ => None,
+        };
+        if let Some(t) = exact {
+            return Cow::Borrowed(t);
+        }
     }
 
-    // Dynamic prefix/suffix template translations
+    // Dynamic prefix/suffix template translations (work in ALL 13+ NFUA OS languages)
     if let Some(rest) = s.strip_prefix("Problem found: ") {
-        return Cow::Owned(format!("Виявлено проблему: {}", tr_text(rest)));
+        return Cow::Owned(
+            tr_tpl("Problem found: {0}", "Виявлено проблему: {0}")
+                .replace("{0}", &tr_text(rest)),
+        );
     }
     if let Some(rest) = s.strip_prefix("Something to look at: ") {
-        return Cow::Owned(format!("Варто перевірити: {}", tr_text(rest)));
+        return Cow::Owned(
+            tr_tpl("Something to look at: {0}", "Варто перевірити: {0}")
+                .replace("{0}", &tr_text(rest)),
+        );
     }
     if let Some(ip) = s.strip_prefix("Copied ") {
         if let Some(name) = ip.strip_prefix("password for \"") {
             let clean = name.strip_suffix("\".").unwrap_or(name);
-            return Cow::Owned(format!("Скопійовано пароль для «{clean}»."));
+            return Cow::Owned(
+                tr_tpl("Copied password for \"{0}\".", "Скопійовано пароль для «{0}».")
+                    .replace("{0}", clean),
+            );
         }
-        return Cow::Owned(format!("Скопійовано {ip}"));
+        return Cow::Owned(tr_tpl("Copied {0}", "Скопійовано {0}").replace("{0}", ip));
     }
     if let Some(rest) = s.strip_prefix("Connecting to hidden network ") {
         let name = rest.strip_suffix('…').unwrap_or(rest);
-        return Cow::Owned(format!("Підключення до прихованої мережі {name}…"));
+        return Cow::Owned(
+            tr_tpl("Connecting to hidden network {0}…", "Підключення до прихованої мережі {0}…")
+                .replace("{0}", name),
+        );
     }
     if let Some(rest) = s.strip_prefix("Connecting to ") {
         let name = rest.strip_suffix('…').unwrap_or(rest);
-        return Cow::Owned(format!("Підключення до {name}…"));
+        return Cow::Owned(
+            tr_tpl("Connecting to {0}…", "Підключення до {0}…").replace("{0}", name),
+        );
     }
     if let Some(rest) = s.strip_prefix("Disable ") {
         let name = rest.strip_suffix('?').unwrap_or(rest);
-        return Cow::Owned(format!("Вимкнути {name}?"));
+        return Cow::Owned(tr_tpl("Disable {0}?", "Вимкнути {0}?").replace("{0}", name));
     }
     if let Some(rest) = s.strip_prefix("Forget \"") {
         let name = rest.strip_suffix("\"?").unwrap_or(rest);
-        return Cow::Owned(format!("Забути «{name}»?"));
+        return Cow::Owned(tr_tpl("Forget \"{0}\"?", "Забути «{0}»?").replace("{0}", name));
     }
     if let Some(rest) = s.strip_prefix("Hotspot \"") {
         if let Some(name) = rest.strip_suffix("\" saved.") {
-            return Cow::Owned(format!("Хот-спот «{name}» збережено."));
+            return Cow::Owned(
+                tr_tpl("Hotspot \"{0}\" saved.", "Хот-спот «{0}» збережено.")
+                    .replace("{0}", name),
+            );
         }
     }
     if let Some(rest) = s.strip_prefix("DNS leak protection ") {
         let st = rest.strip_suffix('.').unwrap_or(rest);
-        return Cow::Owned(format!("Захист від витоку DNS {}.", tr_text(st)));
+        return Cow::Owned(
+            tr_tpl("DNS leak protection {0}.", "Захист від витоку DNS {0}.")
+                .replace("{0}", &tr_text(st)),
+        );
     }
     if let Some(rest) = s.strip_prefix("Local network access ") {
         let st = rest.strip_suffix('.').unwrap_or(rest);
-        return Cow::Owned(format!("Доступ до локальної мережі {}.", tr_text(st)));
+        return Cow::Owned(
+            tr_tpl("Local network access {0}.", "Доступ до локальної мережі {0}.")
+                .replace("{0}", &tr_text(st)),
+        );
     }
     if let Some(rest) = s.strip_prefix("Imported VPN profile from ") {
         let p = rest.strip_suffix('.').unwrap_or(rest);
-        return Cow::Owned(format!("Імпортовано VPN-профіль із {p}."));
+        return Cow::Owned(
+            tr_tpl("Imported VPN profile from {0}.", "Імпортовано VPN-профіль із {0}.")
+                .replace("{0}", p),
+        );
     }
     if let Some(rest) = s.strip_prefix("Wi-Fi country set to ") {
         let inner = rest.strip_suffix('.').unwrap_or(rest);
-        return Cow::Owned(format!("Країну Wi-Fi встановлено: {inner}."));
+        return Cow::Owned(
+            tr_tpl("Wi-Fi country set to {0}.", "Країну Wi-Fi встановлено: {0}.")
+                .replace("{0}", inner),
+        );
     }
     if let Some(rest) = s.strip_prefix("The file ") {
         if let Some(f) = rest.strip_suffix(" was not found.") {
-            return Cow::Owned(format!("Файл {f} не знайдено."));
+            return Cow::Owned(
+                tr_tpl("The file {0} was not found.", "Файл {0} не знайдено.").replace("{0}", f),
+            );
         }
     }
     if let Some(rest) = s.strip_prefix("Could not run nmcli: ") {
-        return Cow::Owned(format!("Не вдалося запустити nmcli: {rest}"));
+        return Cow::Owned(
+            tr_tpl("Could not run nmcli: {0}", "Не вдалося запустити nmcli: {0}")
+                .replace("{0}", rest),
+        );
+    }
+    if let Some(rest) = s.strip_prefix("Could not run idevicepair: ") {
+        return Cow::Owned(
+            tr_tpl(
+                "Could not run idevicepair: {0}",
+                "Не вдалося запустити idevicepair: {0}",
+            )
+            .replace("{0}", rest),
+        );
+    }
+    if let Some(rest) = s.strip_prefix("Disconnected ") {
+        if let Some(iface) = rest.strip_suffix('.') {
+            return Cow::Owned(
+                tr_tpl("Disconnected {0}.", "Відключено {0}.").replace("{0}", iface),
+            );
+        }
+    }
+    if let Some(rest) = s.strip_prefix("Failed to disconnect ") {
+        if let Some(iface) = rest.strip_suffix('.') {
+            return Cow::Owned(
+                tr_tpl("Failed to disconnect {0}.", "Не вдалося відключити {0}.")
+                    .replace("{0}", iface),
+            );
+        }
+    }
+    if let Some(rest) = s.strip_prefix("Failed to connect ") {
+        if let Some(iface) = rest.strip_suffix('.') {
+            return Cow::Owned(
+                tr_tpl("Failed to connect {0}.", "Не вдалося підключити {0}.")
+                    .replace("{0}", iface),
+            );
+        }
     }
     if let Some(rest) = s.strip_prefix("every saved connection is deleted (") {
         if let Some(n) = rest.strip_suffix("), Wi-Fi keys included") {
-            return Cow::Owned(format!("усі збережені підключення ({n}) буде видалено разом із ключами Wi-Fi"));
+            return Cow::Owned(
+                tr_tpl(
+                    "every saved connection is deleted ({0}), Wi-Fi keys included",
+                    "усі збережені підключення ({0}) буде видалено разом із ключами Wi-Fi",
+                )
+                .replace("{0}", n),
+            );
         }
     }
     if let Some(rest) = s.strip_prefix("each Ethernet adapter gets a fresh automatic (DHCP) connection (") {
         if let Some(n) = rest.strip_suffix(')') {
-            return Cow::Owned(format!("кожен адаптер Ethernet отримає нове автоматичне підключення (DHCP) ({n})"));
+            return Cow::Owned(
+                tr_tpl(
+                    "each Ethernet adapter gets a fresh automatic (DHCP) connection ({0})",
+                    "кожен адаптер Ethernet отримає нове автоматичне підключення (DHCP) ({0})",
+                )
+                .replace("{0}", n),
+            );
         }
     }
     if let Some(rest) = s.strip_prefix("Passwords will be asked again for: ") {
         if let Some(shown) = rest.strip_suffix(". Passwords and keys are never kept in the saved copy, so a later restore brings these connections back without them as well.") {
-            return Cow::Owned(format!("Паролі буде запитано повторно для: {shown}. Паролі та ключі ніколи не зберігаються в резервній копії, тож після відновлення ці підключення також будуть без них."));
+            return Cow::Owned(
+                tr_tpl(
+                    "Passwords will be asked again for: {0}. Passwords and keys are never kept in the saved copy, so a later restore brings these connections back without them as well.",
+                    "Паролі буде запитано повторно для: {0}. Паролі та ключі ніколи не зберігаються в резервній копії, тож після відновлення ці підключення також будуть без них.",
+                )
+                .replace("{0}", shown),
+            );
         }
     }
     // actions::confirm_tier templates
     if let Some(rest) = s.strip_prefix("Airplane mode turns off ") {
         if let Some((kind, tail)) = rest.split_once(", which carries this computer's connection \"") {
             if let Some(conn) = tail.strip_suffix("\": it goes offline until airplane mode is turned off.") {
-                return Cow::Owned(format!(
-                    "Режим «У літаку» вимкне {}, через який працює підключення «{conn}»: комп'ютер буде поза мережею, доки режим «У літаку» увімкнено.",
-                    tr_text(kind)
-                ));
+                return Cow::Owned(
+                    tr_tpl(
+                        "Airplane mode turns off {0}, which carries this computer's connection \"{1}\": it goes offline until airplane mode is turned off.",
+                        "Режим «У літаку» вимкне {0}, через який працює підключення «{1}»: комп'ютер буде поза мережею, доки режим «У літаку» увімкнено.",
+                    )
+                    .replace("{0}", &tr_text(kind))
+                    .replace("{1}", conn),
+                );
             }
         }
     }
     if let Some((kind, tail)) = s.split_once(" carries this computer's connection \"") {
         if let Some(conn) = tail.strip_suffix("\": it goes offline until it is turned on again.") {
-            return Cow::Owned(format!(
-                "{} забезпечує підключення «{conn}»: зв'язок зникне, доки пристрій не ввімкнуть знову.",
-                tr_text(kind)
-            ));
+            return Cow::Owned(
+                tr_tpl(
+                    "{0} carries this computer's connection \"{1}\": it goes offline until it is turned on again.",
+                    "{0} забезпечує підключення «{1}»: зв'язок зникне, доки пристрій не ввімкнуть знову.",
+                )
+                .replace("{0}", &tr_text(kind))
+                .replace("{1}", conn),
+            );
         }
     }
     if let Some(rest) = s.strip_prefix('"') {
         if let Some(name) = rest.strip_suffix("\" carries this computer's network connection. Disabling it cuts this computer off the network until it is enabled again. You get 30 seconds to keep this change.") {
-            return Cow::Owned(format!(
-                "«{name}» забезпечує мережеве підключення цього комп'ютера. Вимкнення від'єднає комп'ютер від мережі, доки адаптер не ввімкнуть знову. У вас буде 30 секунд на підтвердження."
-            ));
+            return Cow::Owned(
+                tr_tpl(
+                    "\"{0}\" carries this computer's network connection. Disabling it cuts this computer off the network until it is enabled again. You get 30 seconds to keep this change.",
+                    "«{0}» забезпечує мережеве підключення цього комп'ютера. Вимкнення від'єднає комп'ютер від мережі, доки адаптер не ввімкнуть знову. У вас буде 30 секунд на підтвердження.",
+                )
+                .replace("{0}", name),
+            );
         }
         if let Some(name) = rest.strip_suffix("\" is connected. Disabling it drops that connection.") {
-            return Cow::Owned(format!("«{name}» зараз підключено. Вимкнення розірве це з'єднання."));
+            return Cow::Owned(
+                tr_tpl(
+                    "\"{0}\" is connected. Disabling it drops that connection.",
+                    "«{0}» зараз підключено. Вимкнення розірве це з'єднання.",
+                )
+                .replace("{0}", name),
+            );
         }
     }
     if let Some(rest) = s.strip_prefix("This Wi-Fi adapter carries the connection \"") {
         if let Some(name) = rest.strip_suffix("\". Starting a hotspot disconnects it. You get 30 seconds to keep the hotspot.") {
-            return Cow::Owned(format!(
-                "Цей адаптер Wi-Fi забезпечує підключення «{name}». Запуск хот-спота розірве його. У вас буде 30 секунд на підтвердження."
-            ));
+            return Cow::Owned(
+                tr_tpl(
+                    "This Wi-Fi adapter carries the connection \"{0}\". Starting a hotspot disconnects it. You get 30 seconds to keep the hotspot.",
+                    "Цей адаптер Wi-Fi забезпечує підключення «{0}». Запуск хот-спота розірве його. У вас буде 30 секунд на підтвердження.",
+                )
+                .replace("{0}", name),
+            );
         }
     }
     // ipconf warnings/confirmations
     if let Some(rest) = s.strip_prefix("The connection \"") {
         if let Some((name, tail)) = rest.split_once("\" is in use") {
             if tail.contains("Wrong settings cut this computer off") {
-                let extra = if tail.contains("Internet traffic") {
-                    " і передає інтернет-трафік цього комп'ютера"
-                } else {
-                    ""
-                };
-                return Cow::Owned(format!(
-                    "Підключення «{name}» зараз використовується{extra}. Помилкові параметри відріжуть комп'ютер від мережі: інші комп'ютери, спільні папки та інтернет перестануть відповідати до повернення параметрів. У вас буде 30 секунд, щоб підтвердити зміни; інакше повернуться попередні."
-                ));
+                if tail.contains("Internet traffic") {
+                    return Cow::Owned(
+                        tr_tpl(
+                            "The connection \"{0}\" is in use and carries this computer's Internet traffic. Wrong settings cut this computer off the network: other computers, shared folders, and the Internet stop answering until the settings come back. You get 30 seconds to keep the change; otherwise the previous settings come back.",
+                            "Підключення «{0}» зараз використовується і передає інтернет-трафік цього комп'ютера. Помилкові параметри відріжуть комп'ютер від мережі: інші комп'ютери, спільні папки та інтернет перестануть відповідати до повернення параметрів. У вас буде 30 секунд, щоб підтвердити зміни; інакше повернуться попередні.",
+                        )
+                        .replace("{0}", name),
+                    );
+                }
+                return Cow::Owned(
+                    tr_tpl(
+                        "The connection \"{0}\" is in use. Wrong settings cut this computer off the network: other computers, shared folders, and the Internet stop answering until the settings come back. You get 30 seconds to keep the change; otherwise the previous settings come back.",
+                        "Підключення «{0}» зараз використовується. Помилкові параметри відріжуть комп'ютер від мережі: інші комп'ютери, спільні папки та інтернет перестануть відповідати до повернення параметрів. У вас буде 30 секунд, щоб підтвердити зміни; інакше повернуться попередні.",
+                    )
+                    .replace("{0}", name),
+                );
             }
             if tail.contains("Wrong DNS servers stop names") {
-                return Cow::Owned(format!(
-                    "Підключення «{name}» зараз використовується. Помилкові DNS-сервери зупинять розв'язання імен (вебсторінки, пристрої за назвою), хоча IP-адреси працюватимуть. У вас буде 30 секунд на підтвердження нових параметрів."
-                ));
+                return Cow::Owned(
+                    tr_tpl(
+                        "The connection \"{0}\" is in use. Wrong DNS servers stop names (web pages, devices by name) from resolving, though IP addresses still work. You get 30 seconds to keep the new settings.",
+                        "Підключення «{0}» зараз використовується. Помилкові DNS-сервери зупинять розв'язання імен (вебсторінки, пристрої за назвою), хоча IP-адреси працюватимуть. У вас буде 30 секунд на підтвердження нових параметрів.",
+                    )
+                    .replace("{0}", name),
+                );
             }
         }
     }
     // ipconf validation messages
     if let Some(what) = s.strip_prefix("Enter the ") {
         let clean = what.strip_suffix('.').unwrap_or(what);
-        let mapped = match clean {
-            "IP address" => "IP-адресу",
-            "IPv6 address" => "IPv6-адресу",
-            "subnet mask" => "маску підмережі",
-            "prefix length" => "довжину префікса",
-            "default gateway" => "типовий шлюз",
-            "DNS server" => "DNS-сервер",
-            _ => clean,
+        return match clean {
+            "IP address" => Cow::Borrowed(tr_tpl("Enter the IP address.", "Введіть IP-адресу.")),
+            "IPv6 address" => Cow::Borrowed(tr_tpl("Enter the IPv6 address.", "Введіть IPv6-адресу.")),
+            "subnet mask" => Cow::Borrowed(tr_tpl("Enter the subnet mask.", "Введіть маску підмережі.")),
+            "prefix length" => Cow::Borrowed(tr_tpl("Enter the prefix length.", "Введіть довжину префікса.")),
+            "default gateway" => Cow::Borrowed(tr_tpl("Enter the default gateway.", "Введіть типовий шлюз.")),
+            "DNS server" => Cow::Borrowed(tr_tpl("Enter the DNS server.", "Введіть DNS-сервер.")),
+            _ => Cow::Owned(tr_tpl("Enter the {0}.", "Введіть {0}.").replace("{0}", &tr_text(clean))),
         };
-        return Cow::Owned(format!("Введіть {mapped}."));
     }
     if let Some(addr) = s.strip_suffix(" is not a subnet mask.") {
-        return Cow::Owned(format!("{addr} не є маскою підмережі."));
+        return Cow::Owned(
+            tr_tpl("{0} is not a subnet mask.", "{0} не є маскою підмережі.").replace("{0}", addr),
+        );
     }
     if let Some(addr) = s.strip_suffix(" is not a valid subnet mask: its ones must come first.") {
-        return Cow::Owned(format!("{addr} не є коректною маскою підмережі: одиниці мають іти на початку."));
+        return Cow::Owned(
+            tr_tpl(
+                "{0} is not a valid subnet mask: its ones must come first.",
+                "{0} не є коректною маскою підмережі: одиниці мають іти на початку.",
+            )
+            .replace("{0}", addr),
+        );
     }
     if let Some(addr) = s.strip_suffix(" is not a valid IPv4 address.") {
-        return Cow::Owned(format!("{addr} не є коректною IPv4-адресою."));
+        return Cow::Owned(
+            tr_tpl("{0} is not a valid IPv4 address.", "{0} не є коректною IPv4-адресою.")
+                .replace("{0}", addr),
+        );
     }
     if let Some(addr) = s.strip_suffix(" is not a valid IPv6 address.") {
-        return Cow::Owned(format!("{addr} не є коректною IPv6-адресою."));
+        return Cow::Owned(
+            tr_tpl("{0} is not a valid IPv6 address.", "{0} не є коректною IPv6-адресою.")
+                .replace("{0}", addr),
+        );
     }
     if let Some(addr) = s.strip_suffix(" is the computer's own loopback address.") {
-        return Cow::Owned(format!("{addr} — власна петльова адреса (loopback) цього комп'ютера."));
+        return Cow::Owned(
+            tr_tpl(
+                "{0} is the computer's own loopback address.",
+                "{0} — власна петльова адреса (loopback) цього комп'ютера.",
+            )
+            .replace("{0}", addr),
+        );
     }
     if let Some(addr) = s.strip_suffix(" is a reserved address.") {
-        return Cow::Owned(format!("{addr} є зарезервованою адресою."));
+        return Cow::Owned(
+            tr_tpl("{0} is a reserved address.", "{0} є зарезервованою адресою.")
+                .replace("{0}", addr),
+        );
     }
     if let Some(addr) = s.strip_suffix(" is in the list twice.") {
-        return Cow::Owned(format!("{addr} вказано у списку двічі."));
+        return Cow::Owned(
+            tr_tpl("{0} is in the list twice.", "{0} вказано у списку двічі.").replace("{0}", addr),
+        );
     }
     if let Some((addr, what)) = s.split_once(" cannot be used as an ") {
         let w = what.strip_suffix('.').unwrap_or(what);
-        return Cow::Owned(format!("{addr} не можна використовувати як {w}."));
+        return Cow::Owned(
+            tr_tpl(
+                "{0} cannot be used as an {1}.",
+                "{0} не можна використовувати як {1}.",
+            )
+            .replace("{0}", addr)
+            .replace("{1}", &tr_text(w)),
+        );
     }
     if let Some((addr, what)) = s.split_once(" is a multicast address and cannot be used as an ") {
         let w = what.strip_suffix('.').unwrap_or(what);
-        return Cow::Owned(format!("{addr} є адресою групової розсилки (multicast) і не може використовуватися як {w}."));
+        return Cow::Owned(
+            tr_tpl(
+                "{0} is a multicast address and cannot be used as an {1}.",
+                "{0} є адресою групової розсилки (multicast) і не може використовуватися як {1}.",
+            )
+            .replace("{0}", addr)
+            .replace("{1}", &tr_text(w)),
+        );
     }
     if let Some(v4) = s.strip_suffix(" is an automatic private address (169.254.x.x); a fixed address should come from your network's range.") {
-        return Cow::Owned(format!("{v4} є автоматичною приватною адресою (169.254.x.x); фіксована адреса має бути з діапазону вашої мережі."));
+        return Cow::Owned(
+            tr_tpl(
+                "{0} is an automatic private address (169.254.x.x); a fixed address should come from your network's range.",
+                "{0} є автоматичною приватною адресою (169.254.x.x); фіксована адреса має бути з діапазону вашої мережі.",
+            )
+            .replace("{0}", v4),
+        );
     }
     if let Some((v4, tail)) = s.split_once(" is ") {
         if tail.ends_with(" for this subnet mask; choose another address.") {
             let which = tail.strip_suffix(" for this subnet mask; choose another address.").unwrap_or(tail);
-            let which_uk = match which {
-                "the network address" => "адресою мережі",
-                "the broadcast address" => "широкомовною адресою",
-                _ => which,
+            return match which {
+                "the network address" => Cow::Owned(
+                    tr_tpl(
+                        "{0} is the network address for this subnet mask; choose another address.",
+                        "{0} є адресою мережі для цієї маски підмережі; виберіть іншу адресу.",
+                    )
+                    .replace("{0}", v4),
+                ),
+                "the broadcast address" => Cow::Owned(
+                    tr_tpl(
+                        "{0} is the broadcast address for this subnet mask; choose another address.",
+                        "{0} є широкомовною адресою для цієї маски підмережі; виберіть іншу адресу.",
+                    )
+                    .replace("{0}", v4),
+                ),
+                _ => Cow::Owned(
+                    tr_tpl(
+                        "{0} is {1} for this subnet mask; choose another address.",
+                        "{0} є {1} для цієї маски підмережі; виберіть іншу адресу.",
+                    )
+                    .replace("{0}", v4)
+                    .replace("{1}", &tr_text(which)),
+                ),
             };
-            return Cow::Owned(format!("{v4} є {which_uk} для цієї маски підмережі; виберіть іншу адресу."));
         }
     }
     if let Some(rest) = s.strip_prefix("The default gateway ") {
         if let Some(g) = rest.strip_suffix(" is not in the same network as the address. The connection may not reach other networks.") {
-            return Cow::Owned(format!("Типовий шлюз {g} не в тій самій мережі, що й адреса. Підключення може не мати доступу до інших мереж."));
+            return Cow::Owned(
+                tr_tpl(
+                    "The default gateway {0} is not in the same network as the address. The connection may not reach other networks.",
+                    "Типовий шлюз {0} не в тій самій мережі, що й адреса. Підключення може не мати доступу до інших мереж.",
+                )
+                .replace("{0}", g),
+            );
         }
         if let Some(gw) = rest.strip_suffix(" answers.") {
-            return Cow::Owned(format!("Типовий шлюз {gw} відповідає."));
+            return Cow::Owned(
+                tr_tpl("The default gateway {0} answers.", "Типовий шлюз {0} відповідає.")
+                    .replace("{0}", gw),
+            );
         }
         if let Some(gw) = rest.strip_suffix(" does not answer.") {
-            return Cow::Owned(format!("Типовий шлюз {gw} не відповідає."));
+            return Cow::Owned(
+                tr_tpl(
+                    "The default gateway {0} does not answer.",
+                    "Типовий шлюз {0} не відповідає.",
+                )
+                .replace("{0}", gw),
+            );
         }
     }
     if let Some(d) = s.strip_suffix(" is not a valid DNS suffix (letters, digits, hyphens and dots).") {
-        return Cow::Owned(format!("{d} не є коректним DNS-суфіксом (дозволені літери, цифри, дефіси та крапки)."));
+        return Cow::Owned(
+            tr_tpl(
+                "{0} is not a valid DNS suffix (letters, digits, hyphens and dots).",
+                "{0} не є коректним DNS-суфіксом (дозволені літери, цифри, дефіси та крапки).",
+            )
+            .replace("{0}", d),
+        );
     }
     if let Some(d) = s.strip_suffix(" is not a valid IPv4 route destination.") {
-        return Cow::Owned(format!("{d} не є коректним IPv4-призначенням маршруту."));
+        return Cow::Owned(
+            tr_tpl(
+                "{0} is not a valid IPv4 route destination.",
+                "{0} не є коректним IPv4-призначенням маршруту.",
+            )
+            .replace("{0}", d),
+        );
     }
     if let Some(d) = s.strip_suffix(" is not a valid IPv6 route destination.") {
-        return Cow::Owned(format!("{d} не є коректним IPv6-призначенням маршруту."));
+        return Cow::Owned(
+            tr_tpl(
+                "{0} is not a valid IPv6 route destination.",
+                "{0} не є коректним IPv6-призначенням маршруту.",
+            )
+            .replace("{0}", d),
+        );
     }
     if let Some(max_p) = s.strip_prefix("Route prefix must be 0 to ") {
-        return Cow::Owned(format!("Префікс маршруту має бути від 0 до {max_p}"));
+        return Cow::Owned(
+            tr_tpl(
+                "Route prefix must be 0 to {0}",
+                "Префікс маршруту має бути від 0 до {0}",
+            )
+            .replace("{0}", max_p),
+        );
     }
     if let Some(tok) = s.strip_prefix("Unexpected route token ") {
-        return Cow::Owned(format!("Неочікуваний маркер маршруту {tok}"));
+        return Cow::Owned(
+            tr_tpl("Unexpected route token {0}", "Неочікуваний маркер маршруту {0}")
+                .replace("{0}", tok),
+        );
     }
     if let Some(h) = s.strip_suffix(" is not a valid server name or IP address (no http:// in front).") {
-        return Cow::Owned(format!("{h} не є коректною назвою сервера або IP-адресою (без http:// спереду)."));
+        return Cow::Owned(
+            tr_tpl(
+                "{0} is not a valid server name or IP address (no http:// in front).",
+                "{0} не є коректною назвою сервера або IP-адресою (без http:// спереду).",
+            )
+            .replace("{0}", h),
+        );
     }
     if let Some(b) = s.strip_suffix(" is not an address, a name or a pattern like *.example.com.") {
-        return Cow::Owned(format!("{b} не є адресою, ім'ям або шаблоном на кшталт *.example.com."));
+        return Cow::Owned(
+            tr_tpl(
+                "{0} is not an address, a name or a pattern like *.example.com.",
+                "{0} не є адресою, ім'ям або шаблоном на кшталт *.example.com.",
+            )
+            .replace("{0}", b),
+        );
     }
     // diagnose.rs dynamic messages
     if let Some(iface) = s.strip_suffix(" is not managed by NetworkManager.") {
-        return Cow::Owned(format!("{iface} не керується NetworkManager."));
+        return Cow::Owned(
+            tr_tpl(
+                "{0} is not managed by NetworkManager.",
+                "{0} не керується NetworkManager.",
+            )
+            .replace("{0}", iface),
+        );
     }
     if let Some(iface) = s.strip_suffix(" is disabled.") {
-        return Cow::Owned(format!("{iface} вимкнено."));
+        return Cow::Owned(
+            tr_tpl("{0} is disabled.", "{0} вимкнено.").replace("{0}", iface),
+        );
     }
     if let Some(rest) = s.strip_prefix("The driver's firmware for ") {
         if let Some(iface) = rest.strip_suffix(" is missing.") {
-            return Cow::Owned(format!("Мікропрограма драйвера для {iface} відсутня."));
+            return Cow::Owned(
+                tr_tpl(
+                    "The driver's firmware for {0} is missing.",
+                    "Мікропрограма драйвера для {0} відсутня.",
+                )
+                .replace("{0}", iface),
+            );
         }
     }
     if let Some(desc) = s.strip_suffix(" is present and enabled.") {
-        return Cow::Owned(format!("{desc} присутній та увімкнений."));
+        return Cow::Owned(
+            tr_tpl("{0} is present and enabled.", "{0} присутній та увімкнений.")
+                .replace("{0}", desc),
+        );
     }
     if let Some(iface) = s.strip_prefix("No network cable is connected to ") {
         let c = iface.strip_suffix('.').unwrap_or(iface);
-        return Cow::Owned(format!("Мережевий кабель не підключено до {c}."));
+        return Cow::Owned(
+            tr_tpl(
+                "No network cable is connected to {0}.",
+                "Мережевий кабель не підключено до {0}.",
+            )
+            .replace("{0}", c),
+        );
     }
     if let Some(rest) = s.strip_prefix("The cable is connected") {
         let inner = rest.strip_suffix('.').unwrap_or(rest);
         if inner.is_empty() {
-            return Cow::Borrowed("Кабель підключено.");
+            return Cow::Borrowed(tr_tpl("The cable is connected.", "Кабель підключено."));
         }
-        return Cow::Owned(format!("Кабель підключено{}.", tr_speed(inner)));
+        return Cow::Owned(
+            tr_tpl("The cable is connected{0}.", "Кабель підключено{0}.")
+                .replace("{0}", &tr_speed(inner)),
+        );
     }
     if let Some(rest) = s.strip_prefix("Not connected to a Wi-Fi network") {
         let inner = rest.strip_suffix('.').unwrap_or(rest);
         if let Some(r) = inner.strip_prefix(": ") {
-            return Cow::Owned(format!("Не підключено до мережі Wi-Fi: {}.", tr_reason(r)));
+            return Cow::Owned(
+                tr_tpl(
+                    "Not connected to a Wi-Fi network: {0}.",
+                    "Не підключено до мережі Wi-Fi: {0}.",
+                )
+                .replace("{0}", &tr_reason(r)),
+            );
         }
-        return Cow::Borrowed("Не підключено до мережі Wi-Fi.");
+        return Cow::Borrowed(tr_tpl(
+            "Not connected to a Wi-Fi network.",
+            "Не підключено до мережі Wi-Fi.",
+        ));
     }
     if let Some(rest) = s.strip_prefix("Connected to \"") {
         if let Some(name) = rest.strip_suffix("\".") {
-            return Cow::Owned(format!("Підключено до «{name}»."));
+            return Cow::Owned(
+                tr_tpl("Connected to \"{0}\".", "Підключено до «{0}».").replace("{0}", name),
+            );
         }
     }
     if let Some(name) = s.strip_suffix(" is still connecting.") {
-        return Cow::Owned(format!("{name} досі підключається."));
+        return Cow::Owned(
+            tr_tpl("{0} is still connecting.", "{0} досі підключається.").replace("{0}", name),
+        );
     }
     if let Some((iface, tail)) = s.split_once(" is not connected") {
         let inner = tail.strip_suffix('.').unwrap_or(tail);
         if let Some(r) = inner.strip_prefix(": ") {
-            return Cow::Owned(format!("{iface} не підключено: {}.", tr_reason(r)));
+            return Cow::Owned(
+                tr_tpl("{0} is not connected: {1}.", "{0} не підключено: {1}.")
+                    .replace("{0}", iface)
+                    .replace("{1}", &tr_reason(r)),
+            );
         }
-        return Cow::Owned(format!("{iface} не підключено."));
+        return Cow::Owned(
+            tr_tpl("{0} is not connected.", "{0} не підключено.").replace("{0}", iface),
+        );
     }
     if let Some(iface) = s.strip_suffix(" has no IP address.") {
-        return Cow::Owned(format!("{iface} не має IP-адреси."));
+        return Cow::Owned(
+            tr_tpl("{0} has no IP address.", "{0} не має IP-адреси.").replace("{0}", iface),
+        );
     }
     if let Some(rest) = s.strip_prefix("Only an automatic private address (") {
         if let Some(ip) = rest.strip_suffix("): no answer from the network's address service.") {
-            return Cow::Owned(format!("Лише автоматична приватна адреса ({ip}): немає відповіді від служби адрес мережі."));
+            return Cow::Owned(
+                tr_tpl(
+                    "Only an automatic private address ({0}): no answer from the network's address service.",
+                    "Лише автоматична приватна адреса ({0}): немає відповіді від служби адрес мережі.",
+                )
+                .replace("{0}", ip),
+            );
         }
     }
     if let Some(rest) = s.strip_prefix("IP address ") {
         if let Some(ips) = rest.strip_suffix('.') {
-            return Cow::Owned(format!("IP-адреса: {ips}."));
+            return Cow::Owned(
+                tr_tpl("IP address {0}.", "IP-адреса: {0}.").replace("{0}", ips),
+            );
         }
     }
     if let Some(rest) = s.strip_prefix("DNS server ") {
         if let Some(sv) = rest.strip_suffix(" answers.") {
-            return Cow::Owned(format!("DNS-сервер {sv} відповідає."));
+            return Cow::Owned(
+                tr_tpl("DNS server {0} answers.", "DNS-сервер {0} відповідає.").replace("{0}", sv),
+            );
         }
     }
     if let Some(rest) = s.strip_prefix("No DNS server answers (") {
         if let Some(sv) = rest.strip_suffix(").") {
-            return Cow::Owned(format!("Жоден DNS-сервер не відповідає ({sv})."));
+            return Cow::Owned(
+                tr_tpl(
+                    "No DNS server answers ({0}).",
+                    "Жоден DNS-сервер не відповідає ({0}).",
+                )
+                .replace("{0}", sv),
+            );
         }
     }
     if let Some(rest) = s.strip_prefix("Data too long for QR code (") {
         if let Some(n) = rest.strip_suffix(" bytes)") {
-            return Cow::Owned(format!("Дані занадто великі для QR-коду ({n} Б)"));
+            return Cow::Owned(
+                tr_tpl(
+                    "Data too long for QR code ({0} bytes)",
+                    "Дані занадто великі для QR-коду ({0} Б)",
+                )
+                .replace("{0}", n),
+            );
         }
     }
     // Check Link Choice variants or other fallback
@@ -701,34 +1070,39 @@ pub(crate) fn tr_text<'a>(s: &'a str) -> Cow<'a, str> {
 }
 
 fn tr_reason(r: &str) -> Cow<'_, str> {
-    let exact = match r {
-        "the settings could not be applied" => "не вдалося застосувати параметри",
-        "no IP address was offered" => "IP-адресу не надано",
-        "the IP address expired" => "термін дії IP-адреси минув",
-        "the network asked for a key that was not given or not accepted" => "мережа запитала ключ, який не вказано або не прийнято",
-        "the Wi-Fi network ended the connection" => "мережа Wi-Fi завершила підключення",
-        "the Wi-Fi settings were not accepted" => "параметри Wi-Fi не прийнято",
-        "the Wi-Fi connection failed" => "не вдалося підключитися до Wi-Fi",
-        "the Wi-Fi network did not answer in time" => "мережа Wi-Fi не відповіла вчасно",
-        "the address service could not start" => "не вдалося запустити службу адрес",
-        "the address service failed" => "збій служби адрес",
-        "the adapter's firmware is missing" => "відсутня мікропрограма адаптера",
-        "the adapter was removed" => "адаптер вилучено",
-        "the connection profile was removed" => "профіль підключення видалено",
-        "you disconnected it" => "ви відключили його",
-        "the cable was unplugged" => "кабель від'єднано",
-        "the network was not found" => "мережу не знайдено",
-        _ => "",
-    };
-    if !exact.is_empty() {
-        Cow::Borrowed(exact)
-    } else {
-        tr_text(r)
+    let cat = i18n::tr_dyn(r);
+    if cat.as_ref() != r {
+        return cat;
     }
+    if is_uk() {
+        let exact = match r {
+            "the settings could not be applied" => "не вдалося застосувати параметри",
+            "no IP address was offered" => "IP-адресу не надано",
+            "the IP address expired" => "термін дії IP-адреси минув",
+            "the network asked for a key that was not given or not accepted" => "мережа запитала ключ, який не вказано або не прийнято",
+            "the Wi-Fi network ended the connection" => "мережа Wi-Fi завершила підключення",
+            "the Wi-Fi settings were not accepted" => "параметри Wi-Fi не прийнято",
+            "the Wi-Fi connection failed" => "не вдалося підключитися до Wi-Fi",
+            "the Wi-Fi network did not answer in time" => "мережа Wi-Fi не відповіла вчасно",
+            "the address service could not start" => "не вдалося запустити службу адрес",
+            "the address service failed" => "збій служби адрес",
+            "the adapter's firmware is missing" => "відсутня мікропрограма адаптера",
+            "the adapter was removed" => "адаптер вилучено",
+            "the connection profile was removed" => "профіль підключення видалено",
+            "you disconnected it" => "ви відключили його",
+            "the cable was unplugged" => "кабель від'єднано",
+            "the network was not found" => "мережу не знайдено",
+            _ => "",
+        };
+        if !exact.is_empty() {
+            return Cow::Borrowed(exact);
+        }
+    }
+    tr_text(r)
 }
 
 fn tr_adapter_properties(raw: &str) -> String {
-    if !is_uk() {
+    if is_en() {
         return raw.to_string();
     }
     let mut out = Vec::new();
@@ -758,7 +1132,7 @@ fn tr_adapter_properties(raw: &str) -> String {
 }
 
 fn tr_overview_text(raw: &str) -> String {
-    if !is_uk() {
+    if is_en() {
         return raw.to_string();
     }
     if raw == "No network adapters." {
@@ -771,7 +1145,7 @@ fn tr_overview_text(raw: &str) -> String {
                 "Name" => Cow::Borrowed(i18n::tr("Name")),
                 "Kind" => Cow::Borrowed(i18n::tr("Kind")),
                 "State" => Cow::Borrowed(i18n::tr("Status")),
-                "Duration" => Cow::Borrowed("Тривалість"),
+                "Duration" => Cow::Borrowed(tr_tpl("Duration", "Тривалість")),
                 _ => tr_text(k),
             };
             let tv = match k {
@@ -967,15 +1341,11 @@ fn draw_banner(
 fn banner_message(st: &UiState) -> String {
     if !st.snap.running {
         let err = st.snap.error.as_deref().unwrap_or("");
-        if is_uk() {
-            format!(
-                "NetworkManager не запущено: неможливо показати або змінити параметри. ({err})"
-            )
-        } else {
-            format!(
-                "NetworkManager is not running: nothing can be shown or changed. ({err})"
-            )
-        }
+        tr_tpl(
+            "NetworkManager is not running: nothing can be shown or changed. ({0})",
+            "NetworkManager не запущено: неможливо показати або змінити параметри. ({0})",
+        )
+        .replace("{0}", err)
     } else if let Some(ref g) = st.gate {
         tr_text(g).into_owned()
     } else {
@@ -1453,15 +1823,9 @@ fn render_main(
         let pr = Rect::new(pad_x + sc(6.0, scale), foot_y + sc(11.0, scale), pw, ph);
         draw::draw_status_pill(surf, text, pr, lbl, bg, bdr, fg, Some(dot), scale, 0, h);
         let foot_sub = primary
-            .map(|d| {
-                if d.connection_id.is_empty() {
-                    d.iface.as_str()
-                } else {
-                    d.connection_id.as_str()
-                }
-            })
-            .unwrap_or_else(|| i18n::tr("No active adapter"));
-        let f_elided = text.elide_right(foot_sub, row_w - sc(16.0, scale), 10.8, scale, FontRole::UiRegular);
+            .map(|d| tr_text(&model::display_conn_name(d)).into_owned())
+            .unwrap_or_else(|| i18n::tr("No active adapter").to_string());
+        let f_elided = text.elide_right(&foot_sub, row_w - sc(16.0, scale), 10.8, scale, FontRole::UiRegular);
         let f_lay = text.layout_line(&f_elided, 10.8, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
@@ -1505,7 +1869,8 @@ fn render_main(
             clip_bot,
         ),
         "airplane" => render_page_airplane(
-            surf, text, st, pal, scale, content_x, y_start, content_w, clip_top, clip_bot,
+            surf, text, icons_cache, st, pal, scale, content_x, y_start, content_w, clip_top,
+            clip_bot,
         ),
         "hotspot" => render_page_hotspot(
             surf, text, st, pal, scale, content_x, y_start, content_w, clip_top, clip_bot,
@@ -1582,6 +1947,395 @@ fn render_main(
             pal.text,
         );
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_usb_tethering_card(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons_cache: &mut NetIconCache,
+    st: &mut UiState,
+    pal: &NetPalette,
+    scale: f32,
+    x: i32,
+    mut y: i32,
+    w: i32,
+    clip_top: i32,
+    clip_bot: i32,
+) -> i32 {
+    let tether_devs: Vec<model::Device> = model::usb_tether_devices(&st.snap)
+        .into_iter()
+        .cloned()
+        .collect();
+    let has_ipheth = tether_devs.iter().any(|d| {
+        d.usb_tether
+            .as_ref()
+            .is_some_and(|u| u.kind == linkinfo::UsbTetherKind::IPhone)
+    });
+    let show_unpaired_iphone = st.snap.usb_iphone_present && !has_ipheth;
+    if tether_devs.is_empty() && !show_unpaired_iphone {
+        return y;
+    }
+
+    let sec_title = tr_text("USB Tethering (iPhone & Android)").into_owned();
+    y = draw_section_title(surf, text, x, y, w, clip_top, clip_bot, &sec_title, scale, pal);
+
+    let pad = sc(16.0, scale);
+    let well_sz = sc(40.0, scale);
+    let well_gap = sc(14.0, scale);
+    let btn_h = sc(30.0, scale);
+    let pill_h = sc(22.0, scale);
+    let ro = st.gate.is_some();
+    let tx = x + pad + well_sz + well_gap;
+    let text_col_w = (x + w - pad - tx).max(120);
+
+    for d in &tether_devs {
+        let Some(ref ut) = d.usb_tether else {
+            continue;
+        };
+        let is_iphone = ut.kind == linkinfo::UsbTetherKind::IPhone;
+        let connected = d.state == K::ACTIVATED;
+        let connecting = K::is_activating(d.state);
+
+        let headline_en = match (is_iphone, connected, connecting) {
+            (true, true, _) => "iPhone USB Tethering — Connected",
+            (false, true, _) => "Android USB Tethering — Connected",
+            (true, false, true) => "iPhone USB Tethering — Connecting…",
+            (false, false, true) => "Android USB Tethering — Connecting…",
+            (true, false, false) => "iPhone USB Tethering — Disconnected",
+            (false, false, false) => "Android USB Tethering — Disconnected",
+        };
+        let headline = tr_text(headline_en).into_owned();
+
+        let pill_lbl = tr_text("Cellular · Metered").into_owned();
+        let pill_w = draw::measure_status_pill_w(text, &pill_lbl, false, scale)
+            .min((text_col_w / 2).max(sc(96.0, scale)));
+        let head_max_w = (text_col_w - pill_w - sc(10.0, scale)).max(80);
+        let head_h = draw::measure_wrapped_height(
+            text,
+            &headline,
+            head_max_w,
+            13.4,
+            scale,
+            FontRole::UiBold,
+        );
+
+        let mut meta_parts = vec![d.iface.clone()];
+        let ip = model::device_ip(d);
+        if !ip.is_empty() {
+            meta_parts.push(ip);
+        }
+        if !ut.product.is_empty() {
+            meta_parts.push(ut.product.clone());
+        }
+        let meta_txt = meta_parts.join("  ·  ");
+        let meta_h = draw::measure_wrapped_height(
+            text,
+            &meta_txt,
+            text_col_w,
+            11.4,
+            scale,
+            FontRole::UiRegular,
+        );
+
+        let desc_en = if connected {
+            "Using phone cellular data (takes priority over Wi-Fi)"
+        } else if is_iphone {
+            "Turn on Personal Hotspot on your iPhone to connect."
+        } else {
+            "Ready to share your phone's cellular connection over USB."
+        };
+        let desc = tr_text(desc_en).into_owned();
+        let desc_h = draw::measure_wrapped_height(
+            text,
+            &desc,
+            text_col_w,
+            11.8,
+            scale,
+            FontRole::UiRegular,
+        );
+
+        let card_h = (pad
+            + head_h.max(pill_h)
+            + sc(4.0, scale)
+            + meta_h
+            + sc(5.0, scale)
+            + desc_h
+            + sc(10.0, scale)
+            + btn_h
+            + pad)
+            .max(pad * 2 + well_sz);
+
+        let card_r = Rect::new(x, y, w, card_h);
+        draw::draw_card_clipped(surf, card_r, clip_top, clip_bot, scale, &pal.tok);
+
+        // Icon well
+        let well_x = x + pad;
+        let well_y = y + pad;
+        let well_r = ModernTokens::radius_px(10, well_sz, well_sz, scale);
+        let well_bg = if connected { pal.green_bg } else { pal.card2 };
+        draw::fill_rounded_rect_clipped(
+            surf, well_x, well_y, well_sz, well_sz, well_r, clip_top, clip_bot, well_bg,
+        );
+        let ic_col = if connected {
+            ensure_visible_on_bg(pal.green, well_bg, 3.5)
+        } else {
+            pal.text_dim
+        };
+        let slot = icons::adapter_slot(d, None);
+        if let Some(pix) = icons_cache.get(slot, sc(22.0, scale) as u32, ic_col) {
+            draw::blit_icon_clipped(
+                surf,
+                well_x + (well_sz - pix.w as i32) / 2,
+                well_y + (well_sz - pix.h as i32) / 2,
+                clip_top,
+                clip_bot,
+                pix,
+            );
+        }
+
+        // Top-right "Cellular · Metered" pill
+        let pr = Rect::new(x + w - pad - pill_w, y + pad, pill_w, pill_h);
+        draw::draw_status_pill(
+            surf,
+            text,
+            pr,
+            &pill_lbl,
+            pal.yellow_bg,
+            pal.yellow_line,
+            ensure_visible_on_bg(pal.yellow, pal.yellow_bg, 4.5),
+            None,
+            scale,
+            clip_top,
+            clip_bot,
+        );
+
+        let mut cy = y + pad;
+        let after_head = draw::draw_wrapped_text(
+            surf,
+            text,
+            tx,
+            cy,
+            head_max_w,
+            clip_top,
+            clip_bot,
+            &headline,
+            13.4,
+            scale,
+            FontRole::UiBold,
+            pal.text,
+        );
+        cy = after_head.max(y + pad + pill_h) + sc(4.0, scale);
+        cy = draw::draw_wrapped_text(
+            surf,
+            text,
+            tx,
+            cy,
+            text_col_w,
+            clip_top,
+            clip_bot,
+            &meta_txt,
+            11.4,
+            scale,
+            FontRole::UiRegular,
+            pal.text_dim,
+        );
+        cy += sc(5.0, scale);
+        cy = draw::draw_wrapped_text(
+            surf,
+            text,
+            tx,
+            cy,
+            text_col_w,
+            clip_top,
+            clip_bot,
+            &desc,
+            11.8,
+            scale,
+            FontRole::UiRegular,
+            pal.text_dim,
+        );
+        cy += sc(10.0, scale);
+
+        let (btn_lbl, is_primary_btn, action) = if connected {
+            (
+                i18n::tr("Disconnect"),
+                false,
+                HitAction::UsbTetherDisconnect(d.iface.clone()),
+            )
+        } else {
+            (
+                i18n::tr("Connect"),
+                true,
+                HitAction::UsbTetherConnect(d.iface.clone()),
+            )
+        };
+        let btn_w = pill_btn_width(text, btn_lbl, 112.0, scale);
+        let btn_r = Rect::new(tx, cy, btn_w, btn_h);
+        draw::draw_button(
+            surf,
+            text,
+            btn_r,
+            btn_lbl,
+            !ro,
+            is_hovered_clipped(st, btn_r, clip_top, clip_bot),
+            is_primary_btn,
+            scale,
+            clip_top,
+            clip_bot,
+            pal,
+        );
+        if !ro {
+            push_hit_clipped(st, btn_r, clip_top, clip_bot, action, CursorKind::Pointer);
+        }
+
+        y += card_h + sc(12.0, scale);
+    }
+
+    if show_unpaired_iphone {
+        let headline = tr_text("iPhone USB Tethering").into_owned();
+        let pill_lbl = tr_text("USB Detected").into_owned();
+        let pill_w = draw::measure_status_pill_w(text, &pill_lbl, true, scale)
+            .min((text_col_w / 2).max(sc(96.0, scale)));
+        let head_max_w = (text_col_w - pill_w - sc(10.0, scale)).max(80);
+        let head_h = draw::measure_wrapped_height(
+            text,
+            &headline,
+            head_max_w,
+            13.4,
+            scale,
+            FontRole::UiBold,
+        );
+        let desc = tr_text(
+            "iPhone plugged in via USB — tap Trust on your iPhone and turn on Personal Hotspot.",
+        )
+        .into_owned();
+        let desc_h = draw::measure_wrapped_height(
+            text,
+            &desc,
+            text_col_w,
+            11.8,
+            scale,
+            FontRole::UiRegular,
+        );
+        let card_h = (pad
+            + head_h.max(pill_h)
+            + sc(6.0, scale)
+            + desc_h
+            + sc(10.0, scale)
+            + btn_h
+            + pad)
+            .max(pad * 2 + well_sz);
+
+        let card_r = Rect::new(x, y, w, card_h);
+        draw::draw_card_clipped(surf, card_r, clip_top, clip_bot, scale, &pal.tok);
+
+        let well_x = x + pad;
+        let well_y = y + pad;
+        let well_r = ModernTokens::radius_px(10, well_sz, well_sz, scale);
+        draw::fill_rounded_rect_clipped(
+            surf,
+            well_x,
+            well_y,
+            well_sz,
+            well_sz,
+            well_r,
+            clip_top,
+            clip_bot,
+            pal.yellow_bg,
+        );
+        let ic_col = ensure_visible_on_bg(pal.yellow, pal.yellow_bg, 3.5);
+        if let Some(pix) =
+            icons_cache.get("network.adapter-usb-tether", sc(22.0, scale) as u32, ic_col)
+        {
+            draw::blit_icon_clipped(
+                surf,
+                well_x + (well_sz - pix.w as i32) / 2,
+                well_y + (well_sz - pix.h as i32) / 2,
+                clip_top,
+                clip_bot,
+                pix,
+            );
+        }
+
+        let pr = Rect::new(x + w - pad - pill_w, y + pad, pill_w, pill_h);
+        draw::draw_status_pill(
+            surf,
+            text,
+            pr,
+            &pill_lbl,
+            pal.yellow_bg,
+            pal.yellow_line,
+            ensure_visible_on_bg(pal.yellow, pal.yellow_bg, 4.5),
+            Some(pal.yellow),
+            scale,
+            clip_top,
+            clip_bot,
+        );
+
+        let mut cy = y + pad;
+        let after_head = draw::draw_wrapped_text(
+            surf,
+            text,
+            tx,
+            cy,
+            head_max_w,
+            clip_top,
+            clip_bot,
+            &headline,
+            13.4,
+            scale,
+            FontRole::UiBold,
+            pal.text,
+        );
+        cy = after_head.max(y + pad + pill_h) + sc(6.0, scale);
+        cy = draw::draw_wrapped_text(
+            surf,
+            text,
+            tx,
+            cy,
+            text_col_w,
+            clip_top,
+            clip_bot,
+            &desc,
+            11.8,
+            scale,
+            FontRole::UiRegular,
+            pal.text_dim,
+        );
+        cy += sc(10.0, scale);
+
+        let trust_lbl = tr_text("Trust iPhone").into_owned();
+        let trust_w = pill_btn_width(text, &trust_lbl, 124.0, scale);
+        let trust_r = Rect::new(tx, cy, trust_w, btn_h);
+        draw::draw_button(
+            surf,
+            text,
+            trust_r,
+            &trust_lbl,
+            !ro,
+            is_hovered_clipped(st, trust_r, clip_top, clip_bot),
+            true,
+            scale,
+            clip_top,
+            clip_bot,
+            pal,
+        );
+        if !ro {
+            push_hit_clipped(
+                st,
+                trust_r,
+                clip_top,
+                clip_bot,
+                HitAction::UsbTrustIPhone,
+                CursorKind::Pointer,
+            );
+        }
+
+        y += card_h + sc(12.0, scale);
+    }
+
+    y + sc(4.0, scale)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1819,16 +2573,21 @@ fn render_page_status(
         clip_bot,
     );
 
-    // Node 2: Adapter
+    // Node 2: Adapter (or Airplane mode indicator when offline in Airplane mode)
+    let show_ap_node = primary.is_none() && ap_on;
     let mid_x = l1_x + line_w + line_gap;
     let mid_y = hy + (node_sz - mid_node_sz) / 2;
     let mid_bg = if line1_active {
         mix_rgb(pal.card2, line1_col, if pal.light { 0.10 } else { 0.16 })
+    } else if show_ap_node {
+        pal.yellow_bg
     } else {
         pal.card2
     };
     let mid_bdr = if line1_active {
         mix_rgb(pal.border, line1_col, 0.55)
+    } else if show_ap_node {
+        pal.yellow_line
     } else {
         pal.border
     };
@@ -1839,16 +2598,22 @@ fn render_page_status(
     draw::stroke_rounded_rect_clipped(
         surf, mid_x, mid_y, mid_node_sz, mid_node_sz, mid_r, bw, clip_top, clip_bot, mid_bdr,
     );
-    let mid_slot = icons::link_slot(
-        if st.snap.running {
-            primary.as_ref()
-        } else {
-            None
-        },
-        Some(st.snap.connectivity),
-    );
+    let mid_slot = if show_ap_node {
+        "network.nav-airplane".to_string()
+    } else {
+        icons::link_slot(
+            if st.snap.running {
+                primary.as_ref()
+            } else {
+                None
+            },
+            Some(st.snap.connectivity),
+        )
+    };
     let mid_ic_col = if line1_active {
         ensure_visible_on_bg(line1_col, mid_bg, 3.5)
+    } else if show_ap_node {
+        ensure_visible_on_bg(pal.yellow, mid_bg, 3.5)
     } else {
         pal.text_dim
     };
@@ -1862,10 +2627,20 @@ fn render_page_status(
             pix,
         );
     }
-    let mid_lbl = primary
-        .as_ref()
-        .map(|d| tr_text(&K::kind_word(&d.kind)).into_owned())
-        .unwrap_or_else(|| i18n::tr("Adapter").to_string());
+    let mid_lbl = if show_ap_node {
+        i18n::tr("Airplane mode").to_string()
+    } else {
+        primary
+            .as_ref()
+            .map(|d| {
+                if let Some(ref ut) = d.usb_tether {
+                    tr_text(ut.short_label()).into_owned()
+                } else {
+                    tr_text(&K::kind_word(&d.kind)).into_owned()
+                }
+            })
+            .unwrap_or_else(|| i18n::tr("Adapter").to_string())
+    };
     let mid_lbl_w = text
         .layout_line(&mid_lbl, 10.5, scale, FontRole::UiRegular)
         .width_phys;
@@ -2032,14 +2807,15 @@ fn render_page_status(
         }
 
         let tx = strip_r.x + sc(48.0, scale);
-        let conn_name = if d.connection_id.is_empty() {
-            d.iface.as_str()
+        let conn_name = tr_text(&model::display_conn_name(d)).into_owned();
+        let is_tether = d.usb_tether.is_some();
+        let kind_w = if is_tether {
+            tr_text("Cellular · Metered").into_owned()
         } else {
-            d.connection_id.as_str()
+            tr_text(&K::kind_word(&d.kind)).into_owned()
         };
-        let kind_w = tr_text(&K::kind_word(&d.kind)).into_owned();
         let kw = draw::measure_status_pill_w(text, &kind_w, false, scale);
-        let name_lay = text.layout_line(conn_name, 13.0, scale, FontRole::UiBold);
+        let name_lay = text.layout_line(&conn_name, 13.0, scale, FontRole::UiBold);
         let ty0 = strip_r.y + sc(9.0, scale);
         draw::draw_text_clipped(
             surf,
@@ -2049,14 +2825,14 @@ fn render_page_status(
             strip_r.x + strip_r.w - kw - sc(20.0, scale),
             clip_top,
             clip_bot,
-            conn_name,
+            &conn_name,
             13.0,
             scale,
             FontRole::UiBold,
             pal.text,
         );
 
-        // Kind badge vertically centered with connection name
+        // Kind / Cellular · Metered badge vertically centered with connection name
         let kh = sc(20.0, scale);
         let kr = Rect::new(
             (tx + name_lay.width_phys + sc(10.0, scale)).min(strip_r.x + strip_r.w - kw - sc(12.0, scale)),
@@ -2064,14 +2840,27 @@ fn render_page_status(
             kw,
             kh,
         );
+        let (k_bg, k_bdr, k_fg) = if is_tether {
+            (
+                pal.yellow_bg,
+                pal.yellow_line,
+                ensure_visible_on_bg(pal.yellow, pal.yellow_bg, 4.5),
+            )
+        } else {
+            (
+                pal.tok.accent_soft,
+                mix_rgb(pal.border, pal.accent, 0.40),
+                ensure_visible_on_bg(pal.accent, pal.tok.accent_soft, 3.5),
+            )
+        };
         draw::draw_status_pill(
             surf,
             text,
             kr,
             &kind_w,
-            pal.tok.accent_soft,
-            mix_rgb(pal.border, pal.accent, 0.40),
-            ensure_visible_on_bg(pal.accent, pal.tok.accent_soft, 3.5),
+            k_bg,
+            k_bdr,
+            k_fg,
             None,
             scale,
             clip_top,
@@ -2090,11 +2879,7 @@ fn render_page_status(
         }
         let used = d.stats.rx_bytes.unwrap_or(0) + d.stats.tx_bytes.unwrap_or(0);
         let used_fmt = tr_bytes(&model::format_bytes(used));
-        if is_uk() {
-            meta.push(format!("використано {used_fmt}"));
-        } else {
-            meta.push(format!("{used_fmt} used"));
-        }
+        meta.push(tr_tpl("{0} used", "використано {0}").replace("{0}", &used_fmt));
         let meta_txt = meta.join("  ·  ");
         let meta_elided = text.elide_right(
             &meta_txt,
@@ -2207,6 +2992,21 @@ fn render_page_status(
     }
 
     y += hero_h + sc(16.0, scale);
+
+    // First-class USB Tethering (iPhone & Android) card when phone tether or USB iPhone detected
+    y = draw_usb_tethering_card(
+        surf,
+        text,
+        icons_cache,
+        st,
+        pal,
+        scale,
+        x,
+        y,
+        w,
+        clip_top,
+        clip_bot,
+    );
 
     // Elevated "Change your network settings" Card with 4 interactive chevron rows
     y = draw_section_title(
@@ -2378,14 +3178,40 @@ fn render_page_ethernet(
             .as_deref()
             .and_then(|p| model::find_profile(&st.snap, p))
             .cloned();
-        let title = if !d.connection_id.is_empty() {
+        let title = if let Some(ref ut) = d.usb_tether {
+            tr_text(ut.display_title()).into_owned()
+        } else if !d.connection_id.is_empty() {
             d.connection_id.clone()
         } else if let Some(ref p) = prof {
             p.id.clone()
         } else {
             d.iface.clone()
         };
-        y = draw_section_title(surf, text, x, y, w, clip_top, clip_bot, &title, scale, pal);
+        if d.usb_tether.is_some() {
+            let pill_lbl = tr_text("Cellular · Metered").into_owned();
+            let pill_w = draw::measure_status_pill_w(text, &pill_lbl, false, scale);
+            let pill_h = sc(22.0, scale);
+            let title_max_w = (w - pill_w - sc(12.0, scale)).max(120);
+            let next_y =
+                draw_section_title(surf, text, x, y, title_max_w, clip_top, clip_bot, &title, scale, pal);
+            let pr = Rect::new(x + w - pill_w, y, pill_w, pill_h);
+            draw::draw_status_pill(
+                surf,
+                text,
+                pr,
+                &pill_lbl,
+                pal.yellow_bg,
+                pal.yellow_line,
+                ensure_visible_on_bg(pal.yellow, pal.yellow_bg, 4.5),
+                None,
+                scale,
+                clip_top,
+                clip_bot,
+            );
+            y = next_y;
+        } else {
+            y = draw_section_title(surf, text, x, y, w, clip_top, clip_bot, &title, scale, pal);
+        }
 
         // Card 1: Metered connection
         let met_desc = i18n::tr("If you have a limited data plan and want more control over data usage, make this connection a metered network.");
@@ -2463,15 +3289,13 @@ fn render_page_ethernet(
             let a4_t = tr_text(&a4);
             let d4_t = tr_text(&d4);
             let a6_t = tr_text(&a6);
-            if is_uk() {
-                format!(
-                    "Призначення IPv4: {a4_t}\nПризначення DNS-сервера IPv4: {d4_t}\nПризначення IPv6: {a6_t}"
-                )
-            } else {
-                format!(
-                    "IPv4 assignment: {a4_t}\nIPv4 DNS server assignment: {d4_t}\nIPv6 assignment: {a6_t}"
-                )
-            }
+            tr_tpl(
+                "IPv4 assignment: {0}\nIPv4 DNS server assignment: {1}\nIPv6 assignment: {2}",
+                "Призначення IPv4: {0}\nПризначення DNS-сервера IPv4: {1}\nПризначення IPv6: {2}",
+            )
+            .replace("{0}", &a4_t)
+            .replace("{1}", &d4_t)
+            .replace("{2}", &a6_t)
         } else {
             i18n::tr("No connection profile for this adapter.").to_string()
         };
@@ -2715,6 +3539,21 @@ fn render_page_ethernet(
         return y + p_card_h;
     }
 
+    // First-class USB Tethering (iPhone & Android) card when phone tether or USB iPhone detected
+    y = draw_usb_tethering_card(
+        surf,
+        text,
+        icons_cache,
+        st,
+        pal,
+        scale,
+        x,
+        y,
+        w,
+        clip_top,
+        clip_bot,
+    );
+
     // List of Ethernet adapters as elevated 12 lpx cards
     let eths: Vec<_> = st
         .snap
@@ -2799,12 +3638,14 @@ fn render_page_ethernet(
                 );
             }
 
-            let name = model::tile_name(&st.snap, d);
+            let name = tr_text(&model::tile_name(&st.snap, d)).into_owned();
             let sub = if connected {
                 let sp = tr_speed(&model::speed_text(d.speed));
                 let ip = model::device_ip(d);
                 let mut parts = vec![i18n::tr("Connected").to_string()];
-                if !sp.is_empty() {
+                if d.usb_tether.is_some() {
+                    parts.push(d.iface.clone());
+                } else if !sp.is_empty() {
                     parts.push(sp);
                 }
                 if !ip.is_empty() {
@@ -2855,7 +3696,29 @@ fn render_page_ethernet(
                 );
             }
 
-            let max_tx = br.x - sc(12.0, scale);
+            let mut max_tx = br.x - sc(12.0, scale);
+            if d.usb_tether.is_some() {
+                let cell_lbl = tr_text("Cellular · Metered").into_owned();
+                let cw = draw::measure_status_pill_w(text, &cell_lbl, false, scale);
+                let cr_x = br.x - sc(8.0, scale) - cw;
+                if cr_x > tx + sc(120.0, scale) {
+                    let cr = Rect::new(cr_x, r.y + (card_h - bh) / 2, cw, bh);
+                    draw::draw_status_pill(
+                        surf,
+                        text,
+                        cr,
+                        &cell_lbl,
+                        pal.yellow_bg,
+                        pal.yellow_line,
+                        ensure_visible_on_bg(pal.yellow, pal.yellow_bg, 4.5),
+                        None,
+                        scale,
+                        clip_top,
+                        clip_bot,
+                    );
+                    max_tx = cr.x - sc(12.0, scale);
+                }
+            }
             let avail_w = (max_tx - tx).max(40);
             let n_elided = text.elide_right(&name, avail_w, 13.0, scale, FontRole::UiBold);
             let s_elided = text.elide_right(&sub, avail_w, 11.5, scale, FontRole::UiRegular);
@@ -3707,11 +4570,11 @@ fn render_page_wifi(
     );
     py += sc(8.0, scale);
     if let Some(p) = ps_prof {
-        let for_net = if is_uk() {
-            format!("Для активної мережі «{}»:", p.id)
-        } else {
-            format!("For the network in use, \"{}\":", p.id)
-        };
+        let for_net = tr_tpl(
+            "For the network in use, \"{0}\":",
+            "Для активної мережі «{0}»:",
+        )
+        .replace("{0}", &p.id);
         py = draw::draw_wrapped_text(
             surf,
             text,
@@ -3800,17 +4663,9 @@ fn render_page_wifi(
         .as_ref()
         .map(tr_regdomain_summary)
         .unwrap_or_else(|| i18n::tr("Unknown").to_string());
-    let cur_str = if is_uk() {
-        format!("Поточна: {reg_sum}")
-    } else {
-        format!("Current: {reg_sum}")
-    };
+    let cur_str = tr_tpl("Current: {0}", "Поточна: {0}").replace("{0}", &reg_sum);
     let why_reg = tr_text(regdomain::WORLD_WHY);
-    let why_str = if is_uk() {
-        format!("Чому це важливо: {why_reg}")
-    } else {
-        format!("Why it matters: {why_reg}")
-    };
+    let why_str = tr_tpl("Why it matters: {0}", "Чому це важливо: {0}").replace("{0}", &why_reg);
     let note = if !st.wifi_reg_helper {
         tr_text(regdomain::CHANGE_NEEDS_HELPER).into_owned()
     } else if let Some(ref g) = st.gate {
@@ -3890,6 +4745,7 @@ fn render_page_wifi(
 fn render_page_airplane(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
+    icons_cache: &mut NetIconCache,
     st: &mut UiState,
     pal: &NetPalette,
     scale: f32,
@@ -3917,9 +4773,12 @@ fn render_page_airplane(
     let ro = st.gate.is_some() || !st.snap.running;
     let ap_on = st.snap.running && actions::airplane_on(&st.snap);
 
-    // Master Airplane mode card
+    // Master Airplane mode card with visual airplane icon badge
     let sw_w = draw::switch_width(text, scale);
-    let desc_max_w = (inner_w - sw_w - sc(20.0, scale)).max(100);
+    let badge_sz = sc(40.0, scale);
+    let badge_gap = sc(14.0, scale);
+    let text_x = x + pad + badge_sz + badge_gap;
+    let desc_max_w = (inner_w - badge_sz - badge_gap - sw_w - sc(20.0, scale)).max(100);
     let desc = i18n::tr("Turn this on to stop all wireless communication, such as Wi-Fi and mobile broadband.");
     let dh = draw::measure_wrapped_height(
         text,
@@ -3929,7 +4788,7 @@ fn render_page_airplane(
         scale,
         FontRole::UiRegular,
     );
-    let card1_h = (pad * 2 + sc(22.0, scale) + dh).max(sc(72.0, scale));
+    let card1_h = (pad * 2 + sc(22.0, scale) + dh).max(sc(76.0, scale));
     draw::draw_card_clipped(
         surf,
         Rect::new(x, y, w, card1_h),
@@ -3938,13 +4797,43 @@ fn render_page_airplane(
         scale,
         &pal.tok,
     );
+    // Visual airplane icon badge
+    let bx = x + pad;
+    let by = y + (card1_h - badge_sz) / 2;
+    let br = ModernTokens::radius_px(10, badge_sz, badge_sz, scale);
+    let bw = sc(1.0, scale).max(1);
+    let (badge_bg, badge_bdr, badge_fg) = if ap_on {
+        (
+            pal.yellow_bg,
+            pal.yellow_line,
+            ensure_visible_on_bg(pal.yellow, pal.yellow_bg, 3.5),
+        )
+    } else {
+        (pal.card2, pal.border, pal.text_dim)
+    };
+    draw::fill_rounded_rect_clipped(
+        surf, bx, by, badge_sz, badge_sz, br, clip_top, clip_bot, badge_bg,
+    );
+    draw::stroke_rounded_rect_clipped(
+        surf, bx, by, badge_sz, badge_sz, br, bw, clip_top, clip_bot, badge_bdr,
+    );
+    if let Some(pix) = icons_cache.get("network.nav-airplane", sc(22.0, scale) as u32, badge_fg) {
+        draw::blit_icon_clipped(
+            surf,
+            bx + (badge_sz - pix.w as i32) / 2,
+            by + (badge_sz - pix.h as i32) / 2,
+            clip_top,
+            clip_bot,
+            pix,
+        );
+    }
     let ap_lbl = i18n::tr("Airplane mode");
     let h_lay = text.layout_line(ap_lbl, 13.5, scale, FontRole::UiBold);
     let sw_x = x + w - pad - sw_w;
     draw::draw_text_clipped(
         surf,
         text,
-        x + pad,
+        text_x,
         y + pad + h_lay.ascent_phys,
         sw_x - sc(12.0, scale),
         clip_top,
@@ -3958,7 +4847,7 @@ fn render_page_airplane(
     draw::draw_wrapped_text(
         surf,
         text,
-        x + pad,
+        text_x,
         y + pad + h_lay.line_height_phys + sc(3.0, scale),
         desc_max_w,
         clip_top,
@@ -4320,13 +5209,13 @@ fn render_page_hotspot(
             "••••••••••••"
         };
         let ssid_val = prof.ssid.as_deref().unwrap_or(K::HOTSPOT_NAME);
-        if is_uk() {
-            format!("Назва мережі: {ssid_val}\nПароль мережі: {pw}\nДіапазон мережі: {band_lbl}")
-        } else {
-            format!(
-                "Network name: {ssid_val}\nNetwork password: {pw}\nNetwork band: {band_lbl}"
-            )
-        }
+        tr_tpl(
+            "Network name: {0}\nNetwork password: {1}\nNetwork band: {2}",
+            "Назва мережі: {0}\nПароль мережі: {1}\nДіапазон мережі: {2}",
+        )
+        .replace("{0}", ssid_val)
+        .replace("{1}", pw)
+        .replace("{2}", &band_lbl)
     } else {
         i18n::tr("No hotspot is set up yet: click Edit to set its name, password, and band.")
             .to_string()
@@ -4537,11 +5426,12 @@ fn render_page_hotspot(
     y += c2_h + sc(14.0, scale);
 
     if hs.on {
-        let head = if is_uk() {
-            format!("Підключені пристрої: {} із {}", hs.clients.len(), K::HOTSPOT_MAX)
-        } else {
-            format!("Devices connected: {} of {}", hs.clients.len(), K::HOTSPOT_MAX)
-        };
+        let head = tr_tpl(
+            "Devices connected: {0} of {1}",
+            "Підключені пристрої: {0} із {1}",
+        )
+        .replace("{0}", &hs.clients.len().to_string())
+        .replace("{1}", &K::HOTSPOT_MAX.to_string());
         let rows_h = (hs.clients.len().max(1) as i32) * sc(22.0, scale);
         let c3_h = pad + sc(26.0, scale) + rows_h + pad;
         draw::draw_card_clipped(
@@ -4933,11 +5823,12 @@ fn render_page_vpn(
             let tr = if sel.active_state == Some(K::AC_ACTIVATED) {
                 let rx_s = tr_bytes(&model::format_bytes(rx));
                 let tx_s = tr_bytes(&model::format_bytes(tx));
-                if is_uk() {
-                    format!("Трафік наживо: отримано {rx_s} · надіслано {tx_s}")
-                } else {
-                    format!("Live traffic: Received {rx_s} · Sent {tx_s}")
-                }
+                tr_tpl(
+                    "Live traffic: Received {0} · Sent {1}",
+                    "Трафік наживо: отримано {0} · надіслано {1}",
+                )
+                .replace("{0}", &rx_s)
+                .replace("{1}", &tx_s)
             } else {
                 i18n::tr("Traffic: not connected").to_string()
             };
@@ -5042,11 +5933,12 @@ fn render_page_vpn(
         } else {
             &st.kill_switch.vpn_name
         };
-        if is_uk() {
-            format!("Активний ({vname}; {lan}): увесь інший вихідний трафік заблоковано.")
-        } else {
-            format!("Active ({vname}; {lan}): all other outgoing traffic is blocked.")
-        }
+        tr_tpl(
+            "Active ({0}; {1}): all other outgoing traffic is blocked.",
+            "Активний ({0}; {1}): увесь інший вихідний трафік заблоковано.",
+        )
+        .replace("{0}", vname)
+        .replace("{1}", lan)
     } else if !st.kill_switch.available {
         i18n::tr("Requires the NFUA Firewall system helper, which is not installed.").to_string()
     } else {
@@ -5802,7 +6694,7 @@ fn render_adapters(
                 );
             }
             let vals = [
-                model::tile_name(&st.snap, d),
+                tr_text(&model::tile_name(&st.snap, d)).into_owned(),
                 tr_text(&model::adapter_status_line(d)).into_owned(),
                 if d.description.is_empty() {
                     d.iface.clone()
@@ -5814,7 +6706,11 @@ fn render_adapters(
                 } else {
                     String::new()
                 },
-                tr_text(&K::kind_word(&d.kind)).into_owned(),
+                if d.usb_tether.is_some() {
+                    tr_text("Cellular · Metered").into_owned()
+                } else {
+                    tr_text(&K::kind_word(&d.kind)).into_owned()
+                },
             ];
             let mut rx = card_x + sc(12.0, scale);
             for (i, (_, cw)) in cols.iter().enumerate() {
@@ -5945,51 +6841,97 @@ fn render_adapters(
             }
             let text_x = well_x + well_sz + sc(12.0, scale);
             let max_tw = (r.x + r.w - text_x - sc(10.0, scale)).max(40);
-            let line1 = model::tile_name(&st.snap, d);
+            let line1 = tr_text(&model::tile_name(&st.snap, d)).into_owned();
             let line2 = tr_text(&model::adapter_status_line(d)).into_owned();
             let line3 = if d.description.is_empty() {
                 d.iface.clone()
             } else {
                 d.description.clone()
             };
-            let y0 = r.y + sc(10.0, scale);
-            if st.adapter_renaming_iface.as_deref() == Some(d.iface.as_str()) {
-                let edit_r = Rect::new(text_x, y0 - sc(2.0, scale), max_tw, sc(24.0, scale));
-                draw::draw_text_field(
-                    surf, text, edit_r, &st.adapter_rename_buf, "", true, true, false, false,
-                    scale, clip_top, clip_bot, pal,
-                );
-            } else {
+            if d.usb_tether.is_some() && st.adapter_renaming_iface.as_deref() != Some(d.iface.as_str()) {
+                let y0 = r.y + sc(7.0, scale);
                 let e1 = text.elide_right(&line1, max_tw, 12.2, scale, FontRole::UiBold);
                 draw::draw_text_clipped(
                     surf, text, text_x, y0 + asc, text_x + max_tw, clip_top, clip_bot, &e1, 12.2,
                     scale, FontRole::UiBold, pal.text,
                 );
-            }
-            let e2 = text.elide_right(&line2, max_tw, 11.4, scale, FontRole::UiRegular);
-            let e3 = text.elide_right(&line3, max_tw, 11.2, scale, FontRole::UiRegular);
-            draw::draw_text_clipped(
-                surf,
-                text,
-                text_x,
-                y0 + lh + asc,
-                text_x + max_tw,
-                clip_top,
-                clip_bot,
-                &e2,
-                11.4,
-                scale,
-                FontRole::UiRegular,
-                if d.state == K::ACTIVATED {
-                    ensure_visible_on_bg(pal.green, pal.card, 4.5)
+                let cell_lbl = tr_text("Cellular · Metered").into_owned();
+                let cell_w = draw::measure_status_pill_w(text, &cell_lbl, false, scale).min(max_tw);
+                let cell_h = sc(18.0, scale);
+                let cell_r = Rect::new(text_x, y0 + sc(17.0, scale), cell_w, cell_h);
+                draw::draw_status_pill(
+                    surf,
+                    text,
+                    cell_r,
+                    &cell_lbl,
+                    pal.yellow_bg,
+                    pal.yellow_line,
+                    ensure_visible_on_bg(pal.yellow, pal.yellow_bg, 4.5),
+                    None,
+                    scale,
+                    clip_top,
+                    clip_bot,
+                );
+                let foot_line = format!("{line2} · {}", d.iface);
+                let e3 = text.elide_right(&foot_line, max_tw, 11.2, scale, FontRole::UiRegular);
+                draw::draw_text_clipped(
+                    surf,
+                    text,
+                    text_x,
+                    y0 + sc(39.0, scale) + asc,
+                    text_x + max_tw,
+                    clip_top,
+                    clip_bot,
+                    &e3,
+                    11.2,
+                    scale,
+                    FontRole::UiRegular,
+                    if d.state == K::ACTIVATED {
+                        ensure_visible_on_bg(pal.green, pal.card, 4.5)
+                    } else {
+                        pal.text_dim
+                    },
+                );
+            } else {
+                let y0 = r.y + sc(10.0, scale);
+                if st.adapter_renaming_iface.as_deref() == Some(d.iface.as_str()) {
+                    let edit_r = Rect::new(text_x, y0 - sc(2.0, scale), max_tw, sc(24.0, scale));
+                    draw::draw_text_field(
+                        surf, text, edit_r, &st.adapter_rename_buf, "", true, true, false, false,
+                        scale, clip_top, clip_bot, pal,
+                    );
                 } else {
-                    pal.text_dim
-                },
-            );
-            draw::draw_text_clipped(
-                surf, text, text_x, y0 + lh * 2 + asc, text_x + max_tw, clip_top, clip_bot, &e3,
-                11.2, scale, FontRole::UiRegular, pal.text_dim,
-            );
+                    let e1 = text.elide_right(&line1, max_tw, 12.2, scale, FontRole::UiBold);
+                    draw::draw_text_clipped(
+                        surf, text, text_x, y0 + asc, text_x + max_tw, clip_top, clip_bot, &e1, 12.2,
+                        scale, FontRole::UiBold, pal.text,
+                    );
+                }
+                let e2 = text.elide_right(&line2, max_tw, 11.4, scale, FontRole::UiRegular);
+                let e3 = text.elide_right(&line3, max_tw, 11.2, scale, FontRole::UiRegular);
+                draw::draw_text_clipped(
+                    surf,
+                    text,
+                    text_x,
+                    y0 + lh + asc,
+                    text_x + max_tw,
+                    clip_top,
+                    clip_bot,
+                    &e2,
+                    11.4,
+                    scale,
+                    FontRole::UiRegular,
+                    if d.state == K::ACTIVATED {
+                        ensure_visible_on_bg(pal.green, pal.card, 4.5)
+                    } else {
+                        pal.text_dim
+                    },
+                );
+                draw::draw_text_clipped(
+                    surf, text, text_x, y0 + lh * 2 + asc, text_x + max_tw, clip_top, clip_bot, &e3,
+                    11.2, scale, FontRole::UiRegular, pal.text_dim,
+                );
+            }
             push_hit_clipped(
                 st,
                 r,
@@ -7436,11 +8378,9 @@ fn render_reset_dialog(
         String::new()
     } else {
         let more = if pl.delete.len() > 8 { " …" } else { "" };
-        if is_uk() {
-            format!("Буде видалено: {del_names}{more}")
-        } else {
-            format!("Deleted: {del_names}{more}")
-        }
+        tr_tpl("Deleted: {0}{1}", "Буде видалено: {0}{1}")
+            .replace("{0}", &del_names)
+            .replace("{1}", more)
     };
     if !del_line.is_empty() {
         inner_h +=
@@ -7516,11 +8456,8 @@ fn render_reset_dialog(
     );
 
     y = box_y + inner_h + sc(14.0, scale);
-    let confirm_prompt = if is_uk() {
-        format!("Введіть {}, щоб підтвердити:", actions::RESET_WORD)
-    } else {
-        format!("Type {} to confirm:", actions::RESET_WORD)
-    };
+    let confirm_prompt = tr_tpl("Type {0} to confirm:", "Введіть {0}, щоб підтвердити:")
+        .replace("{0}", actions::RESET_WORD);
     y = draw::draw_wrapped_text(
         surf,
         text,
@@ -7707,14 +8644,12 @@ fn render_keep_dialog(
         .unwrap_or_else(|| i18n::tr("the connection"));
     let body = if is_reset {
         i18n::tr("The network settings were reset. If this computer can reach the network, choose Keep changes. Without an answer every saved connection comes back as it was.").to_string()
-    } else if is_uk() {
-        format!(
-            "Нові параметри підключення «{name}» застосовано. Якщо комп'ютер досі має доступ до мережі, натисніть «Зберегти зміни». Без відповіді повернуться попередні параметри."
-        )
     } else {
-        format!(
-            "The new settings of \"{name}\" are in use. If this computer can still reach the network, choose Keep changes. Without an answer the previous settings come back."
+        tr_tpl(
+            "The new settings of \"{0}\" are in use. If this computer can still reach the network, choose Keep changes. Without an answer the previous settings come back.",
+            "Нові параметри підключення «{0}» застосовано. Якщо комп'ютер досі має доступ до мережі, натисніть «Зберегти зміни». Без відповіді повернуться попередні параметри.",
         )
+        .replace("{0}", name)
     };
     y = draw::draw_wrapped_text(
         surf, text, ix, y, ciw, 0, h, &body, 12.0, scale, FontRole::UiRegular, pal.text,
@@ -7725,12 +8660,11 @@ fn render_keep_dialog(
             st.keep_left_secs,
             uk_plural(st.keep_left_secs, "секунду", "секунди", "секунд")
         )
+    } else if st.keep_left_secs == 1 {
+        tr_tpl("Reverting in 1 second", "Повернення через 1 секунду").to_string()
     } else {
-        format!(
-            "Reverting in {} second{}",
-            st.keep_left_secs,
-            if st.keep_left_secs == 1 { "" } else { "s" }
-        )
+        tr_tpl("Reverting in {0} seconds", "Повернення через {0} секунд")
+            .replace("{0}", &st.keep_left_secs.to_string())
     };
     let cnt_w = draw::measure_status_pill_w(text, &cnt, true, scale);
     draw::draw_status_pill(
@@ -7754,13 +8688,11 @@ fn render_keep_dialog(
             } else {
                 tr_text(&p.note)
             };
-            let note = if is_uk() {
-                format!("Без точки відновлення NetworkManager ({reason}) попередні параметри поверне це вікно.")
-            } else {
-                format!(
-                    "Without a NetworkManager rollback point ({reason}) the previous settings are put back by this window."
-                )
-            };
+            let note = tr_tpl(
+                "Without a NetworkManager rollback point ({0}) the previous settings are put back by this window.",
+                "Без точки відновлення NetworkManager ({0}) попередні параметри поверне це вікно.",
+            )
+            .replace("{0}", &reason);
             draw::draw_wrapped_text(
                 surf, text, ix, y, ciw, 0, h, &note, 11.4, scale, FontRole::UiRegular, pal.text_dim,
             );
@@ -7826,11 +8758,8 @@ fn render_advanced_ip_dialog(
     let c1_rows_h = (extra_addrs.len().max(1) as i32) * sc(26.0, scale);
     let c1_h = sc(40.0, scale) + c1_rows_h + sc(42.0, scale);
     draw::draw_card_clipped(surf, Rect::new(pad, y, iw, c1_h), clip_top, clip_bot, scale, &pal.tok);
-    let c1_title = if is_uk() {
-        format!("Додаткові IPv{fam}-адреси")
-    } else {
-        format!("Additional IPv{fam} addresses")
-    };
+    let c1_title = tr_tpl("Additional IPv{0} addresses", "Додаткові IPv{0}-адреси")
+        .replace("{0}", &fam.to_string());
     let mut cy = draw_section_title(
         surf,
         text,
@@ -7925,17 +8854,17 @@ fn render_advanced_ip_dialog(
         for (idx, rt) in ie.form.routes.iter().enumerate() {
             let via = if rt.next_hop.is_empty() {
                 String::new()
-            } else if is_uk() {
-                format!(" через {}", rt.next_hop)
             } else {
-                format!(" via {}", rt.next_hop)
+                format!(
+                    " {}",
+                    tr_tpl("via {0}", "через {0}").replace("{0}", &rt.next_hop)
+                )
             };
             let met = if rt.metric >= 0 {
-                if is_uk() {
-                    format!(" метрика {}", rt.metric)
-                } else {
-                    format!(" metric {}", rt.metric)
-                }
+                format!(
+                    " {}",
+                    tr_tpl("metric {0}", "метрика {0}").replace("{0}", &rt.metric.to_string())
+                )
             } else {
                 String::new()
             };
@@ -8075,11 +9004,8 @@ fn render_known_networks_dialog(
     let row_h = sc(48.0, scale);
     let list_h = sc(42.0, scale) + (saved.len().max(1) as i32) * row_h + sc(8.0, scale);
     draw::draw_card_clipped(surf, Rect::new(pad, y, iw, list_h), clip_top, clip_bot, scale, &pal.tok);
-    let list_hdr = if is_uk() {
-        format!("Відомі мережі Wi-Fi ({})", saved.len())
-    } else {
-        format!("Known Wi-Fi networks ({})", saved.len())
-    };
+    let list_hdr = tr_tpl("Known Wi-Fi networks ({0})", "Відомі мережі Wi-Fi ({0})")
+        .replace("{0}", &saved.len().to_string());
     let mut ry = draw_section_title(
         surf, text, pad + pad, y + sc(12.0, scale), iw - 2 * pad, clip_top, clip_bot,
         &list_hdr, scale, pal,
@@ -8103,8 +9029,8 @@ fn render_known_networks_dialog(
         for p in &saved {
             let ssid = p.ssid.as_deref().unwrap_or(&p.id);
             let sec_raw = p.security.as_deref().unwrap_or("saved");
-            let sec = if sec_raw == "saved" && is_uk() {
-                Cow::Borrowed("збережено")
+            let sec = if sec_raw == "saved" {
+                Cow::Borrowed(tr_tpl("saved", "збережено"))
             } else {
                 tr_text(sec_raw)
             };
@@ -8203,38 +9129,28 @@ fn render_known_networks_dialog(
 
         let tx = qx + qr_side + sc(18.0, scale);
         let tw = (pad + iw - pad - tx).max(100);
-        let join_hdr = if is_uk() {
-            format!("Скануйте для підключення до «{}»", info.ssid)
-        } else {
-            format!("Scan to join \"{}\"", info.ssid)
-        };
+        let join_hdr = tr_tpl("Scan to join \"{0}\"", "Скануйте для підключення до «{0}»")
+            .replace("{0}", &info.ssid);
         let mut ty = draw_section_title(
             surf, text, tx, y + pad, tw, clip_top, clip_bot,
             &join_hdr, scale, pal,
         );
         let sec_tr = tr_text(&info.security);
-        let sec_line = if is_uk() {
-            if info.hidden {
-                format!("Захист: {sec_tr} · Прихована мережа")
-            } else {
-                format!("Захист: {sec_tr}")
-            }
-        } else if info.hidden {
-            format!("Security: {sec_tr} · Hidden network")
+        let sec_line = if info.hidden {
+            tr_tpl(
+                "Security: {0} · Hidden network",
+                "Захист: {0} · Прихована мережа",
+            )
+            .replace("{0}", &sec_tr)
         } else {
-            format!("Security: {sec_tr}")
+            tr_tpl("Security: {0}", "Захист: {0}").replace("{0}", &sec_tr)
         };
         let pw_line = if info.password.is_empty() {
-            let open_lbl = if is_uk() {
-                "Відкрита мережа (без пароля)"
-            } else {
-                "Open network (no password)"
-            };
+            let open_lbl = tr_tpl("Open network (no password)", "Відкрита мережа (без пароля)");
             format!("{open_lbl}\n{sec_line}")
-        } else if is_uk() {
-            format!("Пароль: {}\n{sec_line}", info.password)
         } else {
-            format!("Password: {}\n{sec_line}", info.password)
+            let pw_lbl = tr_tpl("Password: {0}", "Пароль: {0}").replace("{0}", &info.password);
+            format!("{pw_lbl}\n{sec_line}")
         };
         ty = draw::draw_wrapped_text(
             surf, text, tx, ty, tw, clip_top, clip_bot, &pw_line,
@@ -8297,11 +9213,12 @@ fn render_regdomain_dialog(
         .map(tr_regdomain_summary)
         .unwrap_or_else(|| i18n::tr("Unknown").to_string());
     let how_tr = tr_text(regdomain::CHANGE_HOW);
-    let intro = if is_uk() {
-        format!("Поточний регуляторний домен: {cur_sum}\n{how_tr}")
-    } else {
-        format!("Current regulatory domain: {cur_sum}\n{how_tr}")
-    };
+    let cur_dom = tr_tpl(
+        "Current regulatory domain: {0}",
+        "Поточний регуляторний домен: {0}",
+    )
+    .replace("{0}", &cur_sum);
+    let intro = format!("{cur_dom}\n{how_tr}");
     y = draw::draw_wrapped_text(
         surf, text, pad, y, iw, clip_top, clip_bot, &intro,
         11.8, scale, FontRole::UiRegular, pal.text_dim,

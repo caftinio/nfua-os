@@ -491,7 +491,7 @@ pub fn parse_tar_tv(archive_path: &Path, stamp: (i64, u64), stdout: &str) -> Arc
 
 fn load_via_tar(archive_path: &Path, stamp: (i64, u64)) -> Result<ArchiveIndex, ArchiveError> {
     let out = Command::new("tar")
-        .args(["--utc", "--full-time", "-tvf"])
+        .args(["--force-local", "--utc", "--full-time", "-tvf"])
         .arg(archive_path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -532,7 +532,7 @@ fn load_via_7z(
     password: Option<&str>,
 ) -> Result<ArchiveIndex, ArchiveError> {
     let mut cmd = Command::new("7z");
-    cmd.args(["l", "-slt", "-ba"]);
+    cmd.args(["l", "-slt", "-ba", "-spd"]);
     if password.is_none() {
         cmd.arg("-p");
     }
@@ -652,6 +652,60 @@ fn make_temp_extract_dir(tag: &str) -> io::Result<PathBuf> {
     Err(last_err.unwrap_or_else(|| io::Error::other("no free temp folder name")))
 }
 
+fn is_desktop_or_appimage(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("desktop") || e.eq_ignore_ascii_case("appimage"))
+}
+
+/// Strip `+x` on extracted `.desktop`/`.AppImage` files, remove symlinks escaping `root`
+/// (or dangling symlinks), and remove FIFOs/devices/sockets from an extracted staging tree.
+fn sanitize_extracted_tree(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut stack = vec![canon_root.clone()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let Ok(sm) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            let ft = sm.file_type();
+            if ft.is_symlink() {
+                let escapes = match fs::read_link(&p) {
+                    Ok(target) => {
+                        let resolved = if target.is_absolute() {
+                            target
+                        } else {
+                            dir.join(&target)
+                        };
+                        match fs::canonicalize(&resolved) {
+                            Ok(c) => !c.starts_with(&canon_root),
+                            Err(_) => true,
+                        }
+                    }
+                    Err(_) => true,
+                };
+                if escapes {
+                    let _ = fs::remove_file(&p);
+                }
+            } else if ft.is_dir() {
+                stack.push(p);
+            } else if ft.is_file() {
+                if is_desktop_or_appimage(&p) {
+                    let mode = sm.permissions().mode() & !0o111;
+                    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(mode));
+                }
+            } else {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+}
+
 fn extract_raw_to_dir(
     archive_path: &Path,
     inner_paths: &[String],
@@ -661,7 +715,12 @@ fn extract_raw_to_dir(
     if is_tar_archive(archive_path) {
         // Note: tar members sometimes have leading "./"; extract both forms cleanly by trying exact paths first.
         let mut cmd = Command::new("tar");
-        cmd.arg("-xf").arg(archive_path).arg("-C").arg(temp_dir).arg("--");
+        cmd.arg("--force-local")
+            .arg("-xf")
+            .arg(archive_path)
+            .arg("-C")
+            .arg(temp_dir)
+            .arg("--");
         for p in inner_paths {
             cmd.arg(p);
         }
@@ -674,7 +733,12 @@ fn extract_raw_to_dir(
         if !out.status.success() {
             // Retry with `./` prefix in case tar entries were packed as `./foo`
             let mut cmd2 = Command::new("tar");
-            cmd2.arg("-xf").arg(archive_path).arg("-C").arg(temp_dir).arg("--");
+            cmd2.arg("--force-local")
+                .arg("-xf")
+                .arg(archive_path)
+                .arg("-C")
+                .arg(temp_dir)
+                .arg("--");
             for p in inner_paths {
                 cmd2.arg(format!("./{p}"));
             }
@@ -693,6 +757,7 @@ fn extract_raw_to_dir(
                 }));
             }
         }
+        sanitize_extracted_tree(temp_dir);
         return Ok(());
     }
 
@@ -714,6 +779,7 @@ fn extract_raw_to_dir(
                 err
             }));
         }
+        sanitize_extracted_tree(temp_dir);
         return Ok(());
     }
 
@@ -721,7 +787,7 @@ fn extract_raw_to_dir(
     let mut out_arg = std::ffi::OsString::from("-o");
     out_arg.push(temp_dir.as_os_str());
     let mut cmd = Command::new("7z");
-    cmd.args(["x", "-y", "-bb0"]);
+    cmd.args(["x", "-y", "-bb0", "-spd"]);
     if password.is_none() {
         cmd.arg("-p");
     }
@@ -755,6 +821,7 @@ fn extract_raw_to_dir(
             .to_string();
         return Err(ArchiveError::Message(msg));
     }
+    sanitize_extracted_tree(temp_dir);
     Ok(())
 }
 
@@ -901,12 +968,17 @@ pub fn extract_member_to_temp(
 
     if is_tar_archive(archive_path) {
         let mut cmd = Command::new("tar");
-        cmd.arg("-xOf").arg(archive_path).arg("--").arg(&norm);
+        cmd.arg("--force-local")
+            .arg("-xOf")
+            .arg(archive_path)
+            .arg("--")
+            .arg(&norm);
         match stream_extract_to_file(cmd, None, &extracted, MAX_F3_EXTRACT_BYTES) {
             Ok((true, _)) => {}
             Ok((false, _)) => {
                 let mut cmd2 = Command::new("tar");
-                cmd2.arg("-xOf")
+                cmd2.arg("--force-local")
+                    .arg("-xOf")
                     .arg(archive_path)
                     .arg("--")
                     .arg(format!("./{norm}"));
@@ -934,7 +1006,7 @@ pub fn extract_member_to_temp(
         }
     } else if !is_deb_archive(archive_path) {
         let mut cmd = Command::new("7z");
-        cmd.args(["x", "-so", "-y", "-bb0"]);
+        cmd.args(["x", "-so", "-y", "-bb0", "-spd"]);
         if password.is_none() {
             cmd.arg("-p");
         }
@@ -962,11 +1034,59 @@ pub fn extract_member_to_temp(
                 return Err(e);
             }
         }
-    } else if let Err(e) =
-        extract_raw_to_dir(archive_path, std::slice::from_ref(&norm), &tmp, password)
-    {
-        let _ = fs::remove_dir_all(&tmp);
-        return Err(e);
+    } else {
+        // .deb F3 preview: cap total unpacked member size strictly via `dpkg-deb --fsys-tarfile`
+        // piped into `tar --force-local -xOf -` through `stream_extract_to_file` (never unpacking
+        // the whole .deb to disk unboundedly).
+        let total_deb_bytes: u64 = idx
+            .members
+            .values()
+            .filter(|m| !m.is_dir && !m.is_special)
+            .fold(0u64, |acc, m| acc.saturating_add(m.size));
+        if total_deb_bytes > MAX_F3_EXTRACT_BYTES.saturating_mul(4) {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(ArchiveError::Message(format!(
+                "Debian package exceeds preview size cap ({total_deb_bytes} bytes)"
+            )));
+        }
+        let mut ok = false;
+        for cand in [norm.as_str(), &format!("./{norm}")] {
+            let mut deb = Command::new("dpkg-deb")
+                .arg("--fsys-tarfile")
+                .arg(archive_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| {
+                    let _ = fs::remove_dir_all(&tmp);
+                    ArchiveError::Message(format!("dpkg-deb failed: {e}"))
+                })?;
+            let Some(deb_out) = deb.stdout.take() else {
+                let _ = deb.kill();
+                let _ = deb.wait();
+                let _ = fs::remove_dir_all(&tmp);
+                return Err(ArchiveError::Message("dpkg-deb missing stdout".into()));
+            };
+            let mut tar_cmd = Command::new("tar");
+            tar_cmd
+                .args(["--force-local", "-xOf", "-", "--", cand])
+                .stdin(Stdio::from(deb_out));
+            let res = stream_extract_to_file(tar_cmd, None, &extracted, MAX_F3_EXTRACT_BYTES);
+            let _ = deb.kill();
+            let _ = deb.wait();
+            if let Ok((true, _)) = res {
+                ok = true;
+                break;
+            }
+            let _ = fs::remove_file(&extracted);
+        }
+        if !ok {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(ArchiveError::Message(format!(
+                "Failed to preview .deb member: {norm}"
+            )));
+        }
     }
 
     if let Ok(md) = fs::symlink_metadata(&extracted) {
@@ -1062,14 +1182,26 @@ pub fn stage_members_for_copy(
         return Err(e);
     }
     let base_norm = normalize_inner_path(base_inner_dir);
+    let canon_tmp = fs::canonicalize(&tmp).unwrap_or_else(|_| tmp.clone());
+    let is_safe_staged = |cand: &Path| -> bool {
+        let Ok(sm) = fs::symlink_metadata(cand) else {
+            return false;
+        };
+        if sm.file_type().is_symlink() || !(sm.file_type().is_file() || sm.file_type().is_dir()) {
+            return false;
+        }
+        fs::canonicalize(cand)
+            .map(|c| c.starts_with(&canon_tmp))
+            .unwrap_or(false)
+    };
     let mut staged = Vec::new();
     for inner in &norm_paths {
         let p = tmp.join(inner);
-        if p.exists() {
+        if is_safe_staged(&p) {
             staged.push(p);
         } else if !base_norm.is_empty() {
             let alt = tmp.join(&base_norm).join(inner);
-            if alt.exists() {
+            if is_safe_staged(&alt) {
                 staged.push(alt);
             }
         }
@@ -1336,6 +1468,29 @@ mod tests {
 
         assert!(extract_member_to_temp(&tar_path, "huge.bin", None).is_err());
         assert!(extract_member_to_temp(&tar_path, "sym.txt", None).is_err());
+
+        // sanitize_extracted_tree strips +x on .desktop/.AppImage and removes escaping symlinks
+        let san = tmp.join("san");
+        fs::create_dir_all(&san).unwrap();
+        let d_file = san.join("evil.desktop");
+        let a_file = san.join("evil.AppImage");
+        fs::write(&d_file, b"[Desktop Entry]\n").unwrap();
+        fs::write(&a_file, b"ELF").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&d_file, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&a_file, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let esc = san.join("escape");
+        std::os::unix::fs::symlink("/etc/passwd", &esc).unwrap();
+        sanitize_extracted_tree(&san);
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&d_file).unwrap().permissions().mode() & 0o111, 0);
+            assert_eq!(fs::metadata(&a_file).unwrap().permissions().mode() & 0o111, 0);
+        }
+        assert!(fs::symlink_metadata(&esc).is_err());
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -5,8 +5,10 @@
 //!
 //! 1. GE-Proton as its compatibility tool (Steam: `config/config.vdf` →
 //!    `CompatToolMapping` → `"2357570"`; local installs pick GE-Proton at setup), and
-//! 2. `[Render.13] GraphicsAPI = "Dx12"` in `Documents/Overwatch/Settings/Settings_v0.ini`
-//!    inside its prefix.
+//! 2. `[Render.13]` in `Documents/Overwatch/Settings/Settings_v0.ini` inside its prefix:
+//!    `GraphicsAPI = "Dx12"` plus Borderless Windowed (`FullscreenWindow = "1"`,
+//!    `FullscreenWindowEnabled = "0"`, `WindowedFullscreen = "1"`), which avoids the
+//!    NVIDIA X11 DX12 Exclusive Fullscreen Alt+Tab swapchain FPS drop and crash.
 //!
 //! Everything here takes explicit paths (a Steam root, a prefix), so the tests run on
 //! temporary folders. The callers apply the automation gate: in a gated session they only
@@ -29,13 +31,18 @@ pub const GE_MISSING: &str =
     "GE-Proton is not installed — install GE-Proton from NFUA App Store for best stability";
 
 /// The chip / line shown in "Will apply on Play".
-pub const PREBAKE_ITEM: &str = "Auto-prebake: GE-Proton + DirectX 12 (Settings_v0.ini)";
-/// The same line when GE-Proton is missing (only DirectX 12 can be prebaked).
-pub const PREBAKE_ITEM_NO_GE: &str = "Auto-prebake: DirectX 12 (Settings_v0.ini) · GE-Proton missing";
+pub const PREBAKE_ITEM: &str = "Auto-prebake: GE-Proton + DirectX 12 + Borderless Windowed (Settings_v0.ini)";
+/// The same line when GE-Proton is missing (only Settings_v0.ini can be prebaked).
+pub const PREBAKE_ITEM_NO_GE: &str = "Auto-prebake: DirectX 12 + Borderless Windowed (Settings_v0.ini) · GE-Proton missing";
 
 const INI_SECTION: &str = "Render.13";
-const INI_KEY: &str = "GraphicsAPI";
-const INI_LINE: &str = "GraphicsAPI = \"Dx12\"";
+const INI_ENTRIES: [(&str, &str); 4] = [
+    ("GraphicsAPI", "Dx12"),
+    ("FullscreenWindow", "1"),
+    ("FullscreenWindowEnabled", "0"),
+    ("WindowedFullscreen", "1"),
+];
+const INI_SUMMARY: &str = "DirectX 12 + Borderless Windowed";
 const SETTINGS_REL: &str = "Documents/Overwatch/Settings/Settings_v0.ini";
 const MAPPING_PATH: [&str; 5] = ["InstallConfigStore", "Software", "Valve", "Steam", "CompatToolMapping"];
 /// Steam's priority for a per-game choice made in a game's Properties.
@@ -77,11 +84,13 @@ fn key_value(line: &str) -> Option<(&str, &str)> {
     Some((k.trim().trim_start_matches('\u{feff}'), v.trim()))
 }
 
-fn is_dx12(value: &str) -> bool {
-    value.trim().trim_matches('"').trim().eq_ignore_ascii_case("dx12")
+fn value_matches(value: &str, want: &str) -> bool {
+    value.trim().trim_matches('"').trim().eq_ignore_ascii_case(want)
 }
 
-/// `existing` with `[Render.13] GraphicsAPI = "Dx12"`; `None` when it already says Dx12.
+/// `existing` with `[Render.13]` holding DirectX 12 + Borderless Windowed (`GraphicsAPI = "Dx12"`,
+/// `FullscreenWindow = "1"`, `FullscreenWindowEnabled = "0"`, `WindowedFullscreen = "1"`);
+/// `None` when every required entry is already set.
 /// Every other line keeps its bytes; the file's own line ending (CRLF or LF) is used for new lines.
 pub fn dx12_ini_text(existing: &str) -> Option<String> {
     let eol = if existing.contains("\r\n") { "\r\n" } else { "\n" };
@@ -96,10 +105,10 @@ pub fn dx12_ini_text(existing: &str) -> Option<String> {
         }
     };
 
-    let mut out = String::with_capacity(existing.len() + 48);
+    let mut out = String::with_capacity(existing.len() + 128);
     let mut in_section = false;
     let mut header_at: Option<usize> = None; // byte offset in `out` just after the header line
-    let mut key_seen = false;
+    let mut seen = [false; INI_ENTRIES.len()];
     let mut changed = false;
     for l in &lines {
         if let Some(name) = section_name(l) {
@@ -115,17 +124,24 @@ pub fn dx12_ini_text(existing: &str) -> Option<String> {
         }
         if in_section {
             if let Some((k, v)) = key_value(l) {
-                if k.eq_ignore_ascii_case(INI_KEY) {
-                    if key_seen {
-                        // A second GraphicsAPI line would be ambiguous: dropped.
+                if let Some((idx, &(canon_k, want_v))) = INI_ENTRIES
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (key, _))| k.eq_ignore_ascii_case(key))
+                {
+                    if seen[idx] {
+                        // A duplicate key inside [Render.13] would be ambiguous: dropped.
                         changed = true;
                         continue;
                     }
-                    key_seen = true;
-                    if !is_dx12(v) {
+                    seen[idx] = true;
+                    if !value_matches(v, want_v) {
                         let indent: String = l.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
                         let end = ending(l);
-                        out.push_str(&format!("{indent}{INI_LINE}{}", if end.is_empty() { eol } else { end }));
+                        out.push_str(&format!(
+                            "{indent}{canon_k} = \"{want_v}\"{}",
+                            if end.is_empty() { eol } else { end }
+                        ));
                         changed = true;
                         continue;
                     }
@@ -134,10 +150,16 @@ pub fn dx12_ini_text(existing: &str) -> Option<String> {
         }
         out.push_str(l);
     }
-    if !key_seen {
-        let line = format!("{INI_LINE}{eol}");
+
+    let mut missing = String::new();
+    for (idx, &(canon_k, want_v)) in INI_ENTRIES.iter().enumerate() {
+        if !seen[idx] {
+            missing.push_str(&format!("{canon_k} = \"{want_v}\"{eol}"));
+        }
+    }
+    if !missing.is_empty() {
         match header_at {
-            Some(at) => out.insert_str(at, &line),
+            Some(at) => out.insert_str(at, &missing),
             None => {
                 if !out.is_empty() && !out.ends_with('\n') {
                     out.push_str(eol);
@@ -145,7 +167,7 @@ pub fn dx12_ini_text(existing: &str) -> Option<String> {
                 if !out.trim().is_empty() {
                     out.push_str(eol);
                 }
-                out.push_str(&format!("[{INI_SECTION}]{eol}{line}"));
+                out.push_str(&format!("[{INI_SECTION}]{eol}{missing}"));
             }
         }
         changed = true;
@@ -577,12 +599,12 @@ pub fn run_prebake(t: &PrebakeTarget, dry_run: bool) -> PrebakeReport {
             let fresh = !ini.is_file();
             let shown = ini.display();
             if dx12_ini_text(&current).is_none() {
-                r.steps.push(format!("{INI_LINE} in [{INI_SECTION}] of {shown} (already set)"));
+                r.steps.push(format!("{INI_SUMMARY} in [{INI_SECTION}] of {shown} (already set)"));
             } else {
                 let step = if fresh {
-                    format!("Create {shown} with [{INI_SECTION}] {INI_LINE}")
+                    format!("Create {shown} with [{INI_SECTION}] {INI_SUMMARY}")
                 } else {
-                    format!("Set [{INI_SECTION}] {INI_LINE} in {shown}")
+                    format!("Set [{INI_SECTION}] {INI_SUMMARY} in {shown}")
                 };
                 if dry_run {
                     r.steps.push(step);
@@ -941,11 +963,12 @@ mod tests {
         let d = tmp("fresh");
         let ini = settings_ini_path(&d.join("prefix"), None);
         assert!(ini.ends_with("prefix/pfx/drive_c/users/steamuser/Documents/Overwatch/Settings/Settings_v0.ini"), "{}", ini.display());
+        let expected = "[Render.13]\nGraphicsAPI = \"Dx12\"\nFullscreenWindow = \"1\"\nFullscreenWindowEnabled = \"0\"\nWindowedFullscreen = \"1\"\n";
         assert_eq!(ensure_dx12_settings_ini(&ini), Ok(true));
-        assert_eq!(fs::read_to_string(&ini).unwrap(), "[Render.13]\nGraphicsAPI = \"Dx12\"\n");
+        assert_eq!(fs::read_to_string(&ini).unwrap(), expected);
         // Idempotent.
         assert_eq!(ensure_dx12_settings_ini(&ini), Ok(false));
-        assert_eq!(fs::read_to_string(&ini).unwrap(), "[Render.13]\nGraphicsAPI = \"Dx12\"\n");
+        assert_eq!(fs::read_to_string(&ini).unwrap(), expected);
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -953,14 +976,17 @@ mod tests {
     fn dx11_is_switched_and_every_other_line_survives() {
         let d = tmp("update");
         let ini = d.join("Settings_v0.ini");
-        let before = "[Sound.3]\nMasterVolume = \"80.000000\"\n\n[Render.13]\nFullScreenWindow = \"0\"\ngraphicsapi = \"Dx11\"\nRenderScale = \"100\"\n\n[MovieExport.1]\nVideoFormat = \"1\"\n";
+        let before = "[Sound.3]\nMasterVolume = \"80.000000\"\n\n[Render.13]\nFullScreenWindow = \"0\"\nFullscreenWindowEnabled = \"1\"\ngraphicsapi = \"Dx11\"\nRenderScale = \"100\"\n\n[MovieExport.1]\nVideoFormat = \"1\"\n";
         fs::write(&ini, before).unwrap();
         assert_eq!(ensure_dx12_settings_ini(&ini), Ok(true));
         let after = fs::read_to_string(&ini).unwrap();
-        assert_eq!(
-            after,
-            before.replace("graphicsapi = \"Dx11\"", "GraphicsAPI = \"Dx12\"")
-        );
+        assert!(after.contains("MasterVolume = \"80.000000\""));
+        assert!(after.contains("RenderScale = \"100\""));
+        assert!(after.contains("VideoFormat = \"1\""));
+        assert!(after.contains("GraphicsAPI = \"Dx12\""));
+        assert!(after.contains("FullscreenWindow = \"1\""));
+        assert!(after.contains("FullscreenWindowEnabled = \"0\""));
+        assert!(after.contains("WindowedFullscreen = \"1\""));
         assert_eq!(after.matches("GraphicsAPI").count(), 1);
         assert_eq!(ensure_dx12_settings_ini(&ini), Ok(false));
         let _ = fs::remove_dir_all(&d);
@@ -968,22 +994,28 @@ mod tests {
 
     #[test]
     fn ini_edits_keep_crlf_and_insert_in_the_right_place() {
-        // CRLF, key missing inside an existing section.
+        // CRLF, keys missing or exclusive-fullscreen inside an existing section.
         let crlf = "[Render.13]\r\nFullScreenWindow = \"0\"\r\n[Sound.3]\r\nGraphicsAPI = \"Dx11\"\r\n";
         let out = dx12_ini_text(crlf).unwrap();
-        assert_eq!(out, "[Render.13]\r\nGraphicsAPI = \"Dx12\"\r\nFullScreenWindow = \"0\"\r\n[Sound.3]\r\nGraphicsAPI = \"Dx11\"\r\n");
+        assert_eq!(
+            out,
+            "[Render.13]\r\nGraphicsAPI = \"Dx12\"\r\nFullscreenWindowEnabled = \"0\"\r\nWindowedFullscreen = \"1\"\r\nFullscreenWindow = \"1\"\r\n[Sound.3]\r\nGraphicsAPI = \"Dx11\"\r\n"
+        );
         assert!(dx12_ini_text(&out).is_none());
         // CRLF, Dx11 replaced, duplicate dropped, ending kept.
         let dup = "[render.13]\r\nGraphicsAPI = \"Dx11\"\r\nGraphicsAPI = \"Dx11\"\r\n";
-        assert_eq!(dx12_ini_text(dup).unwrap(), "[render.13]\r\nGraphicsAPI = \"Dx12\"\r\n");
+        assert_eq!(
+            dx12_ini_text(dup).unwrap(),
+            "[render.13]\r\nFullscreenWindow = \"1\"\r\nFullscreenWindowEnabled = \"0\"\r\nWindowedFullscreen = \"1\"\r\nGraphicsAPI = \"Dx12\"\r\n"
+        );
         // Section missing, no trailing newline: appended after a blank line.
         assert_eq!(
             dx12_ini_text("[Sound.3]\nMasterVolume = \"80\"").unwrap(),
-            "[Sound.3]\nMasterVolume = \"80\"\n\n[Render.13]\nGraphicsAPI = \"Dx12\"\n"
+            "[Sound.3]\nMasterVolume = \"80\"\n\n[Render.13]\nGraphicsAPI = \"Dx12\"\nFullscreenWindow = \"1\"\nFullscreenWindowEnabled = \"0\"\nWindowedFullscreen = \"1\"\n"
         );
-        // Already Dx12 (any quoting / case).
-        assert!(dx12_ini_text("[Render.13]\nGraphicsAPI = Dx12\n").is_none());
-        assert!(dx12_ini_text("\u{feff}[Render.13]\r\n  graphicsapi=\"DX12\"\r\n").is_none());
+        // Already Dx12 + Borderless (any quoting / case).
+        assert!(dx12_ini_text("[Render.13]\nGraphicsAPI = Dx12\nFullscreenWindow = 1\nFullscreenWindowEnabled = 0\nWindowedFullscreen = 1\n").is_none());
+        assert!(dx12_ini_text("\u{feff}[Render.13]\r\n  graphicsapi=\"DX12\"\r\n  fullscreenwindow=\"1\"\r\n  fullscreenwindowenabled=\"0\"\r\n  windowedfullscreen=\"1\"\r\n").is_none());
     }
 
     #[test]
@@ -1287,7 +1319,10 @@ mod tests {
         // The prebake writes the INI there (and the explicit mapping), before Steam starts.
         let r = run_prebake(&t, false);
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
-        assert_eq!(fs::read_to_string(&want_ini).unwrap(), "[Render.13]\nGraphicsAPI = \"Dx12\"\n");
+        assert_eq!(
+            fs::read_to_string(&want_ini).unwrap(),
+            "[Render.13]\nGraphicsAPI = \"Dx12\"\nFullscreenWindow = \"1\"\nFullscreenWindowEnabled = \"0\"\nWindowedFullscreen = \"1\"\n"
+        );
         assert!(!root.join("steamapps/compatdata").exists());
         let cfg = fs::read_to_string(root.join("config/config.vdf")).unwrap();
         assert_eq!(compat_mapping(&cfg, OVERWATCH_APPID).as_deref(), Some("GE-Proton10-34"));

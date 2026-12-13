@@ -47,11 +47,11 @@ pub const DEFAULT_TILES: &[&str] = &[
     "dnd",
     "snip",
     "mic",
-    "screen_off",
     "clipboard",
     "bluetooth",
     "connect",
     "nightlight",
+    "screen_off",
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -246,10 +246,24 @@ fn run_cmd(prog: &str, args: &[&str]) -> Option<(i32, String)> {
 /// deadlock), and on timeout the child is killed by PID and reaped, so it never outlives us.
 /// Returns `(Some((exit_code, stdout)) | None on spawn failure / timeout, child pid)`.
 fn run_cmd_bounded(prog: &str, args: &[&str], timeout: Duration) -> (Option<(i32, String)>, u32) {
+    run_cmd_bounded_with_stdin(prog, args, None, timeout)
+}
+
+fn run_cmd_bounded_with_stdin(
+    prog: &str,
+    args: &[&str],
+    stdin_data: Option<&[u8]>,
+    timeout: Duration,
+) -> (Option<(i32, String)>, u32) {
     let deadline = Instant::now() + timeout;
+    let stdin_cfg = if stdin_data.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
     let Ok(mut child) = Command::new(prog)
         .args(args)
-        .stdin(Stdio::null())
+        .stdin(stdin_cfg)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -266,6 +280,11 @@ fn run_cmd_bounded(prog: &str, args: &[&str], timeout: Duration) -> (Option<(i32
         });
     } else {
         drop(tx);
+    }
+    if let Some(data) = stdin_data {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(data);
+        }
     }
     // Stdout EOF normally means the process is exiting; sleep on the channel, not a busy loop.
     let output = rx.recv_timeout(timeout).ok();
@@ -307,8 +326,9 @@ pub fn spawn_detached(prog: &str, args: &[&str]) {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     // Strip automation markers before launching user desktop apps
-    for (k, _) in env::vars() {
-        if k.starts_with("CLAUDE") || k.starts_with("NFUA_HARNESS") {
+    nfua_common_rs::agent_gate::scrub_command(&mut cmd);
+    for (k, _) in env::vars_os() {
+        if k.to_string_lossy().starts_with("NFUA_HARNESS") {
             cmd.env_remove(k);
         }
     }
@@ -1653,6 +1673,38 @@ fn http_plain_request(
     serde_json::from_str::<Value>(body_str.trim()).ok()
 }
 
+/// Format a `curl -K -` stdin config line carrying the Bearer token so the
+/// secret never appears in `/proc/<pid>/cmdline`. Strips control characters
+/// (`\r`, `\n`, `\0`, etc.), quotes, and backslashes to prevent config/header injection.
+fn build_curl_auth_config(token: &str) -> String {
+    let clean: String = token
+        .chars()
+        .filter(|&c| !c.is_control() && c != '"' && c != '\\')
+        .collect();
+    format!("header = \"Authorization: Bearer {clean}\"\n")
+}
+
+fn build_ha_curl_args<'a>(method: &'a str, full_url: &'a str, body: Option<&'a str>) -> Vec<&'a str> {
+    let mut args: Vec<&str> = vec![
+        "-sS",
+        "-f",
+        "--max-time",
+        "2",
+        "-X",
+        method,
+        "-K",
+        "-",
+        "-H",
+        "Content-Type: application/json",
+    ];
+    if let Some(b) = body {
+        args.push("-d");
+        args.push(b);
+    }
+    args.push(full_url);
+    args
+}
+
 fn ha_request(cfg: &HaConfig, method: &str, path: &str, body: Option<&str>) -> Option<Value> {
     if cfg.urls.is_empty() {
         return None;
@@ -1668,25 +1720,16 @@ fn ha_request(cfg: &HaConfig, method: &str, path: &str, body: Option<&str>) -> O
             }
         } else if base.starts_with("https://") && which_exe("curl").is_some() {
             let full = format!("{base}{path}");
-            let auth = format!("Authorization: Bearer {token}");
-            let mut args: Vec<&str> = vec![
-                "-sS",
-                "-f",
-                "--max-time",
-                "2",
-                "-X",
-                method,
-                "-H",
-                &auth,
-                "-H",
-                "Content-Type: application/json",
-            ];
-            if let Some(b) = body {
-                args.push("-d");
-                args.push(b);
-            }
-            args.push(&full);
-            if let Some((0, out)) = run_cmd("curl", &args) {
+            let args = build_ha_curl_args(method, &full, body);
+            let cfg_stdin = build_curl_auth_config(&token);
+            if let Some((0, out)) = run_cmd_bounded_with_stdin(
+                "curl",
+                &args,
+                Some(cfg_stdin.as_bytes()),
+                RUN_CMD_TIMEOUT,
+            )
+            .0
+            {
                 if let Ok(v) = serde_json::from_str::<Value>(out.trim()) {
                     return Some(v);
                 }
@@ -2191,7 +2234,9 @@ impl CaffeineInhibitor {
             stub_log(&format!("caffeine on {}", self.until));
             return;
         }
-        if env::vars().any(|(k, _)| k.starts_with("CLAUDE")) {
+        if nfua_common_rs::agent_gate::current_env_is_agent()
+            || !nfua_common_rs::agent_gate::agent_env_keys().is_empty()
+        {
             return;
         }
         if let Some(exe) = which_exe("systemd-inhibit") {
@@ -2330,6 +2375,29 @@ mod tests {
         assert!(http_plain_request(base, "GET", "/api/states/x", "tok\nX: y", None).is_none());
         assert!(http_plain_request("http://h\r\n:80", "GET", "/", "t", None).is_none());
         assert!(http_plain_request("https://example.invalid", "GET", "/", "t", None).is_none());
+    }
+
+    #[test]
+    fn ha_curl_hides_token_from_argv_and_sanitizes_stdin_config() {
+        let dirty = "sec\"ret\r\nheader = \"X-Evil: 1\"\0\\tail";
+        let cfg = build_curl_auth_config(dirty);
+        assert_eq!(
+            cfg,
+            "header = \"Authorization: Bearer secretheader = X-Evil: 1tail\"\n"
+        );
+        assert!(!cfg[..cfg.len() - 1].contains('\n'));
+        assert!(!cfg.contains('\r'));
+        assert!(!cfg.contains('\0'));
+
+        let url = "https://ha.local:8123/api/states/sensor.temp";
+        let args = build_ha_curl_args("GET", url, None);
+        assert!(args.windows(2).any(|w| w == ["-K", "-"]));
+        assert!(args.iter().all(|a| !a.contains("Authorization") && !a.contains("Bearer")));
+        assert_eq!(args.last().copied(), Some(url));
+
+        // Verify piped stdin delivery works cleanly through run_cmd_bounded_with_stdin
+        let (res, _) = run_cmd_bounded_with_stdin("cat", &[], Some(cfg.as_bytes()), Duration::from_secs(2));
+        assert_eq!(res, Some((0, cfg)));
     }
 
     #[test]

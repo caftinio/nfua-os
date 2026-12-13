@@ -11,6 +11,7 @@ mod icons;
 mod model;
 mod restore;
 mod sense;
+mod strings;
 mod theme;
 mod ui;
 

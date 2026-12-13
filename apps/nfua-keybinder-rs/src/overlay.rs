@@ -10,6 +10,7 @@ use crate::readers::CollectResult;
 use crate::xkb::{Keymap, XkbGroupReader};
 use crate::{gate, layouts, look, readers, store};
 use nfua_common_rs::ipc::{self, InstanceLock, LineServer};
+use nfua_common_rs::lockwatch;
 use nfua_common_rs::shm_surface::{self, ShmSurface};
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::x11;
@@ -86,14 +87,12 @@ pub fn save_settings(s: &OverlaySettings) -> Result<OverlaySettings, String> {
     };
     fs::create_dir_all(store::folder()).map_err(|e| e.to_string())?;
     let dst = settings_file();
-    let tmp = dst.with_extension("json.tmp");
     let body = serde_json::to_string_pretty(&json!({
         "mode": clean.mode,
         "idle_s": clean.idle_s,
     }))
     .map_err(|e| e.to_string())?;
-    fs::write(&tmp, body).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, &dst).map_err(|e| e.to_string())?;
+    crate::store::durable_write(&dst, &body).map_err(|e| e.to_string())?;
     Ok(clean)
 }
 
@@ -113,8 +112,11 @@ fn read_proc_env(pid: u32) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Returns `Some(reason)` when the overlay must not show (active window is full-screen or a game).
+/// Returns `Some(reason)` when the overlay must not show (session locked, full-screen, or game).
 pub fn guard_reason_conn(conn: &RustConnection, screen_num: usize) -> Option<String> {
+    if lockwatch::is_session_locked() {
+        return Some("session is locked".into());
+    }
     let root = conn.setup().roots[screen_num].root;
     let active_atom = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW").ok()?.reply().ok()?.atom;
     let act_rep = conn
@@ -189,8 +191,12 @@ pub fn guard_reason() -> Option<String> {
 }
 
 /// Read currently held X11 keycodes without taking any grab.
+/// Never queries keymap while a live lock/locking marker is present.
 pub fn held_keycodes(conn: &RustConnection) -> HashSet<u32> {
     let mut out = HashSet::new();
+    if lockwatch::has_live_lock_marker() {
+        return out;
+    }
     if let Some(rep) = conn.query_keymap().ok().and_then(|c| c.reply().ok()) {
         for (i, &byte) in rep.keys.iter().enumerate() {
             for bit in 0..8 {
@@ -256,6 +262,10 @@ pub fn ask_status() -> String {
 }
 
 pub fn run_overlay() -> i32 {
+    if lockwatch::is_session_locked() {
+        eprintln!("nfua-keybinder: no overlay: session is locked");
+        return 3;
+    }
     if ask_toggle() {
         return 0;
     }
@@ -282,7 +292,11 @@ pub fn run_overlay() -> i32 {
         height: screen.height_in_pixels as i32,
     };
     let (mon, _) = x11::primary_monitor(&conn, screen.root, fallback_rect);
-    let scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
+    let scale = nfua_common_rs::monitor_scale::WindowScale::guess(
+        &conn,
+        screen_num,
+        Some((mon.x + mon.width / 2, mon.y + mon.height / 2)),
+    );
     let compositor = x11::compositor_running(&conn, screen_num);
 
     let win_w = ((mon.width as f32) * 0.72).round().max(480.0) as u32;
@@ -326,6 +340,13 @@ pub fn run_overlay() -> i32 {
     surf.ensure_size(&conn, win_w, win_h);
 
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_lock = Arc::clone(&stop_flag);
+    let _lock_watch = lockwatch::LockWatchListener::spawn(
+        lockwatch::LockWatchConfig::default(),
+        move |_ev| {
+            stop_lock.store(true, Ordering::SeqCst);
+        },
+    );
     let status_json = Arc::new(Mutex::new(json!({
         "visible": true,
         "painted": false,
@@ -454,6 +475,13 @@ pub fn run_overlay() -> i32 {
     };
 
     let mut cur_layer = layer_of(&held_keycodes(&conn), result.keymap.as_ref());
+    if stop_flag.load(Ordering::SeqCst) || lockwatch::is_session_locked() {
+        surf.release(&conn);
+        let _ = conn.destroy_window(win);
+        let _ = conn.flush();
+        let _ = fs::remove_file(&sock_path);
+        return 3;
+    }
     render(&mut surf, &mut canvas, &mut text, &cur_layer, pal);
     let _ = conn.map_window(win);
     let _ = surf.present(&conn, win, gc, depth);
@@ -510,6 +538,13 @@ pub fn run_overlay() -> i32 {
             break;
         }
         ticks = ticks.wrapping_add(1);
+        if stop_flag.load(Ordering::SeqCst)
+            || lockwatch::has_live_lock_marker()
+            || (ticks.is_multiple_of(GUARD_EVERY) && lockwatch::is_session_locked())
+        {
+            ended_why = "session locked".into();
+            break;
+        }
         let held = held_keycodes(&conn);
         let next_layer = layer_of(&held, result.keymap.as_ref());
         let next_group = group_reader

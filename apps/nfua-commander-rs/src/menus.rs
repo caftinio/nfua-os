@@ -172,7 +172,7 @@ fn build_config_menu(settings: &CommanderSettings) -> Vec<MenuItem> {
             .with_mark(if settings.folder_icons == "classic" { MenuMark::Radio } else { MenuMark::None }),
         MenuItem::action("ficons_esports", i18n::tr("Esports"))
             .with_mark(if settings.folder_icons == "esports" { MenuMark::Radio } else { MenuMark::None }),
-        MenuItem::action("ficons_quick-access", i18n::tr("Quick Access"))
+        MenuItem::action("ficons_quick-access", i18n::tr("Fast Access"))
             .with_mark(if settings.folder_icons == "quick-access" { MenuMark::Radio } else { MenuMark::None }),
         MenuItem::action("ficons_explorer", i18n::tr("Same as Explorer"))
             .with_mark(if settings.folder_icons == "explorer" { MenuMark::Radio } else { MenuMark::None }),

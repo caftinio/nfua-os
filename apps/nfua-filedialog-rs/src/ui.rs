@@ -20,6 +20,7 @@ use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::LineServer;
 use nfua_common_rs::modern_ui::{self, mix_rgb as modern_mix, ModernPaletteId, ModernTokens};
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::paths;
 
 use crate::wake::Wake;
@@ -175,6 +176,7 @@ struct Palette {
     scroll_handle_hover: Rgb,
     button: Rgb,
     button_hover: Rgb,
+    button_pressed: Rgb,
     button_border: Rgb,
     button_border_hover: Rgb,
     bar_fill: Rgb,
@@ -260,6 +262,7 @@ impl Palette {
             scroll_handle_hover,
             button: tok.card2,
             button_hover: tok.hover,
+            button_pressed: modern_mix(tok.hover, eff_accent, if light { 0.22 } else { 0.30 }),
             button_border: tok.border_strong,
             button_border_hover: eff_accent,
             bar_fill: eff_accent,
@@ -321,6 +324,8 @@ struct TextInput {
     text: String,
     cursor: usize, // char index
     anchor: Option<usize>,
+    dragging: bool,
+    last_click: Option<(Instant, i32, u8)>,
 }
 
 impl TextInput {
@@ -331,6 +336,8 @@ impl TextInput {
             text,
             cursor,
             anchor: None,
+            dragging: false,
+            last_click: None,
         }
     }
 
@@ -338,6 +345,7 @@ impl TextInput {
         self.text = s.into();
         self.cursor = self.text.chars().count();
         self.anchor = None;
+        self.dragging = false;
     }
 
     fn select_all(&mut self) {
@@ -446,7 +454,7 @@ impl TextInput {
         self.cursor = clamped;
     }
 
-    fn click_x(&mut self, rel_x: i32, text_eng: &mut TextEngine, scale: f32) {
+    fn char_index_at_x(&self, rel_x: i32, text_eng: &mut TextEngine, scale: f32) -> usize {
         let len = self.text.chars().count();
         let mut best = 0usize;
         let mut best_dist = rel_x.abs();
@@ -459,8 +467,110 @@ impl TextInput {
                 best = i;
             }
         }
-        self.cursor = best;
-        self.anchor = None;
+        best
+    }
+
+    fn word_bounds_at(&self, idx: usize) -> (usize, usize) {
+        let chars: Vec<char> = self.text.chars().collect();
+        let n = chars.len();
+        if n == 0 {
+            return (0, 0);
+        }
+        let pos = idx.min(n - 1);
+        let cls_of = |c: char| -> u8 {
+            if c.is_alphanumeric() || c == '_' {
+                0
+            } else if c.is_whitespace() {
+                1
+            } else {
+                2
+            }
+        };
+        let cls = cls_of(chars[pos]);
+        let mut start = pos;
+        while start > 0 && cls_of(chars[start - 1]) == cls {
+            start -= 1;
+        }
+        let mut end = pos + 1;
+        while end < n && cls_of(chars[end]) == cls {
+            end += 1;
+        }
+        (start, end)
+    }
+
+    fn mouse_press_at(&mut self, idx: usize, rel_x: i32, scale: f32, shift: bool, now: Instant) {
+        let len = self.text.chars().count();
+        let idx = idx.min(len);
+        let slop = (8.0 * scale).round().max(4.0) as i32;
+        let count = if !shift {
+            match self.last_click {
+                Some((t, prev_x, prev_count))
+                    if now.saturating_duration_since(t) <= Duration::from_millis(400)
+                        && (rel_x - prev_x).abs() <= slop =>
+                {
+                    (prev_count % 3) + 1
+                }
+                _ => 1,
+            }
+        } else {
+            1
+        };
+        self.last_click = Some((now, rel_x, count));
+
+        if shift {
+            self.move_cursor(idx, true);
+            self.dragging = true;
+            return;
+        }
+        match count {
+            2 if !self.text.is_empty() => {
+                let (s, e) = self.word_bounds_at(idx);
+                self.anchor = Some(s);
+                self.cursor = e;
+                self.dragging = false;
+            }
+            3 if !self.text.is_empty() => {
+                self.select_all();
+                self.dragging = false;
+            }
+            _ => {
+                self.cursor = idx;
+                self.anchor = Some(idx);
+                self.dragging = true;
+            }
+        }
+    }
+
+    fn mouse_press_x(
+        &mut self,
+        rel_x: i32,
+        text_eng: &mut TextEngine,
+        scale: f32,
+        shift: bool,
+        now: Instant,
+    ) {
+        let idx = self.char_index_at_x(rel_x, text_eng, scale);
+        self.mouse_press_at(idx, rel_x, scale, shift, now);
+    }
+
+    fn mouse_drag_x(&mut self, rel_x: i32, text_eng: &mut TextEngine, scale: f32) -> bool {
+        if !self.dragging {
+            return false;
+        }
+        let idx = self.char_index_at_x(rel_x, text_eng, scale);
+        if idx != self.cursor {
+            self.cursor = idx;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn mouse_release(&mut self) {
+        self.dragging = false;
+        if self.anchor == Some(self.cursor) {
+            self.anchor = None;
+        }
     }
 }
 
@@ -897,8 +1007,10 @@ struct ChooserState {
     focus: FocusTarget,
     list_has_focus_ring: bool,
     hover: Option<HitId>,
+    pressed: Option<HitId>,
     dragging_splitter: bool,
     dragging_sb: Option<ScrollDrag>,
+    dragging_text: Option<FocusTarget>,
     file_clip: Option<FileClipboard>,
     col_widths_log: [i32; 4], // Name, Date modified, Type, Size
     light: bool,
@@ -907,6 +1019,19 @@ struct ChooserState {
     palette_id: ModernPaletteId,
     custom_colors: serde_json::Map<String, serde_json::Value>,
     jobs: JobWaker,
+    mapped_at: Instant,
+}
+
+const XK_ISO_LEFT_TAB: u32 = 0xfe20;
+
+const SUBMIT_ARM_DELAY: Duration = Duration::from_millis(400);
+
+fn effective_window_title(req: &DialogRequest) -> String {
+    if req.app_id.is_empty() || req.title.contains(&req.app_id) {
+        req.title.clone()
+    } else {
+        format!("{} — {}", req.title, req.app_id)
+    }
 }
 
 impl ChooserState {
@@ -922,7 +1047,8 @@ impl ChooserState {
             req.filter_index.min(req.filters.len() - 1)
         };
         let mut name_input = TextInput::default();
-        if !req.current_name.is_empty() && matches!(req.mode, DialogMode::Save | DialogMode::Open) {
+        // Never pre-fill name_input from untrusted current_name in Open mode.
+        if !req.current_name.is_empty() && req.mode == DialogMode::Save {
             name_input.set_text(&req.current_name);
             name_input.select_stem();
         }
@@ -972,8 +1098,10 @@ impl ChooserState {
             focus,
             list_has_focus_ring: false,
             hover: None,
+            pressed: None,
             dragging_splitter: false,
             dragging_sb: None,
+            dragging_text: None,
             file_clip: None,
             col_widths_log: [330, 130, 150, 90],
             light,
@@ -982,6 +1110,7 @@ impl ChooserState {
             palette_id: ModernPaletteId::TitaniumNeon,
             custom_colors: serde_json::Map::new(),
             jobs: JobWaker::new(),
+            mapped_at: Instant::now(),
         };
         // Nothing is selected when the dialog opens: the first arrow key selects the first item.
         // (An implicit selection made "Select Folder" return the first subfolder instead of the
@@ -1184,7 +1313,7 @@ impl ChooserState {
         let mut out = Vec::new();
         out.push(NavItem {
             kind: NavKind::QuickAccessHeader,
-            label: i18n::tr("Quick access").into(),
+            label: i18n::tr("Fast Access").into(),
             icon_key: "quick_access".into(),
             fallback_icon: "starred",
             indent: 0,
@@ -1276,6 +1405,10 @@ impl ChooserState {
                     self.name_input.set_text(&dirs[0].name);
                     self.name_edited = false;
                     self.from_selection = true;
+                } else if self.from_selection {
+                    self.name_input.set_text("");
+                    self.name_edited = false;
+                    self.from_selection = false;
                 }
             }
             DialogMode::Save => {
@@ -1350,7 +1483,13 @@ impl ChooserState {
     }
 
     fn bottom_panel_height_log(&self) -> i32 {
-        let rows = if self.req.mode == DialogMode::Save { 3 } else { 2 };
+        let rows = if self.req.mode == DialogMode::Save
+            || (self.req.mode == DialogMode::SaveFiles && !self.req.files.is_empty())
+        {
+            3
+        } else {
+            2
+        };
         9 + 11 + rows * 23 + (rows - 1) * 7
     }
 
@@ -1594,6 +1733,10 @@ fn render_dialog(
             scale,
             &pal,
         );
+        hits.push(HitBox {
+            rect: edit_r,
+            id: HitId::AddrEmpty,
+        });
     } else {
         let crumbs = build_breadcrumbs(&st.loc, &st.drives);
         let chev_w = s(15);
@@ -2090,9 +2233,16 @@ fn render_dialog(
 
     let name_x = pad_l + lab_w + col_gap;
     let show_open_filter = st.req.mode == DialogMode::Open && !st.req.filters.is_empty();
-    let open_filter_w = if show_open_filter { s(230) } else { 0 };
-    let name_w = (pw - pad_r - name_x - if show_open_filter { open_filter_w + col_gap } else { 0 })
-        .max(s(80));
+    let row_avail = (pw - pad_r - name_x).max(s(120));
+    let open_filter_w = if show_open_filter {
+        let max_fit = (row_avail - col_gap - s(80)).max(s(64));
+        let prop = (row_avail * 38 / 100).max(s(64));
+        s(230).min(max_fit).min(prop.max(s(120).min(max_fit)))
+    } else {
+        0
+    };
+    let name_w = (row_avail - if show_open_filter { open_filter_w + col_gap } else { 0 })
+        .max(s(64));
     let name_rect = Rect::new(name_x, r1_y, name_w, field_box_h);
     let name_bdr = if st.focus == FocusTarget::FileName {
         pal.accent
@@ -2187,6 +2337,45 @@ fn render_dialog(
             });
         }
         btn_row_y = r2_y + field_box_h + row_gap;
+    } else if st.req.mode == DialogMode::SaveFiles && !st.req.files.is_empty() {
+        let r2_y = btn_row_y;
+        let files_lbl = i18n::tr("Files:");
+        let flw = text.measure_width(files_lbl, UI_LPX, scale, FontRole::UiRegular);
+        let r2_ty = r2_y + (field_box_h - lh) / 2 + asc;
+        surf.draw_text(
+            text,
+            pad_l + lab_w - flw,
+            r2_ty,
+            pad_l + lab_w,
+            files_lbl,
+            UI_LPX,
+            scale,
+            FontRole::UiRegular,
+            pal.text,
+        );
+        let list_r = Rect::new(name_x, r2_y, (pw - pad_r - name_x).max(s(80)), field_box_h);
+        pal.fill_box(surf, list_r.x, list_r.y, list_r.w, list_r.h, 6, scale, pal.fd_field);
+        pal.stroke_box(surf, list_r.x, list_r.y, list_r.w, list_r.h, 6, px1, scale, pal.fd_field_border);
+        let preview = format!("({}) {}", st.req.files.len(), st.req.files.join(", "));
+        let elided = text.elide_right(
+            &preview,
+            (list_r.w - s(12)).max(s(40)),
+            UI_LPX,
+            scale,
+            FontRole::UiRegular,
+        );
+        surf.draw_text(
+            text,
+            list_r.x + s(6),
+            r2_ty,
+            list_r.x + list_r.w - s(6),
+            &elided,
+            UI_LPX,
+            scale,
+            FontRole::UiRegular,
+            pal.text,
+        );
+        btn_row_y = r2_y + field_box_h + row_gap;
     }
 
     // Action Row: Hide Folders (Save) + Portal Choices + Open/Save + Cancel
@@ -2234,6 +2423,13 @@ fn render_dialog(
         });
     }
 
+    // Always display requesting app_id visibly in dialog chrome when provided.
+    let app_badge_x = if st.req.mode == DialogMode::Save {
+        choices_min_x
+    } else {
+        pad_l
+    };
+
     // Cancel & Accept buttons at right end
     let cancel_lbl = i18n::t(MsgKey::Cancel);
     let can_tw = text.measure_width(cancel_lbl, UI_LPX, scale, FontRole::UiRegular);
@@ -2242,6 +2438,27 @@ fn render_dialog(
     let accept_w = (accept_tw + s(32)).max(s(88));
     let cancel_rect = Rect::new(pw - pad_r - cancel_w, btn_row_y, cancel_w, act_h);
     let accept_rect = Rect::new(cancel_rect.x - col_gap - accept_w, btn_row_y, accept_w, act_h);
+
+    if !st.req.app_id.is_empty() {
+        let app_max_w = (accept_rect.x - app_badge_x - s(16)).max(0);
+        if app_max_w > s(48) {
+            let badge_txt = format!("{}: {}", i18n::tr("App"), st.req.app_id);
+            let elided = text.elide_right(&badge_txt, app_max_w, UI_LPX, scale, FontRole::UiRegular);
+            let bw = text.measure_width(&elided, UI_LPX, scale, FontRole::UiRegular);
+            surf.draw_text(
+                text,
+                app_badge_x,
+                act_ty,
+                app_badge_x + app_max_w,
+                &elided,
+                UI_LPX,
+                scale,
+                FontRole::UiRegular,
+                pal.dim,
+            );
+            choices_min_x = choices_min_x.max(app_badge_x + bw + s(10));
+        }
+    }
 
     // Portal choices (left of Accept button)
     let mut ch_x = accept_rect.x - s(14);
@@ -2359,6 +2576,7 @@ fn render_dialog(
 
     // Default Accept button (button fill + 2px accent border, rounded or sharp per UiStyle)
     let acc_hov = st.hover.as_ref() == Some(&HitId::Accept);
+    let acc_prs = st.pressed.as_ref() == Some(&HitId::Accept) && acc_hov;
     pal.fill_box(
         surf,
         accept_rect.x,
@@ -2367,7 +2585,13 @@ fn render_dialog(
         accept_rect.h,
         6,
         scale,
-        if acc_hov { pal.button_hover } else { pal.button },
+        if acc_prs {
+            pal.button_pressed
+        } else if acc_hov {
+            pal.button_hover
+        } else {
+            pal.button
+        },
     );
     pal.stroke_box(
         surf,
@@ -2383,7 +2607,7 @@ fn render_dialog(
     surf.draw_text(
         text,
         accept_rect.x + (accept_rect.w - accept_tw) / 2,
-        act_ty,
+        act_ty + if acc_prs { px1 } else { 0 },
         accept_rect.x + accept_rect.w - s(4),
         &st.req.accept_label,
         UI_LPX,
@@ -2398,6 +2622,7 @@ fn render_dialog(
 
     // Cancel button
     let can_hov = st.hover.as_ref() == Some(&HitId::Cancel);
+    let can_prs = st.pressed.as_ref() == Some(&HitId::Cancel) && can_hov;
     pal.fill_box(
         surf,
         cancel_rect.x,
@@ -2406,7 +2631,13 @@ fn render_dialog(
         cancel_rect.h,
         6,
         scale,
-        if can_hov { pal.button_hover } else { pal.button },
+        if can_prs {
+            pal.button_pressed
+        } else if can_hov {
+            pal.button_hover
+        } else {
+            pal.button
+        },
     );
     pal.stroke_box(
         surf,
@@ -2417,7 +2648,7 @@ fn render_dialog(
         6,
         px1,
         scale,
-        if can_hov {
+        if can_prs || can_hov {
             pal.button_border_hover
         } else {
             pal.button_border
@@ -2426,7 +2657,7 @@ fn render_dialog(
     surf.draw_text(
         text,
         cancel_rect.x + (cancel_rect.w - can_tw) / 2,
-        act_ty,
+        act_ty + if can_prs { px1 } else { 0 },
         cancel_rect.x + cancel_rect.w - s(4),
         cancel_lbl,
         UI_LPX,
@@ -3111,7 +3342,7 @@ pub fn run_chooser_ui_with_cache(
         };
     };
 
-    let scale = detect_scale_strict(Some(&conn), screen_num);
+    let fallback_scale = detect_scale_strict(Some(&conn), screen_num);
     let _ = i18n::reload_active_locale();
     // XKB-aware connection: core key states then carry the active layout group, so typed text
     // follows the US / Ukrainian switch (AltGr, Caps Lock) via the shared `xkb` decoder.
@@ -3148,6 +3379,19 @@ pub fn run_chooser_ui_with_cache(
 
     // Geometry: WindowGeomStore + saved size fallback + transient centering
     let geom_store = WindowGeomStore::for_app(APP_NAME).ok();
+    let root_win = conn.setup().roots[screen_num].root;
+    let parent_xid = crate::placement::parse_parent_xid(&st.req.parent_window);
+    let parent_rect =
+        parent_xid.and_then(|xid| crate::placement::live_parent_rect(&conn, root_win, xid));
+    let place_hint = parent_rect
+        .map(|p| (p.x + p.w / 2, p.y + p.h / 2))
+        .or_else(|| {
+            geom_store
+                .as_ref()
+                .and_then(|s| s.load("main", fallback_scale))
+                .map(|g| (g.x + g.w as i32 / 2, g.y + g.h as i32 / 2))
+        });
+    let mut scale = WindowScale::guess(&conn, screen_num, place_hint);
     let (def_w_log, def_h_log) = settings.saved_size();
     let def_w = ((def_w_log as f32) * scale).round() as u32;
     let def_h = ((def_h_log as f32) * scale).round() as u32;
@@ -3157,10 +3401,6 @@ pub fn run_chooser_ui_with_cache(
     // Placement: centred over a live caller window, else the saved spot when it is still on a
     // monitor, else centred on the primary monitor. Never off-screen, never 0x0 (monitor layout
     // and HiDPI scale may have changed since the size was saved).
-    let root_win = conn.setup().roots[screen_num].root;
-    let parent_xid = crate::placement::parse_parent_xid(&st.req.parent_window);
-    let parent_rect =
-        parent_xid.and_then(|xid| crate::placement::live_parent_rect(&conn, root_win, xid));
     let saved = geom_store.as_ref().and_then(|s| s.load("main", scale));
     let (want_w, want_h, saved_pos) = match saved {
         Some(g) if g.w > 0 && g.h > 0 => (g.w, g.h, Some((g.x, g.y))),
@@ -3228,8 +3468,10 @@ pub fn run_chooser_ui_with_cache(
     let gc = win_obj.gc;
     let depth = win_obj.depth;
     let root = win_obj.root;
+    let mut win_scale = WindowScale::attach(&conn, root, win, scale);
 
-    window_geom::set_window_title(&conn, win, &st.req.title);
+    let win_title = effective_window_title(&st.req);
+    window_geom::set_window_title(&conn, win, &win_title);
     window_geom::set_wm_class(&conn, win, APP_NAME, APP_NAME);
     set_dialog_window_type(&conn, win);
 
@@ -3269,6 +3511,7 @@ pub fn run_chooser_ui_with_cache(
     );
     let _ = surf.present_and_swap(&conn, win, gc, depth);
     crate::placement::raise_and_activate(&conn, root, win, transient_parent, mapped);
+    st.mapped_at = Instant::now();
     let open_ms = (t0.elapsed().as_secs_f64() * 100_000.0).round() / 100.0;
 
     if let Ok(marks_path) = std::env::var("NFUA_FILEDIALOG_MARKS") {
@@ -3415,7 +3658,8 @@ pub fn run_chooser_ui_with_cache(
                         };
                         if st.req.title == prev_def_title {
                             st.req.title = st.req.mode.default_title().to_string();
-                            window_geom::set_window_title(&conn, win, &st.req.title);
+                            let win_title = effective_window_title(&st.req);
+    window_geom::set_window_title(&conn, win, &win_title);
                         }
                         let prev_def_accept = match st.req.mode {
                             DialogMode::Open => i18n::t_for(prev_loc, MsgKey::Open),
@@ -3440,6 +3684,41 @@ pub fn run_chooser_ui_with_cache(
                 None
             }
         }) {
+            if let Some(ch) = win_scale.on_event(&conn, &ev) {
+                let old_scale = scale.max(0.5);
+                scale = ch.new;
+                st.expanded_h_px = ((st.expanded_h_px as f32) * (scale / old_scale))
+                    .round()
+                    .max(((MIN_H as f32) * scale).round()) as u32;
+                let new_min_w = ((MIN_W as f32) * scale).round() as u32;
+                let new_min_h = if st.collapsed {
+                    (((CHROME_H + st.bottom_panel_height_log()) as f32) * scale).round() as u32
+                } else {
+                    ((MIN_H as f32) * scale).round() as u32
+                };
+                let mut hints = [0u32; 18];
+                hints[0] = 1 << 4; // PMinSize
+                hints[5] = new_min_w;
+                hints[6] = new_min_h;
+                let _ = conn.change_property32(
+                    PropMode::REPLACE,
+                    win,
+                    AtomEnum::WM_NORMAL_HINTS,
+                    AtomEnum::WM_SIZE_HINTS,
+                    &hints,
+                );
+                cursors.release(&conn);
+                cursors = CursorManager::new(&conn, screen_num, scale);
+                st.hover = None;
+                st.dragging_splitter = false;
+                st.dragging_sb = None;
+                st.dragging_text = None;
+                st.addr_input.mouse_release();
+                st.search_input.mouse_release();
+                st.name_input.mouse_release();
+                pressed_btn = None;
+                need_redraw = true;
+            }
             match ev {
                 Event::Expose(ex) => {
                     if surf.uses_shm() {
@@ -3517,16 +3796,52 @@ pub fn run_chooser_ui_with_cache(
                 Event::ButtonRelease(br) => {
                     if br.detail == 1 {
                         st.dragging_splitter = false;
+                        if let Some(target) = st.dragging_text.take() {
+                            match target {
+                                FocusTarget::AddressEdit => st.addr_input.mouse_release(),
+                                FocusTarget::SearchBox => st.search_input.mouse_release(),
+                                FocusTarget::FileName => st.name_input.mouse_release(),
+                                FocusTarget::InlineRename => st.rename_input.mouse_release(),
+                                FocusTarget::FileList => {}
+                            }
+                        }
                         if st.dragging_sb.take().is_some() {
                             need_redraw = true;
                         }
                         if let Some(btn) = pressed_btn.take() {
+                            st.pressed = None;
                             need_redraw = true;
                             let over = hit_test(&layout.hits, br.event_x as i32, br.event_y as i32);
                             if !button_click_completes(&btn, over.as_ref()) {
                                 continue;
                             }
                             match btn {
+                                HitId::Back => st.go_back(),
+                                HitId::Forward => st.go_forward(),
+                                HitId::Up => st.go_up(),
+                                HitId::Refresh => st.reload(),
+                                HitId::SearchClear => {
+                                    st.search_input.set_text("");
+                                    st.search_recursive = false;
+                                    st.reload();
+                                }
+                                HitId::NewFolder => {
+                                    trigger_new_folder(
+                                        &conn,
+                                        screen_num,
+                                        win,
+                                        gc,
+                                        depth,
+                                        &mut surf,
+                                        text,
+                                        &mut st,
+                                        scale,
+                                    );
+                                }
+                                HitId::ViewCycle => {
+                                    let next = st.view_mode.next_cycle();
+                                    st.set_view_mode(next);
+                                }
                                 HitId::HideFolders => {
                                     toggle_collapse(&conn, win, &mut surf, &mut st, scale);
                                 }
@@ -3656,6 +3971,7 @@ pub fn run_chooser_ui_with_cache(
                         continue;
                     }
                     pressed_btn = None;
+                    st.pressed = None;
 
                     let shift = bp.state.contains(KeyButMask::SHIFT);
                     let ctrl = bp.state.contains(KeyButMask::CONTROL);
@@ -3695,16 +4011,19 @@ pub fn run_chooser_ui_with_cache(
 
                     if let Some(hid) = hit_test(&layout.hits, px, py) {
                         match hid {
-                            HitId::Back => {
-                                st.go_back();
-                                need_redraw = true;
-                            }
-                            HitId::Forward => {
-                                st.go_forward();
-                                need_redraw = true;
-                            }
-                            HitId::Up => {
-                                st.go_up();
+                            btn @ (HitId::Back
+                            | HitId::Forward
+                            | HitId::Up
+                            | HitId::Refresh
+                            | HitId::SearchClear
+                            | HitId::NewFolder
+                            | HitId::ViewCycle
+                            | HitId::HideFolders
+                            | HitId::Accept
+                            | HitId::Cancel) => {
+                                // Arm toolbar & action buttons on press; fire strictly on matching release.
+                                pressed_btn = Some(btn.clone());
+                                st.pressed = Some(btn);
                                 need_redraw = true;
                             }
                             HitId::RecentLocs | HitId::AddrDrop => {
@@ -3765,10 +4084,6 @@ pub fn run_chooser_ui_with_cache(
                                     }
                                 }
                             }
-                            HitId::Refresh => {
-                                st.reload();
-                                need_redraw = true;
-                            }
                             HitId::Crumb(ci) => {
                                 let crumbs = build_breadcrumbs(&st.loc, &st.drives);
                                 if let Some((_, loc)) = crumbs.get(ci) {
@@ -3777,25 +4092,27 @@ pub fn run_chooser_ui_with_cache(
                                 }
                             }
                             HitId::AddrEmpty => {
-                                let edit_s = match &st.loc {
-                                    Location::Dir(p) => p.display().to_string(),
-                                    other => other.label(),
-                                };
-                                st.addr_input.set_text(edit_s);
-                                st.addr_input.select_all();
-                                st.focus = FocusTarget::AddressEdit;
-                                need_redraw = true;
-                            }
-                            HitId::SearchClear => {
-                                st.search_input.set_text("");
-                                st.search_recursive = false;
-                                st.reload();
+                                if st.focus == FocusTarget::AddressEdit {
+                                    let rel = px - (layout.addr_rect.x + ((22.0 + 6.0) * scale).round() as i32);
+                                    st.addr_input.mouse_press_x(rel, text, scale, shift, Instant::now());
+                                    st.dragging_text = st.addr_input.dragging.then_some(FocusTarget::AddressEdit);
+                                } else {
+                                    let edit_s = match &st.loc {
+                                        Location::Dir(p) => p.display().to_string(),
+                                        other => other.label(),
+                                    };
+                                    st.addr_input.set_text(edit_s);
+                                    st.addr_input.select_all();
+                                    st.focus = FocusTarget::AddressEdit;
+                                    st.dragging_text = None;
+                                }
                                 need_redraw = true;
                             }
                             HitId::SearchBox => {
                                 st.focus = FocusTarget::SearchBox;
                                 let rel = px - (layout.search_rect.x + ((6.0 * scale).round() as i32));
-                                st.search_input.click_x(rel, text, scale);
+                                st.search_input.mouse_press_x(rel, text, scale, shift, Instant::now());
+                                st.dragging_text = st.search_input.dragging.then_some(FocusTarget::SearchBox);
                                 need_redraw = true;
                             }
                             HitId::Organize => {
@@ -3848,25 +4165,6 @@ pub fn run_chooser_ui_with_cache(
                                     }
                                     need_redraw = true;
                                 }
-                            }
-                            HitId::NewFolder => {
-                                trigger_new_folder(
-                                    &conn,
-                                    screen_num,
-                                    win,
-                                    gc,
-                                    depth,
-                                    &mut surf,
-                                    text,
-                                    &mut st,
-                                    scale,
-                                );
-                                need_redraw = true;
-                            }
-                            HitId::ViewCycle => {
-                                let next = st.view_mode.next_cycle();
-                                st.set_view_mode(next);
-                                need_redraw = true;
                             }
                             HitId::ViewDrop => {
                                 let items = build_view_menu(st.view_mode);
@@ -3926,7 +4224,11 @@ pub fn run_chooser_ui_with_cache(
                                         NavKind::Trash => st.navigate(Location::Trash, true),
                                         NavKind::Spacer => {}
                                     }
-                                    st.focus = FocusTarget::FileList;
+                                    st.focus = if st.req.mode == DialogMode::Save {
+                                        FocusTarget::FileName
+                                    } else {
+                                        FocusTarget::FileList
+                                    };
                                     need_redraw = true;
                                 }
                             }
@@ -3937,7 +4239,11 @@ pub fn run_chooser_ui_with_cache(
                             HitId::DriveCard(di) => {
                                 if let Some(drv) = st.drives.get(di) {
                                     st.navigate(Location::Dir(drv.mount_point.clone()), true);
-                                    st.focus = FocusTarget::FileList;
+                                    st.focus = if st.req.mode == DialogMode::Save {
+                                        FocusTarget::FileName
+                                    } else {
+                                        FocusTarget::FileList
+                                    };
                                     need_redraw = true;
                                 }
                             }
@@ -3999,7 +4305,8 @@ pub fn run_chooser_ui_with_cache(
                             HitId::NameInput => {
                                 st.focus = FocusTarget::FileName;
                                 let rel = px - (layout.name_rect.x + ((6.0 * scale).round() as i32));
-                                st.name_input.click_x(rel, text, scale);
+                                st.name_input.mouse_press_x(rel, text, scale, shift, Instant::now());
+                                st.dragging_text = st.name_input.dragging.then_some(FocusTarget::FileName);
                                 need_redraw = true;
                             }
                             HitId::NameDrop => {
@@ -4142,7 +4449,13 @@ pub fn run_chooser_ui_with_cache(
                                             )
                                         })
                                         .collect();
-                                    let (rx, ry) = window_to_root(&conn, win, px, py);
+                                    let (ax, ay) = layout
+                                        .hits
+                                        .iter()
+                                        .find(|hb| hb.id == HitId::ChoiceCombo(ci))
+                                        .map(|hb| (hb.rect.x, hb.rect.y + hb.rect.h))
+                                        .unwrap_or((px, py));
+                                    let (rx, ry) = window_to_root(&conn, win, ax, ay);
                                     let mut repaint = || {
                                         let _ = surf.present_rect(
                                             &conn,
@@ -4183,11 +4496,6 @@ pub fn run_chooser_ui_with_cache(
                                     }
                                 }
                             }
-                            btn @ (HitId::HideFolders | HitId::Accept | HitId::Cancel) => {
-                                // Mouse-down only arms the button; it fires on ButtonRelease.
-                                pressed_btn = Some(btn);
-                                need_redraw = true;
-                            }
                             HitId::NavScrollbar | HitId::ListScrollbar => {}
                         }
                     }
@@ -4225,9 +4533,7 @@ pub fn run_chooser_ui_with_cache(
                     keymap = xkb::CoreKeymap::from_connection(&conn);
                     level3 = xkb::level3_mask(&conn, &keymap);
                 }
-                Event::Unknown(ref raw)
-                    if xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) =>
-                {
+                ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
                     pkeys = PhysicalKeys::from_connection(&conn);
                     keymap = xkb::CoreKeymap::from_connection(&conn);
                     level3 = xkb::level3_mask(&conn, &keymap);
@@ -4261,6 +4567,26 @@ pub fn run_chooser_ui_with_cache(
                     }
                 }
                 cursors.set(&conn, win, CursorKind::Pointer);
+            } else if let Some(target) = st.dragging_text {
+                let changed = match target {
+                    FocusTarget::AddressEdit => {
+                        let rel = mx - (layout.addr_rect.x + ((22.0 + 6.0) * scale).round() as i32);
+                        st.addr_input.mouse_drag_x(rel, text, scale)
+                    }
+                    FocusTarget::SearchBox => {
+                        let rel = mx - (layout.search_rect.x + ((6.0 * scale).round() as i32));
+                        st.search_input.mouse_drag_x(rel, text, scale)
+                    }
+                    FocusTarget::FileName => {
+                        let rel = mx - (layout.name_rect.x + ((6.0 * scale).round() as i32));
+                        st.name_input.mouse_drag_x(rel, text, scale)
+                    }
+                    _ => false,
+                };
+                if changed {
+                    need_redraw = true;
+                }
+                cursors.set(&conn, win, CursorKind::Text);
             } else if st.dragging_splitter {
                 let new_log = ((mx as f32) / scale).round() as i32;
                 let clamped = new_log.clamp(120, ((surf.width() as f32 / scale) as i32 / 2).max(140));
@@ -4321,7 +4647,8 @@ pub fn run_chooser_ui_with_cache(
                     st.req.mode = nm;
                     st.req.title = nm.default_title().to_string();
                     st.req.accept_label = nm.default_accept_label().to_string();
-                    window_geom::set_window_title(&conn, win, &st.req.title);
+                    let win_title = effective_window_title(&st.req);
+    window_geom::set_window_title(&conn, win, &win_title);
                     if nm == DialogMode::Save && st.name_input.text.is_empty() {
                         st.name_input.set_text("report.txt");
                         st.name_input.select_stem();
@@ -4401,9 +4728,18 @@ pub fn run_chooser_ui_with_cache(
         }
     }
 
-    // Persist outer geometry cleanly before teardown
+    // Query outer geometry while still mapped, then immediately unmap + flush BEFORE disk config save
+    // so the dialog disappears instantaneously on accept/cancel.
+    let saved_outer = if !st.collapsed {
+        window_geom::query_outer_geometry(&conn, root, win)
+    } else {
+        None
+    };
+    let _ = conn.unmap_window(win);
+    let _ = conn.flush();
+
     if !st.collapsed {
-        if let Some((ox, oy, ow, oh)) = window_geom::query_outer_geometry(&conn, root, win) {
+        if let Some((ox, oy, ow, oh)) = saved_outer {
             if let Some(ref store) = geom_store {
                 let _ = store.save("main", SavedGeom::new(ox, oy, ow, oh, false, scale));
             }
@@ -4566,15 +4902,26 @@ fn handle_key_event(
         return true;
     }
 
-    // Tab cycles focus cleanly: FileList -> FileName -> SearchBox -> FileList
-    if ks0 == XK_TAB && !ctrl && !alt {
-        st.focus = match st.focus {
-            FocusTarget::FileList => FocusTarget::FileName,
-            FocusTarget::FileName => FocusTarget::SearchBox,
-            _ => FocusTarget::FileList,
+    // Tab / Shift+Tab (XK_ISO_LEFT_TAB) cycles focus cleanly: FileList <-> FileName <-> SearchBox
+    if (ks0 == XK_TAB || ks0 == XK_ISO_LEFT_TAB) && !ctrl && !alt {
+        let backward = shift || ks0 == XK_ISO_LEFT_TAB;
+        st.focus = if backward {
+            match st.focus {
+                FocusTarget::FileList => FocusTarget::SearchBox,
+                FocusTarget::SearchBox => FocusTarget::FileName,
+                _ => FocusTarget::FileList,
+            }
+        } else {
+            match st.focus {
+                FocusTarget::FileList => FocusTarget::FileName,
+                FocusTarget::FileName => FocusTarget::SearchBox,
+                _ => FocusTarget::FileList,
+            }
         };
         if st.focus == FocusTarget::FileName {
             st.name_input.select_all();
+        } else if st.focus == FocusTarget::SearchBox {
+            st.search_input.select_all();
         }
         return true;
     }
@@ -4955,6 +5302,9 @@ fn try_accept(
     st: &mut ChooserState,
     scale: f32,
 ) -> Option<DialogResult> {
+    if st.mapped_at.elapsed() < SUBMIT_ARM_DELAY {
+        return None;
+    }
     if st.loc == Location::Trash && !st.name_edited {
         return None;
     }
@@ -6413,11 +6763,11 @@ mod render_tests {
         assert_eq!(DialogMode::Open.default_accept_label(), "Відкрити");
         assert_eq!(DialogMode::Save.default_title(), "Зберегти як");
         assert_eq!(DialogMode::Save.default_accept_label(), "Зберегти");
-        assert_eq!(DialogMode::Folder.default_title(), "Виберіть папку");
-        assert_eq!(DialogMode::Folder.default_accept_label(), "Виберіть папку");
+        assert_eq!(DialogMode::Folder.default_title(), "Виберіть теку");
+        assert_eq!(DialogMode::Folder.default_accept_label(), "Виберіть теку");
         assert_eq!(i18n::t(MsgKey::Cancel), "Скасувати");
         assert_eq!(i18n::tr("File name:"), "Ім'я файлу:");
-        assert_eq!(i18n::tr("Folder:"), "Папка:");
+        assert_eq!(i18n::tr("Folder:"), "Тека:");
         assert_eq!(i18n::tr("Save as type:"), "Тип файлу:");
         assert_eq!(i18n::tr("All files"), "Усі файли");
         assert_eq!(i18n::tr("All files (*.*)"), "Усі файли (*.*)");
@@ -6524,7 +6874,8 @@ mod render_tests {
             ],
         )];
         let st = ChooserState::new(req, DialogSettings::open(), false, (0, 120, 215));
-        assert_eq!(st.name_input.text, "target.txt");
+        // Security: Open mode must NOT pre-fill name_input from untrusted current_name.
+        assert_eq!(st.name_input.text, "");
         assert_eq!(st.focus, FocusTarget::FileList);
 
         let mut surf = ShmSurface::new_offscreen(720, 480);
@@ -6537,6 +6888,133 @@ mod render_tests {
         assert!(elided.ends_with('\u{2026}'), "expected ellipsis on long filter label: {elided}");
         assert!(text.measure_width(&elided, UI_LPX, 1.0, FontRole::UiRegular) <= avail);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_deselect_clears_stale_subfolder_and_narrow_filter_stays_in_bounds() {
+        let _guard = crate::test_locale_guard("en");
+        let dir = temp_dir("folder-deselect-clear");
+        fs::create_dir_all(dir.join("SubFolderA")).unwrap();
+
+        for mode in [DialogMode::Folder, DialogMode::SaveFiles] {
+            let mut req = DialogRequest::new(mode);
+            req.current_folder = Some(dir.clone());
+            let mut st = ChooserState::new(req, DialogSettings::open(), false, (0, 120, 215));
+            let sub_idx = st
+                .entries
+                .iter()
+                .position(|e| e.is_dir && e.name == "SubFolderA")
+                .expect("SubFolderA present");
+
+            // Selecting subfolder fills name_input with its name.
+            st.selected.clear();
+            st.selected.insert(sub_idx);
+            st.sync_selection_to_name();
+            assert_eq!(st.name_input.text, "SubFolderA");
+            assert!(st.from_selection);
+
+            // Deselecting (e.g. clicking FileListBg) clears the stale subfolder name!
+            st.selected.clear();
+            st.sync_selection_to_name();
+            assert_eq!(st.name_input.text, "", "deselect must clear stale subfolder in {mode:?}");
+            assert!(!st.from_selection);
+        }
+
+        // Narrow Open window proportionally shrinks filter combo without overflowing right edge,
+        // and active AddressEdit emits a clickable HitId::AddrEmpty box.
+        let mut req = DialogRequest::new(DialogMode::Open);
+        req.current_folder = Some(dir.clone());
+        req.filters = vec![FileFilter::new("All files", vec![(0, "*".into())])];
+        let mut st = ChooserState::new(req, DialogSettings::open(), false, (0, 120, 215));
+        st.focus = FocusTarget::AddressEdit;
+        let mut surf = ShmSurface::new_offscreen(380, 320);
+        let mut text = TextEngine::new(None).expect("UI font");
+        let mut icons = AssetIcons::new();
+        let out = render_dialog(&mut surf, &mut text, &mut icons, &st, 1.0);
+        assert!(
+            out.filter_rect.x + out.filter_rect.w <= 380,
+            "narrow filter combo must stay within window width: {:?}",
+            out.filter_rect
+        );
+        assert!(
+            out.hits.iter().any(|hb| hb.id == HitId::AddrEmpty),
+            "active AddressEdit must emit clickable HitId::AddrEmpty"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_text_input_mouse_drag_shift_click_double_word_and_triple_all() {
+        let mut eng = TextEngine::new(None).expect("UI font");
+        let mut inp = TextInput::new("звіт_2026 report.txt");
+        let scale = 2.0f32;
+        let t0 = Instant::now();
+
+        // Measure pixel x around char 12 ("rep|ort.txt")
+        let x10 = eng.measure_width(&inp.text[..inp.byte_idx(10)], UI_LPX, scale, FontRole::UiRegular);
+        let x16 = eng.measure_width(&inp.text[..inp.byte_idx(16)], UI_LPX, scale, FontRole::UiRegular);
+        let x12 = eng.measure_width(&inp.text[..inp.byte_idx(12)], UI_LPX, scale, FontRole::UiRegular);
+
+        // Click at char 10 and drag to char 16 -> selects "report"
+        inp.mouse_press_x(x10, &mut eng, scale, false, t0);
+        assert_eq!(inp.cursor, 10);
+        assert!(inp.dragging);
+        assert!(inp.mouse_drag_x(x16, &mut eng, scale));
+        assert_eq!(inp.selected_text().as_deref(), Some("report"));
+        inp.mouse_release();
+        assert!(!inp.dragging);
+        assert_eq!(inp.selected_text().as_deref(), Some("report"));
+
+        // Shift+click at char 12 shrinks selection to 10..12 ("re")
+        inp.mouse_press_x(x12, &mut eng, scale, true, t0 + Duration::from_millis(600));
+        assert_eq!(inp.selected_text().as_deref(), Some("re"));
+        inp.mouse_release();
+
+        // Double-click on Ukrainian word "звіт_2026" selects chars 0..9
+        let t1 = t0 + Duration::from_millis(1200);
+        let x2 = eng.measure_width(&inp.text[..inp.byte_idx(2)], UI_LPX, scale, FontRole::UiRegular);
+        inp.mouse_press_x(x2, &mut eng, scale, false, t1);
+        inp.mouse_press_x(x2, &mut eng, scale, false, t1 + Duration::from_millis(100));
+        assert_eq!(inp.selected_text().as_deref(), Some("звіт_2026"));
+
+        // Triple-click selects all
+        inp.mouse_press_x(x2, &mut eng, scale, false, t1 + Duration::from_millis(200));
+        assert_eq!(inp.selected_text().as_deref(), Some("звіт_2026 report.txt"));
+    }
+
+    #[test]
+    fn test_scale_change_rerenders_cleanly_and_preserves_directory_state() {
+        use nfua_common_rs::monitor_scale::WindowScaleValue;
+        let dir = std::env::temp_dir().join(format!("nfua-fd-scale-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("alpha.txt"), b"a").unwrap();
+
+        let mut req = DialogRequest::new(DialogMode::Open);
+        req.current_folder = Some(dir.clone());
+        let mut st = ChooserState::new(req, DialogSettings::open(), false, (0, 120, 215));
+        st.name_input.set_text("alpha.txt");
+        let mut text = TextEngine::new(None).expect("UI font");
+        let mut icons = AssetIcons::new();
+        let mut ws = WindowScale::detached(7, 2.0);
+
+        for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+            let ch = ws.apply(WindowScaleValue { pct, gen: 1, monitor: 1 }).expect("scale change");
+            assert!((ch.new - want).abs() < 1e-4);
+            let w = (860.0 * ch.new).round() as u32;
+            let h = (560.0 * ch.new).round() as u32;
+            let mut surf = ShmSurface::new_offscreen(w, h);
+            let out = render_dialog(&mut surf, &mut text, &mut icons, &st, ch.new);
+            assert!(out.list_rect.w > 0 && out.list_rect.h > 0);
+            assert_eq!(st.loc.current_dir(), Some(dir.as_path()));
+            assert_eq!(st.name_input.text, "alpha.txt");
+        }
+        let src = include_str!("ui.rs");
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        assert!(code.contains("WindowScale::attach(&conn, root, win, scale)"));
+        assert!(code.contains("win_scale.on_event(&conn, &ev)"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

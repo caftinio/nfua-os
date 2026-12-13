@@ -54,8 +54,9 @@ const UNTRUSTED_NOTICE: &str =
 const HELP: &str = "\
 nfua-evtwatch-rs: drop-in zero-Qt, zero-sidecar Event Viewer journal watcher.
 
-    nfua-evtwatch-rs [--daemon] [--levels L] [--since T]
+    nfua-evtwatch-rs [--daemon] [--force] [--levels L] [--since T]
                                      run the resident journal/error watcher + SNI tray icon
+                                     (opt-in: exits 0 unless enabled=true in watcher.json or --force)
     nfua-evtwatch-rs --status        print JSON watcher & inbox status (read-only)
     nfua-evtwatch-rs --get KEY       print effective setting as JSON
     nfua-evtwatch-rs --set K=V ...   validate and write watcher.json key(s)
@@ -91,6 +92,10 @@ fn state_path() -> PathBuf {
 
 fn key_table() -> KeyTable {
     let mut t = KeyTable::new();
+    t.insert(
+        "enabled",
+        KeySpec::bool(false, "enable the resident Event Viewer tray watcher (opt-in)"),
+    );
     t.insert(
         "badge_levels",
         KeySpec::Names {
@@ -1929,12 +1934,24 @@ fn read_new_test_events(
     out
 }
 
+/// Returns true only when `watcher.json` explicitly enables the tray watcher (`"enabled": true`).
+/// Fresh installs with missing or empty config default to `false` (opt-in).
+fn watcher_enabled_in(cfg_path: &Path) -> bool {
+    if !cfg_path.exists() {
+        return false;
+    }
+    config::read(cfg_path)
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 fn watcher_pid() -> Option<u32> {
     let raw = fs::read_to_string(lock_path()).ok()?;
     let pid = raw.trim().parse::<u32>().ok()?;
     if pid > 0
         && proc_alive(pid)
-        && (proc_cmdline_contains(pid, "nfua-evtwatch-rs") || proc_cmdline_contains(pid, "watcher.py"))
+        && (proc_cmdline_contains(pid, "nfua-evtwatch") || proc_cmdline_contains(pid, "watcher.py"))
     {
         Some(pid)
     } else {
@@ -2768,6 +2785,7 @@ fn spawn_event_viewer(since_us: u64) {
 
 #[derive(Debug, Default)]
 struct DaemonOpts {
+    force: bool,
     levels: Option<HashSet<String>>,
     since_us: Option<u64>,
 }
@@ -2778,6 +2796,10 @@ fn parse_daemon_opts(args: &[String]) -> Result<DaemonOpts, String> {
     while i < args.len() {
         match args[i].as_str() {
             "--daemon" => i += 1,
+            "--force" => {
+                opts.force = true;
+                i += 1;
+            }
             "--levels" => {
                 let Some(val) = args.get(i + 1) else {
                     return Err("--levels requires a comma-separated level list".into());
@@ -2813,6 +2835,10 @@ fn quit_running_watcher() {
 
 fn restart_watcher() -> i32 {
     quit_running_watcher();
+    if !watcher_enabled_in(&config_path()) {
+        println!("watcher disabled in watcher.json (set enabled=true to start)");
+        return 0;
+    }
     let argv = paths::self_exec_argv("nfua-evtwatch");
     let spawned = if let Some(srun) = which_exe("systemd-run") {
         let mut cmd = Command::new(srun);
@@ -2858,6 +2884,11 @@ fn restart_watcher() -> i32 {
 }
 
 fn run_daemon(opts: DaemonOpts) -> i32 {
+    let cfg_p = config_path();
+    if !opts.force && !watcher_enabled_in(&cfg_p) {
+        return 0;
+    }
+
     let lp = lock_path();
     ensure_parent(&lp);
     let Ok(lock_f) = OpenOptions::new()
@@ -2886,7 +2917,6 @@ fn run_daemon(opts: DaemonOpts) -> i32 {
     };
 
     let table = key_table();
-    let cfg_p = config_path();
     if !cfg_p.exists() {
         let mut defaults = table.effective(&Map::new());
         defaults.insert("ignore".into(), json!([]));
@@ -3022,8 +3052,12 @@ fn run_daemon(opts: DaemonOpts) -> i32 {
                 if let Some(ref mut w) = ino {
                     let changed = w.drain_changes();
                     if changed.iter().any(|p| p == &cfg_p) {
-                        engine.reload_cfg(&table);
-                        tray_dirty = true;
+                        if !opts.force && !watcher_enabled_in(&cfg_p) {
+                            quit_requested = true;
+                        } else {
+                            engine.reload_cfg(&table);
+                            tray_dirty = true;
+                        }
                     }
                     if let Some(ref tp) = test_events_path {
                         for ev in read_new_test_events(tp, &mut test_offset, &auto_filter) {
@@ -3085,7 +3119,7 @@ fn __nfua_orig_main() {
     let cfg_p = config_path();
 
     let rc = match args.first().map(String::as_str) {
-        None | Some("--daemon" | "--levels" | "--since") => match parse_daemon_opts(&args) {
+        None | Some("--daemon" | "--force" | "--levels" | "--since") => match parse_daemon_opts(&args) {
             Ok(opts) => run_daemon(opts),
             Err(e) => {
                 eprintln!("{APP}: {e}");
@@ -3414,5 +3448,42 @@ mod tests {
         assert!(!is_active_journal_filename("user-1000@def456.journal~"));
         assert!(!is_active_journal_filename("system.journal~"));
         assert!(!is_active_journal_filename("notes.txt"));
+    }
+
+    #[test]
+    fn test_evtwatch_opt_in_default_off_and_force_flag() {
+        let table = key_table();
+        let eff = table.effective(&Map::new());
+        assert_eq!(eff.get("enabled"), Some(&json!(false)));
+
+        let dir = PathBuf::from(format!(
+            "/tmp/nfua-rust-lab-evtwatch-optin-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("watcher.json");
+
+        // Missing file -> default off
+        assert!(!watcher_enabled_in(&cfg));
+        // Empty config -> default off
+        fs::write(&cfg, "{}").unwrap();
+        assert!(!watcher_enabled_in(&cfg));
+        // Explicitly false -> off
+        fs::write(&cfg, r#"{"enabled": false}"#).unwrap();
+        assert!(!watcher_enabled_in(&cfg));
+        // Wrong type -> fail-safe off
+        fs::write(&cfg, r#"{"enabled": "yes"}"#).unwrap();
+        assert!(!watcher_enabled_in(&cfg));
+        // Explicitly enabled -> on
+        fs::write(&cfg, r#"{"enabled": true}"#).unwrap();
+        assert!(watcher_enabled_in(&cfg));
+
+        let _ = fs::remove_dir_all(&dir);
+
+        let default_opts = parse_daemon_opts(&["--daemon".into()]).unwrap();
+        assert!(!default_opts.force);
+        let forced_opts = parse_daemon_opts(&["--daemon".into(), "--force".into()]).unwrap();
+        assert!(forced_opts.force);
     }
 }

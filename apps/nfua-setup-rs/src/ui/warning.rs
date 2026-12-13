@@ -2,9 +2,9 @@
 //! graphics notice `--check-nvidia-warning`): a small fixed-size dialog on the wizard's
 //! drawing stack (HiDPI, NFUA emblem, the dark palette).
 //!
-//! Answers: [`CONTINUE`] (the default button, Return, Escape and closing the window),
-//! [`STOP`] (only the explicit "Stop installing" button), [`NO_WINDOW`] (no display / no fonts:
-//! the caller falls back).
+//! Answers: [`CONTINUE`] (the default button and Return; also Escape / window close on
+//! `notice_only` dialogs), [`STOP`] ("Stop installing", Escape, and closing the window on
+//! destructive warnings), [`NO_WINDOW`] (no display / no fonts: the caller falls back).
 
 use super::paint::{hex, mix, Painter, Palette, Rect};
 use nfua_common_rs::shm_surface::{self, ShmSurface};
@@ -21,6 +21,9 @@ pub const NO_WINDOW: i32 = 4;
 
 /// Logical width of the dialog.
 pub const DLG_W: i32 = 560;
+const WM_FRAME_H_LPX: f32 = 36.0;
+const WM_FRAME_W_LPX: f32 = 16.0;
+const FALLBACK_TASKBAR_LPX: f32 = 52.0;
 const PAD: i32 = 24;
 const EMBLEM: i32 = 30;
 const TITLE_SIZE: f32 = 15.5;
@@ -47,11 +50,63 @@ pub struct Dialog {
 
 impl Dialog {
     pub fn continue_label(&self) -> &'static str {
+        self.continue_label_for(nfua_common_rs::i18n::current_locale())
+    }
+
+    pub fn continue_label_for(&self, locale: &str) -> &'static str {
         if self.notice_only {
-            "OK"
+            nfua_common_rs::i18n::t_for(locale, nfua_common_rs::i18n::MsgKey::Ok)
         } else {
-            "Continue installing"
+            nfua_common_rs::i18n::tr_locale(locale, "Continue installing")
         }
+    }
+
+    pub fn stop_label(&self) -> &'static str {
+        self.stop_label_for(nfua_common_rs::i18n::current_locale())
+    }
+
+    pub fn stop_label_for(&self, locale: &str) -> &'static str {
+        nfua_common_rs::i18n::tr_locale(locale, "Stop installing")
+    }
+}
+
+/// Fit the dialog scale against BOTH `(wa_w - frame_w) / DLG_W` AND `(wa_h - frame_h) / dlg_h`
+/// so buttons never clip off-screen at 150%/200% or small resolutions.
+pub fn fit_dialog_scale(want: f32, wa_w: i32, wa_h: i32, full_mon_h: i32, dlg_h: i32) -> f32 {
+    let avail_h = if wa_h < full_mon_h {
+        wa_h as f32
+    } else {
+        (wa_h as f32 - FALLBACK_TASKBAR_LPX * want.max(1.0)).max(0.0)
+    };
+    let fit_w = wa_w as f32 / (DLG_W as f32 + WM_FRAME_W_LPX);
+    let fit_h = avail_h / (dlg_h.max(1) as f32 + WM_FRAME_H_LPX);
+    want.min(fit_w).min(fit_h).max(0.5)
+}
+
+/// Center `(w, h)` inside workarea `wa`, clamping strictly within `(wa.x, wa.y)` so negative-origin
+/// monitors work and neither frame edge nor bottom buttons clip off-screen.
+pub fn place_dialog_in_workarea(wa: nfua_common_rs::x11::Rect, full_mon_h: i32, w: u32, h: u32, s: f32) -> (i32, i32) {
+    let frame_w = (WM_FRAME_W_LPX * s).round() as i32;
+    let frame_h = (WM_FRAME_H_LPX * s).round() as i32;
+    let taskbar_reserve = if wa.height < full_mon_h { 0 } else { (FALLBACK_TASKBAR_LPX * s).round() as i32 };
+    let usable_w = (wa.width - frame_w).max(w as i32);
+    let usable_h = (wa.height - taskbar_reserve - frame_h).max(h as i32);
+    let max_x = (wa.x + wa.width - w as i32 - frame_w).max(wa.x);
+    let max_y = (wa.y + wa.height - taskbar_reserve - h as i32 - frame_h).max(wa.y);
+    let x = (wa.x + (usable_w - w as i32) / 2).clamp(wa.x, max_x);
+    let y = (wa.y + (usable_h - h as i32) / 2).clamp(wa.y, max_y);
+    (x, y)
+}
+
+fn workarea_on_monitor(m: nfua_common_rs::x11::Rect, raw_wa: nfua_common_rs::x11::Rect) -> nfua_common_rs::x11::Rect {
+    let x0 = m.x.max(raw_wa.x);
+    let y0 = m.y.max(raw_wa.y);
+    let x1 = (m.x + m.width).min(raw_wa.x + raw_wa.width);
+    let y1 = (m.y + m.height).min(raw_wa.y + raw_wa.height);
+    if x1 - x0 >= 320 && y1 - y0 >= 240 {
+        nfua_common_rs::x11::Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }
+    } else {
+        m
     }
 }
 
@@ -98,7 +153,7 @@ pub fn layout(p: &mut Painter, d: &Dialog) -> Layout {
     let cw = bw(p, d.continue_label());
     let cont = Rect::new(DLG_W - PAD - cw, y, cw, BTN_H);
     let stop = (!d.notice_only).then(|| {
-        let sw = bw(p, "Stop installing");
+        let sw = bw(p, d.stop_label());
         Rect::new(cont.x - 10 - sw, y, sw, BTN_H)
     });
     Layout { h: y + BTN_H + PAD, title, body, note_title, note_body, note, stop, cont }
@@ -107,11 +162,26 @@ pub fn layout(p: &mut Painter, d: &Dialog) -> Layout {
 fn button(p: &mut Painter, r: Rect, t: &str, primary: bool) {
     let pal = p.pal;
     let hov = p.hovered(r);
+    let down = p.is_pressed(r);
     let rad = p.r(8);
     let (fill, fg, border) = if primary {
-        (if hov { mix(pal.accent, hex(0xffffff), 0.12) } else { pal.accent }, pal.on_accent, pal.accent)
+        let f = if down {
+            mix(pal.accent, hex(0x000000), 0.18)
+        } else if hov {
+            mix(pal.accent, hex(0xffffff), 0.12)
+        } else {
+            pal.accent
+        };
+        (f, pal.on_accent, pal.accent)
     } else {
-        (if hov { pal.card_hover } else { pal.card }, pal.text, pal.border_strong)
+        let f = if down {
+            mix(pal.card, pal.accent, 0.18)
+        } else if hov {
+            pal.card_hover
+        } else {
+            pal.card
+        };
+        (f, pal.text, if down { pal.accent_fg } else { pal.border_strong })
     };
     p.rfill(r, rad, border);
     p.rfill(Rect::new(r.x + 1, r.y + 1, r.w - 2, r.h - 2), (rad - 1).max(0), fill);
@@ -168,7 +238,7 @@ pub fn render(p: &mut Painter, d: &Dialog, l: &Layout) {
         }
     }
     if let Some(s) = l.stop {
-        button(p, s, "Stop installing", false);
+        button(p, s, d.stop_label(), false);
     }
     button(p, l.cont, d.continue_label(), true);
 }
@@ -184,9 +254,29 @@ pub fn hit(l: &Layout, x: f32, y: f32) -> Option<i32> {
     }
 }
 
+/// Answer for a key press in the warning dialog.
+/// Escape always aborts (`STOP`) when `!d.notice_only`, and dismisses (`CONTINUE`) only for notices.
+pub fn answer_for_key(d: &Dialog, sym: u32) -> Option<i32> {
+    use super::keys::{XK_ESCAPE, XK_KP_ENTER, XK_RETURN};
+    match sym {
+        XK_RETURN | XK_KP_ENTER => Some(CONTINUE),
+        XK_ESCAPE => Some(answer_for_close(d)),
+        _ => None,
+    }
+}
+
+/// Answer when the user dismisses the dialog via Escape or the window close (`X`) button.
+pub fn answer_for_close(d: &Dialog) -> i32 {
+    if d.notice_only {
+        CONTINUE
+    } else {
+        STOP
+    }
+}
+
 fn measure(text: &mut TextEngine, s: f32, d: &Dialog) -> Layout {
     let mut tiny = ShmSurface::new_offscreen(1, 1);
-    let mut p = Painter { surf: &mut tiny, text, s, pal: Palette::new(false), modern: false, pointer: None, clip_y: None };
+    let mut p = Painter { surf: &mut tiny, text, s, pal: Palette::new(false), modern: false, pointer: None, pressed: None, clip_y: None };
     layout(&mut p, d)
 }
 
@@ -195,7 +285,7 @@ pub fn screenshot(d: &Dialog, s: f32, file: &std::path::Path) -> Result<(), Stri
     let mut text = TextEngine::new(None).ok_or("no fonts: the text engine could not start")?;
     let l = measure(&mut text, s, d);
     let mut surf = ShmSurface::new_offscreen((DLG_W as f32 * s).round() as u32, (l.h as f32 * s).round() as u32);
-    let mut p = Painter { surf: &mut surf, text: &mut text, s, pal: Palette::new(false), modern: false, pointer: None, clip_y: None };
+    let mut p = Painter { surf: &mut surf, text: &mut text, s, pal: Palette::new(false), modern: false, pointer: None, pressed: None, clip_y: None };
     render(&mut p, d, &l);
     surf.save_png(file).map_err(|e| format!("{}: {e}", file.display()))
 }
@@ -213,19 +303,40 @@ pub fn show(d: &Dialog) -> i32 {
 
 fn run(d: &Dialog) -> Result<i32, String> {
     shm_surface::configure_glibc_allocator();
+    let _ = nfua_common_rs::i18n::reload_active_locale();
     let (conn, screen_num) = RustConnection::connect(None).map_err(|e| format!("cannot connect to the X display: {e}"))?;
     let mut text = TextEngine::new(None).ok_or("no fonts: the text engine could not start")?;
     let screen = conn.setup().roots[screen_num].clone();
     let root = screen.root;
     let full = nfua_common_rs::x11::Rect { x: 0, y: 0, width: i32::from(screen.width_in_pixels), height: i32::from(screen.height_in_pixels) };
-    let (m, _) = nfua_common_rs::x11::primary_monitor(&conn, root, full);
-    let want = shm_surface::detect_scale_strict(Some(&conn), screen_num).max(0.75);
-    // the wrapped height depends on the scale only through rounding: fit by width first
-    let s = want.min((m.width as f32 - 16.0) / DLG_W as f32).max(0.75);
-    let l = measure(&mut text, s, d);
+    let first_mon = super::display::detect_monitors(&conn, root).first().map(|mon| nfua_common_rs::x11::Rect {
+        x: mon.x,
+        y: mon.y,
+        width: mon.w as i32,
+        height: mon.h as i32,
+    });
+    let (m, _) = nfua_common_rs::x11::primary_monitor(&conn, root, first_mon.unwrap_or(full));
+    let raw_wa = nfua_common_rs::x11::workarea(&conn, root, m);
+    let wa = workarea_on_monitor(m, raw_wa);
+    let want = shm_surface::detect_scale_strict(Some(&conn), screen_num).max(0.5);
+    // Fit width first, measure wrapped height, then fit BOTH width & height (re-measuring once if s shrinks).
+    let mut s = want.min(wa.width as f32 / (DLG_W as f32 + WM_FRAME_W_LPX)).max(0.5);
+    let mut l = measure(&mut text, s, d);
+    let s2 = fit_dialog_scale(want, wa.width, wa.height, m.height, l.h);
+    if (s2 - s).abs() > 0.001 {
+        s = s2;
+        l = measure(&mut text, s, d);
+        s = fit_dialog_scale(s, wa.width, wa.height, m.height, l.h);
+    }
     let (w, h) = ((DLG_W as f32 * s).round() as u32, (l.h as f32 * s).round() as u32);
-    let (x, y) = ((m.x + (m.width - w as i32) / 2).max(0), (m.y + (m.height - h as i32) / 2).max(0));
-    let mask = EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY | EventMask::KEY_PRESS | EventMask::BUTTON_PRESS | EventMask::POINTER_MOTION | EventMask::LEAVE_WINDOW;
+    let (x, y) = place_dialog_in_workarea(wa, m.height, w, h, s);
+    let mask = EventMask::EXPOSURE
+        | EventMask::STRUCTURE_NOTIFY
+        | EventMask::KEY_PRESS
+        | EventMask::BUTTON_PRESS
+        | EventMask::BUTTON_RELEASE
+        | EventMask::POINTER_MOTION
+        | EventMask::LEAVE_WINDOW;
     let zw = window_geom::create_zero_flicker_window(&conn, screen_num, x, y, w, h, w, h, Some((w, h)), mask)?;
     window_geom::set_window_title(&conn, zw.window, &d.title);
     window_geom::set_wm_class(&conn, zw.window, "nfua-setup-warning", "nfua-setup");
@@ -233,11 +344,13 @@ fn run(d: &Dialog) -> Result<i32, String> {
     let mut surf = ShmSurface::new(&conn);
     surf.ensure_size(&conn, w, h);
     let mut pointer: Option<(f32, f32)> = None;
-    let draw = |surf: &mut ShmSurface, text: &mut TextEngine, pointer: Option<(f32, f32)>| {
-        let mut p = Painter { surf, text, s, pal: Palette::new(false), modern: false, pointer, clip_y: None };
-        render(&mut p, d, &l);
+    let mut pressed: Option<i32> = None;
+    let mut pressed_pos: Option<(f32, f32)> = None;
+    let draw = |surf: &mut ShmSurface, text: &mut TextEngine, s: f32, l: &Layout, pointer: Option<(f32, f32)>, pressed_pos: Option<(f32, f32)>| {
+        let mut p = Painter { surf, text, s, pal: Palette::new(false), modern: false, pointer, pressed: pressed_pos, clip_y: None };
+        render(&mut p, d, l);
     };
-    draw(&mut surf, &mut text, pointer);
+    draw(&mut surf, &mut text, s, &l, pointer, pressed_pos);
     conn.map_window(zw.window).map_err(|e| e.to_string())?;
     conn.flush().map_err(|e| e.to_string())?;
     let _ = surf.present(&conn, zw.window, zw.gc, zw.depth);
@@ -250,6 +363,18 @@ fn run(d: &Dialog) -> Result<i32, String> {
             Event::Expose(e) if e.count == 0 => {
                 let _ = surf.present(&conn, zw.window, zw.gc, zw.depth);
             }
+            Event::ConfigureNotify(e) if e.window == zw.window => {
+                let (nw, nh) = (u32::from(e.width), u32::from(e.height));
+                if nw != surf.width() || nh != surf.height() {
+                    surf.ensure_size(&conn, nw, nh);
+                    let exp_w = (DLG_W as f32 * s).round() as u32;
+                    let exp_h = (l.h as f32 * s).round() as u32;
+                    if nw != exp_w || nh != exp_h {
+                        s = (nw as f32 / DLG_W as f32).min(nh as f32 / l.h.max(1) as f32).max(0.5);
+                    }
+                    dirty = true;
+                }
+            }
             Event::MotionNotify(e) => {
                 let np = Some((f32::from(e.event_x) / s, f32::from(e.event_y) / s));
                 let over = |p: Option<(f32, f32)>| p.and_then(|(x, y)| hit(&l, x, y));
@@ -261,22 +386,36 @@ fn run(d: &Dialog) -> Result<i32, String> {
                 pointer = None;
             }
             Event::ButtonPress(e) if e.detail == 1 => {
-                if let Some(a) = hit(&l, f32::from(e.event_x) / s, f32::from(e.event_y) / s) {
-                    return Ok(a);
+                let (px, py) = (f32::from(e.event_x) / s, f32::from(e.event_y) / s);
+                pointer = Some((px, py));
+                pressed = hit(&l, px, py);
+                pressed_pos = pressed.map(|_| (px, py));
+                dirty = pressed.is_some();
+            }
+            Event::ButtonRelease(e) if e.detail == 1 => {
+                let (rx, ry) = (f32::from(e.event_x) / s, f32::from(e.event_y) / s);
+                pointer = Some((rx, ry));
+                pressed_pos = None;
+                if let Some(p_ans) = pressed.take() {
+                    if hit(&l, rx, ry) == Some(p_ans) {
+                        return Ok(p_ans);
+                    }
+                    dirty = true;
                 }
             }
             Event::KeyPress(e) => {
-                use super::keys::{XK_ESCAPE, XK_KP_ENTER, XK_RETURN};
                 let sym = keymap.keysym(e.detail, 0);
-                if [XK_RETURN, XK_KP_ENTER, XK_ESCAPE].contains(&sym) {
-                    return Ok(CONTINUE);
+                if let Some(ans) = answer_for_key(d, sym) {
+                    return Ok(ans);
                 }
             }
-            Event::ClientMessage(e) if e.data.as_data32()[0] == zw.wm_delete_window => return Ok(CONTINUE),
+            Event::ClientMessage(e) if e.data.as_data32()[0] == zw.wm_delete_window => {
+                return Ok(answer_for_close(d));
+            }
             _ => {}
         }
         if dirty {
-            draw(&mut surf, &mut text, pointer);
+            draw(&mut surf, &mut text, s, &l, pointer, pressed_pos);
             let _ = surf.present(&conn, zw.window, zw.gc, zw.depth);
         }
     }
@@ -313,9 +452,31 @@ mod tests {
             let n = dlg(true, false);
             let ln = measure(&mut text, s, &n);
             assert!(ln.stop.is_none() && ln.note.is_none());
-            assert_eq!(n.continue_label(), "OK");
+            assert_eq!(n.continue_label_for("en"), "OK");
+            assert_eq!(n.continue_label(), nfua_common_rs::i18n::t(nfua_common_rs::i18n::MsgKey::Ok));
             assert!(ln.h < l.h);
         }
+    }
+
+    #[test]
+    fn dialog_fits_height_and_negative_origin_workarea() {
+        // Tall dialog (e.g. 520 lpx) at 200% on a 1920x1080 workarea (wa_h=1020) must shrink s so buttons never clip
+        let s = fit_dialog_scale(2.0, 1920, 1020, 1080, 520);
+        let h = (520.0 * s).round() as i32;
+        let frame_h = (WM_FRAME_H_LPX * s).round() as i32;
+        assert!(h + frame_h <= 1020, "s={s} h={h} frame_h={frame_h}");
+        // Negative-origin left monitor (-1920, 0, 1920, 1020) clamps to wa.x = -1920, NOT 0
+        let wa = nfua_common_rs::x11::Rect { x: -1920, y: 0, width: 1920, height: 1020 };
+        let w = (DLG_W as f32 * s).round() as u32;
+        let (px, py) = place_dialog_in_workarea(wa, 1080, w, h as u32, s);
+        let frame_w = (WM_FRAME_W_LPX * s).round() as i32;
+        assert!(px >= wa.x && px + w as i32 + frame_w <= wa.x + wa.width, "px={px} w={w}");
+        assert!(py >= wa.y && py + h + frame_h <= wa.y + wa.height, "py={py} h={h}");
+        // Localized OK label across English and Ukrainian
+        let n = dlg(true, false);
+        assert_eq!(n.continue_label_for("en"), "OK");
+        assert!(!n.continue_label_for("uk").is_empty());
+        assert!(!dlg(false, false).stop_label_for("en").is_empty());
     }
 
     #[test]
@@ -325,7 +486,7 @@ mod tests {
         let s = 2.0;
         let l = measure(&mut text, s, &d);
         let mut surf = ShmSurface::new_offscreen((DLG_W as f32 * s) as u32, (l.h as f32 * s) as u32);
-        let mut p = Painter { surf: &mut surf, text: &mut text, s, pal: Palette::new(false), modern: false, pointer: None, clip_y: None };
+        let mut p = Painter { surf: &mut surf, text: &mut text, s, pal: Palette::new(false), modern: false, pointer: None, pressed: None, clip_y: None };
         render(&mut p, &d, &l);
         // the emblem's centre tile is gold, the continue button accent blue
         let px = |surf: &ShmSurface, x: i32, y: i32| {
@@ -338,5 +499,20 @@ mod tests {
         let bx = ((l.cont.x + 4) as f32 * s) as i32;
         let by = ((l.cont.y + 4) as f32 * s) as i32;
         assert_eq!(px(&surf, bx, by), Palette::new(false).accent);
+    }
+
+    #[test]
+    fn escape_and_close_abort_destructive_warnings() {
+        use super::super::keys::{XK_ESCAPE, XK_KP_ENTER, XK_RETURN};
+        let warn = dlg(false, false);
+        assert_eq!(answer_for_key(&warn, XK_ESCAPE), Some(STOP));
+        assert_eq!(answer_for_close(&warn), STOP);
+        assert_eq!(answer_for_key(&warn, XK_RETURN), Some(CONTINUE));
+        assert_eq!(answer_for_key(&warn, XK_KP_ENTER), Some(CONTINUE));
+
+        let notice = dlg(true, false);
+        assert_eq!(answer_for_key(&notice, XK_ESCAPE), Some(CONTINUE));
+        assert_eq!(answer_for_close(&notice), CONTINUE);
+        assert_eq!(answer_for_key(&notice, XK_RETURN), Some(CONTINUE));
     }
 }

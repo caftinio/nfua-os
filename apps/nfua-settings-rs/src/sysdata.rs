@@ -547,6 +547,71 @@ pub const APT_UPGRADE_SIM_ARGV: &[&str] = &[
     "--with-new-pkgs",
 ];
 
+/// Read-only `full-upgrade` simulation used ONLY when `upgrade --with-new-pkgs` keeps back
+/// NVIDIA kernel/driver modules and every removal is strictly an allowlisted superseded
+/// versioned NVIDIA module/firmware package (mirroring `nfua-install-rs/src/aptplan.rs`).
+pub const APT_FULL_UPGRADE_SIM_ARGV: &[&str] = &[
+    "apt-get",
+    "-s",
+    "-o",
+    "Debug::NoLocking=true",
+    "full-upgrade",
+];
+
+/// Strip an optional `:arch` suffix from a Debian package name.
+fn strip_arch(name: &str) -> &str {
+    name.split(':').next().unwrap_or(name)
+}
+
+/// True when `s` contains a `-`-delimited version token starting with an ASCII digit and
+/// containing a dot followed by a digit (e.g. `7.0.0` or `595.99.02`).
+fn has_dotted_version_segment(s: &str) -> bool {
+    s.split('-').any(|tok| {
+        let b = tok.as_bytes();
+        if b.is_empty() || !b[0].is_ascii_digit() {
+            return false;
+        }
+        b.windows(2).any(|w| w[0] == b'.' && w[1].is_ascii_digit())
+    })
+}
+
+/// Mirrors `nfua-install-rs::aptplan::is_nvidia_driver_or_module_pkg`.
+pub fn is_nvidia_driver_or_module_pkg(name: &str) -> bool {
+    let base = strip_arch(name);
+    base.starts_with("linux-modules-nvidia-")
+        || base.starts_with("linux-objects-nvidia-")
+        || base.starts_with("linux-signatures-nvidia-")
+        || base.starts_with("nvidia-driver-")
+        || base.starts_with("nvidia-kernel-")
+        || base.starts_with("nvidia-dkms-")
+        || base.starts_with("nvidia-firmware-")
+}
+
+/// Mirrors `nfua-install-rs::aptplan::is_safe_nvidia_replacement_removal`: strictly allowlist
+/// ONLY superseded versioned NVIDIA kernel module / objects / signatures / firmware packages.
+pub fn is_safe_nvidia_replacement_removal(name: &str) -> bool {
+    let base = strip_arch(name);
+    let rest = base
+        .strip_prefix("linux-modules-nvidia-")
+        .or_else(|| base.strip_prefix("linux-objects-nvidia-"))
+        .or_else(|| base.strip_prefix("linux-signatures-nvidia-"))
+        .or_else(|| base.strip_prefix("nvidia-firmware-"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    has_dotted_version_segment(rest)
+}
+
+#[derive(Debug, Clone, Default)]
+struct AptSimDetails {
+    updates: Vec<PendingUpdate>,
+    removed: Vec<String>,
+    kept_back: Vec<String>,
+    downgraded: Vec<String>,
+    held_changed: Vec<String>,
+    essential_removed: Vec<String>,
+}
+
 /// Parse one `Inst pkg [old] (new origin [arch]) [ordering…]` line.
 fn parse_apt_inst_line(line: &str) -> Option<PendingUpdate> {
     let rest = line.strip_prefix("Inst ")?;
@@ -564,38 +629,183 @@ fn parse_apt_inst_line(line: &str) -> Option<PendingUpdate> {
     Some(PendingUpdate { name: name.to_string(), from, to })
 }
 
-/// Parse `apt-get -s upgrade --with-new-pkgs` output. `None` when APT failed (non-zero exit,
-/// `E:` lines, or no summary line), so the caller can fall back instead of showing a wrong 0.
-/// Upgrades and the NEW packages they pull in are counted (same as App Installer's badge);
-/// reinstalls (`[v] (v …)`) are not updates and are skipped.
-pub fn parse_apt_upgrade_sim(text: &str, rc: i32) -> Option<Vec<PendingUpdate>> {
+fn parse_apt_remv_name(line: &str) -> Option<String> {
+    let rest = line
+        .strip_prefix("Remv ")
+        .or_else(|| line.strip_prefix("Purg "))?;
+    rest.split_whitespace().next().map(String::from)
+}
+
+fn parse_apt_sim_details(text: &str, rc: i32) -> Option<AptSimDetails> {
     if rc != 0 {
         return None;
     }
-    let mut out = Vec::new();
+    let mut details = AptSimDetails::default();
     let mut summary = false;
-    for line in text.lines() {
-        let line = line.trim_end();
+    let mut cur_sect: Option<&str> = None;
+
+    for raw in text.lines() {
+        let line = raw.trim_end();
         if line.starts_with("E: ") {
             return None;
+        }
+        if let Some(sk) = cur_sect {
+            if raw.starts_with("  ") && !raw.starts_with("   ") {
+                for tok in line.split_whitespace() {
+                    if tok.starts_with('(') {
+                        continue;
+                    }
+                    let clean = tok.trim_end_matches('*').to_string();
+                    if clean.is_empty() {
+                        continue;
+                    }
+                    match sk {
+                        "kept_back" => details.kept_back.push(clean),
+                        "removed" => details.removed.push(clean),
+                        "downgraded" => details.downgraded.push(clean),
+                        "held_changed" => details.held_changed.push(clean),
+                        "essential_removed" => details.essential_removed.push(clean),
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+            cur_sect = None;
+        }
+        if (line.starts_with("The following") && line.ends_with(':')) || line.ends_with("packages:") {
+            if line.contains("have been kept back") {
+                cur_sect = Some("kept_back");
+            } else if line.contains("will be REMOVED") {
+                cur_sect = Some("removed");
+            } else if line.contains("will be DOWNGRADED") {
+                cur_sect = Some("downgraded");
+            } else if line.contains("held packages will be changed") {
+                cur_sect = Some("held_changed");
+            } else if line.contains("essential packages will be removed") {
+                cur_sect = Some("essential_removed");
+            }
+            continue;
         }
         if line.ends_with("not upgraded.") && line.contains(" upgraded, ") {
             summary = true;
         }
         if let Some(u) = parse_apt_inst_line(line) {
             if u.from.as_deref() != Some(u.to.as_str()) {
-                out.push(u);
+                details.updates.push(u);
+            }
+        } else if let Some(rm) = parse_apt_remv_name(line) {
+            details.removed.push(rm);
+        }
+    }
+    if !summary {
+        return None;
+    }
+    for list in [
+        &mut details.removed,
+        &mut details.kept_back,
+        &mut details.downgraded,
+        &mut details.held_changed,
+        &mut details.essential_removed,
+    ] {
+        list.sort();
+        list.dedup();
+    }
+    Some(details)
+}
+
+/// Parse `apt-get -s upgrade --with-new-pkgs` output. `None` when APT failed (non-zero exit,
+/// `E:` lines, or no summary line), so the caller can fall back instead of showing a wrong 0.
+/// Upgrades and the NEW packages they pull in are counted (same as App Installer's badge);
+/// reinstalls (`[v] (v …)`) are not updates and are skipped.
+#[allow(dead_code)]
+pub fn parse_apt_upgrade_sim(text: &str, rc: i32) -> Option<Vec<PendingUpdate>> {
+    parse_apt_sim_details(text, rc).map(|d| d.updates)
+}
+
+fn can_safely_promote_nvidia_full_upgrade(upgrade: &AptSimDetails, full: &AptSimDetails) -> bool {
+    if !upgrade
+        .kept_back
+        .iter()
+        .any(|p| is_nvidia_driver_or_module_pkg(p))
+    {
+        return false;
+    }
+    if !full.downgraded.is_empty()
+        || !full.held_changed.is_empty()
+        || !full.essential_removed.is_empty()
+    {
+        return false;
+    }
+    if full
+        .removed
+        .iter()
+        .any(|r| !is_safe_nvidia_replacement_removal(r))
+    {
+        return false;
+    }
+    let incoming: std::collections::HashSet<&str> = full
+        .updates
+        .iter()
+        .map(|u| strip_arch(&u.name))
+        .collect();
+    let removes_lrm = full.removed.iter().any(|r| {
+        let b = strip_arch(r);
+        b.starts_with("linux-modules-nvidia-")
+            || b.starts_with("linux-objects-nvidia-")
+            || b.starts_with("linux-signatures-nvidia-")
+    });
+    if removes_lrm && !incoming.iter().any(|b| b.starts_with("linux-modules-nvidia-")) {
+        return false;
+    }
+    let removes_fw = full
+        .removed
+        .iter()
+        .any(|r| strip_arch(r).starts_with("nvidia-firmware-"));
+    if removes_fw && !incoming.iter().any(|b| is_nvidia_driver_or_module_pkg(b)) {
+        return false;
+    }
+    let unblocks_nvidia = upgrade
+        .kept_back
+        .iter()
+        .filter(|p| is_nvidia_driver_or_module_pkg(p))
+        .any(|p| incoming.contains(strip_arch(p)));
+    unblocks_nvidia && full.updates.len() > upgrade.updates.len()
+}
+
+/// Resolve pending updates from `upgrade --with-new-pkgs`, safely promoting to `full-upgrade`
+/// ONLY when NVIDIA kernel/driver packages are held back and every removal in `full-upgrade` is
+/// a strictly allowlisted superseded versioned NVIDIA module/firmware package (1:1 parity with
+/// `nfua-install-rs::aptplan::resolve_update_all_plan`).
+/// Returns `(pending_updates, promoted_to_full_upgrade)`.
+pub fn resolve_apt_pending_updates<FFull>(
+    upgrade_text: &str,
+    upgrade_rc: i32,
+    run_full_upgrade: FFull,
+) -> Option<(Vec<PendingUpdate>, bool)>
+where
+    FFull: FnOnce() -> Option<(String, i32)>,
+{
+    let upgrade = parse_apt_sim_details(upgrade_text, upgrade_rc)?;
+    if upgrade
+        .kept_back
+        .iter()
+        .any(|p| is_nvidia_driver_or_module_pkg(p))
+    {
+        if let Some((full_text, full_rc)) = run_full_upgrade() {
+            if let Some(full) = parse_apt_sim_details(&full_text, full_rc) {
+                if can_safely_promote_nvidia_full_upgrade(&upgrade, &full) {
+                    return Some((full.updates, true));
+                }
             }
         }
     }
-    summary.then_some(out)
+    Some((upgrade.updates, false))
 }
 
-/// Run the read-only APT simulation (no root, no lock, killed after `timeout`).
-fn pending_from_apt(timeout: std::time::Duration) -> Option<Vec<PendingUpdate>> {
+fn run_apt_sim(argv: &[&str], timeout: std::time::Duration) -> Option<(String, i32)> {
     use std::process::{Command, Stdio};
-    let child = Command::new(APT_UPGRADE_SIM_ARGV[0])
-        .args(&APT_UPGRADE_SIM_ARGV[1..])
+    let child = Command::new(argv[0])
+        .args(&argv[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -615,7 +825,7 @@ fn pending_from_apt(timeout: std::time::Duration) -> Option<Vec<PendingUpdate>> 
             let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
             text.push('\n');
             text.push_str(&String::from_utf8_lossy(&out.stderr));
-            parse_apt_upgrade_sim(&text, out.status.code().unwrap_or(1))
+            Some((text, out.status.code().unwrap_or(1)))
         }
         Ok(Err(_)) => None,
         Err(_) => {
@@ -626,6 +836,19 @@ fn pending_from_apt(timeout: std::time::Duration) -> Option<Vec<PendingUpdate>> 
             None
         }
     }
+}
+
+/// Run the read-only APT simulation (no root, no lock, killed after `timeout`).
+fn pending_from_apt(timeout: std::time::Duration) -> Option<(Vec<PendingUpdate>, bool)> {
+    let t0 = Instant::now();
+    let (text, rc) = run_apt_sim(APT_UPGRADE_SIM_ARGV, timeout)?;
+    resolve_apt_pending_updates(&text, rc, || {
+        let rem = timeout.saturating_sub(t0.elapsed());
+        if rem.is_zero() {
+            return None;
+        }
+        run_apt_sim(APT_FULL_UPGRADE_SIM_ARGV, rem)
+    })
 }
 
 /// `Packages` lists APT never picks a candidate from by default (NotAutomatic suites).
@@ -813,6 +1036,7 @@ pub fn pending_from_lists(root: &Path) -> (usize, Vec<PendingUpdate>, Option<u64
 
 /// Where the "updates waiting" number came from.
 pub const UPDATE_SOURCE_APT: &str = "apt-get -s upgrade --with-new-pkgs";
+pub const UPDATE_SOURCE_APT_FULL: &str = "apt-get -s full-upgrade (NVIDIA kernel-safe)";
 pub const UPDATE_SOURCE_LISTS: &str = "package lists (fallback)";
 
 /// Update & Security snapshot of the live system. The count comes from APT's own simulation
@@ -834,7 +1058,8 @@ pub fn load_update_status_at(root: &Path, use_apt: bool) -> UpdateSnapshot {
         None
     };
     let (pending, update_source) = match apt {
-        Some(p) => (p, UPDATE_SOURCE_APT),
+        Some((p, true)) => (p, UPDATE_SOURCE_APT_FULL),
+        Some((p, false)) => (p, UPDATE_SOURCE_APT),
         None => (fallback, UPDATE_SOURCE_LISTS),
     };
     let mut pending_sample: Vec<String> = pending.iter().map(PendingUpdate::sample_line).collect();
@@ -888,9 +1113,7 @@ pub fn load_update_status_at(root: &Path, use_apt: bool) -> UpdateSnapshot {
         })
         .unwrap_or_else(|| "Ubuntu Linux".into());
 
-    let ufw_enabled = fs::read_to_string(root.join("etc/ufw/ufw.conf"))
-        .map(|t| t.lines().any(|l| l.trim() == "ENABLED=yes"))
-        .unwrap_or(false);
+    let firewall_status = probe_firewall_status(root);
 
     let apt_periodic_summary = fs::read_to_string(root.join("etc/apt/apt.conf.d/99-no-auto-updates"))
         .ok()
@@ -940,17 +1163,162 @@ pub fn load_update_status_at(root: &Path, use_apt: bool) -> UpdateSnapshot {
         history,
         nfua_channel: "NFUA OS".into(),
         os_channel,
-        firewall_status: if ufw_enabled {
-            "Firewall active (UFW)".into()
-        } else {
-            "Firewall off (manual user control)".into()
-        },
+        firewall_status,
         parse_ms,
         scan_ms,
         last_checked,
         apt_periodic_summary,
         release_upgrade_prompt,
     }
+}
+
+fn parse_firewall1_status_active(gdbus_out: &str) -> Option<bool> {
+    let trimmed = gdbus_out.trim();
+    let (inner, quote_char) = if let Some(s) = trimmed.strip_prefix("('").and_then(|s| s.strip_suffix("',)")) {
+        (s, Some('\''))
+    } else if let Some(s) = trimmed.strip_prefix("(\"").and_then(|s| s.strip_suffix("\",)")) {
+        (s, Some('"'))
+    } else {
+        (trimmed, None)
+    };
+    let json_text = if let Some(q) = quote_char {
+        let mut unescaped = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some(next) if next == q || next == '\\' => unescaped.push(next),
+                    Some(other) => {
+                        unescaped.push('\\');
+                        unescaped.push(other);
+                    }
+                    None => unescaped.push('\\'),
+                }
+            } else {
+                unescaped.push(c);
+            }
+        }
+        unescaped
+    } else {
+        inner.to_string()
+    };
+    let v: Value = serde_json::from_str(&json_text).ok()?;
+    let st = v.get("status").and_then(Value::as_str)?;
+    if st.eq_ignore_ascii_case("active") {
+        Some(true)
+    } else if st.eq_ignore_ascii_case("inactive") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn read_nfua_firewall_config_enabled(root: &Path) -> Option<bool> {
+    let text = fs::read_to_string(root.join("etc/nfua-firewall/config.json")).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    v.get("enabled").and_then(Value::as_bool)
+}
+
+fn read_ufw_conf_enabled(root: &Path) -> Option<bool> {
+    let text = fs::read_to_string(root.join("etc/ufw/ufw.conf")).ok()?;
+    Some(text.lines().any(|l| l.trim() == "ENABLED=yes"))
+}
+
+fn resolve_firewall_status(
+    root: &Path,
+    live_firewall1: Option<bool>,
+    service_active: Option<bool>,
+) -> String {
+    if let Some(active) = live_firewall1 {
+        return if active {
+            "Firewall active (nftables)".into()
+        } else {
+            "Firewall off (manual user control)".into()
+        };
+    }
+    if let Some(nfua_enabled) = read_nfua_firewall_config_enabled(root) {
+        if !nfua_enabled {
+            return "Firewall off (manual user control)".into();
+        }
+        return match service_active {
+            Some(true) => "Firewall active (nftables)".into(),
+            Some(false) => "Firewall inactive (nftables configured, service not running)".into(),
+            None => "Firewall status unverified (nftables configured)".into(),
+        };
+    }
+    if !read_ufw_conf_enabled(root).unwrap_or(false) {
+        return "Firewall off (manual user control)".into();
+    }
+    match service_active {
+        Some(true) => "Firewall active (UFW)".into(),
+        Some(false) => "Firewall inactive (UFW configured, service not running)".into(),
+        None => "Firewall status unverified (UFW configured)".into(),
+    }
+}
+
+fn probe_systemd_active(unit: &str) -> Option<bool> {
+    let bin = if Path::new("/usr/bin/systemctl").is_file() {
+        "/usr/bin/systemctl"
+    } else {
+        "systemctl"
+    };
+    let out = std::process::Command::new(bin)
+        .args(["is-active", unit])
+        .env("LC_ALL", "C.UTF-8")
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s == "active" {
+        Some(true)
+    } else if !s.is_empty() {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn probe_firewall_status(root: &Path) -> String {
+    let live_host = !cfg!(test) && root == Path::new("/");
+    let mut live_fw1 = None;
+    let mut svc_active = None;
+    if live_host {
+        let gdbus_bin = if Path::new("/usr/bin/gdbus").is_file() {
+            "/usr/bin/gdbus"
+        } else {
+            "gdbus"
+        };
+        if let Ok(out) = std::process::Command::new(gdbus_bin)
+            .args([
+                "call",
+                "--system",
+                "--timeout",
+                "2",
+                "--dest",
+                "io.github.nfuaos.Firewall1",
+                "--object-path",
+                "/io/github/nfuaos/Firewall1",
+                "--method",
+                "io.github.nfuaos.Firewall1.GetState",
+            ])
+            .env("LC_ALL", "C.UTF-8")
+            .output()
+        {
+            if out.status.success() {
+                live_fw1 = parse_firewall1_status_active(&String::from_utf8_lossy(&out.stdout));
+            }
+        }
+        if live_fw1.is_none() {
+            if read_nfua_firewall_config_enabled(root).is_some() {
+                svc_active = probe_systemd_active("nfua-firewall.service");
+            } else {
+                match probe_systemd_active("nfua-firewall.service") {
+                    Some(true) => svc_active = Some(true),
+                    _ => svc_active = probe_systemd_active("ufw.service"),
+                }
+            }
+        }
+    }
+    resolve_firewall_status(root, live_fw1, svc_active)
 }
 
 fn format_unix_date(secs: u64) -> String {
@@ -1605,5 +1973,201 @@ Package: amd64only\nArchitecture: i386\nVersion: 9.0\n";
         assert_eq!(pretty2, "Ubuntu 26.04.1 LTS");
         assert_eq!(ed2, "NFUA OS 26.04 Beta 3.4");
         assert_eq!(base2, "Ubuntu 26.04.1 LTS");
+    }
+
+    #[test]
+    fn firewall_status_requires_live_verification_not_config_alone() {
+        let root = synthetic_root("fw-live", "", &[]);
+        fs::create_dir_all(root.join("etc/ufw")).unwrap();
+        fs::write(root.join("etc/ufw/ufw.conf"), "ENABLED=yes\n").unwrap();
+        // Live Firewall1 overrides config when firewall is actually inactive.
+        assert_eq!(
+            resolve_firewall_status(&root, Some(false), None),
+            "Firewall off (manual user control)"
+        );
+        assert_eq!(
+            resolve_firewall_status(&root, Some(true), None),
+            "Firewall active (nftables)"
+        );
+        // Without Firewall1, ufw.conf ENABLED=yes alone is NOT reported as active.
+        assert_ne!(
+            resolve_firewall_status(&root, None, Some(false)),
+            "Firewall active (UFW)"
+        );
+        assert_ne!(
+            resolve_firewall_status(&root, None, None),
+            "Firewall active (UFW)"
+        );
+        assert_eq!(
+            resolve_firewall_status(&root, None, Some(true)),
+            "Firewall active (UFW)"
+        );
+        // Native /etc/nfua-firewall/config.json takes precedence over /etc/ufw/ufw.conf.
+        fs::create_dir_all(root.join("etc/nfua-firewall")).unwrap();
+        fs::write(
+            root.join("etc/nfua-firewall/config.json"),
+            r#"{"enabled": false, "loglevel": "low"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_firewall_status(&root, None, Some(true)),
+            "Firewall off (manual user control)"
+        );
+        fs::write(
+            root.join("etc/nfua-firewall/config.json"),
+            r#"{"enabled": true, "loglevel": "low"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_firewall_status(&root, None, Some(true)),
+            "Firewall active (nftables)"
+        );
+        assert_eq!(
+            resolve_firewall_status(&root, None, Some(false)),
+            "Firewall inactive (nftables configured, service not running)"
+        );
+        assert_eq!(
+            resolve_firewall_status(&root, None, None),
+            "Firewall status unverified (nftables configured)"
+        );
+        assert_eq!(
+            parse_firewall1_status_active("('{\"enabled\":true,\"status\":\"inactive\"}',)"),
+            Some(false)
+        );
+        assert_eq!(
+            parse_firewall1_status_active("('{\"enabled\":true,\"status\":\"active\"}',)"),
+            Some(true)
+        );
+        assert_eq!(
+            parse_firewall1_status_active(
+                r#"('{"builtin":[{"raw":"iif \\"lo\\" accept"}],"status":"active"}',)"#
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            parse_firewall1_status_active(r#"{"builtin":[{"raw":"iif \"lo\" accept"}],"status":"active"}"#),
+            Some(true)
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nvidia_kernel_upgrade_safely_promotes_and_matches_full_count() {
+        let upgrade_out = "\
+Reading package lists...
+Building dependency tree...
+Reading state information...
+Calculating upgrade...
+The following NEW packages will be installed:
+  linux-image-7.0.0-48-generic linux-modules-7.0.0-48-generic
+The following packages have been kept back:
+  libnvidia-gl-595 libnvidia-gl-595:i386 linux-modules-nvidia-595-open-generic
+  nvidia-driver-595-open nvidia-kernel-common-595
+The following packages will be upgraded:
+  linux-image-generic
+1 upgraded, 2 newly installed, 0 to remove and 5 not upgraded.
+Inst linux-modules-7.0.0-48-generic (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-image-7.0.0-48-generic (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-image-generic [7.0.0-43.43] (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64]) []
+";
+        let full_out = "\
+Reading package lists...
+Building dependency tree...
+Reading state information...
+Calculating upgrade...
+The following packages will be REMOVED:
+  linux-modules-nvidia-595-open-7.0.0-43-generic
+The following NEW packages will be installed:
+  linux-image-7.0.0-48-generic linux-modules-7.0.0-48-generic
+  linux-modules-nvidia-595-open-7.0.0-48-generic nvidia-firmware-595-595.112.07
+The following packages will be upgraded:
+  libnvidia-gl-595 libnvidia-gl-595:i386 linux-image-generic
+  linux-modules-nvidia-595-open-generic nvidia-driver-595-open nvidia-kernel-common-595
+6 upgraded, 4 newly installed, 1 to remove and 0 not upgraded.
+Remv linux-modules-nvidia-595-open-7.0.0-43-generic [7.0.0-43.43]
+Inst linux-modules-7.0.0-48-generic (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-image-7.0.0-48-generic (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-image-generic [7.0.0-43.43] (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64]) []
+Inst nvidia-firmware-595-595.112.07 (595.112.07-0ubuntu0.26.04.1 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-modules-nvidia-595-open-7.0.0-48-generic (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-modules-nvidia-595-open-generic [7.0.0-43.43] (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64]) []
+Inst nvidia-kernel-common-595 [595.99.02-0ubuntu0.26.04.1] (595.112.07-0ubuntu0.26.04.1 Ubuntu:26.04/resolute-updates [amd64])
+Inst libnvidia-gl-595 [595.99.02-0ubuntu0.26.04.1] (595.112.07-0ubuntu0.26.04.1 Ubuntu:26.04/resolute-updates [amd64])
+Inst libnvidia-gl-595:i386 [595.99.02-0ubuntu0.26.04.1] (595.112.07-0ubuntu0.26.04.1 Ubuntu:26.04/resolute-updates [i386])
+Inst nvidia-driver-595-open [595.99.02-0ubuntu0.26.04.1] (595.112.07-0ubuntu0.26.04.1 Ubuntu:26.04/resolute-updates [amd64])
+";
+        let (pending, promoted) = resolve_apt_pending_updates(upgrade_out, 0, || {
+            Some((full_out.to_string(), 0))
+        })
+        .expect("resolved");
+        assert!(promoted, "safe NVIDIA kernel module replacement must promote");
+        assert_eq!(pending.len(), 10, "6 upgraded + 4 new including NVIDIA driver+modules");
+        assert!(pending
+            .iter()
+            .any(|u| u.name == "linux-modules-nvidia-595-open-7.0.0-48-generic"));
+        assert!(pending
+            .iter()
+            .any(|u| u.name == "nvidia-driver-595-open"));
+    }
+
+    #[test]
+    fn unsafe_full_upgrade_removing_desktop_or_user_app_is_strictly_blocked() {
+        let upgrade_out = "\
+The following NEW packages will be installed:
+  linux-image-7.0.0-48-generic
+The following packages have been kept back:
+  linux-modules-nvidia-595-open-generic nvidia-driver-595-open
+The following packages will be upgraded:
+  linux-image-generic
+1 upgraded, 1 newly installed, 0 to remove and 2 not upgraded.
+Inst linux-image-7.0.0-48-generic (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-image-generic [7.0.0-43.43] (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+";
+        for bad_pkg in ["xfwm4", "firefox", "nfua-desktop", "linux-modules-nvidia-595-open-generic"] {
+            let full_out = format!(
+                "\
+The following packages will be REMOVED:
+  linux-modules-nvidia-595-open-7.0.0-43-generic {bad_pkg}
+The following NEW packages will be installed:
+  linux-image-7.0.0-48-generic linux-modules-nvidia-595-open-7.0.0-48-generic
+The following packages will be upgraded:
+  linux-image-generic linux-modules-nvidia-595-open-generic nvidia-driver-595-open
+3 upgraded, 2 newly installed, 2 to remove and 0 not upgraded.
+Remv linux-modules-nvidia-595-open-7.0.0-43-generic [7.0.0-43.43]
+Remv {bad_pkg} [1.0]
+Inst linux-image-7.0.0-48-generic (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-image-generic [7.0.0-43.43] (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-modules-nvidia-595-open-7.0.0-48-generic (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-modules-nvidia-595-open-generic [7.0.0-43.43] (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst nvidia-driver-595-open [595.99.02] (595.112.07 Ubuntu:26.04/resolute-updates [amd64])
+"
+            );
+            let (pending, promoted) = resolve_apt_pending_updates(upgrade_out, 0, || {
+                Some((full_out.clone(), 0))
+            })
+            .expect("safe fallback");
+            assert!(!promoted, "removing {bad_pkg} MUST block auto-promotion");
+            assert_eq!(pending.len(), 2, "must stay at safe upgrade --with-new-pkgs count");
+        }
+    }
+
+    #[test]
+    fn normal_upgrade_without_held_nvidia_never_probes_full_upgrade() {
+        let normal_out = "\
+The following packages will be upgraded:
+  eject fdisk
+2 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.
+Inst eject [2.41.3-3ubuntu2.2] (2.41.3-3ubuntu2.4 Ubuntu:26.04/resolute-updates [amd64])
+Inst fdisk [2.41.3-3ubuntu2.2] (2.41.3-3ubuntu2.4 Ubuntu:26.04/resolute-updates [amd64])
+";
+        let mut probed = false;
+        let (pending, promoted) = resolve_apt_pending_updates(normal_out, 0, || {
+            probed = true;
+            None
+        })
+        .expect("valid");
+        assert!(!probed, "normal upgrades must never run full-upgrade probe");
+        assert!(!promoted);
+        assert_eq!(pending.len(), 2);
     }
 }

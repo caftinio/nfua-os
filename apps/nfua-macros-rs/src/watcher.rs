@@ -388,11 +388,14 @@ pub fn run_watcher(cfg: WatcherConfig) -> Result<i32, String> {
         }
 
         let gm_on = gm_cache.is_active(gamemode_file);
-        let reason = guard::pause_reason(
+        let (exe_name, child_comms) = guard::read_window_sensitive_context(&conn, win.xid);
+        let reason = guard::pause_reason_with_proc(
             settings.pause_on_gamemode,
             settings.pause_on_fullscreen,
             gm_on,
             &win,
+            exe_name.as_deref(),
+            &child_comms,
         );
         *paused = reason.is_some();
         *pause_reason = reason;
@@ -457,6 +460,13 @@ pub fn run_watcher(cfg: WatcherConfig) -> Result<i32, String> {
         return Ok(0);
     }
 
+    // Single background lock listener so hot-path `is_session_locked_fast()` reflects live D-Bus
+    // lock signals without blocking or spawning subprocesses on any keystroke.
+    let _lock_listener = lockwatch::LockWatchListener::spawn(
+        lockwatch::LockWatchConfig::default(),
+        |_| {},
+    );
+
     let x_fd = conn.stream().as_raw_fd();
 
     while running {
@@ -476,10 +486,7 @@ pub fn run_watcher(cfg: WatcherConfig) -> Result<i32, String> {
                 Event::MappingNotify(_) => {
                     keymap = KeymapCache::load(&conn);
                 }
-                Event::Unknown(ref raw)
-                    if xkb_event
-                        .is_some_and(|code| nfua_common_rs::xkb::is_xkb_keymap_change(raw, code)) =>
-                {
+                ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
                     keymap = KeymapCache::load(&conn);
                 }
                 Event::PropertyNotify(_) => {
@@ -489,8 +496,26 @@ pub fn run_watcher(cfg: WatcherConfig) -> Result<i32, String> {
                     matcher.reset();
                 }
                 Event::XinputRawKeyPress(raw) => {
-                    if should_suppress_input(lockwatch::is_session_locked(), paused, &mut matcher) {
+                    if paused {
                         continue;
+                    }
+                    if should_suppress_input(lockwatch::is_session_locked_fast(), paused, &mut matcher) {
+                        continue;
+                    }
+                    if guard::is_terminal_window(&active_window.wm_class, None) {
+                        let (exe, children) =
+                            guard::read_window_sensitive_context(&conn, active_window.xid);
+                        if guard::is_sensitive_window(
+                            &active_window.wm_class,
+                            &active_window.title,
+                            exe.as_deref(),
+                            &children,
+                        )
+                        .is_some()
+                        {
+                            matcher.reset();
+                            continue;
+                        }
                     }
                     if settings.pause_on_gamemode && gm_cache.is_active(&cfg.gamemode_file) {
                         prop_needed = true;
@@ -534,14 +559,23 @@ pub fn run_watcher(cfg: WatcherConfig) -> Result<i32, String> {
                         keymap.lookup_char(kc, mods_bits)
                     };
                     if let Some(ch) = ch_opt {
-                        if should_suppress_input(lockwatch::is_session_locked(), paused, &mut matcher) {
-                            continue;
-                        }
                         if let Some(mut hit) =
                             matcher.feed_char(ch, &active_window.wm_class, &active_window.title, true)
                         {
-                            if lockwatch::is_session_locked() {
+                            let live_win = atoms.read_active_window(&conn, root);
+                            let (live_exe, live_children) =
+                                guard::read_window_sensitive_context(&conn, live_win.xid);
+                            if lockwatch::is_session_locked_fast()
+                                || guard::is_sensitive_window(
+                                    &live_win.wm_class,
+                                    &live_win.title,
+                                    live_exe.as_deref(),
+                                    &live_children,
+                                )
+                                .is_some()
+                            {
                                 matcher.reset();
+                                prop_needed = true;
                                 continue;
                             }
                             let _ = executor.execute_snippet(&mut hit.rule, &hit.endchar, None);
@@ -563,7 +597,10 @@ pub fn run_watcher(cfg: WatcherConfig) -> Result<i32, String> {
                     }
                 }
                 Event::KeyPress(kp) => {
-                    if should_suppress_input(lockwatch::is_session_locked(), paused, &mut matcher) {
+                    if paused {
+                        continue;
+                    }
+                    if should_suppress_input(lockwatch::is_session_locked_fast(), paused, &mut matcher) {
                         continue;
                     }
                     if settings.pause_on_gamemode && gm_cache.is_active(&cfg.gamemode_file) {
@@ -580,6 +617,21 @@ pub fn run_watcher(cfg: WatcherConfig) -> Result<i32, String> {
                         .map(|(_, _, r)| r.clone());
                     if let Some(rule) = matched_rule {
                         matcher.reset();
+                        let live_win = atoms.read_active_window(&conn, root);
+                        let (live_exe, live_children) =
+                            guard::read_window_sensitive_context(&conn, live_win.xid);
+                        if lockwatch::is_session_locked_fast()
+                            || guard::is_sensitive_window(
+                                &live_win.wm_class,
+                                &live_win.title,
+                                live_exe.as_deref(),
+                                &live_children,
+                            )
+                            .is_some()
+                        {
+                            prop_needed = true;
+                            continue;
+                        }
                         let _ = executor.execute_macro(&rule, None);
                         let _ = conn.flush();
                         while let Ok(Some(ev2)) = conn.poll_for_event() {

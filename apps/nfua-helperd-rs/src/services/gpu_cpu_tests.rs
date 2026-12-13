@@ -156,8 +156,8 @@ fn cpu_info_reads_an_amd_pstate_epp_tree() {
     assert_eq!((&i["form_factor"], &i["on_battery"]), (&json!("desktop"), &json!(false)));
     assert_eq!((&i["mode"], &i["policy_saved"], &i["follow_power_plan"]), (&json!("balanced"), &json!(false), &json!(true)));
     assert_eq!((&i["boot_persisted"], &i["bios_locked_note"]), (&json!(false), &Value::Null));
-    assert_eq!(i["plan_presets"]["max-performance"]["min_mhz"], 5000);
-    assert_eq!(i["plan_presets"]["balanced"]["min_mhz"], 2250);
+    assert_eq!(i["plan_presets"]["max-performance"]["min_mhz"], 400);
+    assert_eq!(i["plan_presets"]["balanced"]["min_mhz"], 400);
     // Open: no prompt, nothing written.
     assert!(b.auth.asked.lock().unwrap().is_empty());
     assert_eq!(core(&r, 0), want(400_000, 5_000_000, "powersave", "balance_performance"));
@@ -195,9 +195,9 @@ fn cpu_info_reports_a_clock_locked_in_the_firmware() {
 fn plans_on_a_desktop_write_the_ac_presets_to_every_core() {
     let cases = [
         ("power-saver", 400_000, 5_000_000, "powersave", "power", "1"),
-        ("balanced", 2_250_000, 5_000_000, "powersave", "balance_performance", "1"),
-        ("performance", 3_250_000, 5_000_000, "performance", "performance", "1"),
-        ("max-performance", 5_000_000, 5_000_000, "performance", "performance", "1"),
+        ("balanced", 400_000, 5_000_000, "powersave", "balance_performance", "1"),
+        ("performance", 400_000, 5_000_000, "performance", "performance", "1"),
+        ("max-performance", 400_000, 5_000_000, "performance", "performance", "1"),
     ];
     for (plan, min, max, gov, epp, boost) in cases {
         let r = amd("cpu-plan-desktop", 5_000_000);
@@ -205,7 +205,7 @@ fn plans_on_a_desktop_write_the_ac_presets_to_every_core() {
         wireless_mouse(&r);
         let b = bench(&r);
         let v = b.json("ApplyCpuPowerPlan", &(plan,));
-        assert_eq!((&v["form_factor"], &v["profile"], &v["saved"]), (&json!("desktop"), &json!("ac"), &json!(true)), "{plan}");
+        assert_eq!((&v["form_factor"], &v["profile"], &v["saved"]), (&json!("desktop"), &json!("ac"), &json!(false)), "{plan}");
         for n in [0, 1, 2, 10] {
             assert_eq!(core(&r, n), want(min, max, gov, epp), "{plan} cpu{n}");
         }
@@ -213,10 +213,9 @@ fn plans_on_a_desktop_write_the_ac_presets_to_every_core() {
         // The offline core and the non-core folders are not touched.
         assert_eq!(r.read(&format!("{CPU_DIR}/cpufreq/policy0/scaling_driver")), "x\n");
         assert!(!r.path(&format!("{CPU_DIR}/cpu99/cpufreq")).exists());
-        // Requires polkit authorization; kept for the boot job, following the plans.
+        // Requires polkit authorization; runtime-only (never overwrites persistent CPU_FILE under allow_active=yes).
         assert_eq!(b.auth.asked.lock().unwrap().last().map(|a| a.0.as_str()), Some(PLAN_ACTION));
-        let kept: Value = serde_json::from_str(&r.read(CPU_FILE)).unwrap();
-        assert_eq!((&kept["mode"], &kept["follow_power_plan"]), (&json!(plan), &json!(true)));
+        assert!(!r.path(CPU_FILE).exists(), "ApplyCpuPowerPlan must not write persistent {CPU_FILE}");
         assert!(v["warnings"].as_array().unwrap().is_empty());
     }
     // Unknown plans never reach the processor.
@@ -258,7 +257,8 @@ fn plans_on_a_laptop_follow_the_charger() {
         let r = amd("cpu-plan-laptop-ac", 5_000_000);
         laptop(&r, true);
         let v = bench(&r).json("ApplyCpuPowerPlan", &(plan,));
-        assert_eq!((&v["profile"], &v["saved"]), (&json!("ac"), &json!(true)));
+        assert_eq!((&v["profile"], &v["saved"]), (&json!("ac"), &json!(false)));
+        assert!(!r.path(CPU_FILE).exists());
         assert_eq!(core(&r, 0), want(min, max, gov, epp), "{plan}");
         assert_eq!(r.read(CPUFREQ_BOOST), boost, "{plan}");
     }
@@ -266,9 +266,9 @@ fn plans_on_a_laptop_follow_the_charger() {
 
 #[test]
 fn raising_the_minimum_above_the_old_maximum_writes_the_maximum_first() {
-    // The cores run 400..2000 MHz now; max-performance asks 5000..5000.
+    // The cores run 400..2000 MHz now; custom policy asks 5000..5000.
     let r = amd("cpu-order-up", 2_000_000);
-    let v = bench(&r).json("ApplyCpuPowerPlan", &("max-performance",));
+    let v = bench(&r).json("SetCpuClockPolicy", &("custom", 5000u32, 5000u32, "performance", "performance", true, false));
     let w = strs(&v["writes"]);
     let pos = |s: &str| w.iter().position(|x| x == s).unwrap_or_else(|| panic!("{s} in {w:?}"));
     for c in ["cpu0", "cpu1", "cpu2", "cpu10"] {
@@ -281,10 +281,10 @@ fn raising_the_minimum_above_the_old_maximum_writes_the_maximum_first() {
     assert_eq!(w[0], "boost=1");
     assert_eq!(core(&r, 0), want(5_000_000, 5_000_000, "performance", "performance"));
     // Lowering again: the minimum first (never above the new maximum on the way).
-    let v = bench(&r).json("ApplyCpuPowerPlan", &("balanced",));
+    let v = bench(&r).json("SetCpuClockPolicy", &("balanced", 0u32, 0u32, "", "", true, false));
     let w = strs(&v["writes"]);
     let pos = |s: &str| w.iter().position(|x| x == s).unwrap();
-    assert!(pos("cpu0/scaling_min_freq=2250000") < pos("cpu0/scaling_max_freq=5000000"));
+    assert!(pos("cpu0/scaling_min_freq=400000") < pos("cpu0/scaling_max_freq=5000000"));
     // Turbo off comes last.
     let r = amd("cpu-order-off", 5_000_000);
     laptop(&r, false);
@@ -294,25 +294,25 @@ fn raising_the_minimum_above_the_old_maximum_writes_the_maximum_first() {
 
 #[test]
 fn plans_fit_intel_hybrid_and_acpi_cpufreq_processors() {
-    // Intel hybrid: an efficiency core of 3.8 GHz keeps its own range; no_turbo is inverted.
+    // Intel hybrid (active intel_pstate): keeps hw_min so idle P/E cores never burn TDP/boost headroom; no_turbo is inverted.
     let r = temp_root("cpu-intel");
     cpu_tree(&r, "intel_pstate", AMD_GOVS, EPPS, &[(0, 5_400_000), (1, 3_800_000)], 5_400_000);
     r.write(INTEL_NO_TURBO, "1\n");
     bench(&r).json("ApplyCpuPowerPlan", &("max-performance",));
-    assert_eq!(core(&r, 0), want(5_400_000, 5_400_000, "performance", "performance"));
-    assert_eq!(core(&r, 1), want(3_800_000, 3_800_000, "performance", "performance"));
+    assert_eq!(core(&r, 0), want(400_000, 5_400_000, "performance", "performance"));
+    assert_eq!(core(&r, 1), want(400_000, 3_800_000, "performance", "performance"));
     assert_eq!(r.read(INTEL_NO_TURBO), "0");
     laptop(&r, false);
     bench(&r).json("ApplyCpuPowerPlan", &("power-saver",));
     assert_eq!(core(&r, 0), want(400_000, 3_780_000, "powersave", "power"));
     assert_eq!(r.read(INTEL_NO_TURBO), "1");
     // acpi-cpufreq: no energy preference; the dynamic governor is schedutil (its powersave would pin
-    // the lowest clock), the preference file is never created.
+    // the lowest clock), and legacy acpi-cpufreq keeps a modest floor (30%/50%/100%).
     let r = temp_root("cpu-acpi");
     cpu_tree(&r, "acpi-cpufreq", ACPI_GOVS, "", &[(0, 3_400_000), (1, 3_400_000)], 3_400_000);
     r.write(CPUFREQ_BOOST, "1\n");
-    for (plan, min, gov) in [("power-saver", 400_000, "schedutil"), ("balanced", 1_530_000, "schedutil"),
-        ("performance", 2_210_000, "performance"), ("max-performance", 3_400_000, "performance")]
+    for (plan, min, gov) in [("power-saver", 400_000, "schedutil"), ("balanced", 1_020_000, "schedutil"),
+        ("performance", 1_700_000, "performance"), ("max-performance", 3_400_000, "performance")]
     {
         let v = bench(&r).json("ApplyCpuPowerPlan", &(plan,));
         assert_eq!(core(&r, 1), want(min, 3_400_000, gov, ""), "{plan}");
@@ -347,7 +347,7 @@ fn a_custom_policy_is_written_kept_and_protected_from_plans() {
     let r = amd("cpu-custom", 5_000_000);
     let b = bench(&r);
     let v = b.json("SetCpuClockPolicy", &("custom", 1200u32, 3000u32, "performance", "performance", false, true));
-    assert_eq!(b.auth.asked.lock().unwrap()[0], (ACTION.to_string(), true));
+    assert_eq!(b.auth.asked.lock().unwrap()[0], (CLOCK_POLICY_ACTION.to_string(), true));
     for n in [0, 1, 2, 10] {
         assert_eq!(core(&r, n), want(1_200_000, 3_000_000, "performance", "performance"));
     }
@@ -379,10 +379,10 @@ fn a_custom_policy_is_written_kept_and_protected_from_plans() {
     // A plan mode follows the plans again; without persist the unit goes.
     let v = b.json("SetCpuClockPolicy", &("balanced", 0u32, 0u32, "", "", true, false));
     assert_eq!((&v["persisted"], &v["follow_power_plan"]), (&json!(false), &json!(true)));
-    assert_eq!(core(&r, 0), want(2_250_000, 5_000_000, "powersave", "balance_performance"));
+    assert_eq!(core(&r, 0), want(400_000, 5_000_000, "powersave", "balance_performance"));
     assert!(!r.path(CPU_UNIT).exists());
     assert!(b.json("ApplyCpuPowerPlan", &("performance",))["skipped"].is_null());
-    assert_eq!(core(&r, 0), want(3_250_000, 5_000_000, "performance", "performance"));
+    assert_eq!(core(&r, 0), want(400_000, 5_000_000, "performance", "performance"));
     // A unit of that name that is not this helper's is left alone.
     r.write(CPU_UNIT, "[Service]\nExecStart=/usr/bin/true\n");
     assert_eq!(b.json("SetCpuClockPolicy", &("balanced", 0u32, 0u32, "", "", true, true))["persisted"], false);
@@ -390,16 +390,23 @@ fn a_custom_policy_is_written_kept_and_protected_from_plans() {
 }
 
 #[test]
-fn bad_cpu_values_never_reach_the_prompt() {
+fn bad_cpu_values_never_change_the_processor() {
     let r = amd("cpu-range", 5_000_000);
     let b = bench(&r);
-    let cases: [(&str, u32, u32, &str, &str); 9] = [
-        ("turbo", 0, 0, "", ""),
+    // Syntactically invalid mode / inverted bounds are rejected before Polkit without touching sysfs.
+    for (mode, lo, hi, gov, epp) in [
+        ("turbo", 0u32, 0u32, "", ""),
         ("", 0, 0, "", ""),
+        ("custom", 3000, 2000, "", ""),
+    ] {
+        assert_eq!(b.error("SetCpuClockPolicy", &(mode, lo, hi, gov, epp, true, true)), "Invalid", "{mode} {lo} {hi}");
+    }
+    assert!(b.auth.asked.lock().unwrap().is_empty());
+    // Hardware-dependent checks run post-auth and never write sysfs or files on invalid values.
+    let cases: [(&str, u32, u32, &str, &str); 6] = [
         ("custom", 399, 0, "", ""),
         ("custom", 0, 5001, "", ""),
         ("custom", u32::MAX, 0, "", ""),
-        ("custom", 3000, 2000, "", ""),
         ("custom", 0, 0, "schedutil", ""),
         ("custom", 0, 0, "", "bogus"),
         ("balanced", 0, 9000, "", ""),
@@ -407,7 +414,6 @@ fn bad_cpu_values_never_reach_the_prompt() {
     for (mode, lo, hi, gov, epp) in cases {
         assert_eq!(b.error("SetCpuClockPolicy", &(mode, lo, hi, gov, epp, true, true)), "Invalid", "{mode} {lo} {hi} {gov} {epp}");
     }
-    assert!(b.auth.asked.lock().unwrap().is_empty());
     assert_eq!(core(&r, 0), want(400_000, 5_000_000, "powersave", "balance_performance"));
     assert!(!r.path(CPU_FILE).exists() && !r.path(CPU_UNIT).exists());
     // A preference on a driver without any.
@@ -420,7 +426,7 @@ fn bad_cpu_values_never_reach_the_prompt() {
     assert_eq!(b3.error("SetCpuClockPolicy", &("balanced", 0u32, 0u32, "", "", true, true)), "Invalid");
     let err = gpu(&r3).cpu_check("balanced", 0, 0, "", "", true).unwrap_err();
     assert!(err.to_string().contains("locked in BIOS/firmware"), "{err}");
-    assert!(b3.auth.asked.lock().unwrap().is_empty() && !r3.path(CPU_FILE).exists());
+    assert!(!r3.path(CPU_FILE).exists());
     // Refused callers change nothing.
     for (answer, gate, kind) in refusals() {
         let b = Bench::with(&r.config(), Arc::new(Gpu::new(r.config(), no_tool())), answer, gate);
@@ -446,7 +452,7 @@ fn the_cpu_boot_job_sets_the_kept_policy_or_the_snappy_default() {
     assert!(last().contains("balanced"), "{}", last());
     // The kept plan or custom policy; values the processor no longer offers are left out.
     for (file, expect) in [
-        (r#"{"mode": "max-performance"}"#, want(5_000_000, 5_000_000, "performance", "performance")),
+        (r#"{"mode": "max-performance"}"#, want(400_000, 5_000_000, "performance", "performance")),
         (r#"{"mode": "custom", "min_floor_mhz": 1200, "max_cap_mhz": 3000, "governor": "performance", "follow_power_plan": false}"#,
             want(1_200_000, 3_000_000, "performance", "balance_performance")),
         (r#"{"mode": "custom", "min_floor_mhz": 99999, "max_cap_mhz": 99999, "governor": "schedutil", "epp": "nope"}"#,
@@ -457,6 +463,11 @@ fn the_cpu_boot_job_sets_the_kept_policy_or_the_snappy_default() {
         assert_eq!(cpu_boot_apply(r.config(), no_tool(), &say), 0, "{file}");
         assert_eq!(core(&r, 0), expect, "{file}");
     }
+    // Stored policy with persist == false is skipped on boot (falls back to boot_default: balanced).
+    let r = amd("cpu-boot-nopersist", 5_000_000);
+    r.write(CPU_FILE, r#"{"mode": "custom", "min_floor_mhz": 1200, "max_cap_mhz": 3000, "governor": "performance", "persist": false}"#);
+    assert_eq!(cpu_boot_apply(r.config(), no_tool(), &say), 0);
+    assert_eq!(core(&r, 0), want(400_000, 5_000_000, "powersave", "balance_performance"));
     // On battery: nothing at all.
     let r = amd("cpu-boot-battery", 5_000_000);
     laptop(&r, false);

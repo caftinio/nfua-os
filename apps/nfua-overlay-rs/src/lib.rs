@@ -1,4 +1,4 @@
-//! `nfua-overlay-rs`: 1:1 native Rust `Alt+Z` NFUA Gaming Overlay Panel + click-through
+//! `nfua-overlay-rs`: 1:1 native Rust `Alt+Shift+Z` NFUA Gaming Overlay Panel + click-through
 //! Corner Splash & Performance HUD (`0.00%` idle CPU, `< 5 MB` hidden RSS, `< 5 ms` open).
 
 mod bench;
@@ -30,8 +30,9 @@ use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
-use nfua_common_rs::lockwatch;
+use nfua_common_rs::lockwatch::{self, LockWatchConfig, LockWatchListener};
 use nfua_common_rs::modern_ui::ModernTokens;
+use nfua_common_rs::paths;
 use nfua_common_rs::shm_surface::{
     self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DELETE, XK_DOWN, XK_ESCAPE, XK_LEFT,
     XK_RETURN, XK_RIGHT, XK_SPACE, XK_TAB, XK_UP,
@@ -47,9 +48,9 @@ use x11rb::connection::Connection;
 use x11rb::protocol::randr::ConnectionExt as RandrExt;
 use x11rb::protocol::shape::{self, ConnectionExt as ShapeExt};
 use x11rb::protocol::xproto::{
-    Arc, AtomEnum, BackPixmap, ConfigureWindowAux, ConnectionExt, CreateGCAux, CreateWindowAux,
-    EventMask, Gravity, ImageFormat, ImageOrder, InputFocus, KeyButMask, Rectangle, StackMode,
-    WindowClass,
+    Arc, Atom, AtomEnum, BackPixmap, ConfigureWindowAux, ConnectionExt, CreateGCAux,
+    CreateWindowAux, EventMask, Gravity, ImageFormat, ImageOrder, InputFocus, KeyButMask,
+    Rectangle, StackMode, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -416,20 +417,17 @@ fn capture_blurred_backdrop(
     }
 }
 
-fn is_fullscreen_active(conn: &RustConnection, screen_num: usize) -> bool {
-    let Some(screen) = conn.setup().roots.get(screen_num) else {
+fn is_fullscreen_active(conn: &RustConnection, res: &UiRes) -> bool {
+    let Some(atom) = res.fullscreen_active_atom else {
         return false;
     };
-    let Ok(atom_c) = conn.intern_atom(false, b"_NFUA_FULLSCREEN_ACTIVE") else {
-        return false;
-    };
-    let Ok(atom_r) = atom_c.reply() else {
+    let Some(screen) = conn.setup().roots.get(res.screen_num) else {
         return false;
     };
     let Ok(prop_c) = conn.get_property(
         false,
         screen.root,
-        atom_r.atom,
+        atom,
         AtomEnum::CARDINAL,
         0,
         1,
@@ -700,6 +698,7 @@ fn send_capture_cmd(line: &str) -> (bool, Value) {
 struct UiRes {
     screen_num: usize,
     scale: f32,
+    fullscreen_active_atom: Option<Atom>,
     pkeys: PhysicalKeys,
     text: TextEngine,
     icons: OverlayIcons,
@@ -723,6 +722,12 @@ struct UiRes {
 impl UiRes {
     fn connect() -> Option<(RustConnection, Self)> {
         let (conn, screen_num) = RustConnection::connect(None).ok()?;
+        let fullscreen_active_atom = conn
+            .intern_atom(false, b"_NFUA_FULLSCREEN_ACTIVE")
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.atom)
+            .filter(|&a| a != x11rb::NONE);
         let scale = detect_scale_strict(Some(&conn), screen_num);
         let pkeys = PhysicalKeys::from_connection(&conn);
         let mut text = TextEngine::new(None)?;
@@ -755,6 +760,7 @@ impl UiRes {
             Self {
                 screen_num,
                 scale,
+                fullscreen_active_atom,
                 pkeys,
                 text,
                 icons: OverlayIcons::new(),
@@ -830,6 +836,8 @@ struct DaemonCtx {
     panel_backdrop: Option<(i32, i32, u32, u32, Vec<u8>)>,
     events: Vec<Value>,
     event_seq: u64,
+    /// Shared flag set immediately by `LockWatchListener` on `Locking`/`SessionLock`/`PrepareForSleep`.
+    lock_wake_flag: std::sync::Arc<AtomicBool>,
 }
 
 impl DaemonCtx {
@@ -871,7 +879,26 @@ impl DaemonCtx {
             panel_backdrop: None,
             events: Vec::new(),
             event_seq: 0,
+            lock_wake_flag: std::sync::Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn is_session_locked(&self) -> bool {
+        if self.dry_run {
+            return false;
+        }
+        self.lock_wake_flag.load(Ordering::Acquire) || lockwatch::is_session_locked()
+    }
+
+    fn stop_capture_and_hide_on_lock(&mut self, conn: &RustConnection, res: &mut UiRes) -> bool {
+        let stopped = self.capture.stop_all_on_lock(&self.panel.cfg);
+        self.refresh_capture_state();
+        self.hide_splash(conn, res);
+        self.hide_status_pill(conn, res);
+        if self.panel_visible {
+            self.close_panel(conn, res);
+        }
+        stopped
     }
 
     fn push_event(&mut self, kind: &str, detail: Value) {
@@ -1078,13 +1105,22 @@ impl DaemonCtx {
         }
     }
 
+    fn should_suppress_splash(&self, fullscreen_active: bool) -> bool {
+        self.is_session_locked() || fullscreen_active
+    }
+
+    fn needs_background_tick(&self, state_changed: bool) -> bool {
+        state_changed
+            || self.capture.is_busy()
+            || self.capture.saving()
+            || self.panel.cap.recording
+            || self.panel.cap.replay
+            || self.panel.cap.capturing
+            || self.dot_visible
+            || self.splash_visible
+    }
+
     fn sync_status_pill(&mut self, conn: &RustConnection, res: &mut UiRes) {
-        if (!self.dry_run && lockwatch::is_session_locked())
-            || is_fullscreen_active(conn, res.screen_num)
-        {
-            self.hide_status_pill(conn, res);
-            return;
-        }
         let spec_opt = StatusPillSpec::from_capture(
             self.panel.cap.recording,
             self.panel.cap.replay,
@@ -1098,6 +1134,10 @@ impl DaemonCtx {
             self.hide_status_pill(conn, res);
             return;
         };
+        if self.is_session_locked() || is_fullscreen_active(conn, res) {
+            self.hide_status_pill(conn, res);
+            return;
+        }
         if self.dot_visible && self.dot_spec.as_ref() == Some(&spec) {
             return;
         }
@@ -1153,6 +1193,14 @@ impl DaemonCtx {
 
     fn tick_capture_and_overlays(&mut self, conn: &RustConnection, res: &mut UiRes) -> bool {
         let mut changed = false;
+        if !self.dry_run && self.is_session_locked() {
+            // Immediately stop active recording, tear down replay buffer, and kill MicLoopback
+            // BEFORE hiding the pill so capture never continues silently across the lock screen.
+            if self.stop_capture_and_hide_on_lock(conn, res) {
+                changed = true;
+            }
+            return changed;
+        }
         if !self.dry_run {
             let events = self.capture.tick(&self.panel.cfg);
             for ev in events {
@@ -1210,6 +1258,9 @@ impl DaemonCtx {
             {
                 changed = true;
             }
+        }
+        if self.splash_visible && is_fullscreen_active(conn, res) {
+            self.hide_splash(conn, res);
         }
         self.sync_status_pill(conn, res);
         changed
@@ -1313,6 +1364,13 @@ impl DaemonCtx {
     }
 
     fn show_splash(&mut self, conn: &RustConnection, res: &mut UiRes, kind: &str, data: &Value) {
+        let fs_active = is_fullscreen_active(conn, res);
+        if self.should_suppress_splash(fs_active) {
+            if fs_active && self.splash_visible {
+                self.hide_splash(conn, res);
+            }
+            return;
+        }
         self.pal = res.reload_theme_and_fonts();
         let spec = SplashSpec::from_event(kind, data, &self.panel.cfg);
         let (scr, _) = query_screen_info(conn, res.screen_num);
@@ -1484,6 +1542,7 @@ impl DaemonCtx {
         self.panel.grabbed = false;
         self.panel.mouse_grabbed = false;
         self.panel.hover_key = None;
+        self.panel.pressed_key = None;
         self.panel.clear_kbd_focus();
         self.panel.active_drag_slider = None;
         self.panel.set_drawer(None);
@@ -1577,7 +1636,11 @@ impl DaemonCtx {
                     self.refresh_capture_state();
                     self.sync_status_pill(conn, res);
                 } else {
-                    match self.capture.toggle_replay(&self.panel.cfg, &disp, scr_u) {
+                    let fs_active = is_fullscreen_active(conn, res);
+                    match self
+                        .capture
+                        .toggle_replay(&self.panel.cfg, &disp, scr_u, fs_active)
+                    {
                         Ok((on, ans)) => {
                             self.refresh_capture_state();
                             self.show_splash(
@@ -1669,9 +1732,10 @@ impl DaemonCtx {
                     self.refresh_capture_state();
                     self.sync_status_pill(conn, res);
                 } else {
+                    let fs_active = is_fullscreen_active(conn, res);
                     match self
                         .capture
-                        .toggle_record(&self.panel.cfg, &disp, scr_u, &game)
+                        .toggle_record(&self.panel.cfg, &disp, scr_u, &game, fs_active)
                     {
                         Ok((rec, ans)) => {
                             self.refresh_capture_state();
@@ -1738,6 +1802,14 @@ impl DaemonCtx {
                 }
             }
             PanelAction::Screenshot => {
+                let was_open = self.panel_visible;
+                if was_open {
+                    self.close_panel(conn, res);
+                }
+                let _ = x11rb::wrapper::ConnectionExt::sync(conn);
+                if was_open && !self.dry_run {
+                    std::thread::sleep(Duration::from_millis(35));
+                }
                 if self.dry_run {
                     self.show_splash(
                         conn,
@@ -2085,6 +2157,15 @@ fn build_plan_json(cfg: &OverlaySettings) -> Value {
     })
 }
 
+fn overlay_hit_should_fire(armed: Option<&str>, released_hit: Option<&str>) -> bool {
+    matches!((armed, released_hit), (Some(a), Some(r)) if a == r)
+}
+
+#[cfg(test)]
+fn overlay_close_should_fire(armed: bool, released_hit: Option<&str>) -> bool {
+    armed && overlay_hit_should_fire(Some("close"), released_hit)
+}
+
 fn keysym_to_nav_name(ks: u32) -> Option<String> {
     match ks {
         XK_ESCAPE => Some("Escape".into()),
@@ -2109,6 +2190,7 @@ fn poll_fds(
     server: &Option<LineServer>,
     conn: Option<&RustConnection>,
     extra_fd: Option<std::os::fd::RawFd>,
+    lock_fd: Option<std::os::fd::RawFd>,
     timeout_ms: libc::c_int,
 ) {
     let mut pfds = Vec::new();
@@ -2142,6 +2224,15 @@ fn poll_fds(
             });
         }
     }
+    if let Some(fd) = lock_fd {
+        if fd >= 0 {
+            pfds.push(libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+    }
     if !pfds.is_empty() {
         unsafe {
             libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
@@ -2151,8 +2242,41 @@ fn poll_fds(
     }
 }
 
+fn ipc_is_mutating_verb(verb: &str, rest: &str) -> bool {
+    match verb {
+        "SHOW" | "TOGGLE" | "SPLASH" | "RECORD" | "SAVE" | "MIC" | "BENCH" | "HOTKEY"
+        | "HUD_SHOW" | "HUD_HIDE" | "HUD_TOGGLE" | "DRAWER" | "SETTINGS" => true,
+        "REPLAY" => replay::parse_request(rest) != Some(replay::Request::Status),
+        _ => false,
+    }
+}
+
+/// Evaluate IPC security gates (test_mode for `KEY`, lockscreen guard, fail-closed peer automation check).
+fn check_ipc_gates(
+    verb: &str,
+    rest: &str,
+    peer_pid: u32,
+    locked: bool,
+    dry_run: bool,
+    test_mode: bool,
+) -> Option<String> {
+    if verb == "KEY" && !test_mode {
+        return Some("ERR KEY is only allowed in test mode".to_string());
+    }
+    if ipc_is_mutating_verb(verb, rest) {
+        if locked {
+            return Some("ERR session is locked".to_string());
+        }
+        if !dry_run && !test_mode && ipc::peer_is_automation(peer_pid) {
+            return Some("ERR blocked for automation peer".to_string());
+        }
+    }
+    None
+}
+
 fn handle_ipc_line(
     line: &str,
+    peer_pid: u32,
     ctx: &mut DaemonCtx,
     conn: Option<&RustConnection>,
     res: Option<&mut UiRes>,
@@ -2163,6 +2287,17 @@ fn handle_ipc_line(
         Some((v, r)) => (v, r.trim()),
         None => (trimmed, ""),
     };
+    let test_mode = paths::in_test() || ctx.dry_run;
+    if let Some(err) = check_ipc_gates(
+        verb,
+        rest,
+        peer_pid,
+        ctx.is_session_locked(),
+        ctx.dry_run,
+        test_mode,
+    ) {
+        return err;
+    }
     match verb {
         "PING" => "PONG".to_string(),
         "QUIT" => {
@@ -2426,13 +2561,26 @@ fn run_panel_active_session(
     server: &mut Option<LineServer>,
     mut locale_watch: Option<&mut FileWatcher>,
     global_keys: &mut Option<hotkeys::GlobalHotkeyListener>,
+    lock_wake_fd: Option<std::os::fd::RawFd>,
 ) {
+    if ctx.is_session_locked() {
+        ctx.stop_capture_and_hide_on_lock(conn, res);
+        return;
+    }
     let (mut kb_guard, mut ptr_guard) = acquire_panel_grabs(conn, res.panel_win, ctx.no_grab);
     ctx.panel.grabbed = kb_guard.is_some();
     ctx.panel.mouse_grabbed = ptr_guard.is_some();
     let mut last_grab_retry = Instant::now();
+    let mut pressed_hit: Option<String> = None;
+    let mut pending_outside_close: Option<u8> = None;
 
     while !STOP.load(Ordering::SeqCst) && ctx.panel_visible {
+        if ctx.is_session_locked() {
+            drop(kb_guard.take());
+            drop(ptr_guard.take());
+            ctx.stop_capture_and_hide_on_lock(conn, res);
+            break;
+        }
         // Retry transiently refused grabs (e.g. desktop double-click release still in flight).
         if !ctx.no_grab
             && (kb_guard.is_none() || ptr_guard.is_none())
@@ -2551,7 +2699,13 @@ fn run_panel_active_session(
                         && py < ctx.panel.win_h as i32;
                     if !inside {
                         if bp.detail == 1 || bp.detail == 3 {
-                            need_close = true;
+                            // Arm close and keep pointer grab until matching ButtonRelease arrives
+                            // so the click release is absorbed and never leaks into the game below.
+                            pending_outside_close = Some(bp.detail);
+                            if pressed_hit.take().is_some() {
+                                ctx.panel.pressed_key = None;
+                                dirty_panel = true;
+                            }
                         }
                         continue;
                     }
@@ -2638,26 +2792,55 @@ fn run_panel_active_session(
                         }
                         if let Some(hit) = ctx.panel.hit_test(px, py) {
                             ctx.panel.clear_kbd_focus();
-                            if hit == "close" {
-                                need_close = true;
-                            } else if hit == "fps_cap_spin" {
+                            if hit == "fps_cap_spin" {
+                                pressed_hit = None;
+                                ctx.panel.pressed_key = None;
                                 ctx.panel.select_key("fps_cap_spin");
                                 dirty_panel = true;
                             } else {
-                                ctx.panel.select_key(&hit);
-                                let act = ctx.panel.press(&hit);
+                                // Arm on mousedown; fire strictly on matching mouseup inside the same tile/button.
+                                pressed_hit = Some(hit.clone());
+                                ctx.panel.pressed_key = Some(hit);
+                                dirty_panel = true;
+                            }
+                        } else if pressed_hit.take().is_some() {
+                            ctx.panel.pressed_key = None;
+                            dirty_panel = true;
+                        }
+                    }
+                }
+                Event::ButtonRelease(br) => {
+                    if pending_outside_close == Some(br.detail) {
+                        pending_outside_close = None;
+                        need_close = true;
+                        continue;
+                    }
+                    if br.detail != 1 {
+                        continue;
+                    }
+                    if let Some(armed) = pressed_hit.take() {
+                        ctx.panel.pressed_key = None;
+                        let px = (br.root_x as i32) - ctx.panel.win_x;
+                        let py = (br.root_y as i32) - ctx.panel.win_y;
+                        let rel = ctx.panel.hit_test(px, py);
+                        if overlay_hit_should_fire(Some(armed.as_str()), rel.as_deref()) {
+                            if armed == "close" {
+                                need_close = true;
+                            } else {
+                                ctx.panel.select_key(&armed);
+                                let act = ctx.panel.press(&armed);
                                 if act == PanelAction::ClosePanel {
                                     need_close = true;
                                 } else if act != PanelAction::None {
-                                    pending_action = Some((act, Some(hit)));
+                                    pending_action = Some((act, Some(armed)));
                                 } else {
                                     dirty_panel = true;
                                 }
                             }
+                        } else {
+                            dirty_panel = true;
                         }
                     }
-                }
-                Event::ButtonRelease(br) if br.detail == 1 => {
                     if let Some(which) = ctx.panel.active_drag_slider.take() {
                         match which {
                             "hud_opacity" => {
@@ -2690,6 +2873,11 @@ fn run_panel_active_session(
                             let pct = (frac * 100.0).round() as i64;
                             if pct != ctx.panel.cfg.hud_opacity {
                                 ctx.panel.cfg.hud_opacity = pct;
+                                if ctx.panel.readonly.is_none() && !ctx.dry_run {
+                                    let mut m = Map::new();
+                                    m.insert("hud_opacity".into(), json!(pct));
+                                    let _ = settings::apply_settings(m);
+                                }
                                 dirty_panel = true;
                             }
                         }
@@ -2784,8 +2972,12 @@ fn run_panel_active_session(
                     ),
                     "about" => {
                         let app_name = i18n::tr("NFUA Overlay");
+                        let panel_key = ctx.panel.cfg.key_for("panel");
+                        let save_key = ctx.panel.cfg.key_for("save_replay");
+                        let rec_key = ctx.panel.cfg.key_for("record");
+                        let fps_key = ctx.panel.cfg.key_for("fps");
                         let summary = i18n::tr(
-                            "Native zero-overhead Alt+Z gaming overlay, replay strip, and performance HUD.",
+                            "Native zero-overhead Alt+Shift+Z gaming overlay, replay strip, and performance HUD.",
                         );
                         let b1 = i18n::tr("Zero-flicker uncomposited 160 Hz MIT-SHM rendering");
                         let b2 = i18n::tr(
@@ -2800,10 +2992,10 @@ fn run_panel_active_session(
                         let s4 = i18n::tr("Cycle in-game MangoHud (Off / Minimal / Full)");
                         let bullets_arr = [b1, b2, b3];
                         let shortcuts_arr = [
-                            ("Alt+Z", s1),
-                            ("Alt+F10", s2),
-                            ("Alt+F9", s3),
-                            ("Alt+R", s4),
+                            (panel_key.as_str(), s1),
+                            (save_key.as_str(), s2),
+                            (rec_key.as_str(), s3),
+                            (fps_key.as_str(), s4),
                         ];
                         let mut rep2 = || {};
                         dialogs::show_about_dialog(
@@ -2865,9 +3057,10 @@ fn run_panel_active_session(
         // 3. Poll IPC socket commands AFTER applying all X11 input
         let mut pending_settings: Option<Option<String>> = None;
         if let Some(ref mut srv) = server {
-            srv.poll_once(|line, _pid| {
+            srv.poll_once(|line, pid| {
                 Some(handle_ipc_line(
                     line,
+                    pid,
                     ctx,
                     Some(conn),
                     Some(res),
@@ -2899,8 +3092,10 @@ fn run_panel_active_session(
                 ctx.hide_splash(conn, res);
             }
         }
-        if !ctx.dry_run && lockwatch::is_session_locked() {
-            ctx.close_panel(conn, res);
+        if ctx.is_session_locked() {
+            drop(kb_guard.take());
+            drop(ptr_guard.take());
+            ctx.stop_capture_and_hide_on_lock(conn, res);
             break;
         }
         let mut repaint_needed = false;
@@ -2938,8 +3133,15 @@ fn run_panel_active_session(
             server,
             Some(conn),
             locale_watch.as_deref().map(FileWatcher::as_raw_fd),
+            lock_wake_fd,
             if ctx.capture.saving() { 30 } else { 250 },
         );
+        if let Some(fd) = lock_wake_fd {
+            let mut drain = [0u8; 32];
+            unsafe {
+                while libc::read(fd, drain.as_mut_ptr() as *mut libc::c_void, drain.len()) > 0 {}
+            }
+        }
     }
     // Both kb_guard and ptr_guard are automatically dropped here!
     ctx.panel.grabbed = false;
@@ -3064,6 +3266,18 @@ fn sync_global_hotkeys(
     }
 }
 
+fn install_signal_handlers() {
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_sig as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGHUP, &sa, std::ptr::null_mut());
+    }
+}
+
 fn run_daemon(
     start_visible: bool,
     start_hud: bool,
@@ -3072,11 +3286,7 @@ fn run_daemon(
     standalone: bool,
 ) -> i32 {
     shm_surface::configure_glibc_allocator();
-    unsafe {
-        libc::signal(libc::SIGTERM, on_sig as *const () as usize as libc::sighandler_t);
-        libc::signal(libc::SIGINT, on_sig as *const () as usize as libc::sighandler_t);
-        libc::signal(libc::SIGHUP, on_sig as *const () as usize as libc::sighandler_t);
-    }
+    install_signal_handlers();
 
     let custom_server = env::var("NFUA_OVERLAY_PANEL_SERVER")
         .map(|v| !v.is_empty())
@@ -3124,6 +3334,41 @@ fn run_daemon(
         settings::set_key_helper_active(true);
     }
     let mut ctx = DaemonCtx::new(dry_run, standalone);
+    // Start a LockWatchListener + non-blocking wake pipe so Locking/SessionLock/PrepareForSleep
+    // immediately drops active grabs and halts recording/replay/mic without waiting for poll timeout.
+    let mut lock_pipe = [-1 as libc::c_int; 2];
+    let (lock_wake_rd, lock_wake_wr) = if !dry_run && !paths::in_test() {
+        if unsafe { libc::pipe(lock_pipe.as_mut_ptr()) } == 0 {
+            for fd in lock_pipe {
+                unsafe {
+                    let fl = libc::fcntl(fd, libc::F_GETFL);
+                    if fl >= 0 {
+                        libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+                    }
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
+            }
+            (Some(lock_pipe[0]), lock_pipe[1])
+        } else {
+            (None, -1)
+        }
+    } else {
+        (None, -1)
+    };
+    let lock_listener = if !dry_run && !paths::in_test() {
+        let flag = std::sync::Arc::clone(&ctx.lock_wake_flag);
+        Some(LockWatchListener::spawn(LockWatchConfig::default(), move |_ev| {
+            flag.store(true, Ordering::Release);
+            if lock_wake_wr >= 0 {
+                let b: u8 = 1;
+                unsafe {
+                    let _ = libc::write(lock_wake_wr, &b as *const u8 as *const libc::c_void, 1);
+                }
+            }
+        }))
+    } else {
+        None
+    };
     if !dry_run && settings::readonly_reason(dry_run).is_none() {
         let _ = settings::write_mango_conf(None);
     }
@@ -3182,6 +3427,19 @@ fn run_daemon(
     }
 
     while !STOP.load(Ordering::SeqCst) {
+        if let Some(ref ll) = lock_listener {
+            if !ll.is_locked_hint() && !lockwatch::is_session_locked() {
+                ctx.lock_wake_flag.store(false, Ordering::Release);
+            }
+        }
+        if ctx.is_session_locked() {
+            if let Some((ref conn, ref mut res)) = ui_opt {
+                ctx.stop_capture_and_hide_on_lock(conn, res);
+            } else {
+                let _ = ctx.capture.stop_all_on_lock(&ctx.panel.cfg);
+                ctx.refresh_capture_state();
+            }
+        }
         if let Some(ref mut fw) = locale_watch {
             let prev = i18n::current_locale();
             if !fw.drain_changes().is_empty() && i18n::reload_active_locale() != prev {
@@ -3200,6 +3458,7 @@ fn run_daemon(
                     &mut server,
                     locale_watch.as_mut(),
                     &mut global_keys,
+                    lock_wake_rd,
                 );
                 sync_global_hotkeys(conn, res, &mut ctx, &mut global_keys, enable_hotkeys);
             }
@@ -3210,7 +3469,7 @@ fn run_daemon(
 
         let mut pending_settings: Option<Option<String>> = None;
         if let Some(ref mut srv) = server {
-            srv.poll_once(|line, _pid| {
+            srv.poll_once(|line, pid| {
                 let verb = line.split_whitespace().next().unwrap_or("");
                 let needs_ui = line.trim() != "REPLAY status" && matches!(
                     verb,
@@ -3236,6 +3495,7 @@ fn run_daemon(
                 };
                 Some(handle_ipc_line(
                     line,
+                    pid,
                     &mut ctx,
                     c_opt,
                     r_opt,
@@ -3283,17 +3543,22 @@ fn run_daemon(
                     }
                 }
             }
+            let fired_any = !fired_actions.is_empty();
             for act in fired_actions {
                 ctx.dispatch_hotkey_action(conn, res, &act);
             }
             let now = Instant::now();
+            let mut overlay_changed = fired_any;
             if let Some(until) = ctx.splash_until {
                 if now >= until {
                     ctx.hide_splash(conn, res);
+                    overlay_changed = true;
                 }
             }
-            if ctx.capture.saving()
-                || now.duration_since(ctx.last_refresh) >= Duration::from_millis(250)
+            if ctx.needs_background_tick(overlay_changed)
+                && (overlay_changed
+                    || ctx.capture.saving()
+                    || now.duration_since(ctx.last_refresh) >= Duration::from_millis(250))
             {
                 ctx.last_refresh = now;
                 if ctx.dry_run && ctx.panel.cap.recording {
@@ -3333,8 +3598,23 @@ fn run_daemon(
             &server,
             ui_opt.as_ref().map(|(c, _)| c),
             locale_watch.as_ref().map(FileWatcher::as_raw_fd),
+            lock_wake_rd,
             timeout_ms,
         );
+        if let Some(fd) = lock_wake_rd {
+            let mut drain = [0u8; 32];
+            unsafe {
+                while libc::read(fd, drain.as_mut_ptr() as *mut libc::c_void, drain.len()) > 0 {}
+            }
+        }
+    }
+
+    drop(lock_listener);
+    if let Some(fd) = lock_wake_rd {
+        unsafe { libc::close(fd) };
+    }
+    if lock_wake_wr >= 0 {
+        unsafe { libc::close(lock_wake_wr) };
     }
 
     // Always cleanly finalize active recordings & stop child capture processes before exit!
@@ -3966,7 +4246,7 @@ mod tests {
         assert_eq!(s.hud_preset, "pro");
         assert_eq!(s.hud_backdrop, "transparent");
         assert!(s.is_transparent_backdrop());
-        assert_eq!(s.key_for("panel"), "Alt+Z");
+        assert_eq!(s.key_for("panel"), "Alt+Shift+Z");
         assert_eq!(s.key_for("save_replay"), "Alt+F10");
         assert_eq!(s.key_for("record"), "Alt+F9");
         assert_eq!(s.key_for("fps"), "Alt+R");
@@ -4021,9 +4301,9 @@ mod tests {
     #[test]
     fn test_hotkey_conflict_detection() {
         let s = OverlaySettings::from_path(Path::new("/nonexistent/settings.json"));
-        assert_eq!(settings::hotkey_conflict(&s, "open_last", "Alt+Z"), Some("panel"));
+        assert_eq!(settings::hotkey_conflict(&s, "open_last", "Alt+Shift+Z"), Some("panel"));
         assert_eq!(settings::hotkey_conflict(&s, "open_last", "ALT+f10"), Some("save_replay"));
-        assert_eq!(settings::hotkey_conflict(&s, "panel", "Alt+Z"), None);
+        assert_eq!(settings::hotkey_conflict(&s, "panel", "Alt+Shift+Z"), None);
         assert_eq!(settings::hotkey_conflict(&s, "open_last", ""), None);
         assert_eq!(settings::hotkey_conflict(&s, "open_last", "Ctrl+Shift+Q"), None);
     }
@@ -4042,6 +4322,7 @@ mod tests {
                 "replay_toggle",
                 "record_toggle",
                 "hud_cycle",
+                "shot",
                 "mic",
                 "folder",
                 "settings",
@@ -4062,6 +4343,9 @@ mod tests {
         assert_eq!(p.handle_key_name("Return"), PanelAction::CycleHud);
 
         p.handle_key_name("Right");
+        assert_eq!(p.focus_key, "shot");
+        assert_eq!(p.handle_key_name("Return"), PanelAction::Screenshot);
+        p.handle_key_name("Down");
         assert_eq!(p.focus_key, "mic");
         p.handle_key_name("Down");
         assert_eq!(p.focus_key, "folder");
@@ -4304,7 +4588,7 @@ mod tests {
         let _guard = test_locale_guard("en");
         let mut ctx = DaemonCtx::new(true, true);
         let mut pending = None;
-        let mut ask = |line: &str| handle_ipc_line(line, &mut ctx, None, None, &mut pending);
+        let mut ask = |line: &str| handle_ipc_line(line, std::process::id(), &mut ctx, None, None, &mut pending);
         let st: Value =
             serde_json::from_str(ask("REPLAY status").strip_prefix("OK ").unwrap()).unwrap();
         assert_eq!(st["daemon"], true);
@@ -4556,16 +4840,59 @@ mod tests {
         let mut ctx = DaemonCtx::new(true, true);
         assert!(!ctx.hud_visible);
         let mut pending = None;
-        let st_raw = handle_ipc_line("STATE", &mut ctx, None, None, &mut pending);
+        let st_raw = handle_ipc_line("STATE", std::process::id(), &mut ctx, None, None, &mut pending);
         let st: Value = serde_json::from_str(&st_raw).expect("STATE json");
         assert_eq!(st["hud_open"], false);
         assert!(matches!(st["hud_mode"].as_str(), Some("off" | "minimal" | "full")));
 
-        let status_raw = handle_ipc_line("STATUS", &mut ctx, None, None, &mut pending);
+        let status_raw = handle_ipc_line("STATUS", std::process::id(), &mut ctx, None, None, &mut pending);
         let status: Value = serde_json::from_str(&status_raw).expect("STATUS json");
         assert_eq!(status["hud_visible"], false);
         assert!(matches!(status["hud_mode"].as_str(), Some("off" | "minimal" | "full")));
         assert!(!ctx.hud_visible);
+    }
+
+    #[test]
+    fn test_ipc_security_gates_lock_key_and_peer_automation() {
+        // KEY is refused outside test_mode and allowed inside test_mode.
+        assert!(check_ipc_gates("KEY", "Escape", 1234, false, false, false).is_some());
+        assert!(check_ipc_gates("KEY", "Escape", 1234, false, false, true).is_none());
+
+        // Every mutating verb is refused when locked.
+        for (verb, rest) in [
+            ("SHOW", ""),
+            ("TOGGLE", ""),
+            ("SPLASH", "{\"kind\":\"error\"}"),
+            ("RECORD", "start"),
+            ("REPLAY", "on"),
+            ("SAVE", ""),
+            ("MIC", "unmute"),
+            ("BENCH", ""),
+            ("HOTKEY", "record"),
+        ] {
+            assert!(
+                check_ipc_gates(verb, rest, 1234, true, false, false)
+                    .unwrap_or_default()
+                    .contains("locked"),
+                "{verb} {rest} must be blocked while locked"
+            );
+        }
+        // Read-only verbs remain allowed even while locked.
+        assert!(check_ipc_gates("STATUS", "", 0, true, false, false).is_none());
+        assert!(check_ipc_gates("REPLAY", "status", 0, true, false, false).is_none());
+        assert!(check_ipc_gates("PING", "", 0, true, false, false).is_none());
+
+        // Fail-closed peer_pid=0 is rejected for mutating verbs on live daemon.
+        assert!(
+            check_ipc_gates("RECORD", "start", 0, false, false, false)
+                .unwrap_or_default()
+                .contains("automation")
+        );
+        assert!(
+            check_ipc_gates("SHOW", "", 0, false, false, false)
+                .unwrap_or_default()
+                .contains("automation")
+        );
     }
 
     #[test]
@@ -4629,10 +4956,10 @@ mod tests {
             "#0078d7",
         ));
 
-        // 1. Solid fallback (`backdrop = None`) still renders cleanly with 8 hit targets
+        // 1. Solid fallback (`backdrop = None`) still renders cleanly with 9 hit targets
         let mut surf_solid = ShmSurface::new_offscreen(pw, ph);
         p.render(&mut surf_solid, &mut eng, &mut icons, &pal, None, scale, true);
-        assert_eq!(p.hits.len(), 8, "3 tiles + save pill + 4 rail buttons = 8 hits");
+        assert_eq!(p.hits.len(), 9, "3 tiles + save pill + 5 rail buttons = 9 hits");
 
         // 2. Synthesize a vibrant cosmic nebula / game backdrop to showcase live frosted glass
         let scene_w = 1320u32;
@@ -4722,7 +5049,7 @@ mod tests {
             scale,
             true,
         );
-        assert_eq!(p.hits.len(), 8);
+        assert_eq!(p.hits.len(), 9);
 
         // Verify frosted glass interior genuinely blends underlying nebula brightness (differs from solid)
         let mid_idx = ((150usize * pw as usize) + (pw as usize / 2)) * 4;
@@ -4800,7 +5127,7 @@ mod tests {
         p_rec.cfg.hud_start = "hidden".into();
         let mut surf_rec = ShmSurface::new_offscreen(pw, ph);
         p_rec.render(&mut surf_rec, &mut eng, &mut icons, &pal, Some(&blurred), scale, true);
-        assert_eq!(p_rec.hits.len(), 7, "3 tiles + 4 rail buttons = 7 hits when Replay off");
+        assert_eq!(p_rec.hits.len(), 8, "3 tiles + 5 rail buttons = 8 hits when Replay off");
 
         if let Ok(out_path) = env::var("NFUA_OVERLAY_PREVIEW_PNG") {
             if !out_path.trim().is_empty() {
@@ -4848,7 +5175,7 @@ mod tests {
             "#3898ff",
         ));
         p.render(&mut surf, &mut eng, &mut icons, &pal, None, scale, true);
-        assert_eq!(p.hits.len(), 8);
+        assert_eq!(p.hits.len(), 9);
 
         let mut sw = ShmSurface::new_offscreen(1840, 1280);
         let mut sst = settings_win::SettingsWinState::new(settings_win::SettingsPage::Hud, true);
@@ -4951,5 +5278,77 @@ mod tests {
         assert!(va_argv.iter().any(|a| a.contains("format=nv12,hwupload")), "{va_argv:?}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_fullscreen_suppresses_splash_and_idle_tick_gate() {
+        let mut ctx = DaemonCtx::new(true, true);
+
+        // Fullscreen active MUST suppress splash mapping (preserves direct scanout FLIP).
+        assert!(!ctx.should_suppress_splash(false));
+        assert!(ctx.should_suppress_splash(true));
+
+        // Session lock also suppresses splash even outside fullscreen.
+        let live_ctx = DaemonCtx::new(false, true);
+        live_ctx.lock_wake_flag.store(true, Ordering::Release);
+        assert!(live_ctx.should_suppress_splash(false));
+        assert!(live_ctx.should_suppress_splash(true));
+
+        // Idle keypress wakeup (no state change, no capture, no dot, no splash) MUST skip background tick.
+        assert!(!ctx.needs_background_tick(false));
+
+        // Actual state change (hotkey fired or splash expired) ticks immediately.
+        assert!(ctx.needs_background_tick(true));
+
+        // Active dot / splash / recording / replay keeps the 250 ms tick active.
+        ctx.dot_visible = true;
+        assert!(ctx.needs_background_tick(false));
+        ctx.dot_visible = false;
+
+        ctx.splash_visible = true;
+        assert!(ctx.needs_background_tick(false));
+        ctx.splash_visible = false;
+
+        ctx.panel.cap.recording = true;
+        assert!(ctx.needs_background_tick(false));
+        ctx.panel.cap.recording = false;
+
+        ctx.panel.cap.replay = true;
+        assert!(ctx.needs_background_tick(false));
+        ctx.panel.cap.replay = false;
+
+        assert!(!ctx.needs_background_tick(false));
+    }
+
+    #[test]
+    fn test_overlay_close_fires_only_on_matching_mouseup() {
+        assert!(overlay_close_should_fire(true, Some("close")));
+        assert!(!overlay_close_should_fire(true, Some("settings")));
+        assert!(!overlay_close_should_fire(true, None));
+        assert!(!overlay_close_should_fire(false, Some("close")));
+        for key in ["record_toggle", "replay_toggle", "sall", "hud_cycle", "shot", "mic", "settings", "folder", "close"] {
+            assert!(overlay_hit_should_fire(Some(key), Some(key)));
+            assert!(!overlay_hit_should_fire(Some(key), Some("other")));
+            assert!(!overlay_hit_should_fire(Some(key), None));
+        }
+    }
+
+    #[test]
+    fn test_hud_opacity_zero_uses_transparent_cutout_in_card_mode() {
+        let mut s = OverlaySettings::from_path(Path::new("/nonexistent/settings.json"));
+        s.hud_backdrop = "card".into();
+        s.hud_opacity = 0;
+        let scale = 2.0f32;
+        let (w, h) = corner::measure_corner_hud(&s, scale);
+        let mut surf = ShmSurface::new_offscreen(w, h);
+        let mut eng = TextEngine::new(None).expect("text engine");
+        let pal = Palette::from_tokens(ModernTokens::for_palette(
+            ModernPaletteId::TitaniumNeon,
+            false,
+            "#3898ff",
+        ));
+        let st = CornerHudState::new(160.0);
+        corner::render_corner_hud(&mut surf, &mut eng, &s, &pal, None, &SysSampler::new(), &st, scale);
+        assert_eq!(surf.pixels()[3], 0, "hud_opacity == 0 in card mode must stay transparent cutout");
     }
 }

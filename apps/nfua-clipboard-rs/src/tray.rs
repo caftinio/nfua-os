@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use nfua_common_rs::config;
 use nfua_common_rs::i18n;
+use nfua_common_rs::lockwatch;
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::theme::{self, ThemeMode};
 use serde_json::Value;
@@ -506,6 +507,9 @@ impl ClipboardDbusBackend {
     }
 
     fn set_text_impl(&self, text: String) {
+        if lockwatch::is_session_locked() {
+            return;
+        }
         if let Ok(mut g) = self.snap.lock() {
             g.current_text = text.clone();
         }
@@ -516,6 +520,9 @@ impl ClipboardDbusBackend {
     }
 
     fn get_text_impl(&self) -> String {
+        if lockwatch::is_session_locked() {
+            return String::new();
+        }
         self.snap
             .lock()
             .map(|g| g.current_text.clone())
@@ -523,6 +530,9 @@ impl ClipboardDbusBackend {
     }
 
     fn history_impl(&self) -> Vec<String> {
+        if lockwatch::is_session_locked() {
+            return Vec::new();
+        }
         self.snap
             .lock()
             .map(|g| g.previews.clone())
@@ -530,7 +540,7 @@ impl ClipboardDbusBackend {
     }
 
     fn history_item_impl(&self, i: i32) -> String {
-        if i < 0 {
+        if i < 0 || lockwatch::is_session_locked() {
             return String::new();
         }
         self.snap
@@ -541,12 +551,17 @@ impl ClipboardDbusBackend {
     }
 
     fn send_simple(&self, act: TrayAction) {
+        if lockwatch::is_session_locked()
+            && !matches!(act, TrayAction::DbusHide | TrayAction::DbusClear | TrayAction::DbusClearClipboard)
+        {
+            return;
+        }
         let _ = self.tx.send(act);
         self.wake();
     }
 
     fn pin_impl(&self, i: i32, want: bool) -> bool {
-        if i < 0 {
+        if i < 0 || lockwatch::is_session_locked() {
             return false;
         }
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);

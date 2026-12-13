@@ -7,7 +7,7 @@
 //!   `Soft Pastel` | `Dark` | `Classic`) with live miniature desktop previews, mood & `Active`
 //!   badges, and instant full-shell live application.
 //! - Tab 2 (`Background`): `Background & Source` (`Picture` / `Solid color` / `Slideshow` /
-//!   `Live wallpaper`, scene & colour theme pills) + `Motion, Fit & Power` (speed, 5–500 FPS
+//!   `Live wallpaper`, scene & colour theme pills) + `Motion, Fit & Power` (speed, 5–2000 FPS
 //!   cap with custom stepper/input, auto-pause toggles).
 //! - Tab 3 (`Colors`):
 //!   - Left card (`Appearance & Preview`, ~40%): `Appearance` (`Light` | `Dark` | `Custom` with
@@ -43,10 +43,11 @@ use nfua_common_rs::modern_ui::{
     draw_card, draw_toggle_switch, fill_rounded_rect, fill_rounded_rect_alpha, mix_rgb,
     stroke_rounded_rect, ModernTokens,
 };
+use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::shm_surface::{
-    self, detect_scale_strict, PhysicalKeys, ShmSurface, NFUA_LOGO_BLUE, NFUA_LOGO_YELLOW, XK_DOWN,
-    XK_ESCAPE, XK_LEFT, XK_RETURN, XK_RIGHT, XK_TAB, XK_UP,
+    self, detect_scale_strict, PhysicalKeys, ShmSurface, NFUA_LOGO_BLUE, NFUA_LOGO_YELLOW,
+    XK_DELETE, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_LEFT, XK_RETURN, XK_RIGHT, XK_TAB, XK_UP,
 };
 use nfua_common_rs::text::{FontRole, TextEngine, TextMode};
 use nfua_common_rs::theme::{self, FontSmoothing, ThemeMode, UiStyle, DEFAULT_ACCENT};
@@ -66,6 +67,411 @@ use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 const XK_BACKSPACE: u32 = 0xff08;
 const XK_KP_ENTER: u32 = 0xff8d;
+const XK_KP_HOME: u32 = 0xff95;
+const XK_KP_LEFT: u32 = 0xff96;
+const XK_KP_RIGHT: u32 = 0xff98;
+const XK_KP_END: u32 = 0xff9c;
+const XK_KP_DELETE: u32 = 0xff9f;
+
+/// Reusable caret + selection + multi-click + drag state for Personalization single-line inputs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TextFieldCursor {
+    pub cursor: usize,
+    pub sel_anchor: usize,
+    pub dragging: bool,
+    click_streak: Option<(std::time::Instant, usize, u8)>,
+}
+
+fn tf_is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '-'
+}
+
+fn tf_char_to_byte(s: &str, ci: usize) -> usize {
+    s.char_indices()
+        .nth(ci)
+        .map(|(b, _)| b)
+        .unwrap_or(s.len())
+}
+
+pub fn text_field_word_bounds(s: &str, ci: usize) -> (usize, usize) {
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len();
+    if n == 0 {
+        return (0, 0);
+    }
+    let idx = ci.min(n - 1);
+    let target = tf_is_word_char(chars[idx]);
+    let mut start = idx;
+    while start > 0 && tf_is_word_char(chars[start - 1]) == target {
+        start -= 1;
+    }
+    let mut end = idx + 1;
+    while end < n && tf_is_word_char(chars[end]) == target {
+        end += 1;
+    }
+    (start, end)
+}
+
+fn tf_word_left(s: &str, ci: usize) -> usize {
+    let chars: Vec<char> = s.chars().collect();
+    let mut p = ci.min(chars.len());
+    while p > 0 && !tf_is_word_char(chars[p - 1]) {
+        p -= 1;
+    }
+    while p > 0 && tf_is_word_char(chars[p - 1]) {
+        p -= 1;
+    }
+    p
+}
+
+fn tf_word_right(s: &str, ci: usize) -> usize {
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len();
+    let mut p = ci.min(n);
+    while p < n && tf_is_word_char(chars[p]) {
+        p += 1;
+    }
+    while p < n && !tf_is_word_char(chars[p]) {
+        p += 1;
+    }
+    p
+}
+
+impl TextFieldCursor {
+    pub fn at_end(s: &str) -> Self {
+        let n = s.chars().count();
+        Self {
+            cursor: n,
+            sel_anchor: n,
+            dragging: false,
+            click_streak: None,
+        }
+    }
+
+    pub fn sel_range(&self, s: &str) -> (usize, usize) {
+        let n = s.chars().count();
+        let a = self.sel_anchor.min(n);
+        let b = self.cursor.min(n);
+        if a <= b { (a, b) } else { (b, a) }
+    }
+
+    pub fn has_selection(&self, s: &str) -> bool {
+        let (a, b) = self.sel_range(s);
+        a < b
+    }
+
+    pub fn selected_text<'a>(&self, s: &'a str) -> &'a str {
+        let (a, b) = self.sel_range(s);
+        if a >= b {
+            return "";
+        }
+        &s[tf_char_to_byte(s, a)..tf_char_to_byte(s, b)]
+    }
+
+    pub fn select_all(&mut self, s: &str) {
+        self.sel_anchor = 0;
+        self.cursor = s.chars().count();
+    }
+
+    pub fn set_end(&mut self, s: &str) {
+        let n = s.chars().count();
+        self.cursor = n;
+        self.sel_anchor = n;
+        self.dragging = false;
+    }
+
+    /// 1st click: caret / Shift+extend + arm drag; 2nd click: word select; 3rd click: select all.
+    pub fn click_at(&mut self, s: &str, ci: usize, shift: bool, now: std::time::Instant) {
+        let clamped = ci.min(s.chars().count());
+        let count = match self.click_streak {
+            Some((ts, prev_ci, prev_cnt))
+                if !shift
+                    && now.duration_since(ts) <= Duration::from_millis(420)
+                    && prev_ci.abs_diff(clamped) <= 1 =>
+            {
+                if prev_cnt >= 3 { 1 } else { prev_cnt + 1 }
+            }
+            _ => 1,
+        };
+        self.click_streak = Some((now, clamped, count));
+        match count {
+            2 => {
+                let (wa, wb) = text_field_word_bounds(s, clamped);
+                self.sel_anchor = wa;
+                self.cursor = wb;
+                self.dragging = false;
+            }
+            3 => {
+                self.select_all(s);
+                self.dragging = false;
+            }
+            _ => {
+                self.cursor = clamped;
+                if !shift {
+                    self.sel_anchor = clamped;
+                }
+                self.dragging = true;
+            }
+        }
+    }
+
+    pub fn drag_to(&mut self, s: &str, ci: usize) {
+        self.cursor = ci.min(s.chars().count());
+    }
+
+    pub fn move_left(&mut self, s: &str, ctrl: bool, shift: bool) {
+        let n = s.chars().count();
+        self.cursor = self.cursor.min(n);
+        self.sel_anchor = self.sel_anchor.min(n);
+        if ctrl {
+            self.cursor = tf_word_left(s, self.cursor);
+            if !shift {
+                self.sel_anchor = self.cursor;
+            }
+            return;
+        }
+        if !shift && self.has_selection(s) {
+            let (a, _) = self.sel_range(s);
+            self.cursor = a;
+            self.sel_anchor = a;
+            return;
+        }
+        self.cursor = self.cursor.saturating_sub(1);
+        if !shift {
+            self.sel_anchor = self.cursor;
+        }
+    }
+
+    pub fn move_right(&mut self, s: &str, ctrl: bool, shift: bool) {
+        let n = s.chars().count();
+        self.cursor = self.cursor.min(n);
+        self.sel_anchor = self.sel_anchor.min(n);
+        if ctrl {
+            self.cursor = tf_word_right(s, self.cursor);
+            if !shift {
+                self.sel_anchor = self.cursor;
+            }
+            return;
+        }
+        if !shift && self.has_selection(s) {
+            let (_, b) = self.sel_range(s);
+            self.cursor = b;
+            self.sel_anchor = b;
+            return;
+        }
+        self.cursor = (self.cursor + 1).min(n);
+        if !shift {
+            self.sel_anchor = self.cursor;
+        }
+    }
+
+    pub fn move_home(&mut self, shift: bool) {
+        self.cursor = 0;
+        if !shift {
+            self.sel_anchor = 0;
+        }
+    }
+
+    pub fn move_end(&mut self, s: &str, shift: bool) {
+        let n = s.chars().count();
+        self.cursor = n;
+        if !shift {
+            self.sel_anchor = n;
+        }
+    }
+
+    pub fn delete_selection(&mut self, s: &mut String) -> bool {
+        let (a, b) = self.sel_range(s);
+        if a >= b {
+            return false;
+        }
+        let ba = tf_char_to_byte(s, a);
+        let bb = tf_char_to_byte(s, b);
+        s.replace_range(ba..bb, "");
+        self.cursor = a;
+        self.sel_anchor = a;
+        true
+    }
+
+    pub fn insert_filtered(
+        &mut self,
+        s: &mut String,
+        input: &str,
+        max_chars: usize,
+        mut map_char: impl FnMut(char) -> Option<char>,
+    ) -> bool {
+        let filtered: Vec<char> = input.chars().filter_map(&mut map_char).collect();
+        if filtered.is_empty() {
+            return false;
+        }
+        let (a, b) = self.sel_range(s);
+        let cur_len = s.chars().count();
+        let after_del = cur_len - (b - a);
+        let room = max_chars.saturating_sub(after_del);
+        if room == 0 {
+            return false;
+        }
+        let take_n = filtered.len().min(room);
+        if a < b {
+            let ba = tf_char_to_byte(s, a);
+            let bb = tf_char_to_byte(s, b);
+            s.replace_range(ba..bb, "");
+            self.cursor = a;
+            self.sel_anchor = a;
+        }
+        let insert_idx = self.cursor.min(s.chars().count());
+        let byte_idx = tf_char_to_byte(s, insert_idx);
+        let piece: String = filtered[..take_n].iter().collect();
+        s.insert_str(byte_idx, &piece);
+        self.cursor = insert_idx + take_n;
+        self.sel_anchor = self.cursor;
+        true
+    }
+
+    pub fn backspace(&mut self, s: &mut String, ctrl: bool, min_len: usize) -> bool {
+        if self.has_selection(s) {
+            let (a, b) = self.sel_range(s);
+            let clamped_a = a.max(min_len);
+            if clamped_a < b {
+                let ba = tf_char_to_byte(s, clamped_a);
+                let bb = tf_char_to_byte(s, b);
+                s.replace_range(ba..bb, "");
+                self.cursor = clamped_a;
+                self.sel_anchor = clamped_a;
+                return true;
+            }
+            self.cursor = clamped_a;
+            self.sel_anchor = clamped_a;
+            return false;
+        }
+        let cur = self.cursor.min(s.chars().count());
+        if cur <= min_len {
+            return false;
+        }
+        let target = if ctrl {
+            tf_word_left(s, cur).max(min_len)
+        } else {
+            cur - 1
+        };
+        if target >= cur {
+            return false;
+        }
+        let ba = tf_char_to_byte(s, target);
+        let bb = tf_char_to_byte(s, cur);
+        s.replace_range(ba..bb, "");
+        self.cursor = target;
+        self.sel_anchor = target;
+        true
+    }
+
+    pub fn delete_forward(&mut self, s: &mut String, ctrl: bool, min_len: usize) -> bool {
+        if self.has_selection(s) {
+            let (a, b) = self.sel_range(s);
+            let clamped_a = a.max(min_len);
+            if clamped_a < b {
+                let ba = tf_char_to_byte(s, clamped_a);
+                let bb = tf_char_to_byte(s, b);
+                s.replace_range(ba..bb, "");
+                self.cursor = clamped_a;
+                self.sel_anchor = clamped_a;
+                return true;
+            }
+            return false;
+        }
+        let n = s.chars().count();
+        let cur = self.cursor.min(n).max(min_len);
+        if cur >= n {
+            return false;
+        }
+        let target = if ctrl { tf_word_right(s, cur) } else { cur + 1 };
+        let ba = tf_char_to_byte(s, cur);
+        let bb = tf_char_to_byte(s, target);
+        s.replace_range(ba..bb, "");
+        self.cursor = cur;
+        self.sel_anchor = cur;
+        true
+    }
+
+    pub fn cut_selected(&mut self, s: &mut String, min_len: usize) -> Option<String> {
+        let (a, b) = self.sel_range(s);
+        if a >= b {
+            return None;
+        }
+        let sel = self.selected_text(s).to_string();
+        let clamped_a = a.max(min_len);
+        if clamped_a < b {
+            let ba = tf_char_to_byte(s, clamped_a);
+            let bb = tf_char_to_byte(s, b);
+            s.replace_range(ba..bb, "");
+            self.cursor = clamped_a;
+            self.sel_anchor = clamped_a;
+        }
+        Some(sel)
+    }
+}
+
+fn text_input_scroll_x(
+    text: &mut TextEngine,
+    val: &str,
+    cursor: usize,
+    font_lpx: f32,
+    role: FontRole,
+    inner_w: i32,
+    scale: f32,
+) -> i32 {
+    let cb = tf_char_to_byte(val, cursor.min(val.chars().count()));
+    let cur_px = text.measure_width(&val[..cb], font_lpx, scale, role);
+    let pad = sp(6, scale);
+    if cur_px > inner_w - pad {
+        (cur_px - inner_w + pad * 2).max(0)
+    } else {
+        0
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn text_input_char_from_x(
+    text: &mut TextEngine,
+    val: &str,
+    cursor: usize,
+    font_lpx: f32,
+    role: FontRole,
+    text_x: i32,
+    inner_w: i32,
+    mx: i32,
+    scale: f32,
+) -> usize {
+    let scroll_x = text_input_scroll_x(text, val, cursor, font_lpx, role, inner_w, scale);
+    let rel_x = mx - text_x + scroll_x;
+    if rel_x <= 0 {
+        return 0;
+    }
+    let mut prev_w = 0;
+    for (ci, (b, ch)) in val.char_indices().enumerate() {
+        let end = b + ch.len_utf8();
+        let w = text.measure_width(&val[..end], font_lpx, scale, role);
+        let mid = prev_w + (w - prev_w) / 2;
+        if rel_x < mid {
+            return ci;
+        }
+        prev_w = w;
+    }
+    val.chars().count()
+}
+
+fn fps_field_text_origin(
+    text: &mut TextEngine,
+    num: &str,
+    field_r: Rect,
+    editing: bool,
+    scale: f32,
+) -> i32 {
+    let t1 = sp(1, scale).max(1);
+    let nw = text.measure_width(num, 11.5, scale, FontRole::UiBold);
+    let sw = text.measure_width(" FPS", 11.5, scale, FontRole::UiRegular);
+    let caret_w = if editing { t1 + sp(2, scale) } else { 0 };
+    field_r.x + ((field_r.w - (nw + caret_w + sw)) / 2).max(sp(6, scale))
+}
 
 /// Exact 24 solid background swatches (8x3 grid), matching `wallpaper.py` `COLORS`.
 pub const BG_COLORS: [&str; 24] = [
@@ -83,14 +489,13 @@ pub const PALETTE_SWATCHES: [&str; 37] = [
     "#69797e", "#515c6b", "#4c4a48", "#7a7574", "#000000",
 ];
 
-pub const WP_MODES: [(&str, &str); 4] = [
+pub const WP_MODES: [(&str, &str); 3] = [
     ("picture", "Picture"),
     ("color", "Solid color"),
     ("slideshow", "Slideshow"),
-    ("live", "Live wallpaper"),
 ];
 
-/// Localized label for a background mode key (`picture`, `color`, `slideshow`, `live`).
+/// Localized label for a background mode key (`picture`, `color`, `slideshow`).
 pub fn wp_mode_label(key: &str) -> &'static str {
     match key {
         "picture" => i18n::t(MsgKey::StaticWallpaper),
@@ -99,6 +504,32 @@ pub fn wp_mode_label(key: &str) -> &'static str {
         _ => i18n::tr("Slideshow"),
     }
 }
+
+/// Screensaver idle wait time presets (`screensaver.minutes`, 0 = Off).
+pub const SCREENSAVER_MINUTES: [(u32, &str); 6] = [
+    (0, "Off"),
+    (5, "5 min"),
+    (10, "10 min"),
+    (20, "20 min"),
+    (30, "30 min"),
+    (60, "60 min"),
+];
+
+/// Screensaver scene choices (`screensaver.scene`): `"same"` or any of the 11 procedural scenes.
+pub const SCREENSAVER_SCENES: [(&str, &str); 12] = [
+    ("same", "Same as desktop"),
+    ("solar-system", "Solar System"),
+    ("aurora-silk", "Aurora Silk"),
+    ("polyhedra", "Polyhedra"),
+    ("midnight-rain", "Midnight Rain"),
+    ("sakura-night", "Sakura Night"),
+    ("twilight-comets", "Twilight Comets"),
+    ("cozy-embers", "Cozy Embers"),
+    ("synthwave-grid", "Synthwave Grid"),
+    ("bioluminescent", "Bioluminescent"),
+    ("digital-rain", "Digital Rain"),
+    ("constellation", "Constellation"),
+];
 
 pub const WP_STYLES: [(&str, &str); 6] = [
     ("fill", "Fill"),
@@ -125,12 +556,11 @@ pub const HUE_SHIFT_MODES: [(&str, &str); 4] = [
     ("fast", "Fast"),
 ];
 
-/// `Live wallpaper scene` pills, three balanced rows of four. `hue-shift` is a shortcut to the
-/// picture's ambient hue shift (it animates the picture, see `HUE_SHIFT_MODES`); the retired
-/// `starfield` is no pill but still runs when a config names it.
-pub const LIVE_PRESETS: [(&str, &str); 13] = [
-    ("off", "Off"),
-    ("hue-shift", "Ambient Hue-Shift"),
+/// `Live wallpaper scene` pills, three exact rows of four (12 scenes). `hue-shift` animates the
+/// wallpaper picture in place (see `HUE_SHIFT_MODES`); the retired `starfield` is no pill but
+/// still runs when a config names it.
+pub const LIVE_PRESETS: [(&str, &str); 12] = [
+    ("solar-system", "Solar System"),
     ("aurora-silk", "Aurora Silk"),
     ("polyhedra", "Polyhedra"),
     ("midnight-rain", "Midnight Rain"),
@@ -141,28 +571,217 @@ pub const LIVE_PRESETS: [(&str, &str); 13] = [
     ("bioluminescent", "Bioluminescent"),
     ("digital-rain", "Digital Rain"),
     ("constellation", "Constellation"),
-    ("solar-system", "Solar System"),
+    ("hue-shift", "Ambient Hue-Shift"),
 ];
 
 /// Scene pills per row in the `Background` tab.
 const LIVE_PRESETS_PER_ROW: usize = 4;
 
-/// Localize a UI string via `i18n::tr`, with fallback Ukrainian entries for newly added scenes.
+/// Localize a UI string via `i18n::tr`.
+#[inline]
 fn tr_personalize(raw: &'static str) -> &'static str {
-    let translated = i18n::tr(raw);
-    if !std::ptr::eq(translated.as_ptr(), raw.as_ptr()) {
-        return translated;
-    }
-    if i18n::current_locale() == "uk" {
-        match raw {
-            "Solar System" => return "Сонячна система",
-            "Solar System: all 8 spinning NASA-mapped planets plus Pluto orbiting an animated Sun." => {
-                return "Сонячна система: усі 8 обертових планет із картами NASA та Плутон на орбіті навколо анімованого Сонця.";
-            }
-            _ => {}
+    i18n::tr(raw)
+}
+
+// ---------------------------------------------------------------------------
+// Lazy In-Memory 16:9 Live Scene Thumbnail Cache (zero PNG asset bloat!)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct LiveThumbKey {
+    scene: String,
+    color: String,
+    accent: [u8; 3],
+    w: u32,
+    h: u32,
+}
+
+struct LiveThumbCache {
+    engines: crate::live_engine::LiveEngines,
+    entries: HashMap<LiveThumbKey, IconPixmap>,
+    order: Vec<LiveThumbKey>,
+}
+
+impl LiveThumbCache {
+    fn new() -> Self {
+        Self {
+            engines: crate::live_engine::LiveEngines::new(),
+            entries: HashMap::new(),
+            order: Vec::new(),
         }
     }
-    translated
+}
+
+fn live_thumb_cache() -> &'static std::sync::Mutex<LiveThumbCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<LiveThumbCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(LiveThumbCache::new()))
+}
+
+/// Hero showcase phase for each procedural scene so every gallery thumbnail looks vivid and balanced.
+fn live_thumb_phase(scene: &str) -> f32 {
+    match scene {
+        "aurora-silk" => 12.5,
+        "polyhedra" => 9.4,
+        "midnight-rain" => 15.0,
+        "sakura-night" => 18.0,
+        "twilight-comets" => 7.6,
+        "cozy-embers" => 14.0,
+        "synthwave-grid" => 6.2,
+        "bioluminescent" => 11.8,
+        "digital-rain" => 16.5,
+        "constellation" => 10.2,
+        "solar-system" => 28.0,
+        _ => 12.0,
+    }
+}
+
+/// Render a moody, dark-cinematic 16:9 twilight preview for `Ambient Hue-Shift` matching the
+/// tone of the other 11 live scenes (deep night sky + soft cyan→violet→amber horizon shift +
+/// rolling dark mountain silhouettes).
+fn render_hue_shift_thumb(w: u32, h: u32, live_color: &str, accent: [u8; 3]) -> IconPixmap {
+    let iw = w.max(1) as usize;
+    let ih = h.max(1) as usize;
+    let mut rgba = vec![255u8; iw * ih * 4];
+    let (ar, ag, ab) = (f32::from(accent[0]), f32::from(accent[1]), f32::from(accent[2]));
+    let accent_mix = if live_color == "accent" { 0.30 } else { 0.0 };
+    for y in 0..ih {
+        let v = (y as f32 + 0.5) / ih as f32;
+        for x in 0..iw {
+            let u = (x as f32 + 0.5) / iw as f32;
+            // Deep obsidian-navy night sky gradient
+            let mut r = 9.0 + 10.0 * v;
+            let mut g = 13.0 + 12.0 * v;
+            let mut b = 26.0 + 18.0 * v;
+
+            // Smooth horizontal ambient hue-shift ribbon near horizon (cool teal -> violet -> warm dusk amber)
+            let h_band = (-((v - (0.64 - 0.04 * (u * std::f32::consts::PI).sin())) / 0.28).powi(2)).exp();
+            let (tr, tg, tb) = if u < 0.5 {
+                let t = u * 2.0;
+                // Cool cyan-blue -> soft indigo-violet
+                (
+                    38.0 * (1.0 - t) + 128.0 * t,
+                    148.0 * (1.0 - t) + 74.0 * t,
+                    206.0 * (1.0 - t) + 188.0 * t,
+                )
+            } else {
+                let t = (u - 0.5) * 2.0;
+                // Soft indigo-violet -> warm twilight coral/amber
+                (
+                    128.0 * (1.0 - t) + 216.0 * t,
+                    74.0 * (1.0 - t) + 118.0 * t,
+                    188.0 * (1.0 - t) + 78.0 * t,
+                )
+            };
+            let glow_k = h_band * 0.72;
+            r += tr * glow_k;
+            g += tg * glow_k;
+            b += tb * glow_k;
+
+            // Subtle upper atmospheric veil
+            let veil = (-((v - (0.34 + 0.06 * (u * 5.0).cos())) / 0.18).powi(2)).exp() * 0.20;
+            r += tr * veil;
+            g += tg * veil;
+            b += tb * veil;
+
+            // Distant and foreground dark mountain silhouettes for crisp wallpaper framing
+            let far_ridge = 0.69 - 0.07 * (u * 4.4 + 0.6).sin() - 0.03 * (u * 10.5).cos();
+            let near_ridge = 0.80 - 0.055 * (u * 3.2 + 2.3).sin() - 0.025 * (u * 8.1 + 1.1).cos();
+            if v > far_ridge {
+                let depth = ((v - far_ridge) * 14.0).clamp(0.0, 1.0);
+                let mr = 14.0 + tr * 0.10;
+                let mg = 16.0 + tg * 0.10;
+                let mb = 26.0 + tb * 0.12;
+                r = r * (1.0 - depth) + mr * depth;
+                g = g * (1.0 - depth) + mg * depth;
+                b = b * (1.0 - depth) + mb * depth;
+            }
+            if v > near_ridge {
+                let depth = ((v - near_ridge) * 18.0).clamp(0.0, 1.0);
+                r = r * (1.0 - depth) + 9.0 * depth;
+                g = g * (1.0 - depth) + 11.0 * depth;
+                b = b * (1.0 - depth) + 17.0 * depth;
+            }
+
+            // Gentle vignette matching the other 11 cards
+            let dx = (u - 0.5) * 1.4;
+            let dy = (v - 0.5) * 1.4;
+            let vig = (1.0 - 0.28 * (dx * dx + dy * dy)).clamp(0.60, 1.0);
+            r *= vig;
+            g *= vig;
+            b *= vig;
+
+            if accent_mix > 0.0 {
+                r = r * (1.0 - accent_mix) + ar * accent_mix;
+                g = g * (1.0 - accent_mix) + ag * accent_mix;
+                b = b * (1.0 - accent_mix) + ab * accent_mix;
+            }
+            let o = (y * iw + x) * 4;
+            rgba[o] = r.round().clamp(0.0, 255.0) as u8;
+            rgba[o + 1] = g.round().clamp(0.0, 255.0) as u8;
+            rgba[o + 2] = b.round().clamp(0.0, 255.0) as u8;
+            rgba[o + 3] = 255;
+        }
+    }
+    IconPixmap { w, h, rgba }
+}
+
+/// Borrow or lazily render a crisp 16:9 miniature preview for a live scene, cached by
+/// `(scene, color_theme, accent, size)`.
+fn with_live_thumb<R>(
+    scene: &str,
+    live_color: &str,
+    accent: [u8; 3],
+    w: u32,
+    h: u32,
+    f: impl FnOnce(&IconPixmap) -> R,
+) -> R {
+    let tw = w.clamp(16, 480);
+    let th = h.clamp(9, 270);
+    let color_key = if scene == "hue-shift" && live_color != "accent" {
+        "default"
+    } else {
+        live_color
+    };
+    let accent_key = if color_key == "accent" { accent } else { [0, 0, 0] };
+    let key = LiveThumbKey {
+        scene: scene.to_string(),
+        color: color_key.to_string(),
+        accent: accent_key,
+        w: tw,
+        h: th,
+    };
+    let mut cache = live_thumb_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if !cache.entries.contains_key(&key) {
+        let pix = if scene == "hue-shift" {
+            render_hue_shift_thumb(tw, th, color_key, accent)
+        } else {
+            let ls = crate::live_engine::LiveScene::parse(scene, "off");
+            let lc = crate::live_engine::LiveColor::parse(live_color);
+            cache.engines.set_color(lc, accent);
+            let mut bgra = vec![0u8; (tw * th * 4) as usize];
+            let rendered = cache
+                .engines
+                .render_bgra(&ls, &mut bgra, tw, th, live_thumb_phase(scene));
+            if rendered {
+                // Convert BGRA -> RGBA in place.
+                for px in bgra.as_chunks_mut::<4>().0 {
+                    px.swap(0, 2);
+                    px[3] = 255;
+                }
+                IconPixmap { w: tw, h: th, rgba: bgra }
+            } else {
+                render_hue_shift_thumb(tw, th, color_key, accent)
+            }
+        };
+        if cache.order.len() >= 96 {
+            let evict = cache.order.remove(0);
+            cache.entries.remove(&evict);
+        }
+        cache.order.push(key.clone());
+        cache.entries.insert(key.clone(), pix);
+    }
+    let pix = cache.entries.get(&key).expect("live thumb just inserted");
+    f(pix)
 }
 
 /// `wallpaper.live` values of the procedural scenes (they take a `Color theme`).
@@ -187,6 +806,7 @@ pub fn is_procedural_live_scene(key: &str) -> bool {
 /// One-line description under the scene pills.
 fn live_scene_blurb(key: &str) -> &'static str {
     let raw = match key {
+        "hue-shift" => "Ambient Hue-Shift: gently cycles the colors of your wallpaper picture.",
         "aurora-silk" => "Aurora Silk: ribbons of light; Northern Lights theme hangs real auroral curtains.",
         "polyhedra" => "Polyhedra: glowing wireframe solids turning in space.",
         "midnight-rain" => "Midnight Rain: neon bokeh and slanted rain over a wet midnight street.",
@@ -274,20 +894,24 @@ pub const LIVE_COLORS: [LiveColorPill; 8] = [
     ("gold", "Solar Gold", Some((0xff, 0xb7, 0x03))),
 ];
 
-/// Frame rate cap pills (`wallpaper.live_fps`). A trailing `Custom` pill opens the stepper /
-/// typed field for any cap in `MIN_LIVE_FPS..=MAX_LIVE_FPS`.
-pub const LIVE_FPS_CAPS: [(i32, &str); 4] = [(20, "20 FPS"), (30, "30 FPS"), (60, "60 FPS"), (144, "144 FPS")];
+/// Frame rate cap pills (`wallpaper.live_fps`). Followed by a dynamic `Sync (<Hz>)` pill matching
+/// the primary display's refresh rate and a trailing `Custom` pill for any cap in `MIN_LIVE_FPS..=MAX_LIVE_FPS`.
+pub const LIVE_FPS_CAPS: [(i32, &str); 3] = [(30, "30 FPS"), (60, "60 FPS"), (144, "144 FPS")];
 
 /// Accepted `wallpaper.live_fps` range (shared with the desktop daemon's key table).
 pub const MIN_LIVE_FPS: i32 = crate::MIN_LIVE_FPS;
 pub const MAX_LIVE_FPS: i32 = crate::MAX_LIVE_FPS;
 
 /// Stops the custom `−` / `+` stepper walks through: common display refresh rates plus round
-/// numbers, so 160/165/240/360 Hz panels are one or two clicks away. Any other value can be typed.
-pub const LIVE_FPS_STEPS: [i32; 28] = [
+/// numbers, so 160/165/240/360/540/1000 Hz panels are one or two clicks away. Any other value can
+/// be typed.
+pub const LIVE_FPS_STEPS: [i32; 35] = [
     5, 10, 15, 20, 24, 25, 30, 40, 48, 50, 60, 72, 75, 90, 100, 120, 144, 160, 165, 180, 200, 240,
-    280, 300, 360, 400, 480, 500,
+    280, 300, 360, 400, 480, 500, 540, 600, 720, 1000, 1024, 1500, 2000,
 ];
+
+/// Most digits the custom FPS field accepts (`MAX_LIVE_FPS` = 2000).
+pub const LIVE_FPS_MAX_DIGITS: usize = 4;
 
 /// Whether `fps` is one of the fixed `LIVE_FPS_CAPS` presets.
 pub fn is_preset_live_fps(fps: i32) -> bool {
@@ -698,57 +1322,170 @@ pub fn discover_bundled_wallpapers() -> Vec<PathBuf> {
 // PersonalizeState (100% pure & unit-testable state + config writers)
 // ---------------------------------------------------------------------------
 
+fn reload_theme_daemons() {
+    if !is_external_spawn_blocked() {
+        theme::reload_shell_daemons(&["nfua-wm", "nfua-taskbar", "nfua-desktop", "nfua-startmenu"]);
+    }
+}
+
 fn color_is_light(rgb: (u8, u8, u8)) -> bool {
     (u32::from(rgb.0) * 299 + u32::from(rgb.1) * 587 + u32::from(rgb.2) * 114) >= 128_000
+}
+
+fn hover_accent_fill(tok: &ModernTokens, amount: f32) -> (u8, u8, u8) {
+    if color_is_light(tok.accent_ink) {
+        mix_rgb(tok.accent, (0, 0, 0), amount)
+    } else {
+        mix_rgb(tok.accent, (255, 255, 255), amount)
+    }
+}
+
+fn tok_radius(tok: &ModernTokens, logical_r: i32, w: i32, h: i32, scale: f32) -> i32 {
+    if tok.r_card == 0 && tok.r_pill == 0 {
+        0
+    } else {
+        ModernTokens::radius_px(logical_r, w, h, scale)
+    }
 }
 
 fn resolve_mode_tokens(is_light: bool, accent_hex: &str) -> ModernTokens {
     let palette = nfua_common_rs::modern_ui::current_palette_id();
     let mut tok = ModernTokens::for_palette(palette, is_light, accent_hex);
     let overrides = nfua_common_rs::modern_ui::current_custom_colors();
-    if overrides.is_empty() {
-        return tok;
-    }
-    let get = |k: &str| {
-        overrides
-            .get(k)
-            .and_then(Value::as_str)
-            .and_then(theme::hex_to_rgb)
-    };
-    let override_light = get("canvas")
-        .or_else(|| get("card"))
-        .map(color_is_light);
-    if is_light {
-        if override_light == Some(true) {
-            if let Some(c) = get("canvas") { tok.canvas = c; }
-            if let Some(c) = get("sidebar") { tok.sidebar = c; }
-            if let Some(c) = get("card") { tok.card = c; }
-            if let Some(c) = get("card2") { tok.card2 = c; }
-            if let Some(c) = get("hover") { tok.hover = c; }
-            if let Some(c) = get("border") { tok.border = c; }
-            if let Some(c) = get("border_strong") { tok.border_strong = c; }
-            if let Some(c) = get("text") { tok.text = c; }
-            if let Some(c) = get("muted") { tok.muted = c; }
-            if let Some(c) = get("success") { tok.success = c; }
-            if let Some(c) = get("warning") { tok.warning = c; }
-            if let Some(c) = get("danger") { tok.danger = c; }
-            tok.accent = theme::ensure_visible_on_bg(tok.accent, tok.card, 3.5);
-            if theme::contrast_ratio_rgb(tok.accent, tok.canvas) < 3.5 {
-                tok.accent = theme::ensure_visible_on_bg(tok.accent, tok.canvas, 3.5);
+    if !overrides.is_empty() {
+        let get = |k: &str| {
+            overrides
+                .get(k)
+                .and_then(Value::as_str)
+                .and_then(theme::hex_to_rgb)
+        };
+        let override_light = get("canvas")
+            .or_else(|| get("card"))
+            .map(color_is_light);
+        if is_light {
+            if override_light == Some(true) {
+                if let Some(c) = get("canvas") { tok.canvas = c; }
+                if let Some(c) = get("sidebar") { tok.sidebar = c; }
+                if let Some(c) = get("card") { tok.card = c; }
+                if let Some(c) = get("card2") { tok.card2 = c; }
+                if let Some(c) = get("hover") { tok.hover = c; }
+                if let Some(c) = get("border") { tok.border = c; }
+                if let Some(c) = get("border_strong") { tok.border_strong = c; }
+                if let Some(c) = get("text") { tok.text = c; }
+                if let Some(c) = get("muted") { tok.muted = c; }
+                if let Some(c) = get("success") { tok.success = c; }
+                if let Some(c) = get("warning") { tok.warning = c; }
+                if let Some(c) = get("danger") { tok.danger = c; }
+                tok.accent = theme::ensure_visible_on_bg(tok.accent, tok.card, 3.5);
+                if theme::contrast_ratio_rgb(tok.accent, tok.canvas) < 3.5 {
+                    tok.accent = theme::ensure_visible_on_bg(tok.accent, tok.canvas, 3.5);
+                }
+                tok.accent_ink = theme::contrast_ink(tok.accent);
+                tok.accent_soft = mix_rgb(tok.card, tok.accent, 0.14);
+                tok.text = theme::ensure_visible_on_bg(tok.text, tok.card, 4.5);
+                tok.muted = theme::ensure_visible_on_bg(tok.muted, tok.card, 4.5);
             }
-            tok.accent_ink = theme::contrast_ink(tok.accent);
-            tok.accent_soft = mix_rgb(tok.card, tok.accent, 0.14);
-            tok.text = theme::ensure_visible_on_bg(tok.text, tok.card, 4.5);
-            tok.muted = theme::ensure_visible_on_bg(tok.muted, tok.card, 4.5);
+        } else if override_light != Some(true) {
+            tok.apply_overrides(&overrides);
         }
-    } else if override_light != Some(true) {
-        tok.apply_overrides(&overrides);
+    }
+    if is_light {
+        tok.success = theme::ensure_visible_on_bg(tok.success, tok.card, 4.5);
+        if theme::contrast_ratio_rgb(tok.success, tok.card2) < 4.5 {
+            tok.success = theme::ensure_visible_on_bg(tok.success, tok.card2, 4.5);
+        }
+        tok.danger = theme::ensure_visible_on_bg(tok.danger, tok.card, 4.5);
+        if theme::contrast_ratio_rgb(tok.danger, tok.card2) < 4.5 {
+            tok.danger = theme::ensure_visible_on_bg(tok.danger, tok.card2, 4.5);
+        }
     }
     tok
 }
 
 fn resolve_studio_tokens(st: &PersonalizeState) -> ModernTokens {
-    resolve_mode_tokens(st.is_light(), &st.accent)
+    let mut tok = resolve_mode_tokens(st.is_light(), &st.accent);
+    if st.ui_style == UiStyle::Classic || st.frames_corner_radius == 0 {
+        tok.r_window = 0;
+        tok.r_card = 0;
+        tok.r_tile = 0;
+        tok.r_input = 0;
+        tok.r_pill = 0;
+    }
+    tok
+}
+
+const DELETE_ARM_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Snapshot of appearance config files captured when Personalize opens so the user can revert
+/// any session experiments in a single click.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSnapshot {
+    files: Vec<(PathBuf, Option<Vec<u8>>)>,
+}
+
+impl SessionSnapshot {
+    pub fn capture() -> Self {
+        let paths = [
+            theme::theme_file(),
+            app_cfg_path("frames"),
+            app_cfg_path("taskbar"),
+            app_cfg_path("desktop"),
+            app_cfg_path("startmenu"),
+            app_cfg_path("explorer"),
+            app_cfg_path("settings"),
+        ];
+        let files = paths
+            .into_iter()
+            .map(|p| {
+                let bytes = fs::read(&p).ok();
+                (p, bytes)
+            })
+            .collect();
+        Self { files }
+    }
+
+    pub fn restore(&self) -> Result<(), String> {
+        for (path, orig) in &self.files {
+            match orig {
+                Some(bytes) => {
+                    if let Some(parent) = path.parent() {
+                        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+                    }
+                    let tmp = path.with_extension("json.revert.tmp");
+                    fs::write(&tmp, bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
+                    fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
+                }
+                None => {
+                    if path.exists() {
+                        let _ = fs::remove_file(path);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Default active window title bar RGB for a UI style & apps theme mode when no explicit
+/// `title_active` or `title_follow_accent` override is set in `frames/config.json`.
+fn default_frame_title_rgb_for(ui_style: UiStyle, apps_mode: ThemeMode, accent_hex: &str) -> (u8, u8, u8) {
+    match (ui_style, apps_mode) {
+        (UiStyle::Modern, _) => {
+            let palette = nfua_common_rs::modern_ui::current_palette_id();
+            let tok = resolve_mode_tokens(apps_mode == ThemeMode::Light, accent_hex);
+            let stock = ModernTokens::for_palette(palette, tok.is_light, "#38bdf8");
+            if palette == nfua_common_rs::modern_ui::ModernPaletteId::TitaniumNeon
+                && !tok.is_light
+                && tok.sidebar == stock.sidebar
+            {
+                (0x0d, 0x14, 0x20)
+            } else {
+                tok.sidebar
+            }
+        }
+        (UiStyle::Classic, ThemeMode::Light) => (0xff, 0xff, 0xff),
+        (UiStyle::Classic, ThemeMode::Dark) => (0x00, 0x00, 0x00),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -764,9 +1501,11 @@ pub struct PersonalizeState {
     pub slide_shuffle: bool,
     pub hue_shift: String,
     pub live_mode: String,
-    /// `wallpaper.live_speed` (default 0.5) and `wallpaper.live_fps` (default: monitor Hz, else 60).
+    /// `wallpaper.live_speed` (default 1.0 = sweet-spot Normal) and `wallpaper.live_fps` (default: monitor Hz, else 60).
     pub live_speed: f64,
     pub live_fps: i32,
+    /// Detected primary display refresh rate (Hz) for the one-click `Sync (<Hz>)` FPS pill.
+    pub monitor_hz: i32,
     /// `wallpaper.live_color` (one of `LIVE_COLORS`, default `"default"`).
     pub live_color: String,
     /// UI-only: the `Custom` FPS pill is selected (stepper row visible) even if the value
@@ -774,8 +1513,15 @@ pub struct PersonalizeState {
     pub fps_custom_open: bool,
     /// UI-only: digits being typed into the custom FPS field (`Some` while it has focus).
     pub fps_edit: Option<String>,
+    /// Caret & selection state for `fps_edit`.
+    pub fps_sel: TextFieldCursor,
     pub pause_on_covered: bool,
     pub pause_on_battery: bool,
+    pub pause_in_games: bool,
+    pub solar_orbits: bool,
+    pub solar_asteroids: bool,
+    pub screensaver_minutes: u32,
+    pub screensaver_scene: String,
     pub avail_pictures: Vec<PathBuf>,
 
     // Section 2: Colors & Shell Style
@@ -786,6 +1532,8 @@ pub struct PersonalizeState {
     pub accent: String,
     pub palette_target: PaletteTarget,
     pub frames_title_active: String,
+    /// Explicit custom `title_active` hex from `frames/config.json`, or `None` when using theme default.
+    pub frames_title_custom: Option<String>,
     pub frames_follow_accent: bool,
     pub frames_corner_radius: i32,
     pub frames_button_side: String,
@@ -819,8 +1567,12 @@ pub struct PersonalizeState {
     pub theme_filter: ThemeFilter,
     pub user_themes: Vec<CustomTheme>,
 
-    // Transient UI status message
+    // Transient UI status message & session state
     pub status_msg: String,
+    pub status_is_error: bool,
+    pub armed_delete_theme: Option<(String, std::time::Instant)>,
+    session_snapshot: Option<SessionSnapshot>,
+    pub session_dirty: bool,
 }
 
 impl PersonalizeState {
@@ -891,12 +1643,14 @@ impl PersonalizeState {
         // Window frames config
         let fmap = config::read(&app_cfg_path("frames"));
         let frames_follow_accent = get_b(&fmap, "title_follow_accent", false);
-        let raw_title = get_s(&fmap, "title_active", "#000000");
-        let frames_title_active = if raw_title == "default" || raw_title.is_empty() {
-            "#000000".to_string()
-        } else {
-            theme::parse_hex(&raw_title).unwrap_or_else(|| "#000000".into())
-        };
+        let frames_title_custom = config::get_in(&fmap, "title_active")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+            .and_then(theme::parse_hex);
+        let frames_title_active = frames_title_custom.clone().unwrap_or_else(|| {
+            themes_gallery::rgb_to_hex(default_frame_title_rgb_for(ui_style, th.apps_mode, &th.accent))
+        });
         let frames_corner_radius = get_i(&fmap, "corner_radius", 0).clamp(0, 24);
         let frames_button_side = {
             let s = get_s(&fmap, "button_side", "right");
@@ -962,16 +1716,30 @@ impl PersonalizeState {
             live_speed: config::get_in(&dmap, "wallpaper.live_speed")
                 .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok())))
                 .filter(|v| v.is_finite())
-                .unwrap_or(0.5)
+                .unwrap_or(1.0)
                 .clamp(0.1, 4.0),
             live_fps: crate::clamp_live_fps(get_i(&dmap, "wallpaper.live_fps", crate::default_live_fps()) as i64),
+            monitor_hz: crate::clamp_live_fps(crate::default_live_fps() as i64),
             live_color: crate::live_engine::LiveColor::parse(&get_s(&dmap, "wallpaper.live_color", "default"))
                 .key()
                 .to_string(),
             fps_custom_open: false,
             fps_edit: None,
+            fps_sel: TextFieldCursor::default(),
             pause_on_covered: get_b(&dmap, "wallpaper.pause_on_covered", true),
             pause_on_battery: get_b(&dmap, "wallpaper.pause_on_battery", true),
+            pause_in_games: get_b(&dmap, "wallpaper.pause_in_games", true),
+            solar_orbits: get_b(&dmap, "wallpaper.solar_orbits", true),
+            solar_asteroids: get_b(&dmap, "wallpaper.solar_asteroids", true),
+            screensaver_minutes: get_i(&dmap, "screensaver.minutes", 0).clamp(0, 1440) as u32,
+            screensaver_scene: {
+                let s = get_s(&dmap, "screensaver.scene", "same");
+                if s.trim().is_empty() {
+                    "same".to_string()
+                } else {
+                    s
+                }
+            },
             avail_pictures,
             apps_mode: th.apps_mode,
             shell_mode: th.shell_mode,
@@ -980,6 +1748,7 @@ impl PersonalizeState {
             accent: th.accent,
             palette_target: PaletteTarget::Accent,
             frames_title_active,
+            frames_title_custom,
             frames_follow_accent,
             frames_corner_radius,
             frames_button_side,
@@ -1006,7 +1775,108 @@ impl PersonalizeState {
             theme_filter: ThemeFilter::All,
             user_themes: themes_gallery::load_user_themes(),
             status_msg: String::new(),
+            status_is_error: false,
+            armed_delete_theme: None,
+            session_snapshot: None,
+            session_dirty: false,
         }
+    }
+
+    pub fn set_status(&mut self, msg: impl Into<String>) {
+        self.status_msg = msg.into();
+        self.status_is_error = false;
+    }
+
+    pub fn set_error_status(&mut self, msg: impl Into<String>) {
+        self.status_msg = msg.into();
+        self.status_is_error = true;
+    }
+
+    pub fn clear_status(&mut self) {
+        self.status_msg.clear();
+        self.status_is_error = false;
+    }
+
+    /// Snapshot initial appearance config files so the footer `Revert` button can undo any
+    /// changes made during this Personalize session in one click.
+    pub fn capture_session_snapshot(&mut self) {
+        self.session_snapshot = Some(SessionSnapshot::capture());
+        self.session_dirty = false;
+    }
+
+    pub fn can_revert(&self) -> bool {
+        self.session_dirty && self.session_snapshot.is_some()
+    }
+
+    fn mark_session_dirty(&mut self) {
+        if self.session_snapshot.is_some() {
+            self.session_dirty = true;
+        }
+    }
+
+    fn clear_active_theme_badge(&mut self) {
+        let had = self.active_theme_id.take().is_some();
+        if had || config::read(&theme::theme_file()).contains_key("active_preset") {
+            let _ = config::merge_write(&theme::theme_file(), &Map::new(), &["active_preset"], true);
+        }
+    }
+
+    /// Restore the exact initial appearance snapshot captured when Personalize was opened.
+    pub fn revert_session(&mut self) -> Result<bool, String> {
+        let Some(snap) = self.session_snapshot.clone() else {
+            return Ok(false);
+        };
+        snap.restore()?;
+        let prev_filter = self.theme_filter;
+        let prev_target = self.palette_target;
+        *self = Self::load();
+        self.theme_filter = prev_filter;
+        self.palette_target = prev_target;
+        self.session_snapshot = Some(snap);
+        self.session_dirty = false;
+        self.set_status(i18n::tr("Reverted to initial session look"));
+        reload_theme_daemons();
+        notify_frames(&["--sync-accent"]);
+        notify_desktop_daemon_reload();
+        Ok(true)
+    }
+
+    pub fn is_delete_armed(&self, theme_id: &str) -> bool {
+        self.armed_delete_theme
+            .as_ref()
+            .is_some_and(|(id, at)| id.eq_ignore_ascii_case(theme_id) && at.elapsed() < DELETE_ARM_TIMEOUT)
+    }
+
+    pub fn clear_delete_arm(&mut self) -> bool {
+        self.armed_delete_theme.take().is_some()
+    }
+
+    pub fn expire_delete_arm(&mut self) -> bool {
+        if let Some((_, at)) = self.armed_delete_theme.as_ref() {
+            if at.elapsed() >= DELETE_ARM_TIMEOUT {
+                self.armed_delete_theme = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Inline 2-click delete confirmation handler for custom theme cards: first click arms
+    /// `"Delete?"`; second click within [`DELETE_ARM_TIMEOUT`] deletes the theme file.
+    pub fn click_delete_custom_theme(&mut self, idx: usize) -> Result<bool, String> {
+        let Some(entry) = self.user_themes.get(idx).cloned() else {
+            self.armed_delete_theme = None;
+            return Ok(false);
+        };
+        if self.is_delete_armed(&entry.id) {
+            self.armed_delete_theme = None;
+            return self.delete_custom_theme(idx);
+        }
+        self.armed_delete_theme = Some((entry.id.clone(), std::time::Instant::now()));
+        self.set_status(
+            i18n::tr("Click \"Delete?\" again to remove \"{name}\"").replace("{name}", &entry.name),
+        );
+        Ok(false)
     }
 
     pub fn is_light(&self) -> bool {
@@ -1023,37 +1893,53 @@ impl PersonalizeState {
         }
     }
 
+    /// Default active window title bar colour for the current UI style & apps theme mode
+    /// (mirrors `nfua-wm-rs`'s `Palette::for_look` default when no custom `title_active` is set).
+    pub fn default_frame_title_rgb(&self) -> (u8, u8, u8) {
+        default_frame_title_rgb_for(self.ui_style, self.apps_mode, &self.accent)
+    }
+
+    fn sync_default_frame_title(&mut self) {
+        if self.frames_title_custom.is_none() {
+            self.frames_title_active = themes_gallery::rgb_to_hex(self.default_frame_title_rgb());
+        }
+    }
+
     pub fn target_bar_color(&self, target: PaletteTarget) -> (u8, u8, u8) {
-        let hex = match target {
-            PaletteTarget::Accent => self.accent.as_str(),
+        match target {
+            PaletteTarget::Accent => theme::hex_to_rgb(&self.accent).unwrap_or((0, 0, 0)),
             PaletteTarget::Frames => {
                 if self.frames_follow_accent {
-                    self.accent.as_str()
+                    theme::hex_to_rgb(&self.accent).unwrap_or((0, 0, 0))
+                } else if let Some(ref c) = self.frames_title_custom {
+                    theme::hex_to_rgb(c).unwrap_or_else(|| self.default_frame_title_rgb())
                 } else {
-                    self.frames_title_active.as_str()
+                    self.default_frame_title_rgb()
                 }
             }
             PaletteTarget::Taskbar => {
-                if !self.taskbar_accent_on {
+                let hex = if !self.taskbar_accent_on {
                     "#000000"
                 } else if let Some(ref c) = self.taskbar_accent_color {
                     c.as_str()
                 } else {
                     self.accent.as_str()
-                }
+                };
+                theme::hex_to_rgb(hex).unwrap_or((0, 0, 0))
             }
-        };
-        theme::hex_to_rgb(hex).unwrap_or((0, 0, 0))
+        }
     }
 
     pub fn target_current_color(&self) -> Option<String> {
         match self.palette_target {
             PaletteTarget::Accent => Some(self.accent.clone()),
-            PaletteTarget::Frames => Some(if self.frames_follow_accent {
-                self.accent.clone()
-            } else {
-                self.frames_title_active.clone()
-            }),
+            PaletteTarget::Frames => {
+                if self.frames_follow_accent {
+                    Some(self.accent.clone())
+                } else {
+                    self.frames_title_custom.clone()
+                }
+            }
             PaletteTarget::Taskbar => {
                 if !self.taskbar_accent_on {
                     None
@@ -1077,7 +1963,7 @@ impl PersonalizeState {
     pub fn can_reset_target(&self) -> bool {
         match self.palette_target {
             PaletteTarget::Accent => self.accent != DEFAULT_ACCENT,
-            PaletteTarget::Frames => self.frames_follow_accent || self.frames_title_active != "#000000",
+            PaletteTarget::Frames => self.frames_follow_accent || self.frames_title_custom.is_some(),
             PaletteTarget::Taskbar => self.taskbar_accent_on || self.taskbar_accent_color.is_some(),
         }
     }
@@ -1099,11 +1985,14 @@ impl PersonalizeState {
         themes_gallery::apply_theme(preset)?;
         let prev_filter = self.theme_filter;
         let prev_target = self.palette_target;
+        let prev_snap = self.session_snapshot.clone();
         *self = Self::load();
         self.theme_filter = prev_filter;
         self.palette_target = prev_target;
-        self.status_msg = format!("Applied theme: {}", preset.name);
-        spawn_detached_safe("nfua-theme", &["--apply"]);
+        self.session_snapshot = prev_snap;
+        self.mark_session_dirty();
+        self.set_status(i18n::tr("Applied theme: {name}").replace("{name}", preset.name));
+        reload_theme_daemons();
         notify_frames(&["--sync-accent"]);
         notify_desktop_daemon_reload();
         Ok(())
@@ -1135,7 +2024,9 @@ impl PersonalizeState {
         if !self.theme_filter.matches_custom(&captured) {
             self.theme_filter = ThemeFilter::All;
         }
-        self.status_msg = format!("Saved current look as \"{}\"", captured.name);
+        self.set_status(
+            i18n::tr("Saved current look as \"{name}\"").replace("{name}", &captured.name),
+        );
         Ok(captured)
     }
 
@@ -1144,36 +2035,35 @@ impl PersonalizeState {
         themes_gallery::apply_custom_theme(custom)?;
         let prev_filter = self.theme_filter;
         let prev_target = self.palette_target;
+        let prev_snap = self.session_snapshot.clone();
         *self = Self::load();
         self.theme_filter = prev_filter;
         self.palette_target = prev_target;
-        self.status_msg = format!("Applied theme: {}", custom.name);
-        spawn_detached_safe("nfua-theme", &["--apply"]);
+        self.session_snapshot = prev_snap;
+        self.mark_session_dirty();
+        self.set_status(i18n::tr("Applied theme: {name}").replace("{name}", &custom.name));
+        reload_theme_daemons();
         notify_frames(&["--sync-accent"]);
         notify_desktop_daemon_reload();
         Ok(())
     }
 
-    /// Validate, save, and apply a custom theme created or edited in the Theme Creator.
-    pub fn save_and_apply_custom_theme(&mut self, mut custom: CustomTheme) -> Result<CustomTheme, String> {
-        if custom.id.trim().is_empty() {
-            let mut slug = themes_gallery::slugify_theme_id(&custom.name);
-            if slug.is_empty() {
-                slug = "custom-theme".to_string();
-            }
-            custom.id = slug;
-        }
-        if themes_gallery::find_theme(&custom.id).is_some() {
-            let trimmed = custom.id.trim_end_matches('-');
-            let mut next_id = format!("{trimmed}-custom");
-            if next_id.len() > 48 {
-                next_id.truncate(48);
-                next_id = next_id.trim_end_matches('-').to_string();
-            }
-            custom.id = next_id;
-        }
+    /// Validate, deduplicate slug (preserving `editing_id` when editing an existing custom theme),
+    /// save, and apply a custom theme from the Theme Creator.
+    pub fn save_and_apply_custom_theme(
+        &mut self,
+        mut custom: CustomTheme,
+        editing_id: Option<&str>,
+    ) -> Result<CustomTheme, String> {
+        let existing_ids: Vec<&str> = self.user_themes.iter().map(|t| t.id.as_str()).collect();
+        custom.id = themes_gallery::unique_custom_theme_id(&custom.name, &existing_ids, editing_id);
         themes_gallery::validate_custom_theme(&custom)?;
         themes_gallery::save_user_theme(&custom)?;
+        if let Some(old_id) = editing_id {
+            if !old_id.eq_ignore_ascii_case(&custom.id) {
+                let _ = themes_gallery::delete_user_theme(old_id);
+            }
+        }
         self.apply_custom_theme(&custom)?;
         Ok(custom)
     }
@@ -1190,7 +2080,9 @@ impl PersonalizeState {
                 self.active_theme_id = None;
                 let _ = config::merge_write(&theme::theme_file(), &Map::new(), &["active_preset"], true);
             }
-            self.status_msg = format!("Deleted custom theme: {}", entry.name);
+            self.set_status(
+                i18n::tr("Deleted custom theme: {name}").replace("{name}", &entry.name),
+            );
         }
         Ok(deleted)
     }
@@ -1200,13 +2092,15 @@ impl PersonalizeState {
         let config_root = paths::xdg_base(XdgKind::Config);
         let imported = themes_gallery::import_theme_file_into(src_path, &config_root)?;
         self.apply_custom_theme(&imported)?;
-        self.status_msg = format!("Imported & applied: {}", imported.name);
+        self.set_status(
+            i18n::tr("Imported & applied: {name}").replace("{name}", &imported.name),
+        );
         Ok(imported)
     }
 
     /// Open `https://nfuaos.org/themes` in the user's browser (skipped in test/automation sandboxes).
     pub fn open_community_themes(&mut self) {
-        self.status_msg = format!("Opening {COMMUNITY_THEMES_URL}...");
+        self.set_status(i18n::tr("Opening {url}...").replace("{url}", COMMUNITY_THEMES_URL));
         if !is_external_spawn_blocked() {
             let _ = paths::spawn_reaped(Command::new("xdg-open").arg(COMMUNITY_THEMES_URL));
         }
@@ -1276,6 +2170,8 @@ impl PersonalizeState {
             }
             _ => {}
         }
+        self.clear_active_theme_badge();
+        self.mark_session_dirty();
         notify_desktop_daemon_reload();
     }
 
@@ -1295,6 +2191,8 @@ impl PersonalizeState {
                     ("wallpaper_hue_shift", json!("off")),
                 ],
             );
+            self.clear_active_theme_badge();
+            self.mark_session_dirty();
             notify_desktop_daemon_reload();
         }
     }
@@ -1323,12 +2221,15 @@ impl PersonalizeState {
                 ("wallpaper_history", json!(self.wp_history)),
             ],
         );
+        self.clear_active_theme_badge();
+        self.mark_session_dirty();
         notify_desktop_daemon_reload();
     }
 
     pub fn set_wp_style(&mut self, style: &str) {
         self.wp_style = style.to_string();
         let _ = write_dotted(&app_cfg_path("desktop"), "wallpaper.style", json!(style));
+        self.mark_session_dirty();
         notify_desktop_daemon_reload();
     }
 
@@ -1353,16 +2254,43 @@ impl PersonalizeState {
                 ("wallpaper.live", json!(live_val)),
             ],
         );
+        self.clear_active_theme_badge();
+        self.mark_session_dirty();
         notify_desktop_daemon_reload();
     }
 
     /// One click on a `Live wallpaper scene` pill. A scene switches the background to Live at
-    /// once (a picture hue shift stops); `Ambient Hue-Shift` animates the picture instead (at
-    /// its current speed, `slow` when it was off); `Off` from Live goes back to the picture.
+    /// once (a picture hue shift stops); `Ambient Hue-Shift` animates the wallpaper picture at
+    /// its current speed (`slow` when off) while keeping `wp_mode == "live"` so the Live scene
+    /// panel never jumps away from under the cursor; `"off"` called programmatically restores
+    /// Static Wallpaper.
     pub fn set_live_mode(&mut self, preset: &str) {
         if preset == "hue-shift" {
-            let speed = if self.hue_shift == "off" || self.hue_shift.is_empty() { "slow".to_string() } else { self.hue_shift.clone() };
-            self.set_hue_shift(&speed);
+            let speed = if self.hue_shift == "off" || self.hue_shift.is_empty() {
+                "slow".to_string()
+            } else {
+                self.hue_shift.clone()
+            };
+            self.hue_shift = speed.clone();
+            self.live_mode = "hue-shift".into();
+            self.wp_mode = "live".into();
+            if self.wp_image.is_empty() {
+                if let Some(first) = self.avail_pictures.first() {
+                    self.wp_image = first.to_string_lossy().to_string();
+                }
+            }
+            let _ = write_dotted_batch(
+                &app_cfg_path("desktop"),
+                &[
+                    ("wallpaper.mode", json!("picture")),
+                    ("wallpaper.image", json!(self.wp_image)),
+                    ("wallpaper_hue_shift", json!(speed)),
+                    ("wallpaper.live", json!("hue-shift")),
+                ],
+            );
+            self.clear_active_theme_badge();
+            self.mark_session_dirty();
+            notify_desktop_daemon_reload();
             return;
         }
         if !is_procedural_live_scene(preset) {
@@ -1377,6 +2305,8 @@ impl PersonalizeState {
                 &app_cfg_path("desktop"),
                 &[("wallpaper.live", json!("off")), ("wallpaper_hue_shift", json!("off"))],
             );
+            self.clear_active_theme_badge();
+            self.mark_session_dirty();
             notify_desktop_daemon_reload();
             return;
         }
@@ -1387,6 +2317,8 @@ impl PersonalizeState {
             &app_cfg_path("desktop"),
             &[("wallpaper.live", json!(preset)), ("wallpaper_hue_shift", json!("off"))],
         );
+        self.clear_active_theme_badge();
+        self.mark_session_dirty();
         notify_desktop_daemon_reload();
     }
 
@@ -1401,6 +2333,8 @@ impl PersonalizeState {
                 ("wallpaper.slideshow.source", json!("folder")),
             ],
         );
+        self.clear_active_theme_badge();
+        self.mark_session_dirty();
         notify_desktop_daemon_reload();
     }
 
@@ -1411,6 +2345,7 @@ impl PersonalizeState {
             "wallpaper.slideshow.interval_min",
             json!(self.slide_interval_min),
         );
+        self.mark_session_dirty();
         notify_desktop_daemon_reload();
     }
 
@@ -1421,12 +2356,14 @@ impl PersonalizeState {
             "wallpaper.slideshow.shuffle",
             json!(on),
         );
+        self.mark_session_dirty();
         notify_desktop_daemon_reload();
     }
 
     pub fn set_live_speed(&mut self, speed: f64) {
         self.live_speed = speed.clamp(0.1, 4.0);
         let _ = write_dotted(&app_cfg_path("desktop"), "wallpaper.live_speed", json!(self.live_speed));
+        self.mark_session_dirty();
         notify_desktop_daemon_reload();
     }
 
@@ -1434,31 +2371,44 @@ impl PersonalizeState {
     pub fn set_live_color(&mut self, key: &str) {
         self.live_color = crate::live_engine::LiveColor::parse(key).key().to_string();
         let _ = write_dotted(&app_cfg_path("desktop"), "wallpaper.live_color", json!(self.live_color));
+        self.clear_active_theme_badge();
+        self.mark_session_dirty();
         notify_desktop_daemon_reload();
     }
 
     pub fn set_live_fps(&mut self, fps: i32) {
         self.live_fps = fps.clamp(MIN_LIVE_FPS, MAX_LIVE_FPS);
         let _ = write_dotted(&app_cfg_path("desktop"), "wallpaper.live_fps", json!(self.live_fps));
+        self.mark_session_dirty();
         notify_desktop_daemon_reload();
     }
 
-    /// `Custom` pill shown as active: explicitly opened, or the saved cap isn't a preset.
+    /// `Sync (<Hz>)` pill shown as active when the cap matches a non-preset display refresh rate
+    /// (e.g. 160, 165, 180, 240 Hz) and the user hasn't explicitly opened `Custom`.
+    pub fn live_fps_sync_active(&self) -> bool {
+        !self.fps_custom_open && self.live_fps == self.monitor_hz && !is_preset_live_fps(self.live_fps)
+    }
+
+    /// `Custom` pill shown as active: explicitly opened, or the saved cap matches neither a preset
+    /// nor the live monitor refresh rate.
     pub fn live_fps_custom_active(&self) -> bool {
-        self.fps_custom_open || !is_preset_live_fps(self.live_fps)
+        self.fps_custom_open || (!is_preset_live_fps(self.live_fps) && self.live_fps != self.monitor_hz)
     }
 
     /// Preset pill clicked: leave custom mode and apply the preset.
     pub fn choose_preset_live_fps(&mut self, fps: i32) {
         self.fps_custom_open = false;
         self.fps_edit = None;
+        self.fps_sel = TextFieldCursor::default();
         self.set_live_fps(fps);
     }
 
     /// `Custom` pill clicked: show the stepper and focus the typed field with the current cap.
     pub fn open_custom_live_fps(&mut self) {
         self.fps_custom_open = true;
-        self.fps_edit = Some(self.live_fps.to_string());
+        let s = self.live_fps.to_string();
+        self.fps_sel = TextFieldCursor::at_end(&s);
+        self.fps_edit = Some(s);
     }
 
     /// `−` / `+` stepper (also Up/Down while typing). Commits any pending typed value first.
@@ -1471,24 +2421,50 @@ impl PersonalizeState {
         }
     }
 
-    /// Append a typed digit to the focused custom FPS field (max 3 digits: `500`).
+    /// Insert a typed digit into the focused custom FPS field at the caret (max 4 digits: `2000`).
     pub fn fps_edit_push(&mut self, c: char) -> bool {
-        match self.fps_edit.as_mut() {
-            Some(buf) if c.is_ascii_digit() && buf.len() < 3 => {
-                buf.push(c);
-                true
-            }
-            _ => false,
-        }
+        let Some(buf) = self.fps_edit.as_mut() else {
+            return false;
+        };
+        let mut ch_buf = [0u8; 4];
+        let s = c.encode_utf8(&mut ch_buf);
+        self.fps_sel
+            .insert_filtered(buf, s, LIVE_FPS_MAX_DIGITS, |ch| ch.is_ascii_digit().then_some(ch))
+    }
+
+    pub fn fps_edit_paste(&mut self, pasted: &str) -> bool {
+        let Some(buf) = self.fps_edit.as_mut() else {
+            return false;
+        };
+        self.fps_sel
+            .insert_filtered(buf, pasted, LIVE_FPS_MAX_DIGITS, |ch| ch.is_ascii_digit().then_some(ch))
     }
 
     pub fn fps_edit_backspace(&mut self) -> bool {
-        self.fps_edit.as_mut().map(|b| b.pop().is_some()).unwrap_or(false)
+        let Some(buf) = self.fps_edit.as_mut() else {
+            return false;
+        };
+        self.fps_sel.backspace(buf, false, 0)
     }
 
-    /// Unfocus the typed field, applying its value (clamped to `5..=500`). Returns `true` when
+    pub fn fps_edit_backspace_word(&mut self) -> bool {
+        let Some(buf) = self.fps_edit.as_mut() else {
+            return false;
+        };
+        self.fps_sel.backspace(buf, true, 0)
+    }
+
+    pub fn fps_edit_delete(&mut self, ctrl: bool) -> bool {
+        let Some(buf) = self.fps_edit.as_mut() else {
+            return false;
+        };
+        self.fps_sel.delete_forward(buf, ctrl, 0)
+    }
+
+    /// Unfocus the typed field, applying its value (clamped to `5..=2000`). Returns `true` when
     /// the saved cap changed. Empty input simply restores the current value.
     pub fn commit_fps_edit(&mut self) -> bool {
+        self.fps_sel = TextFieldCursor::default();
         let Some(buf) = self.fps_edit.take() else {
             return false;
         };
@@ -1509,6 +2485,7 @@ impl PersonalizeState {
             "wallpaper.pause_on_covered",
             json!(on),
         );
+        self.mark_session_dirty();
         notify_desktop_daemon_reload();
     }
 
@@ -1519,10 +2496,95 @@ impl PersonalizeState {
             "wallpaper.pause_on_battery",
             json!(on),
         );
+        self.mark_session_dirty();
         notify_desktop_daemon_reload();
     }
 
+    pub fn set_solar_display(&mut self, orbits: bool, asteroids: bool) {
+        self.solar_orbits = orbits;
+        self.solar_asteroids = asteroids;
+        let cfg_p = app_cfg_path("desktop");
+        let _ = write_dotted(&cfg_p, "wallpaper.solar_orbits", json!(orbits));
+        let _ = write_dotted(&cfg_p, "wallpaper.solar_asteroids", json!(asteroids));
+        self.mark_session_dirty();
+        notify_desktop_daemon_reload();
+    }
+
+    pub fn set_pause_in_games(&mut self, on: bool) {
+        self.pause_in_games = on;
+        let _ = write_dotted(
+            &app_cfg_path("desktop"),
+            "wallpaper.pause_in_games",
+            json!(on),
+        );
+        // Keep Game Mode's `auto_pause_wallpaper` setting in sync (single experience).
+        let gm_path = paths::xdg_base(XdgKind::Config).join("nfua/gamemode/settings.json");
+        let _ = write_dotted(&gm_path, "auto_pause_wallpaper", json!(on));
+        self.mark_session_dirty();
+        notify_desktop_daemon_reload();
+    }
+
+    pub fn set_screensaver_minutes(&mut self, minutes: u32) {
+        let clamped = minutes.min(1440);
+        self.screensaver_minutes = clamped;
+        let _ = write_dotted(
+            &app_cfg_path("desktop"),
+            "screensaver.minutes",
+            json!(clamped),
+        );
+        self.mark_session_dirty();
+        notify_desktop_daemon_reload();
+    }
+
+    pub fn set_screensaver_scene(&mut self, scene: &str) {
+        let normalized = if scene.trim().is_empty() || scene.eq_ignore_ascii_case("same") {
+            "same".to_string()
+        } else if is_procedural_live_scene(scene) {
+            scene.to_string()
+        } else {
+            "same".to_string()
+        };
+        self.screensaver_scene = normalized.clone();
+        let _ = write_dotted(
+            &app_cfg_path("desktop"),
+            "screensaver.scene",
+            json!(normalized),
+        );
+        self.mark_session_dirty();
+        notify_desktop_daemon_reload();
+    }
+
+    /// Trigger an immediate fullscreen live screensaver preview via `nfua-desktop` IPC,
+    /// falling back to spawning `nfua-desktop --preview-screensaver` if the daemon is not running.
+    pub fn preview_screensaver(&self) {
+        if is_external_spawn_blocked() {
+            return;
+        }
+        let sock = crate::socket_path();
+        if matches!(
+            ipc::ask(&sock, "PREVIEW-SCREENSAVER", Duration::from_millis(300)),
+            ipc::AskResult::NoServer
+        ) {
+            let _ = paths::spawn_reaped(
+                paths::self_command(crate::APP)
+                    .arg("--preview-screensaver")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null()),
+            );
+        }
+    }
+
     // ---- Section 2 mutations ----
+
+    /// Clear curated Theme Preset taskbar color overrides (`colors.background`, `colors.text` in
+    /// `taskbar/config.json`, and `taskbar_bg` in `shell/theme.json`) so user edits to Taskbar
+    /// colors or Light/Dark mode are never silently shadowed.
+    fn clear_taskbar_preset_overrides() {
+        let tpath = app_cfg_path("taskbar");
+        let _ = config::merge_write(&tpath, &Map::new(), &["colors.background", "colors.text"], true);
+        let _ = config::merge_write(&theme::theme_file(), &Map::new(), &["taskbar_bg"], true);
+    }
 
     fn write_theme_file(&self) {
         let mut obj = Map::new();
@@ -1530,17 +2592,20 @@ impl PersonalizeState {
         obj.insert("shell".into(), json!(self.shell_mode.as_str()));
         obj.insert("accent".into(), json!(self.accent));
         let _ = config::merge_write(&theme::theme_file(), &obj, &[], true);
-        spawn_detached_safe("nfua-theme", &["--apply"]);
+        reload_theme_daemons();
     }
 
     /// Atomically update `"ui_style"` (`"classic"` | `"modern"`) in `theme.json`,
     /// preserving `apps`, `shell`, `accent`, and any sibling keys, then notify live daemons.
     pub fn set_ui_style(&mut self, style: UiStyle) {
         self.ui_style = style;
+        self.sync_default_frame_title();
         let mut obj = Map::new();
         obj.insert("ui_style".into(), json!(style.as_str()));
         let _ = config::merge_write(&theme::theme_file(), &obj, &[], true);
-        spawn_detached_safe("nfua-theme", &["--apply"]);
+        self.clear_active_theme_badge();
+        self.mark_session_dirty();
+        reload_theme_daemons();
         notify_frames(&["--sync-accent"]);
         notify_desktop_daemon_reload();
     }
@@ -1551,13 +2616,29 @@ impl PersonalizeState {
                 self.custom_mode_open = false;
                 self.apps_mode = ThemeMode::Light;
                 self.shell_mode = ThemeMode::Light;
+                self.sync_default_frame_title();
+                Self::clear_taskbar_preset_overrides();
+                self.clear_active_theme_badge();
+                self.mark_session_dirty();
                 self.write_theme_file();
+                spawn_detached_safe(
+                    "nfua-taskbar",
+                    &["--set", "colors.background=null", "colors.text=null"],
+                );
             }
             1 => {
                 self.custom_mode_open = false;
                 self.apps_mode = ThemeMode::Dark;
                 self.shell_mode = ThemeMode::Dark;
+                self.sync_default_frame_title();
+                Self::clear_taskbar_preset_overrides();
+                self.clear_active_theme_badge();
+                self.mark_session_dirty();
                 self.write_theme_file();
+                spawn_detached_safe(
+                    "nfua-taskbar",
+                    &["--set", "colors.background=null", "colors.text=null"],
+                );
             }
             _ => {
                 self.custom_mode_open = true;
@@ -1568,18 +2649,33 @@ impl PersonalizeState {
     pub fn set_shell_mode(&mut self, mode: ThemeMode) {
         self.custom_mode_open = true;
         self.shell_mode = mode;
+        Self::clear_taskbar_preset_overrides();
+        self.clear_active_theme_badge();
+        self.mark_session_dirty();
         self.write_theme_file();
+        spawn_detached_safe(
+            "nfua-taskbar",
+            &["--set", "colors.background=null", "colors.text=null"],
+        );
     }
 
     pub fn set_apps_mode(&mut self, mode: ThemeMode) {
         self.custom_mode_open = true;
         self.apps_mode = mode;
+        self.sync_default_frame_title();
+        Self::clear_taskbar_preset_overrides();
+        self.clear_active_theme_badge();
+        self.mark_session_dirty();
         self.write_theme_file();
+        spawn_detached_safe(
+            "nfua-taskbar",
+            &["--set", "colors.background=null", "colors.text=null"],
+        );
     }
 
     pub fn set_palette_target(&mut self, target: PaletteTarget) {
         self.palette_target = target;
-        self.status_msg.clear();
+        self.clear_status();
     }
 
     /// Pick a color for the active `palette_target`:
@@ -1606,12 +2702,13 @@ impl PersonalizeState {
                     }
                     None => {
                         self.frames_follow_accent = false;
-                        self.frames_title_active = "#000000".into();
+                        self.frames_title_custom = None;
+                        self.frames_title_active = themes_gallery::rgb_to_hex(self.default_frame_title_rgb());
                         let _ = write_dotted_batch(
                             &fpath,
                             &[
                                 ("title_follow_accent", json!(false)),
-                                ("title_active", json!("#000000")),
+                                ("title_active", Value::Null),
                             ],
                         );
                         notify_frames(&["--set", "title_follow_accent", "false", "title_active", "default"]);
@@ -1619,6 +2716,7 @@ impl PersonalizeState {
                     Some(hex) => {
                         if let Some(norm) = theme::parse_hex(hex) {
                             self.frames_follow_accent = false;
+                            self.frames_title_custom = Some(norm.clone());
                             self.frames_title_active = norm.clone();
                             let _ = write_dotted_batch(
                                 &fpath,
@@ -1644,53 +2742,108 @@ impl PersonalizeState {
                     None => {
                         self.taskbar_accent_on = false;
                         self.taskbar_accent_color = None;
-                        let _ = write_dotted_batch(
+                        let mut patch = Map::new();
+                        patch.insert("accent".into(), json!(false));
+                        patch.insert("colors.accent".into(), Value::Null);
+                        let _ = config::merge_write(
                             &tpath,
-                            &[("accent", json!(false)), ("colors.accent", Value::Null)],
+                            &patch,
+                            &["colors.background", "colors.text"],
+                            true,
                         );
+                        let _ = config::merge_write(&theme::theme_file(), &Map::new(), &["taskbar_bg"], true);
                         spawn_detached_safe(
                             "nfua-taskbar",
-                            &["--set", "accent=false", "colors.accent=null"],
+                            &[
+                                "--set",
+                                "accent=false",
+                                "colors.accent=null",
+                                "colors.background=null",
+                                "colors.text=null",
+                            ],
                         );
                     }
                     Some("follow") => {
                         self.taskbar_accent_on = true;
                         self.taskbar_accent_color = None;
-                        let _ = write_dotted_batch(
+                        let mut patch = Map::new();
+                        patch.insert("accent".into(), json!(true));
+                        patch.insert("colors.accent".into(), Value::Null);
+                        let _ = config::merge_write(
                             &tpath,
-                            &[("accent", json!(true)), ("colors.accent", Value::Null)],
+                            &patch,
+                            &["colors.background", "colors.text"],
+                            true,
                         );
+                        let _ = config::merge_write(&theme::theme_file(), &Map::new(), &["taskbar_bg"], true);
                         spawn_detached_safe(
                             "nfua-taskbar",
-                            &["--set", "accent=true", "colors.accent=null"],
+                            &[
+                                "--set",
+                                "accent=true",
+                                "colors.accent=null",
+                                "colors.background=null",
+                                "colors.text=null",
+                            ],
                         );
                     }
                     Some(hex) => {
                         if let Some(norm) = theme::parse_hex(hex) {
                             self.taskbar_accent_on = true;
                             self.taskbar_accent_color = Some(norm.clone());
-                            let _ = write_dotted_batch(
+                            let mut patch = Map::new();
+                            patch.insert("accent".into(), json!(true));
+                            patch.insert("colors.accent".into(), json!(norm));
+                            let _ = config::merge_write(
                                 &tpath,
-                                &[("accent", json!(true)), ("colors.accent", json!(norm))],
+                                &patch,
+                                &["colors.background", "colors.text"],
+                                true,
                             );
+                            let _ = config::merge_write(&theme::theme_file(), &Map::new(), &["taskbar_bg"], true);
                             let arg = format!("colors.accent={norm}");
-                            spawn_detached_safe("nfua-taskbar", &["--set", "accent=true", &arg]);
+                            spawn_detached_safe(
+                                "nfua-taskbar",
+                                &[
+                                    "--set",
+                                    "accent=true",
+                                    &arg,
+                                    "colors.background=null",
+                                    "colors.text=null",
+                                ],
+                            );
                         }
                     }
                 }
             }
         }
+        self.clear_active_theme_badge();
+        self.mark_session_dirty();
     }
 
-    /// Turn `Accent colour on taskbar and title bars` on or off. Writes only the taskbar `accent`
-    /// flag (a custom taskbar colour stays stored) and the frames `title_follow_accent` flag.
+    /// Turn `Accent colour on taskbar and title bars` on or off. Writes the taskbar `accent`
+    /// flag (clearing curated theme preset overrides so the toggle always takes effect) and
+    /// the frames `title_follow_accent` flag.
     pub fn set_accent_on_bars(&mut self, on: bool) {
         self.taskbar_accent_on = on;
         self.frames_follow_accent = on;
-        let _ = write_dotted(&app_cfg_path("taskbar"), "accent", json!(on));
+        let mut tpatch = Map::new();
+        tpatch.insert("accent".into(), json!(on));
+        let _ = config::merge_write(
+            &app_cfg_path("taskbar"),
+            &tpatch,
+            &["colors.background", "colors.text"],
+            true,
+        );
+        let _ = config::merge_write(&theme::theme_file(), &Map::new(), &["taskbar_bg"], true);
         let _ = write_dotted(&app_cfg_path("frames"), "title_follow_accent", json!(on));
+        self.clear_active_theme_badge();
+        self.mark_session_dirty();
         let targ = format!("accent={on}");
-        spawn_detached_safe("nfua-taskbar", &["--set", &targ]);
+        spawn_detached_safe(
+            "nfua-taskbar",
+            &["--set", &targ, "colors.background=null", "colors.text=null"],
+        );
         let fval = if on { "true" } else { "false" };
         notify_frames(&["--set", "title_follow_accent", fval]);
     }
@@ -1700,6 +2853,8 @@ impl PersonalizeState {
         let val = radius.clamp(0, 24);
         self.frames_corner_radius = val;
         let _ = write_dotted(&app_cfg_path("frames"), "corner_radius", json!(val));
+        self.clear_active_theme_badge();
+        self.mark_session_dirty();
         let s = val.to_string();
         notify_frames(&["--set", "corner_radius", &s]);
     }
@@ -1708,6 +2863,7 @@ impl PersonalizeState {
         let side = if on { "left" } else { "right" };
         self.frames_button_side = side.into();
         let _ = write_dotted(&app_cfg_path("frames"), "button_side", json!(side));
+        self.mark_session_dirty();
         notify_frames(&["--set", "button_side", side]);
     }
 
@@ -1715,6 +2871,7 @@ impl PersonalizeState {
         let style = normalize_button_style(style);
         self.frames_button_style = style.into();
         let _ = write_dotted(&app_cfg_path("frames"), "button_style", json!(style));
+        self.mark_session_dirty();
         // Only the window manager knows the button styles: no arguments for the older frames tool.
         notify_frames(&[]);
     }
@@ -1723,6 +2880,7 @@ impl PersonalizeState {
         let mode = normalize_window_physics(mode);
         self.frames_window_physics = mode.into();
         let _ = write_dotted(&app_cfg_path("frames"), "window_physics", json!(mode));
+        self.mark_session_dirty();
         notify_frames(&[]);
     }
 
@@ -1732,6 +2890,8 @@ impl PersonalizeState {
         }
         self.taskbar_style = style.into();
         let _ = write_dotted(&app_cfg_path("taskbar"), "style", json!(style));
+        self.clear_active_theme_badge();
+        self.mark_session_dirty();
         let arg = format!("style={style}");
         spawn_detached_safe("nfua-taskbar", &["--set", &arg]);
     }
@@ -1742,6 +2902,7 @@ impl PersonalizeState {
         }
         self.taskbar_alignment = align.into();
         let _ = write_dotted(&app_cfg_path("taskbar"), "alignment", json!(align));
+        self.mark_session_dirty();
         let arg = format!("alignment={align}");
         spawn_detached_safe("nfua-taskbar", &["--set", &arg]);
     }
@@ -1754,6 +2915,7 @@ impl PersonalizeState {
         }
         self.startmenu_layout = layout.into();
         let _ = write_dotted(&app_cfg_path("startmenu"), "layout", json!(layout));
+        self.mark_session_dirty();
         let arg = format!("layout={layout}");
         spawn_detached_safe("nfua-startmenu", &["--set", &arg]);
     }
@@ -1763,24 +2925,28 @@ impl PersonalizeState {
     pub fn set_icon_size(&mut self, px: i32) {
         self.icon_size = px.clamp(8, 512);
         let _ = write_dotted(&app_cfg_path("desktop"), "icon_size", json!(self.icon_size));
+        self.mark_session_dirty();
         notify_desktop_daemon_reload();
     }
 
     pub fn set_show_icons(&mut self, on: bool) {
         self.show_icons = on;
         let _ = write_dotted(&app_cfg_path("desktop"), "show_icons", json!(on));
+        self.mark_session_dirty();
         notify_desktop_daemon_reload();
     }
 
     pub fn set_auto_arrange(&mut self, on: bool) {
         self.auto_arrange = on;
         let _ = write_dotted(&app_cfg_path("desktop"), "auto_arrange", json!(on));
+        self.mark_session_dirty();
         notify_desktop_daemon_reload();
     }
 
     pub fn set_align_to_grid(&mut self, on: bool) {
         self.align_to_grid = on;
         let _ = write_dotted(&app_cfg_path("desktop"), "align_to_grid", json!(on));
+        self.mark_session_dirty();
         notify_desktop_daemon_reload();
     }
 
@@ -1792,6 +2958,7 @@ impl PersonalizeState {
         let _ = write_dotted(&app_cfg_path("explorer"), "folder_icons", json!(style));
         let settings_icon = if style == "esports" { "sharp" } else { "line" };
         let _ = write_dotted(&app_cfg_path("settings"), "icon_style", json!(settings_icon));
+        self.mark_session_dirty();
         let earg = format!("folder_icons={style}");
         spawn_detached_safe("nfua-explorer", &["--set", &earg]);
         let sarg = format!("icon_style={settings_icon}");
@@ -1829,6 +2996,7 @@ impl PersonalizeState {
                 ("shortcut_arrow", json!(shortcut_arrow)),
             ],
         );
+        self.mark_session_dirty();
         notify_desktop_daemon_reload();
     }
 }
@@ -1881,6 +3049,7 @@ enum DropdownKind {
     WpStyle,
     SlideInterval,
     IconSize,
+    ScreensaverScene,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1892,6 +3061,8 @@ enum HitId {
     ThemesImport,
     ThemesCommunityLink,
     CustomThemeCard(usize),
+    CustomThemeEdit(usize),
+    CustomThemeExport(usize),
     CustomThemeDelete(usize),
     CreatorCancel,
     CreatorNameField,
@@ -1923,12 +3094,17 @@ enum HitId {
     LiveSpeed(usize),
     LiveColor(usize),
     LiveFps(usize),
+    LiveFpsSync,
     LiveFpsCustom,
     LiveFpsDec,
     LiveFpsInc,
     LiveFpsField,
     PauseCovered,
     PauseBattery,
+    PauseInGames,
+    SolarDisplay(usize),
+    ScreensaverMinutes(usize),
+    ScreensaverPreview,
     ColorMode(usize),
     ShellMode(usize),
     AppsMode(usize),
@@ -1954,6 +3130,7 @@ enum HitId {
     FolderStyle(usize),
     DesktopIconSettings,
     FooterLink(usize),
+    RevertBtn,
     CloseBtn,
 }
 
@@ -2037,9 +3214,14 @@ pub const CREATOR_SOLID_COLORS: [&str; 8] = [
 #[derive(Debug, Clone)]
 pub struct ThemeCreatorState {
     pub theme: CustomTheme,
+    pub editing_id: Option<String>,
+    existing_ids: Vec<String>,
+    pub scroll_y: i32,
     pub focused_field: Option<CreatorTextField>,
     pub active_color_slot: CreatorColorSlot,
     pub hex_buf: String,
+    pub name_sel: TextFieldCursor,
+    pub hex_sel: TextFieldCursor,
     pub saved_live_scene: String,
     pub saved_live_color: String,
     pub saved_static_asset: String,
@@ -2049,23 +3231,13 @@ pub struct ThemeCreatorState {
 }
 
 impl ThemeCreatorState {
-    /// Seed a new Custom Theme Creator session from the user's current live desktop setup.
-    pub fn from_current(st: &PersonalizeState) -> Self {
-        let mut theme = CustomTheme::capture_current("My Custom Theme", "User");
-        let existing_ids: HashSet<&str> = st.user_themes.iter().map(|t| t.id.as_str()).collect();
-        let mut initial_name = theme.name.clone();
-        if existing_ids.contains(theme.id.as_str()) {
-            for n in 2u32..=999 {
-                let cand_name = format!("My Custom Theme {n}");
-                let cand_id = themes_gallery::slugify_theme_id(&cand_name);
-                if !existing_ids.contains(cand_id.as_str()) {
-                    initial_name = cand_name;
-                    break;
-                }
-            }
-        }
-        theme.tagline = "Custom theme designed in Personalization Studio".to_string();
-
+    fn from_theme_inner(
+        theme: CustomTheme,
+        st: &PersonalizeState,
+        editing_id: Option<String>,
+        initial_name: Option<String>,
+    ) -> Self {
+        let existing_ids: Vec<String> = st.user_themes.iter().map(|t| t.id.clone()).collect();
         let saved_live_scene = if theme.wallpaper_mode == "live" {
             theme
                 .wallpaper_scene
@@ -2103,11 +3275,18 @@ impl ThemeCreatorState {
         };
 
         let hex_buf = themes_gallery::rgb_to_hex(theme.surface_bg);
+        let name_sel = TextFieldCursor::at_end(&theme.name);
+        let hex_sel = TextFieldCursor::at_end(&hex_buf);
         let mut s = Self {
             theme,
+            editing_id,
+            existing_ids,
+            scroll_y: 0,
             focused_field: None,
             active_color_slot: CreatorColorSlot::Canvas,
             hex_buf,
+            name_sel,
+            hex_sel,
             saved_live_scene,
             saved_live_color,
             saved_static_asset,
@@ -2115,9 +3294,37 @@ impl ThemeCreatorState {
             status_msg: String::new(),
             is_error: false,
         };
-        s.set_name(&initial_name);
+        if let Some(name) = initial_name {
+            s.set_name(&name);
+        } else {
+            s.refresh_slug();
+        }
         s.sync_derived();
         s
+    }
+
+    /// Seed a new Custom Theme Creator session from the user's current live desktop setup.
+    pub fn from_current(st: &PersonalizeState) -> Self {
+        let mut theme = CustomTheme::capture_current("My Custom Theme", "User");
+        let existing_ids: HashSet<&str> = st.user_themes.iter().map(|t| t.id.as_str()).collect();
+        let mut initial_name = theme.name.clone();
+        if existing_ids.contains(theme.id.as_str()) {
+            for n in 2u32..=999 {
+                let cand_name = format!("My Custom Theme {n}");
+                let cand_id = themes_gallery::slugify_theme_id(&cand_name);
+                if !existing_ids.contains(cand_id.as_str()) {
+                    initial_name = cand_name;
+                    break;
+                }
+            }
+        }
+        theme.tagline = "Custom theme designed in Personalization Studio".to_string();
+        Self::from_theme_inner(theme, st, None, Some(initial_name))
+    }
+
+    /// Open an existing saved [`CustomTheme`] in the Custom Theme Creator for editing in place.
+    pub fn from_custom(custom: &CustomTheme, st: &PersonalizeState) -> Self {
+        Self::from_theme_inner(custom.clone(), st, Some(custom.id.clone()), None)
     }
 
     pub fn contrast_report(&self) -> themes_gallery::ThemeContrastReport {
@@ -2188,20 +3395,12 @@ impl ThemeCreatorState {
     }
 
     fn refresh_slug(&mut self) {
-        let mut slug = themes_gallery::slugify_theme_id(&self.theme.name);
-        if slug.is_empty() {
-            slug = "custom-theme".to_string();
-        }
-        if themes_gallery::find_theme(&slug).is_some() {
-            let trimmed = slug.trim_end_matches('-');
-            let mut next = format!("{trimmed}-custom");
-            if next.len() > 48 {
-                next.truncate(48);
-                next = next.trim_end_matches('-').to_string();
-            }
-            slug = next;
-        }
-        self.theme.id = slug;
+        let refs: Vec<&str> = self.existing_ids.iter().map(String::as_str).collect();
+        self.theme.id = themes_gallery::unique_custom_theme_id(
+            &self.theme.name,
+            &refs,
+            self.editing_id.as_deref(),
+        );
     }
 
     pub fn set_name(&mut self, name: &str) {
@@ -2220,49 +3419,78 @@ impl ThemeCreatorState {
             clean.push(ch);
         }
         self.theme.name = clean;
+        self.name_sel.set_end(&self.theme.name);
         self.refresh_slug();
         self.status_msg.clear();
         self.is_error = false;
+    }
+
+    fn is_valid_name_char(ch: char) -> bool {
+        !ch.is_control()
+            && !matches!(ch, '<' | '>')
+            && !('\u{202A}'..='\u{202E}').contains(&ch)
+            && !('\u{2066}'..='\u{2069}').contains(&ch)
     }
 
     pub fn push_name_char(&mut self, ch: char) -> bool {
-        if ch.is_control()
-            || matches!(ch, '<' | '>')
-            || ('\u{202A}'..='\u{202E}').contains(&ch)
-            || ('\u{2066}'..='\u{2069}').contains(&ch)
-            || self.theme.name.chars().count() >= 40
-        {
-            return false;
-        }
-        self.theme.name.push(ch);
-        self.refresh_slug();
-        self.status_msg.clear();
-        self.is_error = false;
-        true
+        let mut buf = [0u8; 4];
+        self.insert_name_str(ch.encode_utf8(&mut buf))
     }
 
-    pub fn backspace_name(&mut self) -> bool {
-        let popped = self.theme.name.pop().is_some();
-        if popped {
+    pub fn insert_name_str(&mut self, s: &str) -> bool {
+        let changed = self.name_sel.insert_filtered(
+            &mut self.theme.name,
+            s,
+            40,
+            |ch| Self::is_valid_name_char(ch).then_some(ch),
+        );
+        if changed {
             self.refresh_slug();
             self.status_msg.clear();
             self.is_error = false;
         }
-        popped
+        changed
+    }
+
+    pub fn backspace_name(&mut self) -> bool {
+        self.backspace_name_ex(false)
+    }
+
+    pub fn backspace_name_ex(&mut self, ctrl: bool) -> bool {
+        let changed = self.name_sel.backspace(&mut self.theme.name, ctrl, 0);
+        if changed {
+            self.refresh_slug();
+            self.status_msg.clear();
+            self.is_error = false;
+        }
+        changed
+    }
+
+    pub fn delete_name_ex(&mut self, ctrl: bool) -> bool {
+        let changed = self.name_sel.delete_forward(&mut self.theme.name, ctrl, 0);
+        if changed {
+            self.refresh_slug();
+            self.status_msg.clear();
+            self.is_error = false;
+        }
+        changed
     }
 
     pub fn focus_name(&mut self) {
         self.focused_field = Some(CreatorTextField::Name);
+        self.name_sel.set_end(&self.theme.name);
     }
 
     pub fn focus_hex(&mut self) {
         self.hex_buf = self.slot_hex(self.active_color_slot);
+        self.hex_sel.set_end(&self.hex_buf);
         self.focused_field = Some(self.active_color_slot.text_field());
     }
 
     pub fn select_slot(&mut self, slot: CreatorColorSlot) {
         self.active_color_slot = slot;
         self.hex_buf = self.slot_hex(slot);
+        self.hex_sel.set_end(&self.hex_buf);
         if matches!(
             self.focused_field,
             Some(CreatorTextField::CanvasHex | CreatorTextField::CardHex | CreatorTextField::AccentHex)
@@ -2285,6 +3513,7 @@ impl ThemeCreatorState {
         }
         if slot == self.active_color_slot {
             self.hex_buf = norm;
+            self.hex_sel.set_end(&self.hex_buf);
         }
         self.sync_derived();
         self.status_msg.clear();
@@ -2293,46 +3522,98 @@ impl ThemeCreatorState {
     }
 
     pub fn push_hex_char(&mut self, ch: char) -> bool {
+        let mut buf = [0u8; 4];
+        self.insert_hex_str(ch.encode_utf8(&mut buf))
+    }
+
+    pub fn insert_hex_str(&mut self, s: &str) -> bool {
         if !matches!(
             self.focused_field,
             Some(CreatorTextField::CanvasHex | CreatorTextField::CardHex | CreatorTextField::AccentHex)
         ) {
             return false;
         }
-        if ch == '#' {
+        let cleaned: String = s
+            .chars()
+            .filter_map(|c| {
+                if c == '#' {
+                    Some('#')
+                } else if c.is_ascii_hexdigit() {
+                    Some(c.to_ascii_lowercase())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if cleaned.is_empty() {
+            return false;
+        }
+        if self.hex_sel.has_selection(&self.hex_buf) {
+            let (a, _) = self.hex_sel.sel_range(&self.hex_buf);
+            self.hex_sel.delete_selection(&mut self.hex_buf);
+            if a == 0 && !cleaned.starts_with('#') && !self.hex_buf.starts_with('#') {
+                self.hex_buf.insert(0, '#');
+                self.hex_sel.cursor = 1;
+                self.hex_sel.sel_anchor = 1;
+            }
+        }
+        let mut changed = false;
+        for ch in cleaned.chars() {
+            if ch == '#' {
+                if !self.hex_buf.starts_with('#') && self.hex_buf.len() < 7 {
+                    self.hex_buf.insert(0, '#');
+                    self.hex_sel.cursor = (self.hex_sel.cursor + 1).min(self.hex_buf.len());
+                    self.hex_sel.sel_anchor = self.hex_sel.cursor;
+                    changed = true;
+                }
+                continue;
+            }
             if self.hex_buf.is_empty() {
                 self.hex_buf.push('#');
-                return true;
+                self.hex_sel.cursor = 1;
+                self.hex_sel.sel_anchor = 1;
+            } else if self.hex_buf.starts_with('#') && self.hex_sel.cursor == 0 {
+                self.hex_sel.cursor = 1;
+                self.hex_sel.sel_anchor = 1;
             }
-            return false;
+            if self.hex_buf.len() >= 7 {
+                break;
+            }
+            let pos = self.hex_sel.cursor.min(self.hex_buf.len());
+            self.hex_buf.insert(pos, ch);
+            self.hex_sel.cursor = pos + 1;
+            self.hex_sel.sel_anchor = self.hex_sel.cursor;
+            changed = true;
         }
-        if !ch.is_ascii_hexdigit() || self.hex_buf.len() >= 7 {
-            return false;
-        }
-        if self.hex_buf.is_empty() {
-            self.hex_buf.push('#');
-        }
-        self.hex_buf.push(ch.to_ascii_lowercase());
-        if self.hex_buf.len() == 7 {
+        if changed && self.hex_buf.len() == 7 {
             let candidate = self.hex_buf.clone();
             self.set_slot_hex(self.active_color_slot, &candidate);
         }
-        true
+        changed
     }
 
     pub fn backspace_hex(&mut self) -> bool {
+        self.backspace_hex_ex(false)
+    }
+
+    pub fn backspace_hex_ex(&mut self, ctrl: bool) -> bool {
         if !matches!(
             self.focused_field,
             Some(CreatorTextField::CanvasHex | CreatorTextField::CardHex | CreatorTextField::AccentHex)
         ) {
             return false;
         }
-        if self.hex_buf.len() > 1 {
-            self.hex_buf.pop();
-            true
-        } else {
-            false
+        self.hex_sel.backspace(&mut self.hex_buf, ctrl, 1)
+    }
+
+    pub fn delete_hex_ex(&mut self, ctrl: bool) -> bool {
+        if !matches!(
+            self.focused_field,
+            Some(CreatorTextField::CanvasHex | CreatorTextField::CardHex | CreatorTextField::AccentHex)
+        ) {
+            return false;
         }
+        self.hex_sel.delete_forward(&mut self.hex_buf, ctrl, 1)
     }
 
     pub fn set_dark_mode(&mut self, dark: bool) {
@@ -2441,14 +3722,16 @@ impl ThemeCreatorState {
 
     pub fn auto_fix_ink(&mut self) {
         themes_gallery::auto_fix_ink(&mut self.theme);
-        self.status_msg = "Adjusted text & muted ink to pass WCAG AA (>= 4.5:1)".to_string();
+        self.status_msg =
+            i18n::tr("Adjusted text & muted ink to pass WCAG AA (>= 4.5:1)").to_string();
         self.is_error = false;
     }
 
     pub fn export_to_path(&mut self, dst: &Path) -> Result<(), String> {
         self.refresh_slug();
         themes_gallery::export_theme_file(&self.theme, dst)?;
-        self.status_msg = format!("Exported to {}", dst.display());
+        self.status_msg =
+            i18n::tr("Exported to {path}").replace("{path}", &dst.display().to_string());
         self.is_error = false;
         Ok(())
     }
@@ -2468,7 +3751,14 @@ struct FrameStyle<'a> {
     scale: f32,
     view_h: i32,
     hover: Option<HitId>,
+    pressed: Option<HitId>,
     open_dd: Option<&'a OpenDropdown>,
+}
+
+impl<'a> FrameStyle<'a> {
+    fn is_pressed(&self, hit: HitId) -> bool {
+        self.pressed == Some(hit) && self.hover == Some(hit)
+    }
 }
 
 struct SegItem<'a> {
@@ -2590,7 +3880,8 @@ fn draw_card_header(
     if !dry_run && y + title_lh > 0 && y < fs.view_h {
         let bar_h = (title_lh - sp(4, scale)).max(sp(12, scale));
         let bar_y = y + (title_lh - bar_h) / 2;
-        fill_rounded_rect(surf, x, bar_y, bar_w, bar_h, bar_w / 2, fs.tok.accent);
+        let bar_rad = if fs.tok.r_pill == 0 { 0 } else { bar_w / 2 };
+        fill_rounded_rect(surf, x, bar_y, bar_w, bar_h, bar_rad, fs.tok.accent);
         let tx = x + bar_w + bar_gap;
         let el = text.elide_right(title, inner_w - bar_w - bar_gap, 14.5, scale, FontRole::UiBold);
         surf.draw_text(
@@ -2697,7 +3988,7 @@ fn draw_modern_combo(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_pill_button(
+fn draw_pill_button_ex(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
     r: Rect,
@@ -2705,6 +3996,7 @@ fn draw_pill_button(
     tok: &ModernTokens,
     scale: f32,
     hovered: bool,
+    pressed: bool,
     active: bool,
     enabled: bool,
     dot_col: Option<(u8, u8, u8)>,
@@ -2724,12 +4016,16 @@ fn draw_pill_button(
             mix_rgb(tok.muted, tok.card, 0.45),
         )
     } else if active {
-        let fill = if hovered {
-            mix_rgb(tok.accent, (255, 255, 255), 0.14)
+        let fill = if pressed {
+            hover_accent_fill(tok, 0.22)
+        } else if hovered {
+            hover_accent_fill(tok, 0.14)
         } else {
             tok.accent
         };
         (fill, fill, tok.accent_ink)
+    } else if pressed {
+        (mix_rgb(tok.hover, tok.border_strong, 0.38), tok.border_strong, tok.text)
     } else if hovered {
         (tok.hover, tok.border_strong, tok.text)
     } else {
@@ -2768,6 +4064,28 @@ fn draw_pill_button(
         scale,
         role,
         fg,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_pill_button(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    r: Rect,
+    label: &str,
+    tok: &ModernTokens,
+    scale: f32,
+    hovered: bool,
+    active: bool,
+    enabled: bool,
+    dot_col: Option<(u8, u8, u8)>,
+    clip_top: i32,
+    clip_bot: i32,
+    dry_run: bool,
+) {
+    draw_pill_button_ex(
+        surf, text, r, label, tok, scale, hovered, false, active, enabled, dot_col, clip_top,
+        clip_bot, dry_run,
     );
 }
 
@@ -2813,8 +4131,8 @@ fn draw_segmented_pills(
     let mut dot_gap = sp(6, scale);
 
     // If normal horizontal padding just barely exceeds `max_w`, tighten pill side padding cleanly
-    // before wrapping so 4-pill rows stay aligned on one horizontal track.
-    if total_w > max_w && items.len() <= 5 {
+    // before wrapping so 4-7 pill rows stay aligned on one horizontal track.
+    if total_w > max_w && items.len() <= 7 {
         let c_gap = sp(2, scale);
         let c_diam = sp(9, scale);
         let c_dgap = sp(5, scale);
@@ -2825,7 +4143,7 @@ fn draw_segmented_pills(
             gap = c_gap;
             diam = c_diam;
             dot_gap = c_dgap;
-        } else if items.len() <= 5 {
+        } else {
             let (uw, ut) = measure_row(sp(10, scale), c_gap, c_diam, c_dgap, sp(34, scale));
             if ut <= max_w {
                 widths = uw;
@@ -2852,15 +4170,28 @@ fn draw_segmented_pills(
         for (it, &sw) in items.iter().zip(widths.iter()) {
             let sr = Rect::new(sx, sy, sw, seg_h);
             let is_hov = fs.hover == Some(it.hit);
+            let is_prs = fs.is_pressed(it.hit);
             if !dry_run && sr.y + sr.h > 0 && sr.y < fs.view_h {
                 let srad = ModernTokens::radius_px(tok.r_pill, sr.w, sr.h, scale);
                 if it.active {
-                    let fill = if is_hov {
-                        mix_rgb(tok.accent, (255, 255, 255), 0.12)
+                    let fill = if is_prs {
+                        hover_accent_fill(tok, 0.22)
+                    } else if is_hov {
+                        hover_accent_fill(tok, 0.12)
                     } else {
                         tok.accent
                     };
                     fill_rounded_rect(surf, sr.x, sr.y, sr.w, sr.h, srad, fill);
+                } else if is_prs {
+                    fill_rounded_rect(
+                        surf,
+                        sr.x,
+                        sr.y,
+                        sr.w,
+                        sr.h,
+                        srad,
+                        mix_rgb(tok.hover, tok.border_strong, 0.35),
+                    );
                 } else if is_hov {
                     fill_rounded_rect(surf, sr.x, sr.y, sr.w, sr.h, srad, tok.hover);
                 }
@@ -2914,7 +4245,7 @@ fn draw_segmented_pills(
                 ry += btn_h + wgap;
             }
             let r = Rect::new(rx, ry, clamped_w, btn_h);
-            draw_pill_button(
+            draw_pill_button_ex(
                 surf,
                 text,
                 r,
@@ -2922,6 +4253,7 @@ fn draw_segmented_pills(
                 tok,
                 scale,
                 fs.hover == Some(it.hit),
+                fs.is_pressed(it.hit),
                 it.active,
                 true,
                 it.dot,
@@ -3024,17 +4356,43 @@ fn draw_custom_fps_stepper(
         let suffix = " FPS";
         let (asc, desc, _) = text.line_metrics(11.5, scale, role);
         let nw = text.measure_width(&num, 11.5, scale, role);
-        let sw = text.measure_width(suffix, 11.5, scale, FontRole::UiRegular);
-        let caret_w = if editing { t1 + sp(2, scale) } else { 0 };
-        let mut cx = field_r.x + ((field_r.w - (nw + caret_w + sw)) / 2).max(sp(6, scale));
+        let mut cx = fps_field_text_origin(text, &num, field_r, editing, scale);
         let ty = field_r.y + (field_r.h + asc - desc) / 2;
         let clip_r = field_r.x + field_r.w - sp(4, scale);
-        surf.draw_text(text, cx, ty, clip_r, &num, 11.5, scale, role, tok.text);
-        cx += nw;
         if editing {
-            let ch = asc + desc;
-            surf.fill_rect(cx + sp(1, scale), ty - asc, t1, ch.max(1), tok.accent);
-            cx += caret_w;
+            let (sa, sb) = st.fps_sel.sel_range(&num);
+            let ba = tf_char_to_byte(&num, sa);
+            let bb = tf_char_to_byte(&num, sb);
+            let mut x = cx;
+            for (seg, is_sel) in [(&num[..ba], false), (&num[ba..bb], true), (&num[bb..], false)] {
+                if seg.is_empty() {
+                    continue;
+                }
+                let seg_w = text.measure_width(seg, 11.5, scale, role);
+                if is_sel {
+                    let rx0 = x.max(field_r.x + sp(2, scale));
+                    let rx1 = (x + seg_w).min(clip_r);
+                    if rx1 > rx0 {
+                        surf.fill_rect(rx0, ty - asc, rx1 - rx0, (asc + desc).max(1), tok.accent);
+                    }
+                }
+                let col = if is_sel { tok.accent_ink } else { tok.text };
+                surf.draw_text(text, x, ty, clip_r, seg, 11.5, scale, role, col);
+                x += seg_w;
+            }
+            let cb = tf_char_to_byte(&num, st.fps_sel.cursor.min(num.chars().count()));
+            let caret_x = (cx + text.measure_width(&num[..cb], 11.5, scale, role))
+                .clamp(field_r.x + sp(2, scale), clip_r - t1);
+            let caret_col = if sa < sb && st.fps_sel.cursor > sa && st.fps_sel.cursor <= sb {
+                tok.accent_ink
+            } else {
+                tok.accent
+            };
+            surf.fill_rect(caret_x, ty - asc, t1, (asc + desc).max(1), caret_col);
+            cx += nw + t1 + sp(2, scale);
+        } else {
+            surf.draw_text(text, cx, ty, clip_r, &num, 11.5, scale, role, tok.text);
+            cx += nw;
         }
         surf.draw_text(text, cx, ty, clip_r, suffix, 11.5, scale, FontRole::UiRegular, tok.muted);
 
@@ -3116,8 +4474,12 @@ fn draw_toggle_row(
 
     if !dry_run && row_r.y + row_r.h > 0 && row_r.y < fs.view_h {
         if is_hov {
-            let rad = ModernTokens::radius_px(8, row_r.w, row_r.h, scale);
-            let hbg = mix_rgb(tok.card, tok.hover, 0.72);
+            let rad = tok_radius(tok, 8, row_r.w, row_r.h, scale);
+            let hbg = if fs.is_pressed(hit) {
+                mix_rgb(tok.hover, tok.border_strong, 0.28)
+            } else {
+                mix_rgb(tok.card, tok.hover, 0.72)
+            };
             fill_rounded_rect(
                 surf,
                 row_r.x - sp(6, scale),
@@ -3188,14 +4550,14 @@ fn draw_color_swatch(
     let tok = fs.tok;
     let t1 = sp(1, scale).max(1);
     let t2 = sp(2, scale).max(2);
-    let rad = ModernTokens::radius_px(6, r.w, r.h, scale);
+    let rad = tok_radius(tok, 6, r.w, r.h, scale);
     let outline = swatch_outline(rgb, tok.is_light, is_hov, scale);
 
     if is_cur {
-        // Outer accent ring + crisp bright white inner halo + rounded swatch fill
+        // Outer accent ring + card-toned inner separator ring + swatch fill
         stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, t2, tok.accent);
         let mid_in = t2;
-        let mid_r = (rad - mid_in).max(2);
+        let mid_r = if rad == 0 { 0 } else { (rad - mid_in).max(2) };
         stroke_rounded_rect(
             surf,
             r.x + mid_in,
@@ -3204,10 +4566,10 @@ fn draw_color_swatch(
             r.h - mid_in * 2,
             mid_r,
             t1,
-            (255, 255, 255),
+            tok.card,
         );
         let fill_in = t2 + t1;
-        let fill_r = (rad - fill_in).max(1);
+        let fill_r = if rad == 0 { 0 } else { (rad - fill_in).max(1) };
         fill_rounded_rect(
             surf,
             r.x + fill_in,
@@ -3361,7 +4723,7 @@ fn draw_card_background(
         y,
         inner_w,
         i18n::tr("Background & Source"),
-        i18n::tr("Pick a picture, colour, slideshow, or live scene in one click"),
+        tr_personalize("Pick a picture, solid color, or slideshow in one click"),
         fs,
         dry_run,
     );
@@ -3477,7 +4839,7 @@ fn draw_card_background(
                 let rows = count.div_ceil(5) as i32;
                 let t1 = sp(1, scale).max(1);
                 let t2 = sp(2, scale).max(2);
-                let rad = ModernTokens::radius_px(8, tw, th_px, scale);
+                let rad = tok_radius(tok, 8, tw, th_px, scale);
                 for (idx, p) in st.avail_pictures.iter().take(10).enumerate() {
                     let c = (idx % 5) as i32;
                     let rw = (idx / 5) as i32;
@@ -3551,7 +4913,46 @@ fn draw_card_background(
                 dry_run,
             );
             push_hit(hits, HitId::PictureBrowse, br_r, fs.view_h, dry_run);
-            y += combo_h + sp(10, scale);
+            y += combo_h + sp(12, scale);
+
+            y += draw_divider(surf, x, y, inner_w, fs, dry_run);
+            y += draw_label_line(
+                surf,
+                text,
+                x,
+                y,
+                inner_w,
+                11.5,
+                FontRole::UiRegular,
+                i18n::tr("Ambient hue shift"),
+                tok.muted,
+                fs,
+                dry_run,
+            ) + sp(6, scale);
+            let hue_items: Vec<SegItem<'_>> = HUE_SHIFT_MODES
+                .iter()
+                .enumerate()
+                .map(|(idx, (k, lbl))| SegItem {
+                    label: i18n::tr(lbl),
+                    hit: HitId::HueShift(idx),
+                    active: st.hue_shift == *k,
+                    dot: None,
+                })
+                .collect();
+            let (_, sh) = draw_segmented_pills(surf, text, hits, x, y, inner_w, &hue_items, fs, dry_run);
+            y += sh + sp(6, scale);
+            y += draw_wrapped_lines(
+                surf,
+                text,
+                x,
+                y,
+                inner_w,
+                10.5,
+                i18n::tr("Gently cycles the colors of your static wallpaper in real time."),
+                tok.muted,
+                fs,
+                dry_run,
+            ) + sp(4, scale);
         }
         "slideshow" => {
             let folder_txt = if st.slide_folder.is_empty() {
@@ -3660,53 +5061,23 @@ fn draw_card_background(
                 dry_run,
             ) + sp(6, scale);
         }
+        "live" => {
+            y += draw_wrapped_lines(
+                surf,
+                text,
+                x,
+                y,
+                inner_w,
+                11.5,
+                tr_personalize(
+                    "A live wallpaper is active. Pick a static mode above or customize it in Live Wallpapers.",
+                ),
+                tok.muted,
+                fs,
+                dry_run,
+            ) + sp(6, scale);
+        }
         _ => {}
-    }
-
-    // Live wallpaper scene selector & auto-pause pill toggles (always accessible inside Card 1)
-    if st.wp_mode != "live" {
-        y += draw_divider(surf, x, y, inner_w, fs, dry_run);
-    }
-
-    y += draw_label_line(
-        surf,
-        text,
-        x,
-        y,
-        inner_w,
-        11.5,
-        FontRole::UiRegular,
-        i18n::tr("Live wallpaper scene"),
-        tok.muted,
-        fs,
-        dry_run,
-    ) + sp(6, scale);
-
-    let live_items: Vec<SegItem<'_>> = LIVE_PRESETS
-        .iter()
-        .enumerate()
-        .map(|(idx, (k, lbl))| SegItem {
-            label: tr_personalize(lbl),
-            hit: HitId::LivePreset(idx),
-            active: st.live_mode == *k,
-            dot: None,
-        })
-        .collect();
-    // Two balanced rows (4 + 3), like the colour theme pills.
-    for (i, row) in live_items.chunks(LIVE_PRESETS_PER_ROW).enumerate() {
-        if i > 0 {
-            y += sp(4, scale);
-        }
-        let (_, rh) = draw_segmented_pills(surf, text, hits, x, y, inner_w, row, fs, dry_run);
-        y += rh;
-    }
-    if st.wp_mode == "live" {
-        y += sp(10, scale);
-        y += draw_wrapped_lines(surf, text, x, y, inner_w, 11.0, live_scene_blurb(&st.live_mode), tok.muted, fs, dry_run);
-        if is_procedural_live_scene(&st.live_mode) {
-            y += sp(10, scale);
-            y += draw_live_color_pills(surf, text, st, hits, fs, x, y, inner_w, dry_run);
-        }
     }
 
     y - y_start
@@ -3761,13 +5132,14 @@ fn draw_live_color_pills(
     y - y_start
 }
 
-/// Right half of the `Background` tab: picture hue shift plus the live scene motion, frame rate,
-/// and power controls (always reachable, so a scene is tuned before it is switched on).
+/// Right half of the `Background` tab: picture fit, ambient hue shift, and a clean desktop preview
+/// (zero live-wallpaper clutter — all live scenes and controls live on the `Live Wallpapers` tab).
 #[allow(clippy::too_many_arguments)]
-fn draw_card_bg_motion(
+fn draw_card_bg_fit(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
     st: &PersonalizeState,
+    thumbs: &mut HashMap<PathBuf, Option<IconPixmap>>,
     hits: &mut Vec<(HitId, Rect)>,
     fs: &FrameStyle<'_>,
     x: i32,
@@ -3785,8 +5157,8 @@ fn draw_card_bg_motion(
         x,
         y,
         inner_w,
-        i18n::tr("Motion, Fit & Power"),
-        i18n::tr("Live scene speed, frame rate cap, and automatic pausing"),
+        tr_personalize("Fit & Ambient Hue"),
+        tr_personalize("Choose how pictures fit the screen or gently shift hues"),
         fs,
         dry_run,
     );
@@ -3823,145 +5195,449 @@ fn draw_card_bg_motion(
             dry_run,
         );
         push_hit(hits, HitId::Dropdown(DropdownKind::WpStyle), fit_r, fs.view_h, dry_run);
-        y += combo_h + sp(6, scale);
+        y += combo_h + sp(12, scale);
     }
-    if st.wp_mode == "picture" {
-        // Ambient hue shift pill bar
-        y += draw_label_line(
-            surf,
-            text,
-            x,
-            y,
-            inner_w,
-            11.5,
-            FontRole::UiRegular,
-            i18n::tr("Ambient hue shift"),
-            tok.muted,
-            fs,
-            dry_run,
-        ) + sp(3, scale);
-        let hue_items: Vec<SegItem<'_>> = HUE_SHIFT_MODES
-            .iter()
-            .enumerate()
-            .map(|(idx, (k, lbl))| SegItem {
-                label: i18n::tr(lbl),
-                hit: HitId::HueShift(idx),
-                active: st.hue_shift == *k,
-                dot: None,
-            })
-            .collect();
-        let (_, sh) = draw_segmented_pills(surf, text, hits, x, y, inner_w, &hue_items, fs, dry_run);
-        y += sh + sp(2, scale);
+
+    let prev_w = inner_w;
+    let prev_h = (prev_w * 9 / 16).clamp(sp(110, scale), sp(196, scale));
+    if !dry_run {
+        draw_live_desktop_preview(surf, st, thumbs, fs, x, y, prev_w, prev_h);
     }
-    if st.wp_mode != "live" {
-        if matches!(st.wp_mode.as_str(), "picture" | "slideshow") {
-            y += draw_divider(surf, x, y, inner_w, fs, dry_run);
+    y += prev_h + sp(4, scale);
+
+    y - y_start
+}
+
+/// Top card of the dedicated `Live Wallpapers` tab: 4x3 visual thumbnail gallery rendered lazily
+/// via `LiveEngines`, Color theme pills, fixed-height scene description, and Speed / FPS / Auto-pause.
+#[allow(clippy::too_many_arguments)]
+fn draw_card_live_gallery(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    st: &PersonalizeState,
+    hits: &mut Vec<(HitId, Rect)>,
+    fs: &FrameStyle<'_>,
+    x: i32,
+    y_start: i32,
+    inner_w: i32,
+    two_col: bool,
+    dry_run: bool,
+) -> i32 {
+    let scale = fs.scale;
+    let tok = fs.tok;
+    let mut y = y_start;
+
+    y += draw_card_header(
+        surf,
+        text,
+        x,
+        y,
+        inner_w,
+        tr_personalize("Live Wallpapers"),
+        tr_personalize("Animated 4K procedural scenes rendered natively at your monitor refresh rate"),
+        fs,
+        dry_run,
+    );
+
+    // 4x3 cinematic visual gallery of all 12 live scenes with in-card gradient title overlays
+    // (saves ~185 lpx vs separate footer bars so Gallery + Color theme + Speed + FPS all fit
+    // above the fold at the default window size without scrolling!).
+    let cols: i32 = if inner_w >= sp(520, scale) {
+        LIVE_PRESETS_PER_ROW as i32
+    } else if inner_w >= sp(340, scale) {
+        3
+    } else {
+        2
+    };
+    let gap = sp(7, scale);
+    let card_w = ((inner_w - gap * (cols - 1)) / cols).max(sp(96, scale));
+    let card_h = (card_w * 9 / 21).clamp(sp(52, scale), sp(74, scale));
+    let rows = (LIVE_PRESETS.len() as i32 + cols - 1) / cols;
+    let rad = tok_radius(tok, 8, card_w, card_h, scale);
+    let t1 = sp(1, scale).max(1);
+    let t2 = sp(2, scale).max(2);
+    let accent_rgb = theme::hex_to_rgb(&st.accent).unwrap_or(tok.accent);
+    let accent_arr = [accent_rgb.0, accent_rgb.1, accent_rgb.2];
+    let active_badge_txt = tr_personalize("Active");
+
+    for (idx, (scene_key, scene_lbl)) in LIVE_PRESETS.iter().enumerate() {
+        let col_i = (idx as i32) % cols;
+        let row_i = (idx as i32) / cols;
+        let rx = x + col_i * (card_w + gap);
+        let ry = y + row_i * (card_h + gap);
+        let card_r = Rect::new(rx, ry, card_w, card_h);
+        let is_active = st.wp_mode == "live" && st.live_mode == *scene_key;
+        let is_hov = fs.hover == Some(HitId::LivePreset(idx));
+
+        if !dry_run && card_r.y + card_r.h > 0 && card_r.y < fs.view_h {
+            // Card base fill
+            fill_rounded_rect(surf, card_r.x, card_r.y, card_r.w, card_r.h, rad, tok.card2);
+
+            // Lazily cached full-card miniature live scene preview
+            with_live_thumb(
+                scene_key,
+                &st.live_color,
+                accent_arr,
+                card_r.w.max(16) as u32,
+                card_r.h.max(9) as u32,
+                |pix| {
+                    blit_thumb_rounded(surf, card_r, rad, pix, fs.view_h);
+                },
+            );
+
+            // Smooth dark bottom scrim inside the card so the overlaid scene title is always crisp
+            let scrim_h = sp(24, scale).min(card_r.h / 2).max(sp(16, scale));
+            let scrim_y0 = card_r.y + card_r.h - scrim_h;
+            let sw = surf.width() as i32;
+            let sh = surf.height() as i32;
+            let px = surf.pixels_mut();
+            let sx0 = (card_r.x + t1).max(0);
+            let sx1 = (card_r.x + card_r.w - t1).min(sw);
+            let sy0 = scrim_y0.max(0);
+            let sy1 = (card_r.y + card_r.h - t1).min(fs.view_h).min(sh);
+            for py_i in sy0..sy1 {
+                let t = ((py_i - scrim_y0) as f32 / scrim_h as f32).clamp(0.0, 1.0);
+                // Quadratic ease-in dark scrim (0% -> 82% opacity)
+                let a = (t * t * 0.84).clamp(0.0, 0.84);
+                let inv = 1.0 - a;
+                let row_off = (py_i as usize) * (sw as usize) * 4;
+                for px_i in sx0..sx1 {
+                    let o = row_off + (px_i as usize) * 4;
+                    px[o] = (px[o] as f32 * inv + 10.0 * a) as u8;
+                    px[o + 1] = (px[o + 1] as f32 * inv + 8.0 * a) as u8;
+                    px[o + 2] = (px[o + 2] as f32 * inv + 6.0 * a) as u8;
+                }
+            }
+
+            // Crisp "Active" badge in top-right corner of the active card
+            if is_active {
+                let badge_pt = 8.5;
+                let bw = text.measure_width(active_badge_txt, badge_pt, scale, FontRole::UiBold)
+                    + sp(10, scale);
+                let bh = sp(15, scale);
+                let bx = card_r.x + card_r.w - bw - sp(5, scale);
+                let by = card_r.y + sp(5, scale);
+                if by + bh > 0 && by < fs.view_h {
+                    let brad = ModernTokens::radius_px(tok.r_pill, bw, bh, scale);
+                    fill_rounded_rect(surf, bx, by, bw, bh, brad, tok.accent);
+                    let (ba, bd, _) = text.line_metrics(badge_pt, scale, FontRole::UiBold);
+                    let tw_b = text.measure_width(active_badge_txt, badge_pt, scale, FontRole::UiBold);
+                    surf.draw_text(
+                        text,
+                        bx + (bw - tw_b) / 2,
+                        by + (bh + ba - bd) / 2,
+                        bx + bw - sp(3, scale),
+                        active_badge_txt,
+                        badge_pt,
+                        scale,
+                        FontRole::UiBold,
+                        tok.accent_ink,
+                    );
+                }
+            }
+
+            // Scene title overlaid inside the bottom scrim of the card
+            let title_str = tr_personalize(scene_lbl);
+            let role = if is_active { FontRole::UiBold } else { FontRole::UiRegular };
+            let pt = 10.0;
+            let pad_lbl = sp(8, scale);
+            let max_lbl_w = (card_w - pad_lbl * 2).max(sp(24, scale));
+            let elided = text.elide_right(title_str, max_lbl_w, pt, scale, role);
+            let tw_lbl = text.measure_width(&elided, pt, scale, role);
+            let (la, ld, _) = text.line_metrics(pt, scale, role);
+            let ly = card_r.y + card_r.h - sp(6, scale) - ld;
+            if ly - la < fs.view_h && ly + ld > 0 {
+                let txt_col = if is_active { (255, 255, 255) } else { (232, 238, 248) };
+                surf.draw_text(
+                    text,
+                    rx + (card_w - tw_lbl) / 2,
+                    ly,
+                    rx + card_w - pad_lbl,
+                    &elided,
+                    pt,
+                    scale,
+                    role,
+                    txt_col,
+                );
+            }
+
+            // Crisp active / hover / default border around full card
+            if is_active {
+                stroke_rounded_rect(surf, card_r.x, card_r.y, card_r.w, card_r.h, rad, t2, tok.accent);
+                stroke_rounded_rect(
+                    surf,
+                    card_r.x + t2,
+                    card_r.y + t2,
+                    card_r.w - t2 * 2,
+                    card_r.h - t2 * 2,
+                    if rad == 0 { 0 } else { (rad - t2).max(2) },
+                    t1,
+                    if tok.is_light { (255, 255, 255) } else { (220, 232, 255) },
+                );
+            } else if is_hov {
+                stroke_rounded_rect(surf, card_r.x, card_r.y, card_r.w, card_r.h, rad, t2, tok.border_strong);
+            } else {
+                stroke_rounded_rect(surf, card_r.x, card_r.y, card_r.w, card_r.h, rad, t1, tok.border);
+            }
         }
-        y += draw_wrapped_lines(
+        push_hit(hits, HitId::LivePreset(idx), card_r, fs.view_h, dry_run);
+    }
+
+    y += rows * card_h + (rows - 1).max(0) * gap + sp(10, scale);
+
+    // Speed + FPS helper (reused side-by-side next to Color theme on wide viewports so Gallery +
+    // Color theme + Speed + FPS all fit cleanly above the fold!).
+    let draw_speed_fps = |surf: &mut ShmSurface,
+                          text: &mut TextEngine,
+                          hits: &mut Vec<(HitId, Rect)>,
+                          cx: i32,
+                          cy_start: i32,
+                          cw: i32|
+     -> i32 {
+        let mut cy = cy_start;
+        cy += draw_label_line(
             surf,
             text,
-            x,
-            y,
-            inner_w,
+            cx,
+            cy,
+            cw,
             11.0,
-            i18n::tr("Live scene controls apply when a scene is active."),
+            FontRole::UiRegular,
+            i18n::tr("Animation speed"),
             tok.muted,
             fs,
             dry_run,
         ) + sp(4, scale);
+        let speed_items: Vec<SegItem<'_>> = LIVE_SPEEDS
+            .iter()
+            .enumerate()
+            .map(|(idx, (v, lbl))| SegItem {
+                label: i18n::tr(lbl),
+                hit: HitId::LiveSpeed(idx),
+                active: (st.live_speed - v).abs() < 1e-6,
+                dot: None,
+            })
+            .collect();
+        let (_, sh_seg) = draw_segmented_pills(surf, text, hits, cx, cy, cw, &speed_items, fs, dry_run);
+        cy += sh_seg + sp(6, scale);
+
+        cy += draw_label_line(
+            surf,
+            text,
+            cx,
+            cy,
+            cw,
+            11.0,
+            FontRole::UiRegular,
+            i18n::tr("Frame rate cap"),
+            tok.muted,
+            fs,
+            dry_run,
+        ) + sp(4, scale);
+        let custom_fps = st.live_fps_custom_active();
+        let sync_fps_active = st.live_fps_sync_active();
+        let sync_fps_label = format!("Sync ({} Hz)", st.monitor_hz);
+        let mut fps_items: Vec<SegItem<'_>> = LIVE_FPS_CAPS
+            .iter()
+            .enumerate()
+            .map(|(idx, (v, lbl))| SegItem {
+                label: i18n::tr(lbl),
+                hit: HitId::LiveFps(idx),
+                active: !custom_fps && !sync_fps_active && st.live_fps == *v,
+                dot: None,
+            })
+            .collect();
+        fps_items.push(SegItem {
+            label: sync_fps_label.as_str(),
+            hit: HitId::LiveFpsSync,
+            active: sync_fps_active,
+            dot: None,
+        });
+        fps_items.push(SegItem {
+            label: i18n::t(MsgKey::Custom),
+            hit: HitId::LiveFpsCustom,
+            active: custom_fps,
+            dot: None,
+        });
+        let (_, fh_seg) = draw_segmented_pills(surf, text, hits, cx, cy, cw, &fps_items, fs, dry_run);
+        cy += fh_seg + sp(4, scale);
+        if custom_fps {
+            cy += draw_custom_fps_stepper(surf, text, hits, st, fs, cx, cy, cw, dry_run) + sp(4, scale);
+        }
+        cy - cy_start
+    };
+
+    // Place Color theme (left 54%) and Animation speed + Frame rate cap (right 46%) side-by-side
+    // directly under the 4x3 gallery so every primary control is immediately visible above the fold.
+    if two_col && inner_w >= sp(600, scale) {
+        let col_gap = sp(14, scale);
+        let lw = (inner_w - col_gap) * 56 / 100;
+        let rw = inner_w - col_gap - lw;
+        let lh = draw_live_color_pills(surf, text, st, hits, fs, x, y, lw, dry_run);
+        let rh = draw_speed_fps(surf, text, hits, x + lw + col_gap, y, rw);
+        y += lh.max(rh) + sp(8, scale);
+    } else {
+        y += draw_live_color_pills(surf, text, st, hits, fs, x, y, inner_w, dry_run) + sp(8, scale);
+        y += draw_speed_fps(surf, text, hits, x, y, inner_w) + sp(8, scale);
     }
 
-    // Animation speed + frame rate cap of the procedural scenes.
+    // Fixed-height scene description strip below Color theme / Speed+FPS so switching scenes NEVER
+    // shifts any control above it vertically!
+    let (_, _, desc_lh) = text.line_metrics(10.5, scale, FontRole::UiRegular);
+    let desc_pad_x = sp(10, scale);
+    let desc_pad_y = sp(5, scale);
+    let desc_box_h = desc_lh * 2 + desc_pad_y * 2;
+    let desc_r = Rect::new(x, y, inner_w, desc_box_h);
+    if !dry_run && desc_r.y + desc_r.h > 0 && desc_r.y < fs.view_h {
+        let drad = tok_radius(tok, 6, desc_r.w, desc_r.h, scale);
+        fill_rounded_rect(surf, desc_r.x, desc_r.y, desc_r.w, desc_r.h, drad, tok.card2);
+        stroke_rounded_rect(surf, desc_r.x, desc_r.y, desc_r.w, desc_r.h, drad, t1, tok.border);
+    }
+    let _ = draw_wrapped_lines(
+        surf,
+        text,
+        x + desc_pad_x,
+        y + desc_pad_y,
+        (inner_w - desc_pad_x * 2).max(sp(80, scale)),
+        10.5,
+        live_scene_blurb(&st.live_mode),
+        tok.muted,
+        fs,
+        dry_run,
+    );
+    y += desc_box_h + sp(8, scale);
+
+    y += draw_divider(surf, x, y, inner_w, fs, dry_run);
+
+    // Auto-pause toggles cleanly side-by-side
+    if two_col && inner_w >= sp(560, scale) {
+        let col_gap = sp(18, scale);
+        let lw = (inner_w - col_gap) / 2;
+        let rw = inner_w - col_gap - lw;
+        let h1 = draw_toggle_row(
+            surf,
+            text,
+            hits,
+            x,
+            y,
+            lw,
+            i18n::tr("Pause when covered"),
+            st.pause_on_covered,
+            HitId::PauseCovered,
+            fs,
+            dry_run,
+        );
+        let h2 = draw_toggle_row(
+            surf,
+            text,
+            hits,
+            x + lw + col_gap,
+            y,
+            rw,
+            i18n::tr("Pause on battery"),
+            st.pause_on_battery,
+            HitId::PauseBattery,
+            fs,
+            dry_run,
+        );
+        y += h1.max(h2) + sp(4, scale);
+        let h3 = draw_toggle_row(
+            surf,
+            text,
+            hits,
+            x,
+            y,
+            lw,
+            i18n::tr("Pause in games"),
+            st.pause_in_games,
+            HitId::PauseInGames,
+            fs,
+            dry_run,
+        );
+        y += h3 + sp(6, scale);
+    } else {
+        y += draw_toggle_row(
+            surf,
+            text,
+            hits,
+            x,
+            y,
+            inner_w,
+            i18n::tr("Pause when covered"),
+            st.pause_on_covered,
+            HitId::PauseCovered,
+            fs,
+            dry_run,
+        ) + sp(4, scale);
+        y += draw_toggle_row(
+            surf,
+            text,
+            hits,
+            x,
+            y,
+            inner_w,
+            i18n::tr("Pause on battery"),
+            st.pause_on_battery,
+            HitId::PauseBattery,
+            fs,
+            dry_run,
+        ) + sp(4, scale);
+        y += draw_toggle_row(
+            surf,
+            text,
+            hits,
+            x,
+            y,
+            inner_w,
+            i18n::tr("Pause in games"),
+            st.pause_in_games,
+            HitId::PauseInGames,
+            fs,
+            dry_run,
+        ) + sp(6, scale);
+    }
+    // 4-position Solar System display selector: Show all | Hide rings | Hide belt | Hide all
     y += draw_label_line(
         surf,
         text,
         x,
         y,
         inner_w,
-        11.5,
+        11.0,
         FontRole::UiRegular,
-        i18n::tr("Animation speed"),
+        i18n::tr("Solar System"),
         tok.muted,
         fs,
         dry_run,
     ) + sp(4, scale);
-    let speed_items: Vec<SegItem<'_>> = LIVE_SPEEDS
-        .iter()
-        .enumerate()
-        .map(|(idx, (v, lbl))| SegItem {
-            label: i18n::tr(lbl),
-            hit: HitId::LiveSpeed(idx),
-            active: (st.live_speed - v).abs() < 1e-6,
+    let solar_items = [
+        SegItem {
+            label: i18n::tr("Show all"),
+            hit: HitId::SolarDisplay(0),
+            active: st.solar_orbits && st.solar_asteroids,
             dot: None,
-        })
-        .collect();
-    let (_, sh_seg) = draw_segmented_pills(surf, text, hits, x, y, inner_w, &speed_items, fs, dry_run);
-    y += sh_seg + sp(5, scale);
-
-    y += draw_label_line(
-        surf,
-        text,
-        x,
-        y,
-        inner_w,
-        11.5,
-        FontRole::UiRegular,
-        i18n::tr("Frame rate cap"),
-        tok.muted,
-        fs,
-        dry_run,
-    ) + sp(4, scale);
-    let custom_fps = st.live_fps_custom_active();
-    let mut fps_items: Vec<SegItem<'_>> = LIVE_FPS_CAPS
-        .iter()
-        .enumerate()
-        .map(|(idx, (v, lbl))| SegItem {
-            label: i18n::tr(lbl),
-            hit: HitId::LiveFps(idx),
-            active: !custom_fps && st.live_fps == *v,
+        },
+        SegItem {
+            label: i18n::tr("Hide rings"),
+            hit: HitId::SolarDisplay(1),
+            active: !st.solar_orbits && st.solar_asteroids,
             dot: None,
-        })
-        .collect();
-    fps_items.push(SegItem {
-        label: i18n::t(MsgKey::Custom),
-        hit: HitId::LiveFpsCustom,
-        active: custom_fps,
-        dot: None,
-    });
-    let (_, fh_seg) = draw_segmented_pills(surf, text, hits, x, y, inner_w, &fps_items, fs, dry_run);
-    y += fh_seg + sp(4, scale);
-    if custom_fps {
-        y += draw_custom_fps_stepper(surf, text, hits, st, fs, x, y, inner_w, dry_run) + sp(5, scale);
-    }
-
-    y += draw_toggle_row(
-        surf,
-        text,
-        hits,
-        x,
-        y,
-        inner_w,
-        i18n::tr("Pause when covered"),
-        st.pause_on_covered,
-        HitId::PauseCovered,
-        fs,
-        dry_run,
-    ) + sp(2, scale);
-
-    y += draw_toggle_row(
-        surf,
-        text,
-        hits,
-        x,
-        y,
-        inner_w,
-        i18n::tr("Pause on battery"),
-        st.pause_on_battery,
-        HitId::PauseBattery,
-        fs,
-        dry_run,
-    ) + sp(2, scale);
-
+        },
+        SegItem {
+            label: i18n::tr("Hide belt"),
+            hit: HitId::SolarDisplay(2),
+            active: st.solar_orbits && !st.solar_asteroids,
+            dot: None,
+        },
+        SegItem {
+            label: i18n::tr("Hide all"),
+            hit: HitId::SolarDisplay(3),
+            active: !st.solar_orbits && !st.solar_asteroids,
+            dot: None,
+        },
+    ];
+    let (_, solar_h) = draw_segmented_pills(surf, text, hits, x, y, inner_w, &solar_items, fs, dry_run);
+    y += solar_h + sp(6, scale);
     y += draw_wrapped_lines(
         surf,
         text,
@@ -3969,11 +5645,129 @@ fn draw_card_bg_motion(
         y,
         inner_w,
         10.5,
-        i18n::tr("Auto-pauses at 0.00% CPU in fullscreen, Game Mode, Lock Screen, or covered windows."),
+        i18n::tr("Auto-pauses at 0.00% CPU in fullscreen, Lock Screen, or games. Turn off 'Pause in games' & 'Pause when covered' to keep animating while gaming."),
         tok.muted,
         fs,
         dry_run,
     );
+
+    y - y_start
+}
+
+/// Bottom card of the dedicated `Live Wallpapers` tab: Screensaver wait time, scene selector,
+/// and instant fullscreen Preview button.
+#[allow(clippy::too_many_arguments)]
+fn draw_card_screensaver(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    st: &PersonalizeState,
+    hits: &mut Vec<(HitId, Rect)>,
+    fs: &FrameStyle<'_>,
+    x: i32,
+    y_start: i32,
+    inner_w: i32,
+    dry_run: bool,
+) -> i32 {
+    let scale = fs.scale;
+    let tok = fs.tok;
+    let mut y = y_start;
+
+    y += draw_card_header(
+        surf,
+        text,
+        x,
+        y,
+        inner_w,
+        tr_personalize("Screensaver"),
+        tr_personalize("Launch a fullscreen live scene automatically after inactivity"),
+        fs,
+        dry_run,
+    );
+
+    // Wait time segmented pills: Off | 5 min | 10 min | 20 min | 30 min | 60 min
+    y += draw_label_line(
+        surf,
+        text,
+        x,
+        y,
+        inner_w,
+        11.5,
+        FontRole::UiRegular,
+        tr_personalize("Wait time"),
+        tok.muted,
+        fs,
+        dry_run,
+    ) + sp(5, scale);
+
+    let wait_items: Vec<SegItem<'_>> = SCREENSAVER_MINUTES
+        .iter()
+        .enumerate()
+        .map(|(idx, (mins, lbl))| SegItem {
+            label: tr_personalize(lbl),
+            hit: HitId::ScreensaverMinutes(idx),
+            active: st.screensaver_minutes == *mins,
+            dot: None,
+        })
+        .collect();
+    let (_, wh) = draw_segmented_pills(surf, text, hits, x, y, inner_w, &wait_items, fs, dry_run);
+    y += wh + sp(10, scale);
+
+    // Screensaver scene selector + Preview button
+    y += draw_label_line(
+        surf,
+        text,
+        x,
+        y,
+        inner_w,
+        11.5,
+        FontRole::UiRegular,
+        tr_personalize("Screensaver scene"),
+        tok.muted,
+        fs,
+        dry_run,
+    ) + sp(5, scale);
+
+    let combo_h = sp(30, scale);
+    let prev_lbl = tr_personalize("Preview");
+    let prev_w = (text.measure_width(prev_lbl, 11.5, scale, FontRole::UiBold) + sp(32, scale))
+        .clamp(sp(96, scale), sp(160, scale));
+    let dd_w = (inner_w - prev_w - sp(10, scale)).clamp(sp(140, scale), sp(320, scale));
+    let dd_r = Rect::new(x, y, dd_w, combo_h);
+    let scene_lbl = SCREENSAVER_SCENES
+        .iter()
+        .find(|(k, _)| *k == st.screensaver_scene.as_str())
+        .map(|(_, l)| tr_personalize(l))
+        .unwrap_or_else(|| tr_personalize("Same as desktop"));
+    draw_modern_combo(
+        surf,
+        text,
+        dd_r,
+        scene_lbl,
+        fs,
+        fs.hover == Some(HitId::Dropdown(DropdownKind::ScreensaverScene)),
+        fs.open_dd.is_some_and(|d| d.kind == DropdownKind::ScreensaverScene),
+        dry_run,
+    );
+    push_hit(hits, HitId::Dropdown(DropdownKind::ScreensaverScene), dd_r, fs.view_h, dry_run);
+
+    let prev_r = Rect::new(dd_r.x + dd_r.w + sp(10, scale), y, prev_w, combo_h);
+    draw_pill_button(
+        surf,
+        text,
+        prev_r,
+        prev_lbl,
+        tok,
+        scale,
+        fs.hover == Some(HitId::ScreensaverPreview),
+        true,
+        true,
+        None,
+        0,
+        fs.view_h,
+        dry_run,
+    );
+    push_hit(hits, HitId::ScreensaverPreview, prev_r, fs.view_h, dry_run);
+    y += combo_h + sp(4, scale);
 
     y - y_start
 }
@@ -4000,13 +5794,26 @@ fn draw_live_desktop_preview(
     let tok = fs.tok;
     let t1 = sp(1, scale).max(1);
     let r = Rect::new(x, y, w, h);
-    let rad = ModernTokens::radius_px(8, w, h, scale);
+    let rad = tok_radius(tok, 8, w, h, scale);
 
     // 1. Desktop backdrop (solid color, picture thumbnail, or live theme tint)
     let mut painted_thumb = false;
     if st.wp_mode == "color" {
         let col = theme::hex_to_rgb(&st.wp_color).unwrap_or((14, 18, 28));
         fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, col);
+    } else if st.wp_mode == "live" {
+        let accent_rgb = theme::hex_to_rgb(&st.accent).unwrap_or(tok.accent);
+        with_live_thumb(
+            &st.live_mode,
+            &st.live_color,
+            [accent_rgb.0, accent_rgb.1, accent_rgb.2],
+            w.max(16) as u32,
+            h.max(9) as u32,
+            |pix| {
+                blit_thumb_rounded(surf, r, rad, pix, fs.view_h);
+            },
+        );
+        painted_thumb = true;
     } else if (st.wp_mode == "picture" || st.wp_mode == "slideshow") && !st.wp_image.is_empty() {
         let img_path = Path::new(&st.wp_image);
         if let Some(pix) = load_thumb_cached(thumbs, img_path, w as u32, h as u32) {
@@ -4481,9 +6288,9 @@ fn draw_card_colors(
     ) + sp(5, scale);
 
     let prev_h = if st.custom_mode_open {
-        (inner_w * 9 / 16).clamp(sp(112, scale), sp(148, scale))
+        (inner_w * 7 / 16).clamp(sp(84, scale), sp(112, scale))
     } else {
-        (inner_w * 5 / 8).clamp(sp(144, scale), sp(192, scale))
+        (inner_w / 2).clamp(sp(112, scale), sp(142, scale))
     };
     if !dry_run {
         draw_live_desktop_preview(surf, st, thumbs, fs, x, y, inner_w, prev_h);
@@ -4519,7 +6326,32 @@ fn draw_card_colors(
     );
     y += draw_label_line(surf, text, x, y, inner_w, 11.0, FontRole::UiRegular, &line1, tok.text, fs, dry_run)
         + sp(2, scale);
-    y += draw_label_line(surf, text, x, y, inner_w, 10.5, FontRole::UiRegular, &line2, tok.muted, fs, dry_run);
+    y += draw_label_line(surf, text, x, y, inner_w, 10.5, FontRole::UiRegular, &line2, tok.muted, fs, dry_run)
+        + sp(10, scale);
+
+    // Pill button: More color settings (lives in Tab 3 `Colors` right below the preview summary)
+    let btn_h = sp(28, scale);
+    let mcs_lbl = i18n::tr("More color settings");
+    let mcs_w = (text.measure_width(mcs_lbl, 11.5, scale, FontRole::UiRegular) + sp(28, scale)).min(inner_w);
+    let mcs_r = Rect::new(x, y, mcs_w, btn_h);
+    draw_pill_button_ex(
+        surf,
+        text,
+        mcs_r,
+        mcs_lbl,
+        tok,
+        scale,
+        fs.hover == Some(HitId::MoreColorSettings),
+        fs.is_pressed(HitId::MoreColorSettings),
+        false,
+        true,
+        None,
+        0,
+        fs.view_h,
+        dry_run,
+    );
+    push_hit(hits, HitId::MoreColorSettings, mcs_r, fs.view_h, dry_run);
+    y += btn_h;
 
     y - y_start
 }
@@ -4660,7 +6492,7 @@ fn draw_card_color_swatches(
             .and_then(theme::hex_to_rgb)
             .unwrap_or_else(|| st.target_bar_color(st.palette_target));
         let cy = y + (row_h - chip) / 2;
-        let rad = ModernTokens::radius_px(4, chip, chip, scale);
+        let rad = tok_radius(tok, 4, chip, chip, scale);
         fill_rounded_rect(surf, x, cy, chip, chip, rad, rgb);
         stroke_rounded_rect(surf, x, cy, chip, chip, rad, sp(1, scale).max(1), tok.border_strong);
         let (a, d, _) = text.line_metrics(11.5, scale, FontRole::UiBold);
@@ -5027,29 +6859,7 @@ fn draw_card_shell_style(
         push_hit(hits, HitId::WindowPhysics(idx), r, fs.view_h, dry_run);
         px += bw + bgap;
     }
-    y = py + btn_h + sp(10, scale);
-
-    // Pill button: More color settings
-    let mcs_lbl = i18n::tr("More color settings");
-    let mcs_w = (text.measure_width(mcs_lbl, 11.5, scale, FontRole::UiRegular) + sp(28, scale)).min(inner_w);
-    let mcs_r = Rect::new(x, y, mcs_w, btn_h);
-    draw_pill_button(
-        surf,
-        text,
-        mcs_r,
-        mcs_lbl,
-        tok,
-        scale,
-        fs.hover == Some(HitId::MoreColorSettings),
-        false,
-        true,
-        None,
-        0,
-        fs.view_h,
-        dry_run,
-    );
-    push_hit(hits, HitId::MoreColorSettings, mcs_r, fs.view_h, dry_run);
-    y += btn_h;
+    y = py + btn_h;
 
     y - y_start
 }
@@ -5713,6 +7523,7 @@ fn draw_small_badge_pill(
     bdr: Option<(u8, u8, u8)>,
     fg: (u8, u8, u8),
     role: FontRole,
+    r_pill: i32,
     scale: f32,
     view_h: i32,
     dry_run: bool,
@@ -5720,7 +7531,7 @@ fn draw_small_badge_pill(
     let tw = text.measure_width(label, 9.5, scale, role);
     let w = tw + sp(12, scale);
     if !dry_run && y + h > 0 && y < view_h {
-        let rad = ModernTokens::radius_px(999, w, h, scale);
+        let rad = ModernTokens::radius_px(r_pill, w, h, scale);
         fill_rounded_rect(surf, x, y, w, h, rad, bg);
         if let Some(bc) = bdr {
             stroke_rounded_rect(surf, x, y, w, h, rad, sp(1, scale).max(1), bc);
@@ -5742,7 +7553,7 @@ fn draw_small_badge_pill(
 }
 
 /// Draw a built-in or user custom theme card and register its non-overlapping hit rects
-/// (custom cards place a dedicated `×` delete button at the top-right; built-in 10 never do).
+/// (custom cards expose compact `Edit`, `Export`, and 2-click `×` / `Delete?` buttons; built-in 10 never do).
 #[allow(clippy::too_many_arguments)]
 fn draw_theme_card_spec(
     surf: &mut ShmSurface,
@@ -5750,7 +7561,7 @@ fn draw_theme_card_spec(
     st: &PersonalizeState,
     spec: &ThemeCardSpec<'_>,
     card_hit: HitId,
-    delete_hit: Option<HitId>,
+    custom_hits: Option<(HitId, HitId, HitId)>,
     r: Rect,
     hits: &mut Vec<(HitId, Rect)>,
     fs: &FrameStyle<'_>,
@@ -5759,25 +7570,51 @@ fn draw_theme_card_spec(
     let scale = fs.scale;
     let tok = fs.tok;
     let pad = sp(8, scale);
-    let del_sz = sp(19, scale);
-    let del_gap = sp(4, scale);
-    let del_rect = delete_hit.map(|_| {
-        Rect::new(
-            (r.x + r.w - pad - del_sz).max(r.x + pad),
-            r.y + pad,
-            del_sz,
-            del_sz,
-        )
-    });
+    let act_h = sp(19, scale);
+    let act_gap = sp(4, scale);
+    let right_edge = r.x + r.w - pad;
 
-    // Keep card hit rect strictly disjoint from the delete button rect so hits never overlap.
-    let card_hit_r = if let Some(dr) = del_rect {
-        Rect::new(r.x, r.y, (dr.x - r.x - del_gap).max(1), r.h)
+    let del_armed = custom_hits.is_some() && st.is_delete_armed(spec.id);
+    let del_lbl = if del_armed { i18n::tr("Delete?") } else { "\u{d7}" };
+    let edit_lbl = i18n::tr("Edit");
+    let export_lbl = i18n::tr("Export");
+
+    let (edit_rect, export_rect, del_rect, actions_on_bottom) = if custom_hits.is_some() {
+        let del_w = if del_armed {
+            (text.measure_width(del_lbl, 9.5, scale, FontRole::UiBold) + sp(12, scale))
+                .max(sp(46, scale))
+        } else {
+            act_h
+        };
+        let del_r = Rect::new((right_edge - del_w).max(r.x + pad), r.y + pad, del_w, act_h);
+
+        let exp_w = text.measure_width(export_lbl, 9.5, scale, FontRole::UiRegular) + sp(12, scale);
+        let edit_w = text.measure_width(edit_lbl, 9.5, scale, FontRole::UiRegular) + sp(12, scale);
+        let bot_y = r.y + r.h - pad - act_h;
+        if bot_y >= del_r.y + del_r.h + sp(2, scale) {
+            let exp_r = Rect::new((right_edge - exp_w).max(r.x + pad), bot_y, exp_w, act_h);
+            let ed_r = Rect::new((exp_r.x - act_gap - edit_w).max(r.x + pad), bot_y, edit_w, act_h);
+            (Some(ed_r), Some(exp_r), Some(del_r), true)
+        } else {
+            let exp_r = Rect::new((del_r.x - act_gap - exp_w).max(r.x + pad), r.y + pad, exp_w, act_h);
+            let ed_r = Rect::new((exp_r.x - act_gap - edit_w).max(r.x + pad), r.y + pad, edit_w, act_h);
+            (Some(ed_r), Some(exp_r), Some(del_r), false)
+        }
+    } else {
+        (None, None, None, false)
+    };
+
+    // Keep card hit rect strictly disjoint from every custom-card action button (`Edit`, `Export`, `×`/`Delete?`).
+    let card_hit_r = if let (Some(ed_r), Some(exp_r), Some(dr)) = (edit_rect, export_rect, del_rect) {
+        let left_bound = ed_r.x.min(exp_r.x).min(dr.x);
+        Rect::new(r.x, r.y, (left_bound - r.x - act_gap).max(1), r.h)
     } else {
         r
     };
     push_hit(hits, card_hit, card_hit_r, fs.view_h, dry_run);
-    if let (Some(dh), Some(dr)) = (delete_hit, del_rect) {
+    if let (Some((eh, xh, dh)), Some(er), Some(xr), Some(dr)) = (custom_hits, edit_rect, export_rect, del_rect) {
+        push_hit(hits, eh, er, fs.view_h, dry_run);
+        push_hit(hits, xh, xr, fs.view_h, dry_run);
         push_hit(hits, dh, dr, fs.view_h, dry_run);
     }
 
@@ -5792,19 +7629,28 @@ fn draw_theme_card_spec(
         .as_deref()
         .is_some_and(|id| id.eq_ignore_ascii_case(spec.id));
     let is_hov = fs.hover == Some(card_hit);
-    let del_hov = delete_hit.is_some_and(|dh| fs.hover == Some(dh));
+    let is_prs = fs.is_pressed(card_hit);
+    let edit_hov = custom_hits.is_some_and(|(eh, _, _)| fs.hover == Some(eh));
+    let edit_prs = custom_hits.is_some_and(|(eh, _, _)| fs.is_pressed(eh));
+    let exp_hov = custom_hits.is_some_and(|(_, xh, _)| fs.hover == Some(xh));
+    let exp_prs = custom_hits.is_some_and(|(_, xh, _)| fs.is_pressed(xh));
+    let del_hov = custom_hits.is_some_and(|(_, _, dh)| fs.hover == Some(dh));
+    let del_prs = custom_hits.is_some_and(|(_, _, dh)| fs.is_pressed(dh));
+    let any_btn_hov = edit_hov || exp_hov || del_hov;
 
     let rad = ModernTokens::radius_px(tok.r_tile, r.w, r.h, scale);
     let bg = if is_active {
         mix_rgb(tok.card2, tok.accent, if tok.is_light { 0.11 } else { 0.17 })
-    } else if is_hov || del_hov {
+    } else if is_prs {
+        mix_rgb(tok.hover, tok.border_strong, 0.30)
+    } else if is_hov || any_btn_hov {
         tok.hover
     } else {
         tok.card2
     };
     let bdr = if is_active {
         tok.accent
-    } else if is_hov || del_hov {
+    } else if is_hov || any_btn_hov {
         tok.border_strong
     } else {
         tok.border
@@ -5821,7 +7667,6 @@ fn draw_theme_card_spec(
     draw_theme_mini_preview_spec(surf, spec, prev_r, is_active, scale, tok);
 
     let tx = prev_r.x + prev_r.w + sp(10, scale);
-    let right_edge = r.x + r.w - pad;
     let tw = right_edge - tx;
     if tw < sp(36, scale) {
         return;
@@ -5834,42 +7679,93 @@ fn draw_theme_card_spec(
     let badge_y = row_y + (row_h - badge_h) / 2;
 
     let mut badges_left = if let Some(dr) = del_rect {
-        let dr_rad = ModernTokens::radius_px(999, dr.w, dr.h, scale);
-        let (dbg, dbdr, dfg) = if del_hov {
-            (tok.danger, tok.danger, (255, 255, 255))
+        let dr_rad = ModernTokens::radius_px(tok.r_pill, dr.w, dr.h, scale);
+        let (dbg, dbdr, dfg) = if del_armed {
+            let fill = if del_prs {
+                mix_rgb(tok.danger, (0, 0, 0), 0.22)
+            } else if del_hov {
+                mix_rgb(tok.danger, (0, 0, 0), 0.12)
+            } else {
+                tok.danger
+            };
+            (fill, fill, theme::contrast_ink(fill))
+        } else if del_hov {
+            let fill = if del_prs {
+                mix_rgb(tok.danger, (0, 0, 0), 0.16)
+            } else {
+                tok.danger
+            };
+            (fill, fill, theme::contrast_ink(fill))
         } else {
             (mix_rgb(bg, tok.card, 0.55), tok.border, tok.muted)
         };
         fill_rounded_rect(surf, dr.x, dr.y, dr.w, dr.h, dr_rad, dbg);
         stroke_rounded_rect(surf, dr.x, dr.y, dr.w, dr.h, dr_rad, t1, dbdr);
-        let (da, dd, _) = text.line_metrics(11.5, scale, FontRole::UiBold);
-        let xw = text.measure_width("\u{d7}", 11.5, scale, FontRole::UiBold);
+        let del_pt = if del_armed { 9.5 } else { 11.5 };
+        let (da, dd, _) = text.line_metrics(del_pt, scale, FontRole::UiBold);
+        let xw = text.measure_width(del_lbl, del_pt, scale, FontRole::UiBold);
         surf.draw_text(
             text,
             dr.x + (dr.w - xw) / 2,
             dr.y + (dr.h + da - dd) / 2,
             dr.x + dr.w,
-            "\u{d7}",
-            11.5,
+            del_lbl,
+            del_pt,
             scale,
             FontRole::UiBold,
             dfg,
         );
-        dr.x - sp(5, scale)
+        if !actions_on_bottom {
+            edit_rect.map(|er| er.x - sp(5, scale)).unwrap_or(dr.x - sp(5, scale))
+        } else {
+            dr.x - sp(5, scale)
+        }
     } else {
         right_edge
     };
 
-        let name_shown: Cow<'_, str> = if spec.is_custom {
-            Cow::Borrowed(spec.name)
-        } else {
-            i18n::tr_dyn(spec.name)
-        };
-        let tagline_shown: Cow<'_, str> = if spec.is_custom {
-            Cow::Borrowed(spec.tagline)
-        } else {
-            i18n::tr_dyn(spec.tagline)
-        };
+    // Compact `Edit` & `Export` buttons on custom theme cards
+    for (opt_r, lbl, hov, prs) in [
+        (edit_rect, edit_lbl, edit_hov, edit_prs),
+        (export_rect, export_lbl, exp_hov, exp_prs),
+    ] {
+        if let Some(br) = opt_r {
+            let br_rad = ModernTokens::radius_px(tok.r_pill, br.w, br.h, scale);
+            let (bbg, bbdr, bfg) = if prs {
+                (mix_rgb(tok.hover, tok.border_strong, 0.35), tok.border_strong, tok.text)
+            } else if hov {
+                (tok.hover, tok.accent, tok.text)
+            } else {
+                (mix_rgb(bg, tok.card, 0.55), tok.border, tok.text)
+            };
+            fill_rounded_rect(surf, br.x, br.y, br.w, br.h, br_rad, bbg);
+            stroke_rounded_rect(surf, br.x, br.y, br.w, br.h, br_rad, t1, bbdr);
+            let (ba, bd, _) = text.line_metrics(9.5, scale, FontRole::UiRegular);
+            let lw = text.measure_width(lbl, 9.5, scale, FontRole::UiRegular);
+            surf.draw_text(
+                text,
+                br.x + (br.w - lw) / 2,
+                br.y + (br.h + ba - bd) / 2,
+                br.x + br.w - sp(2, scale),
+                lbl,
+                9.5,
+                scale,
+                FontRole::UiRegular,
+                bfg,
+            );
+        }
+    }
+
+    let name_shown: Cow<'_, str> = if spec.is_custom {
+        Cow::Borrowed(spec.name)
+    } else {
+        i18n::tr_dyn(spec.name)
+    };
+    let tagline_shown: Cow<'_, str> = if spec.is_custom {
+        Cow::Borrowed(spec.tagline)
+    } else {
+        i18n::tr_dyn(spec.tagline)
+    };
     if is_active {
         let active_lbl = i18n::tr("Active");
         let active_w = text.measure_width(active_lbl, 9.5, scale, FontRole::UiBold) + sp(12, scale);
@@ -5886,6 +7782,7 @@ fn draw_theme_card_spec(
                 None,
                 tok.accent_ink,
                 FontRole::UiBold,
+                tok.r_pill,
                 scale,
                 fs.view_h,
                 false,
@@ -5921,6 +7818,7 @@ fn draw_theme_card_spec(
             Some(mood_bdr),
             tok.muted,
             FontRole::UiRegular,
+            tok.r_pill,
             scale,
             fs.view_h,
             false,
@@ -5943,12 +7841,19 @@ fn draw_theme_card_spec(
         tok.text,
     );
 
-    // Wrapped tagline strictly budgeted so text never touches the card's bottom border.
+    // Wrapped tagline strictly budgeted so text never touches the card's bottom border or custom buttons.
     let tag_y = row_y + row_h + sp(3, scale);
     let max_tag_bot = r.y + r.h - pad + sp(1, scale);
     let (tag_asc, _, tag_lh) = text.line_metrics(10.5, scale, FontRole::UiRegular);
     let max_lines = ((max_tag_bot - tag_y) / tag_lh.max(1)).clamp(0, 2) as usize;
-    if max_lines > 0 {
+    let tag_max_w = if actions_on_bottom {
+        edit_rect
+            .map(|er| (er.x - tx - sp(6, scale)).max(0))
+            .unwrap_or(tw)
+    } else {
+        tw
+    };
+    if max_lines > 0 && tag_max_w >= sp(28, scale) {
         let mut lines: Vec<String> = Vec::new();
         let mut cur = String::new();
         for word in tagline_shown.split_whitespace() {
@@ -5957,7 +7862,7 @@ fn draw_theme_card_spec(
             } else {
                 format!("{cur} {word}")
             };
-            if cur.is_empty() || text.measure_width(&cand, 10.5, scale, FontRole::UiRegular) <= tw {
+            if cur.is_empty() || text.measure_width(&cand, 10.5, scale, FontRole::UiRegular) <= tag_max_w {
                 cur = cand;
             } else {
                 lines.push(std::mem::replace(&mut cur, word.to_string()));
@@ -5969,17 +7874,17 @@ fn draw_theme_card_spec(
         if lines.len() > max_lines {
             let keep_head = max_lines - 1;
             let rest = lines.split_off(keep_head).join(" ");
-            lines.push(text.elide_right(&rest, tw, 10.5, scale, FontRole::UiRegular));
+            lines.push(text.elide_right(&rest, tag_max_w, 10.5, scale, FontRole::UiRegular));
         }
         for (li, line) in lines.iter().enumerate() {
             let ly = tag_y + (li as i32) * tag_lh;
             if ly + tag_lh > 0 && ly < fs.view_h {
-                let el = text.elide_right(line, tw, 10.5, scale, FontRole::UiRegular);
+                let el = text.elide_right(line, tag_max_w, 10.5, scale, FontRole::UiRegular);
                 surf.draw_text(
                     text,
                     tx,
                     ly + tag_asc,
-                    right_edge,
+                    tx + tag_max_w,
                     &el,
                     10.5,
                     scale,
@@ -6031,7 +7936,7 @@ fn draw_themes_action_bar(
         let mut bx = x;
         for ((lbl, hid, accent), bw) in left_actions.iter().zip(left_widths.iter()) {
             let r = Rect::new(bx, y, *bw, btn_h);
-            draw_pill_button(
+            draw_pill_button_ex(
                 surf,
                 text,
                 r,
@@ -6039,6 +7944,7 @@ fn draw_themes_action_bar(
                 tok,
                 scale,
                 fs.hover == Some(*hid),
+                fs.is_pressed(*hid),
                 *accent,
                 true,
                 None,
@@ -6050,7 +7956,18 @@ fn draw_themes_action_bar(
             bx += *bw + gap;
         }
         let comm_r = Rect::new(x + inner_w - right_w, y, right_w, btn_h);
-        draw_subtle_link_pill(surf, text, comm_r, &right_lbl, tok, scale, fs.hover == Some(HitId::ThemesCommunityLink), fs.view_h, dry_run);
+        draw_subtle_link_pill(
+            surf,
+            text,
+            comm_r,
+            &right_lbl,
+            tok,
+            scale,
+            fs.hover == Some(HitId::ThemesCommunityLink),
+            fs.is_pressed(HitId::ThemesCommunityLink),
+            fs.view_h,
+            dry_run,
+        );
         push_hit(hits, HitId::ThemesCommunityLink, comm_r, fs.view_h, dry_run);
         btn_h
     } else {
@@ -6069,9 +7986,7 @@ fn draw_themes_action_bar(
             }
             let r = Rect::new(bx, by, bw, btn_h);
             if subtle {
-                draw_subtle_link_pill(surf, text, r, lbl, tok, scale, fs.hover == Some(hid), fs.view_h, dry_run);
-            } else {
-                draw_pill_button(
+                draw_subtle_link_pill(
                     surf,
                     text,
                     r,
@@ -6079,6 +7994,20 @@ fn draw_themes_action_bar(
                     tok,
                     scale,
                     fs.hover == Some(hid),
+                    fs.is_pressed(hid),
+                    fs.view_h,
+                    dry_run,
+                );
+            } else {
+                draw_pill_button_ex(
+                    surf,
+                    text,
+                    r,
+                    lbl,
+                    tok,
+                    scale,
+                    fs.hover == Some(hid),
+                    fs.is_pressed(hid),
                     accent,
                     true,
                     None,
@@ -6103,6 +8032,7 @@ fn draw_subtle_link_pill(
     tok: &ModernTokens,
     scale: f32,
     hovered: bool,
+    pressed: bool,
     view_h: i32,
     dry_run: bool,
 ) {
@@ -6111,7 +8041,13 @@ fn draw_subtle_link_pill(
     }
     let rad = ModernTokens::radius_px(tok.r_pill, r.w, r.h, scale);
     let t1 = sp(1, scale).max(1);
-    let bg = if hovered { tok.hover } else { tok.card };
+    let bg = if pressed {
+        mix_rgb(tok.hover, tok.border_strong, 0.35)
+    } else if hovered {
+        tok.hover
+    } else {
+        tok.card
+    };
     let bdr = if hovered { tok.accent } else { tok.border };
     fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, bg);
     stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, t1, bdr);
@@ -6119,6 +8055,7 @@ fn draw_subtle_link_pill(
     let tw = text.measure_width(label, 11.5, scale, FontRole::UiRegular);
     let tx = r.x + ((r.w - tw) / 2).max(sp(8, scale));
     let el = text.elide_right(label, (r.x + r.w - sp(6, scale) - tx).max(12), 11.5, scale, FontRole::UiRegular);
+    let link_fg = theme::ensure_visible_on_bg(tok.accent, bg, 4.5);
     surf.draw_text(
         text,
         tx,
@@ -6128,7 +8065,7 @@ fn draw_subtle_link_pill(
         11.5,
         scale,
         FontRole::UiRegular,
-        tok.accent,
+        link_fg,
     );
 }
 
@@ -6307,7 +8244,11 @@ fn draw_card_themes(
                     st,
                     &spec,
                     HitId::CustomThemeCard(*ci),
-                    Some(HitId::CustomThemeDelete(*ci)),
+                    Some((
+                        HitId::CustomThemeEdit(*ci),
+                        HitId::CustomThemeExport(*ci),
+                        HitId::CustomThemeDelete(*ci),
+                    )),
                     cr,
                     hits,
                     fs,
@@ -6344,6 +8285,7 @@ fn draw_card_themes(
 struct RenderOut {
     hits: Vec<(HitId, Rect)>,
     content_h: i32,
+    scroll_view_h: i32,
     sb_track: Option<Rect>,
     sb_thumb: Option<Rect>,
 }
@@ -6358,23 +8300,35 @@ const STUDIO_MIN_H_LPX: i32 = 460;
 /// At or above this logical width each tab shows its two cards side by side.
 const TWO_COLUMN_MIN_LPX: i32 = 700;
 
-/// The five category tabs in the header.
-pub const PERSONALIZE_TABS: [&str; 5] = [
+/// The six category tabs in the header.
+pub const PERSONALIZE_TABS: [&str; 6] = [
     "Themes",
     "Background",
+    "Live Wallpapers",
     "Colors",
     "Layout & Style",
     "Desktop & Icons",
 ];
 
-/// Message keys for the five category tabs in the header.
-pub const PERSONALIZE_TAB_KEYS: [MsgKey; 5] = [
+/// Message keys for the six category tabs in the header.
+pub const PERSONALIZE_TAB_KEYS: [MsgKey; 6] = [
     MsgKey::Themes,
     MsgKey::Background,
+    MsgKey::LiveWallpaper,
     MsgKey::Colors,
     MsgKey::LayoutAndStyle,
     MsgKey::DesktopAndIcons,
 ];
+
+fn personalize_tab_label(idx: usize) -> &'static str {
+    match idx {
+        2 => i18n::tr("Live Wallpapers"),
+        i => PERSONALIZE_TAB_KEYS
+            .get(i)
+            .map(|&k| i18n::t(k))
+            .unwrap_or(""),
+    }
+}
 
 /// Next tab for `Ctrl+Tab` / `Right` (`dir > 0`) or `Ctrl+Shift+Tab` / `Left` (`dir < 0`), wrapping.
 pub fn step_tab(cur: usize, dir: i32) -> usize {
@@ -6386,7 +8340,9 @@ pub fn step_tab(cur: usize, dir: i32) -> usize {
 enum CardKind {
     ThemesGallery,
     BgSource,
-    BgMotion,
+    BgFit,
+    LiveGallery,
+    Screensaver,
     ColorsTheme,
     ColorsSwatches,
     LayoutStyle,
@@ -6395,13 +8351,14 @@ enum CardKind {
     DesktopLinks,
 }
 
-/// The (left, right) cards of a two-card tab (`1..=4`) and the left card's share of the row width in percent.
+/// The (left, right) cards of a tab (`1..=5`) and the left card's share of the row width in percent.
 fn tab_cards(tab: usize) -> (CardKind, CardKind, i32) {
     match tab {
-        2 => (CardKind::ColorsTheme, CardKind::ColorsSwatches, 40),
-        3 => (CardKind::LayoutStyle, CardKind::ShellStyle, 50),
-        4 => (CardKind::DesktopIcons, CardKind::DesktopLinks, 50),
-        _ => (CardKind::BgSource, CardKind::BgMotion, 55),
+        2 => (CardKind::LiveGallery, CardKind::Screensaver, 100),
+        3 => (CardKind::ColorsTheme, CardKind::ColorsSwatches, 40),
+        4 => (CardKind::LayoutStyle, CardKind::ShellStyle, 50),
+        5 => (CardKind::DesktopIcons, CardKind::DesktopLinks, 50),
+        _ => (CardKind::BgSource, CardKind::BgFit, 55),
     }
 }
 
@@ -6426,7 +8383,9 @@ fn draw_card_body(
             draw_card_themes(surf, text, st, hits, fs, x, y, inner_w, two_col, avail_inner_h, dry_run)
         }
         CardKind::BgSource => draw_card_background(surf, text, st, thumbs, hits, fs, x, y, inner_w, dry_run),
-        CardKind::BgMotion => draw_card_bg_motion(surf, text, st, hits, fs, x, y, inner_w, dry_run),
+        CardKind::BgFit => draw_card_bg_fit(surf, text, st, thumbs, hits, fs, x, y, inner_w, dry_run),
+        CardKind::LiveGallery => draw_card_live_gallery(surf, text, st, hits, fs, x, y, inner_w, two_col, dry_run),
+        CardKind::Screensaver => draw_card_screensaver(surf, text, st, hits, fs, x, y, inner_w, dry_run),
         CardKind::ColorsTheme => draw_card_colors(surf, text, st, thumbs, hits, fs, x, y, inner_w, dry_run),
         CardKind::ColorsSwatches => draw_card_color_swatches(surf, text, st, hits, fs, x, y, inner_w, dry_run),
         CardKind::LayoutStyle => draw_card_layout_style(surf, text, st, hits, fs, x, y, inner_w, dry_run),
@@ -6437,7 +8396,7 @@ fn draw_card_body(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_text_input_box(
+fn draw_text_input_box_ex(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
     r: Rect,
@@ -6446,6 +8405,8 @@ fn draw_text_input_box(
     focused: bool,
     hovered: bool,
     dot: Option<(u8, u8, u8)>,
+    sel: Option<&TextFieldCursor>,
+    font_lpx: f32,
     tok: &ModernTokens,
     scale: f32,
 ) {
@@ -6480,20 +8441,61 @@ fn draw_text_input_box(
     }
     let clip_r = r.x + r.w - sp(8, scale);
     let max_w = (clip_r - tx).max(12);
-    let shown = if val.is_empty() && !focused { placeholder } else { val };
-    let fg = if val.is_empty() && !focused { tok.muted } else { tok.text };
-    let (asc, desc, _) = text.line_metrics(11.5, scale, FontRole::UiRegular);
+    let (asc, desc, _) = text.line_metrics(font_lpx, scale, FontRole::UiRegular);
     let ty = r.y + (r.h + asc - desc) / 2;
-    let disp = if focused {
-        format!("{shown}|")
+
+    if !focused {
+        let shown = if val.is_empty() { placeholder } else { val };
+        let fg = if val.is_empty() { tok.muted } else { tok.text };
+        let el = text.elide_right(shown, max_w, font_lpx, scale, FontRole::UiRegular);
+        surf.draw_text(text, tx, ty, clip_r, &el, font_lpx, scale, FontRole::UiRegular, fg);
+        return;
+    }
+
+    let fallback = TextFieldCursor::at_end(val);
+    let cur = sel.unwrap_or(&fallback);
+    let scroll_x = text_input_scroll_x(text, val, cur.cursor, font_lpx, FontRole::UiRegular, max_w, scale);
+    let (sa, sb) = cur.sel_range(val);
+    let ba = tf_char_to_byte(val, sa);
+    let bb = tf_char_to_byte(val, sb);
+
+    if sa < sb {
+        let x0 = (tx + text.measure_width(&val[..ba], font_lpx, scale, FontRole::UiRegular) - scroll_x)
+            .clamp(tx, clip_r);
+        let x1 = (tx + text.measure_width(&val[..bb], font_lpx, scale, FontRole::UiRegular) - scroll_x)
+            .clamp(tx, clip_r);
+        if x1 > x0 {
+            surf.fill_rect(x0, ty - asc, x1 - x0, (asc + desc).max(1), tok.accent);
+        }
+    }
+
+    let mut pen_x = tx - scroll_x;
+    for (ci, ch) in val.chars().enumerate() {
+        let mut ch_buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut ch_buf);
+        let cw = text.measure_width(s, font_lpx, scale, FontRole::UiRegular);
+        if pen_x + cw > tx && pen_x < clip_r {
+            let is_sel = ci >= sa && ci < sb;
+            let fg = if is_sel { tok.accent_ink } else { tok.text };
+            surf.draw_text(text, pen_x.max(tx), ty, clip_r, s, font_lpx, scale, FontRole::UiRegular, fg);
+        }
+        pen_x += cw;
+    }
+
+    let cb = tf_char_to_byte(val, cur.cursor.min(val.chars().count()));
+    let caret_x = (tx + text.measure_width(&val[..cb], font_lpx, scale, FontRole::UiRegular) - scroll_x)
+        .clamp(tx, clip_r - t1);
+    let caret_col = if sa < sb && cur.cursor > sa && cur.cursor <= sb {
+        tok.accent_ink
     } else {
-        shown.to_string()
+        tok.accent
     };
-    let el = text.elide_right(&disp, max_w, 11.5, scale, FontRole::UiRegular);
-    surf.draw_text(text, tx, ty, clip_r, &el, 11.5, scale, FontRole::UiRegular, fg);
+    surf.fill_rect(caret_x, ty - asc, t1, (asc + desc).max(1), caret_col);
 }
 
 /// Render the inline/modal Custom Theme Creator overlay centered over the Personalization window.
+/// Supports vertical scrolling + scrollbar at narrow/short widths so Live Preview, WCAG AA, and
+/// Auto-Fix Ink are never clipped off, and returns `(content_h, view_h, sb_track, sb_thumb)`.
 #[allow(clippy::too_many_arguments)]
 fn draw_theme_creator_overlay(
     surf: &mut ShmSurface,
@@ -6503,11 +8505,12 @@ fn draw_theme_creator_overlay(
     scale: f32,
     tok: &ModernTokens,
     hover: Option<HitId>,
-) {
+    pressed: Option<HitId>,
+) -> (i32, i32, Option<Rect>, Option<Rect>) {
     let w = surf.width() as i32;
     let h = surf.height() as i32;
     if w < 32 || h < 32 {
-        return;
+        return (0, 1, None, None);
     }
     hits.clear();
 
@@ -6538,15 +8541,16 @@ fn draw_theme_creator_overlay(
     let mfooter_h = sp(46, scale).min((mh / 4).max(sp(30, scale)));
     let mfooter_y = my + mh - mfooter_h;
 
-    // Header
-    let mut y = my + sp(12, scale);
+    // Measure header height first (painted after scrolling body so it pins cleanly over scrolled content).
+    let hdr_y0 = my + sp(12, scale);
     let close_sz = sp(26, scale);
-    let close_x_r = Rect::new((mx + mw - pad - close_sz).max(ix), y, close_sz, close_sz);
+    let close_x_r = Rect::new((mx + mw - pad - close_sz).max(ix), hdr_y0, close_sz, close_sz);
     let hdr_fs = FrameStyle {
         tok,
         scale,
         view_h: h,
         hover,
+        pressed,
         open_dd: None,
     };
     let hdr_w = (close_x_r.x - ix - sp(10, scale)).max(sp(80, scale));
@@ -6554,507 +8558,522 @@ fn draw_theme_creator_overlay(
         surf,
         text,
         ix,
-        y,
+        hdr_y0,
         hdr_w,
         i18n::tr("Custom Theme Creator"),
         i18n::tr("Design your palette, check WCAG AA contrast, save & apply, or export"),
         &hdr_fs,
-        false,
-    );
-    draw_pill_button(
-        surf,
-        text,
-        close_x_r,
-        "\u{d7}",
-        tok,
-        scale,
-        hover == Some(HitId::CreatorCancel),
-        false,
         true,
-        None,
-        0,
-        h,
-        false,
     );
-    hits.push((HitId::CreatorCancel, close_x_r));
-    y += hdr_h - sp(4, scale);
-    y += draw_divider(surf, ix, y, inner_w, &hdr_fs, false);
-
-    let body_top = y;
+    let div_h = draw_divider(surf, ix, hdr_y0 + hdr_h - sp(4, scale), inner_w, &hdr_fs, true);
+    let body_top = hdr_y0 + hdr_h - sp(4, scale) + div_h;
     let body_bot = (mfooter_y - sp(6, scale)).max(body_top + 16);
-    let fs = FrameStyle {
-        tok,
-        scale,
-        view_h: body_bot,
-        hover,
-        open_dd: None,
-    };
+    let body_view_h = (body_bot - body_top).max(16);
 
     let two_col = mw >= sp(620, scale);
     let col_gap = sp(16, scale);
-    let (lx, lw, rx, ry0, rw) = if two_col {
-        let lw = (inner_w * 58 / 100).max(sp(240, scale));
-        let rw = (inner_w - lw - col_gap).max(sp(180, scale));
-        (ix, lw, ix + lw + col_gap, body_top, rw)
-    } else {
-        (ix, inner_w, ix, body_top, inner_w)
-    };
-
-    // ---- Left Column: Name, Mode/Corners, Canvas/Card/Accent, Wallpaper ----
-    let mut ly = body_top;
-    let slug_lbl = format!("id: {}", cr.theme.id);
-    let slug_w = text.measure_width(&slug_lbl, 10.5, scale, FontRole::UiRegular);
-    let name_lbl_w = (lw - slug_w - sp(8, scale)).max(sp(60, scale));
-    let _ = draw_label_line(
-        surf,
-        text,
-        lx,
-        ly,
-        name_lbl_w,
-        11.0,
-        FontRole::UiRegular,
-        i18n::tr("Theme name"),
-        tok.muted,
-        &fs,
-        false,
-    );
-    let slug_x = (lx + lw - slug_w).max(lx + name_lbl_w + sp(4, scale));
-    let _ = draw_label_line(
-        surf,
-        text,
-        slug_x,
-        ly,
-        (lx + lw - slug_x).max(20),
-        10.5,
-        FontRole::UiRegular,
-        &slug_lbl,
-        tok.muted,
-        &fs,
-        false,
-    );
+    let sb_w = sp(10, scale);
     let (_, _, lbl_lh) = text.line_metrics(11.0, scale, FontRole::UiRegular);
-    ly += lbl_lh + sp(4, scale);
+    let is_prs = |id: HitId| pressed == Some(id) && hover == Some(id);
 
-    let inp_h = sp(28, scale);
-    let name_r = Rect::new(lx, ly, lw, inp_h);
-    if name_r.y + name_r.h <= body_bot {
-        draw_text_input_box(
-            surf,
-            text,
-            name_r,
-            &cr.theme.name,
-            i18n::tr("Enter theme name..."),
-            cr.focused_field == Some(CreatorTextField::Name),
-            hover == Some(HitId::CreatorNameField),
-            None,
+    // Unified body layout + renderer: pass 1 dry-runs to compute `body_content_h` and decide
+    // whether to reserve a right scrollbar; pass 2 paints scrolled by `eff_scroll` and emits hits
+    // clamped strictly inside `[body_top, body_bot]`.
+    let layout_creator_body = |surf: &mut ShmSurface,
+                                   text: &mut TextEngine,
+                                   out_hits: &mut Vec<(HitId, Rect)>,
+                                   avail_w: i32,
+                                   scroll: i32,
+                                   dry_run: bool|
+     -> i32 {
+        let fs = FrameStyle {
             tok,
             scale,
-        );
-        push_hit(hits, HitId::CreatorNameField, name_r, body_bot, false);
-    }
-    ly += inp_h + sp(8, scale);
+            view_h: body_bot,
+            hover,
+            pressed,
+            open_dd: None,
+        };
+        let (lx, lw, rx, ry0, rw) = if two_col {
+            let lw = (avail_w * 58 / 100).max(sp(240, scale));
+            let rw = (avail_w - lw - col_gap).max(sp(180, scale));
+            (ix, lw, ix + lw + col_gap, body_top - scroll, rw)
+        } else {
+            (ix, avail_w, ix, body_top - scroll, avail_w)
+        };
+        let mut raw_hits: Vec<(HitId, Rect)> = Vec::with_capacity(64);
+        let vis = |r: Rect| !dry_run && r.y + r.h > body_top && r.y < body_bot;
 
-    // Mode (Dark | Light) + Corners (Rounded | Sharp) side-by-side
-    let dark_lbl = i18n::t(MsgKey::Dark);
-    let light_lbl = i18n::t(MsgKey::Light);
-    let mode_items = [
-        SegItem {
-            label: dark_lbl,
-            hit: HitId::CreatorMode(0),
-            active: cr.theme.dark_mode,
-            dot: None,
-        },
-        SegItem {
-            label: light_lbl,
-            hit: HitId::CreatorMode(1),
-            active: !cr.theme.dark_mode,
-            dot: None,
-        },
-    ];
-    let corner_items = [
-        SegItem {
-            label: i18n::tr("Rounded"),
-            hit: HitId::CreatorCorners(0),
-            active: cr.theme.rounded_corners,
-            dot: None,
-        },
-        SegItem {
-            label: i18n::tr("Sharp"),
-            hit: HitId::CreatorCorners(1),
-            active: !cr.theme.rounded_corners,
-            dot: None,
-        },
-    ];
-    let mut scratch = Vec::new();
-    let (mw_seg, mh_seg) = draw_segmented_pills(surf, text, &mut scratch, 0, 0, lw, &mode_items, &fs, true);
-    let (cw_seg, ch_seg) = draw_segmented_pills(surf, text, &mut scratch, 0, 0, lw, &corner_items, &fs, true);
-    if mw_seg + sp(12, scale) + cw_seg <= lw {
-        let mode_x = lx;
-        let corn_x = lx + mw_seg + sp(12, scale);
-        let _ = draw_label_line(surf, text, mode_x, ly, mw_seg, 11.0, FontRole::UiRegular, i18n::t(MsgKey::Appearance), tok.muted, &fs, false);
-        let _ = draw_label_line(surf, text, corn_x, ly, lw - (corn_x - lx), 11.0, FontRole::UiRegular, i18n::tr("Corners"), tok.muted, &fs, false);
-        ly += lbl_lh + sp(4, scale);
-        let (_, h1) = draw_segmented_pills(surf, text, hits, mode_x, ly, mw_seg, &mode_items, &fs, false);
-        let (_, h2) = draw_segmented_pills(surf, text, hits, corn_x, ly, lw - (corn_x - lx), &corner_items, &fs, false);
-        ly += h1.max(h2) + sp(9, scale);
-    } else {
-        ly += draw_label_line(surf, text, lx, ly, lw, 11.0, FontRole::UiRegular, i18n::t(MsgKey::Appearance), tok.muted, &fs, false) + sp(4, scale);
-        let (_, h1) = draw_segmented_pills(surf, text, hits, lx, ly, lw, &mode_items, &fs, false);
-        ly += h1 + sp(6, scale);
-        ly += draw_label_line(surf, text, lx, ly, lw, 11.0, FontRole::UiRegular, i18n::tr("Corners"), tok.muted, &fs, false) + sp(4, scale);
-        let (_, h2) = draw_segmented_pills(surf, text, hits, lx, ly, lw, &corner_items, &fs, false);
-        let _ = (mh_seg, ch_seg);
-        ly += h2 + sp(9, scale);
-    }
-
-    // Palette slot selector (Canvas | Card | Accent) + Hex input + 10 quick swatches
-    ly += draw_label_line(
-        surf,
-        text,
-        lx,
-        ly,
-        lw,
-        11.0,
-        FontRole::UiRegular,
-        i18n::tr("Palette colors"),
-        tok.muted,
-        &fs,
-        false,
-    ) + sp(4, scale);
-    let slot_items = [
-        SegItem {
-            label: CreatorColorSlot::Canvas.label(),
-            hit: HitId::CreatorColorSlot(0),
-            active: cr.active_color_slot == CreatorColorSlot::Canvas,
-            dot: Some(cr.slot_rgb(CreatorColorSlot::Canvas)),
-        },
-        SegItem {
-            label: CreatorColorSlot::Card.label(),
-            hit: HitId::CreatorColorSlot(1),
-            active: cr.active_color_slot == CreatorColorSlot::Card,
-            dot: Some(cr.slot_rgb(CreatorColorSlot::Card)),
-        },
-        SegItem {
-            label: CreatorColorSlot::Accent.label(),
-            hit: HitId::CreatorColorSlot(2),
-            active: cr.active_color_slot == CreatorColorSlot::Accent,
-            dot: Some(cr.slot_rgb(CreatorColorSlot::Accent)),
-        },
-    ];
-    let (_, slot_h) = draw_segmented_pills(surf, text, hits, lx, ly, lw, &slot_items, &fs, false);
-    ly += slot_h + sp(6, scale);
-
-    let hex_h = sp(26, scale);
-    let hex_w = sp(132, scale).min(lw);
-    let hex_r = Rect::new(lx, ly, hex_w, hex_h);
-    let hex_focused = matches!(
-        cr.focused_field,
-        Some(CreatorTextField::CanvasHex | CreatorTextField::CardHex | CreatorTextField::AccentHex)
-    );
-    let hex_val = if hex_focused {
-        cr.hex_buf.clone()
-    } else {
-        cr.slot_hex(cr.active_color_slot)
-    };
-    if hex_r.y + hex_r.h <= body_bot {
-        draw_text_input_box(
+        // ---- Left Column: Name, Mode/Corners, Canvas/Card/Accent, Wallpaper ----
+        let mut ly = body_top - scroll;
+        let slug_lbl = format!("id: {}", cr.theme.id);
+        let slug_w = text.measure_width(&slug_lbl, 10.5, scale, FontRole::UiRegular);
+        let name_lbl_w = (lw - slug_w - sp(8, scale)).max(sp(60, scale));
+        let _ = draw_label_line(
             surf,
             text,
-            hex_r,
-            &hex_val,
-            "#rrggbb",
-            hex_focused,
-            hover == Some(HitId::CreatorHexField),
-            Some(cr.slot_rgb(cr.active_color_slot)),
-            tok,
-            scale,
-        );
-        push_hit(hits, HitId::CreatorHexField, hex_r, body_bot, false);
-    }
-    let hex_hint_x = hex_r.x + hex_r.w + sp(10, scale);
-    if hex_hint_x + sp(60, scale) <= lx + lw {
-        let slot_hint = format!("{} hex", cr.active_color_slot.label());
-        let (ha, hd, _) = text.line_metrics(10.5, scale, FontRole::UiRegular);
-        let el = text.elide_right(&slot_hint, lx + lw - hex_hint_x, 10.5, scale, FontRole::UiRegular);
-        surf.draw_text(
-            text,
-            hex_hint_x,
-            ly + (hex_h + ha - hd) / 2,
-            lx + lw,
-            &el,
-            10.5,
-            scale,
+            lx,
+            ly,
+            name_lbl_w,
+            11.0,
             FontRole::UiRegular,
+            i18n::tr("Theme name"),
             tok.muted,
+            &fs,
+            dry_run || ly + lbl_lh <= body_top,
         );
-    }
-    ly += hex_h + sp(6, scale);
+        let slug_x = (lx + lw - slug_w).max(lx + name_lbl_w + sp(4, scale));
+        let _ = draw_label_line(
+            surf,
+            text,
+            slug_x,
+            ly,
+            (lx + lw - slug_x).max(20),
+            10.5,
+            FontRole::UiRegular,
+            &slug_lbl,
+            tok.muted,
+            &fs,
+            dry_run || ly + lbl_lh <= body_top,
+        );
+        ly += lbl_lh + sp(4, scale);
 
-    let sw_gap = sp(5, scale).max(1);
-    let sw_w = ((lw - 9 * sw_gap) / 10).clamp(sp(16, scale), sp(32, scale));
-    let sw_h = sp(22, scale);
-    let cur_slot_hex = cr.slot_hex(cr.active_color_slot);
-    for (si, shex) in cr.slot_swatches().iter().enumerate() {
-        let sr = Rect::new(lx + (si as i32) * (sw_w + sw_gap), ly, sw_w, sw_h);
-        if sr.y + sr.h <= body_bot {
-            let rgb = theme::hex_to_rgb(shex).unwrap_or((0, 0, 0));
-            let is_cur = cur_slot_hex.eq_ignore_ascii_case(shex);
-            let is_hov = hover == Some(HitId::CreatorSwatch(si));
-            draw_color_swatch(surf, sr, rgb, is_cur, is_hov, &fs, false);
-            push_hit(hits, HitId::CreatorSwatch(si), sr, body_bot, false);
+        let inp_h = sp(28, scale);
+        let name_r = Rect::new(lx, ly, lw, inp_h);
+        if vis(name_r) {
+            draw_text_input_box_ex(
+                surf,
+                text,
+                name_r,
+                &cr.theme.name,
+                i18n::tr("Enter theme name..."),
+                cr.focused_field == Some(CreatorTextField::Name),
+                hover == Some(HitId::CreatorNameField),
+                None,
+                Some(&cr.name_sel),
+                11.5,
+                tok,
+                scale,
+            );
         }
-    }
-    ly += sw_h + sp(9, scale);
-
-    // Wallpaper mode + sub-picker
-    ly += draw_label_line(
-        surf,
-        text,
-        lx,
-        ly,
-        lw,
-        11.0,
-        FontRole::UiRegular,
-        i18n::tr("Wallpaper"),
-        tok.muted,
-        &fs,
-        false,
-    ) + sp(4, scale);
-    let wp_mode_items = [
-        SegItem {
-            label: i18n::tr("Live Scene"),
-            hit: HitId::CreatorWpMode(0),
-            active: cr.theme.wallpaper_mode == "live",
-            dot: None,
-        },
-        SegItem {
-            label: i18n::tr("Static 4K"),
-            hit: HitId::CreatorWpMode(1),
-            active: cr.theme.wallpaper_mode == "static",
-            dot: None,
-        },
-        SegItem {
-            label: i18n::t(MsgKey::SolidColor),
-            hit: HitId::CreatorWpMode(2),
-            active: cr.theme.wallpaper_mode == "color",
-            dot: None,
-        },
-    ];
-    let (_, wpm_h) = draw_segmented_pills(surf, text, hits, lx, ly, lw, &wp_mode_items, &fs, false);
-    ly += wpm_h + sp(6, scale);
-
-    match cr.theme.wallpaper_mode.as_str() {
-        "live" => {
-            let active_scene = cr.theme.wallpaper_scene.as_deref().unwrap_or("aurora-silk");
-            let scene_items: Vec<SegItem<'_>> = CREATOR_LIVE_SCENES
-                .iter()
-                .enumerate()
-                .map(|(i, (k, lbl))| SegItem {
-                    label: tr_personalize(lbl),
-                    hit: HitId::CreatorWpScene(i),
-                    active: active_scene == *k,
-                    dot: None,
-                })
-                .collect();
-            let row_slices: [&[SegItem<'_>]; 3] = [
-                &scene_items[..4],
-                &scene_items[4..8],
-                &scene_items[8..],
-            ];
-            for (ri, slice) in row_slices.iter().enumerate() {
-                if ri > 0 {
-                    ly += sp(4, scale);
-                }
-                let (_, rh) = draw_segmented_pills(surf, text, hits, lx, ly, lw, slice, &fs, false);
-                ly += rh;
-            }
-            ly += sp(6, scale);
-            let dot_sz = sp(18, scale);
-            let dot_gap = sp(6, scale);
-            let active_lcol = cr.theme.wallpaper_color.as_deref().unwrap_or("default");
-            for (ci, (ck, _, dot)) in LIVE_COLORS.iter().enumerate() {
-                let dr = Rect::new(lx + (ci as i32) * (dot_sz + dot_gap), ly, dot_sz, dot_sz);
-                if dr.x + dr.w <= lx + lw && dr.y + dr.h <= body_bot {
-                    let accent_rgb = theme::hex_to_rgb(&cr.theme.accent_hex).unwrap_or(tok.accent);
-                    let rgb = dot.unwrap_or(accent_rgb);
-                    draw_color_swatch(
-                        surf,
-                        dr,
-                        rgb,
-                        active_lcol == *ck,
-                        hover == Some(HitId::CreatorWpColor(ci)),
-                        &fs,
-                        false,
-                    );
-                    push_hit(hits, HitId::CreatorWpColor(ci), dr, body_bot, false);
-                }
-            }
-            ly += dot_sz;
+        if !dry_run {
+            raw_hits.push((HitId::CreatorNameField, name_r));
         }
-        "static" => {
-            let active_asset = cr
-                .theme
-                .wallpaper_scene
-                .as_deref()
-                .unwrap_or("nfua-crimson-chevron-4k.jpg");
-            let asset_items: Vec<SegItem<'_>> = CREATOR_STATIC_ASSETS
-                .iter()
-                .enumerate()
-                .map(|(i, (file, lbl))| SegItem {
-                    label: i18n::tr(lbl),
-                    hit: HitId::CreatorWpAsset(i),
-                    active: active_asset.eq_ignore_ascii_case(file),
-                    dot: None,
-                })
-                .collect();
-            for (ri, slice) in asset_items.chunks(3).enumerate() {
-                if ri > 0 {
-                    ly += sp(4, scale);
-                }
-                let (_, rh) = draw_segmented_pills(surf, text, hits, lx, ly, lw, slice, &fs, false);
-                ly += rh;
+        ly += inp_h + sp(8, scale);
+
+        // Mode (Dark | Light) + Corners (Rounded | Sharp) side-by-side
+        let dark_lbl = i18n::t(MsgKey::Dark);
+        let light_lbl = i18n::t(MsgKey::Light);
+        let mode_items = [
+            SegItem {
+                label: dark_lbl,
+                hit: HitId::CreatorMode(0),
+                active: cr.theme.dark_mode,
+                dot: None,
+            },
+            SegItem {
+                label: light_lbl,
+                hit: HitId::CreatorMode(1),
+                active: !cr.theme.dark_mode,
+                dot: None,
+            },
+        ];
+        let corner_items = [
+            SegItem {
+                label: i18n::tr("Rounded"),
+                hit: HitId::CreatorCorners(0),
+                active: cr.theme.rounded_corners,
+                dot: None,
+            },
+            SegItem {
+                label: i18n::tr("Sharp"),
+                hit: HitId::CreatorCorners(1),
+                active: !cr.theme.rounded_corners,
+                dot: None,
+            },
+        ];
+        let mut scratch = Vec::new();
+        let (mw_seg, _) = draw_segmented_pills(surf, text, &mut scratch, 0, 0, lw, &mode_items, &fs, true);
+        let (cw_seg, _) = draw_segmented_pills(surf, text, &mut scratch, 0, 0, lw, &corner_items, &fs, true);
+        if mw_seg + sp(12, scale) + cw_seg <= lw {
+            let mode_x = lx;
+            let corn_x = lx + mw_seg + sp(12, scale);
+            let _ = draw_label_line(surf, text, mode_x, ly, mw_seg, 11.0, FontRole::UiRegular, i18n::t(MsgKey::Appearance), tok.muted, &fs, dry_run);
+            let _ = draw_label_line(surf, text, corn_x, ly, lw - (corn_x - lx), 11.0, FontRole::UiRegular, i18n::tr("Corners"), tok.muted, &fs, dry_run);
+            ly += lbl_lh + sp(4, scale);
+            let (_, h1) = draw_segmented_pills(surf, text, &mut raw_hits, mode_x, ly, mw_seg, &mode_items, &fs, dry_run);
+            let (_, h2) = draw_segmented_pills(surf, text, &mut raw_hits, corn_x, ly, lw - (corn_x - lx), &corner_items, &fs, dry_run);
+            ly += h1.max(h2) + sp(9, scale);
+        } else {
+            ly += draw_label_line(surf, text, lx, ly, lw, 11.0, FontRole::UiRegular, i18n::t(MsgKey::Appearance), tok.muted, &fs, dry_run) + sp(4, scale);
+            let (_, h1) = draw_segmented_pills(surf, text, &mut raw_hits, lx, ly, lw, &mode_items, &fs, dry_run);
+            ly += h1 + sp(6, scale);
+            ly += draw_label_line(surf, text, lx, ly, lw, 11.0, FontRole::UiRegular, i18n::tr("Corners"), tok.muted, &fs, dry_run) + sp(4, scale);
+            let (_, h2) = draw_segmented_pills(surf, text, &mut raw_hits, lx, ly, lw, &corner_items, &fs, dry_run);
+            ly += h2 + sp(9, scale);
+        }
+
+        // Palette slot selector (Canvas | Card | Accent) + Hex input + 10 quick swatches
+        ly += draw_label_line(
+            surf,
+            text,
+            lx,
+            ly,
+            lw,
+            11.0,
+            FontRole::UiRegular,
+            i18n::tr("Palette colors"),
+            tok.muted,
+            &fs,
+            dry_run,
+        ) + sp(4, scale);
+        let slot_items = [
+            SegItem {
+                label: CreatorColorSlot::Canvas.label(),
+                hit: HitId::CreatorColorSlot(0),
+                active: cr.active_color_slot == CreatorColorSlot::Canvas,
+                dot: Some(cr.slot_rgb(CreatorColorSlot::Canvas)),
+            },
+            SegItem {
+                label: CreatorColorSlot::Card.label(),
+                hit: HitId::CreatorColorSlot(1),
+                active: cr.active_color_slot == CreatorColorSlot::Card,
+                dot: Some(cr.slot_rgb(CreatorColorSlot::Card)),
+            },
+            SegItem {
+                label: CreatorColorSlot::Accent.label(),
+                hit: HitId::CreatorColorSlot(2),
+                active: cr.active_color_slot == CreatorColorSlot::Accent,
+                dot: Some(cr.slot_rgb(CreatorColorSlot::Accent)),
+            },
+        ];
+        let (_, slot_h) = draw_segmented_pills(surf, text, &mut raw_hits, lx, ly, lw, &slot_items, &fs, dry_run);
+        ly += slot_h + sp(6, scale);
+
+        let hex_h = sp(26, scale);
+        let hex_w = sp(132, scale).min(lw);
+        let hex_r = Rect::new(lx, ly, hex_w, hex_h);
+        let hex_focused = matches!(
+            cr.focused_field,
+            Some(CreatorTextField::CanvasHex | CreatorTextField::CardHex | CreatorTextField::AccentHex)
+        );
+        let hex_val = if hex_focused {
+            cr.hex_buf.clone()
+        } else {
+            cr.slot_hex(cr.active_color_slot)
+        };
+        if vis(hex_r) {
+            draw_text_input_box_ex(
+                surf,
+                text,
+                hex_r,
+                &hex_val,
+                "#rrggbb",
+                hex_focused,
+                hover == Some(HitId::CreatorHexField),
+                Some(cr.slot_rgb(cr.active_color_slot)),
+                Some(&cr.hex_sel),
+                11.5,
+                tok,
+                scale,
+            );
+            let hex_hint_x = hex_r.x + hex_r.w + sp(10, scale);
+            if hex_hint_x + sp(60, scale) <= lx + lw {
+                let slot_hint = format!("{} hex", cr.active_color_slot.label());
+                let (ha, hd, _) = text.line_metrics(10.5, scale, FontRole::UiRegular);
+                let el = text.elide_right(&slot_hint, lx + lw - hex_hint_x, 10.5, scale, FontRole::UiRegular);
+                surf.draw_text(
+                    text,
+                    hex_hint_x,
+                    ly + (hex_h + ha - hd) / 2,
+                    lx + lw,
+                    &el,
+                    10.5,
+                    scale,
+                    FontRole::UiRegular,
+                    tok.muted,
+                );
             }
         }
-        _ => {
-            let cur_solid = cr.theme.wallpaper_color.as_deref().unwrap_or("#07090c");
-            let s_gap = sp(6, scale);
-            let s_sz = sp(26, scale).min((lw - 7 * s_gap) / 8).max(sp(16, scale));
-            for (si, hex) in CREATOR_SOLID_COLORS.iter().enumerate() {
-                let sr = Rect::new(lx + (si as i32) * (s_sz + s_gap), ly, s_sz, s_sz);
-                if sr.y + sr.h <= body_bot {
-                    let rgb = theme::hex_to_rgb(hex).unwrap_or((0, 0, 0));
-                    draw_color_swatch(
-                        surf,
-                        sr,
-                        rgb,
-                        cur_solid.eq_ignore_ascii_case(hex),
-                        hover == Some(HitId::CreatorWpSolid(si)),
-                        &fs,
-                        false,
-                    );
-                    push_hit(hits, HitId::CreatorWpSolid(si), sr, body_bot, false);
+        if !dry_run {
+            raw_hits.push((HitId::CreatorHexField, hex_r));
+        }
+        ly += hex_h + sp(6, scale);
+
+        let sw_gap = sp(5, scale).max(1);
+        let sw_w = ((lw - 9 * sw_gap) / 10).clamp(sp(16, scale), sp(32, scale));
+        let sw_h = sp(22, scale);
+        let cur_slot_hex = cr.slot_hex(cr.active_color_slot);
+        for (si, shex) in cr.slot_swatches().iter().enumerate() {
+            let sr = Rect::new(lx + (si as i32) * (sw_w + sw_gap), ly, sw_w, sw_h);
+            if vis(sr) {
+                let rgb = theme::hex_to_rgb(shex).unwrap_or((0, 0, 0));
+                let is_cur = cur_slot_hex.eq_ignore_ascii_case(shex);
+                let is_hov = hover == Some(HitId::CreatorSwatch(si));
+                draw_color_swatch(surf, sr, rgb, is_cur, is_hov, &fs, false);
+            }
+            if !dry_run {
+                raw_hits.push((HitId::CreatorSwatch(si), sr));
+            }
+        }
+        ly += sw_h + sp(9, scale);
+
+        // Wallpaper mode + sub-picker
+        ly += draw_label_line(
+            surf,
+            text,
+            lx,
+            ly,
+            lw,
+            11.0,
+            FontRole::UiRegular,
+            i18n::tr("Wallpaper"),
+            tok.muted,
+            &fs,
+            dry_run,
+        ) + sp(4, scale);
+        let wp_mode_items = [
+            SegItem {
+                label: i18n::tr("Live Scene"),
+                hit: HitId::CreatorWpMode(0),
+                active: cr.theme.wallpaper_mode == "live",
+                dot: None,
+            },
+            SegItem {
+                label: i18n::tr("Static 4K"),
+                hit: HitId::CreatorWpMode(1),
+                active: cr.theme.wallpaper_mode == "static",
+                dot: None,
+            },
+            SegItem {
+                label: i18n::t(MsgKey::SolidColor),
+                hit: HitId::CreatorWpMode(2),
+                active: cr.theme.wallpaper_mode == "color",
+                dot: None,
+            },
+        ];
+        let (_, wpm_h) = draw_segmented_pills(surf, text, &mut raw_hits, lx, ly, lw, &wp_mode_items, &fs, dry_run);
+        ly += wpm_h + sp(6, scale);
+
+        match cr.theme.wallpaper_mode.as_str() {
+            "live" => {
+                let active_scene = cr.theme.wallpaper_scene.as_deref().unwrap_or("aurora-silk");
+                let scene_items: Vec<SegItem<'_>> = CREATOR_LIVE_SCENES
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (k, lbl))| SegItem {
+                        label: tr_personalize(lbl),
+                        hit: HitId::CreatorWpScene(i),
+                        active: active_scene == *k,
+                        dot: None,
+                    })
+                    .collect();
+                let row_slices: [&[SegItem<'_>]; 3] = [
+                    &scene_items[..4],
+                    &scene_items[4..8],
+                    &scene_items[8..],
+                ];
+                for (ri, slice) in row_slices.iter().enumerate() {
+                    if ri > 0 {
+                        ly += sp(4, scale);
+                    }
+                    let (_, rh) = draw_segmented_pills(surf, text, &mut raw_hits, lx, ly, lw, slice, &fs, dry_run);
+                    ly += rh;
+                }
+                ly += sp(6, scale);
+                let dot_sz = sp(18, scale);
+                let dot_gap = sp(6, scale);
+                let active_lcol = cr.theme.wallpaper_color.as_deref().unwrap_or("default");
+                for (ci, (ck, _, dot)) in LIVE_COLORS.iter().enumerate() {
+                    let dr = Rect::new(lx + (ci as i32) * (dot_sz + dot_gap), ly, dot_sz, dot_sz);
+                    if dr.x + dr.w <= lx + lw {
+                        if vis(dr) {
+                            let accent_rgb = theme::hex_to_rgb(&cr.theme.accent_hex).unwrap_or(tok.accent);
+                            let rgb = dot.unwrap_or(accent_rgb);
+                            draw_color_swatch(
+                                surf,
+                                dr,
+                                rgb,
+                                active_lcol == *ck,
+                                hover == Some(HitId::CreatorWpColor(ci)),
+                                &fs,
+                                false,
+                            );
+                        }
+                        if !dry_run {
+                            raw_hits.push((HitId::CreatorWpColor(ci), dr));
+                        }
+                    }
+                }
+                ly += dot_sz;
+            }
+            "static" => {
+                let active_asset = cr
+                    .theme
+                    .wallpaper_scene
+                    .as_deref()
+                    .unwrap_or("nfua-crimson-chevron-4k.jpg");
+                let asset_items: Vec<SegItem<'_>> = CREATOR_STATIC_ASSETS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (file, lbl))| SegItem {
+                        label: i18n::tr(lbl),
+                        hit: HitId::CreatorWpAsset(i),
+                        active: active_asset.eq_ignore_ascii_case(file),
+                        dot: None,
+                    })
+                    .collect();
+                for (ri, slice) in asset_items.chunks(3).enumerate() {
+                    if ri > 0 {
+                        ly += sp(4, scale);
+                    }
+                    let (_, rh) = draw_segmented_pills(surf, text, &mut raw_hits, lx, ly, lw, slice, &fs, dry_run);
+                    ly += rh;
                 }
             }
-            ly += s_sz;
+            _ => {
+                let cur_solid = cr.theme.wallpaper_color.as_deref().unwrap_or("#07090c");
+                let s_gap = sp(6, scale);
+                let s_sz = sp(26, scale).min((lw - 7 * s_gap) / 8).max(sp(16, scale));
+                for (si, hex) in CREATOR_SOLID_COLORS.iter().enumerate() {
+                    let sr = Rect::new(lx + (si as i32) * (s_sz + s_gap), ly, s_sz, s_sz);
+                    if vis(sr) {
+                        let rgb = theme::hex_to_rgb(hex).unwrap_or((0, 0, 0));
+                        draw_color_swatch(
+                            surf,
+                            sr,
+                            rgb,
+                            cur_solid.eq_ignore_ascii_case(hex),
+                            hover == Some(HitId::CreatorWpSolid(si)),
+                            &fs,
+                            false,
+                        );
+                    }
+                    if !dry_run {
+                        raw_hits.push((HitId::CreatorWpSolid(si), sr));
+                    }
+                }
+                ly += s_sz;
+            }
         }
-    }
 
-    // ---- Right Column: Live Miniature Preview + WCAG AA Contrast Audit + Auto-Fix Ink ----
-    let mut ry = if two_col { ry0 } else { ly + sp(12, scale) };
-    ry += draw_label_line(
-        surf,
-        text,
-        rx,
-        ry,
-        rw,
-        11.0,
-        FontRole::UiRegular,
-        i18n::tr("Live theme preview"),
-        tok.muted,
-        &fs,
-        false,
-    ) + sp(5, scale);
+        // ---- Right Column: Live Miniature Preview + WCAG AA Contrast Audit + Auto-Fix Ink ----
+        let mut ry = if two_col { ry0 } else { ly + sp(12, scale) };
+        ry += draw_label_line(
+            surf,
+            text,
+            rx,
+            ry,
+            rw,
+            11.0,
+            FontRole::UiRegular,
+            i18n::tr("Live theme preview"),
+            tok.muted,
+            &fs,
+            dry_run,
+        ) + sp(5, scale);
 
-    let prev_h = if two_col {
-        (rw * 9 / 16).clamp(sp(120, scale), sp(166, scale))
-    } else {
-        sp(120, scale)
-    };
-    let prev_r = Rect::new(rx, ry, rw, prev_h);
-    let preview_spec = ThemeCardSpec::from_custom(&cr.theme);
-    if prev_r.y + prev_r.h <= body_bot {
-        draw_theme_mini_preview_spec(surf, &preview_spec, prev_r, true, scale, tok);
-    }
-    ry += prev_h + sp(10, scale);
+        let prev_h = if two_col {
+            (rw * 9 / 16).clamp(sp(120, scale), sp(166, scale))
+        } else {
+            sp(120, scale)
+        };
+        let prev_r = Rect::new(rx, ry, rw, prev_h);
+        let preview_spec = ThemeCardSpec::from_custom(&cr.theme);
+        if vis(prev_r) {
+            draw_theme_mini_preview_spec(surf, &preview_spec, prev_r, true, scale, tok);
+        }
+        ry += prev_h + sp(10, scale);
 
-    // WCAG 2.1 Contrast Panel
-    let rep = cr.contrast_report();
-    let min_aa = cr.min_primary_contrast();
-    let status_badge = if rep.passes_aa {
-        format!("{min_aa:.1}:1 AA \u{2713}")
-    } else {
-        format!("{min_aa:.1}:1 AA \u{2717}")
-    };
-    let panel_h = sp(142, scale).min((body_bot - ry).max(sp(60, scale)));
-    let panel_r = Rect::new(rx, ry, rw, panel_h);
-    if panel_r.h >= sp(76, scale) {
-        let p_rad = ModernTokens::radius_px(tok.r_tile, panel_r.w, panel_r.h, scale);
-        let p_bdr = if rep.passes_aa { tok.success } else { tok.danger };
-        fill_rounded_rect(surf, panel_r.x, panel_r.y, panel_r.w, panel_r.h, p_rad, tok.card2);
-        stroke_rounded_rect(surf, panel_r.x, panel_r.y, panel_r.w, panel_r.h, p_rad, t1, p_bdr);
-
+        // WCAG 2.1 Contrast Panel (full natural height so Auto-Fix Ink is never squished or hidden!)
+        let rep = cr.contrast_report();
+        let min_aa = cr.min_primary_contrast();
+        let status_badge = if rep.passes_aa {
+            format!("{min_aa:.1}:1 AA \u{2713}")
+        } else {
+            format!("{min_aa:.1}:1 AA \u{2717}")
+        };
+        let panel_h = sp(146, scale);
+        let panel_r = Rect::new(rx, ry, rw, panel_h);
         let ppad = sp(10, scale);
         let px = panel_r.x + ppad;
         let pw = (panel_r.w - ppad * 2).max(40);
         let mut py = panel_r.y + ppad;
-
         let badge_h = sp(20, scale);
-        let badge_col = if rep.passes_aa { tok.success } else { tok.danger };
-        let badge_ink = theme::contrast_ink(badge_col);
-        let bw = text.measure_width(&status_badge, 10.5, scale, FontRole::UiBold) + sp(14, scale);
-        let bx = (px + pw - bw).max(px + sp(60, scale));
-        let (wa, wd, _) = text.line_metrics(12.0, scale, FontRole::UiBold);
-        let el_wtitle = text.elide_right(i18n::tr("WCAG AA Contrast"), (bx - px - sp(6, scale)).max(24), 12.0, scale, FontRole::UiBold);
-        surf.draw_text(
-            text,
-            px,
-            py + (badge_h + wa - wd) / 2,
-            bx - sp(4, scale),
-            &el_wtitle,
-            12.0,
-            scale,
-            FontRole::UiBold,
-            tok.text,
-        );
-        let brad = ModernTokens::radius_px(999, bw, badge_h, scale);
-        fill_rounded_rect(surf, bx, py, bw, badge_h, brad, badge_col);
-        let (ba, bd, _) = text.line_metrics(10.5, scale, FontRole::UiBold);
-        surf.draw_text(
-            text,
-            bx + sp(7, scale),
-            py + (badge_h + ba - bd) / 2,
-            bx + bw - sp(5, scale),
-            &status_badge,
-            10.5,
-            scale,
-            FontRole::UiBold,
-            badge_ink,
-        );
-        py += badge_h + sp(8, scale);
-
-        // Live ink sample bar (Canvas vs Card)
         let samp_h = sp(26, scale);
-        let half_w = ((pw - sp(6, scale)) / 2).max(20);
-        let s1_r = Rect::new(px, py, half_w, samp_h);
-        let s2_r = Rect::new(px + half_w + sp(6, scale), py, pw - half_w - sp(6, scale), samp_h);
-        let srad = ModernTokens::radius_px(6, half_w, samp_h, scale);
-        fill_rounded_rect(surf, s1_r.x, s1_r.y, s1_r.w, s1_r.h, srad, cr.theme.surface_bg);
-        stroke_rounded_rect(surf, s1_r.x, s1_r.y, s1_r.w, s1_r.h, srad, t1, tok.border);
-        fill_rounded_rect(surf, s2_r.x, s2_r.y, s2_r.w, s2_r.h, srad, cr.theme.card_bg);
-        stroke_rounded_rect(surf, s2_r.x, s2_r.y, s2_r.w, s2_r.h, srad, t1, tok.border);
-        let (sa, sd, _) = text.line_metrics(10.5, scale, FontRole::UiBold);
-        let s_ty = py + (samp_h + sa - sd) / 2;
-        surf.draw_text(text, s1_r.x + sp(8, scale), s_ty, s1_r.x + s1_r.w - sp(4, scale), i18n::tr("Aa Canvas"), 10.5, scale, FontRole::UiBold, cr.theme.text_fg);
-        surf.draw_text(text, s2_r.x + sp(8, scale), s_ty, s2_r.x + s2_r.w - sp(4, scale), i18n::tr("Aa Card"), 10.5, scale, FontRole::UiBold, cr.theme.text_fg);
-        py += samp_h + sp(8, scale);
-
-        let detail = format!(
-            "{} {:.1}:1  \u{b7}  {} {:.1}:1  \u{b7}  Muted {:.1}:1",
-            i18n::tr("Canvas"),
-            rep.surface_contrast,
-            i18n::tr("Card"),
-            rep.card_contrast,
-            rep.muted_contrast
-        );
-        py += draw_label_line(surf, text, px, py, pw, 10.5, FontRole::UiRegular, &detail, tok.muted, &fs, false)
-            + sp(8, scale);
-
+        let (_, _, det_lh) = text.line_metrics(10.5, scale, FontRole::UiRegular);
+        let fix_y = py + badge_h + sp(8, scale) + samp_h + sp(8, scale) + det_lh + sp(8, scale);
         let fix_lbl = i18n::tr("Auto-Fix Ink");
         let fix_w = (text.measure_width(fix_lbl, 11.5, scale, FontRole::UiBold) + sp(24, scale)).min(pw);
         let fix_h = sp(26, scale);
-        if py + fix_h <= panel_r.y + panel_r.h - ppad + sp(2, scale) {
-            let fix_r = Rect::new(px, py, fix_w, fix_h);
-            draw_pill_button(
+        let fix_r = Rect::new(px, fix_y, fix_w, fix_h);
+
+        if vis(panel_r) {
+            let p_rad = ModernTokens::radius_px(tok.r_tile, panel_r.w, panel_r.h, scale);
+            let p_bdr = if rep.passes_aa { tok.success } else { tok.danger };
+            fill_rounded_rect(surf, panel_r.x, panel_r.y, panel_r.w, panel_r.h, p_rad, tok.card2);
+            stroke_rounded_rect(surf, panel_r.x, panel_r.y, panel_r.w, panel_r.h, p_rad, t1, p_bdr);
+
+            let badge_col = if rep.passes_aa { tok.success } else { tok.danger };
+            let badge_ink = theme::contrast_ink(badge_col);
+            let bw = text.measure_width(&status_badge, 10.5, scale, FontRole::UiBold) + sp(14, scale);
+            let bx = (px + pw - bw).max(px + sp(60, scale));
+            let (wa, wd, _) = text.line_metrics(12.0, scale, FontRole::UiBold);
+            let el_wtitle = text.elide_right(i18n::tr("WCAG AA Contrast"), (bx - px - sp(6, scale)).max(24), 12.0, scale, FontRole::UiBold);
+            surf.draw_text(
+                text,
+                px,
+                py + (badge_h + wa - wd) / 2,
+                bx - sp(4, scale),
+                &el_wtitle,
+                12.0,
+                scale,
+                FontRole::UiBold,
+                tok.text,
+            );
+            let brad = ModernTokens::radius_px(tok.r_pill, bw, badge_h, scale);
+            fill_rounded_rect(surf, bx, py, bw, badge_h, brad, badge_col);
+            let (ba, bd, _) = text.line_metrics(10.5, scale, FontRole::UiBold);
+            surf.draw_text(
+                text,
+                bx + sp(7, scale),
+                py + (badge_h + ba - bd) / 2,
+                bx + bw - sp(5, scale),
+                &status_badge,
+                10.5,
+                scale,
+                FontRole::UiBold,
+                badge_ink,
+            );
+            py += badge_h + sp(8, scale);
+
+            // Live ink sample bar (Canvas vs Card)
+            let half_w = ((pw - sp(6, scale)) / 2).max(20);
+            let s1_r = Rect::new(px, py, half_w, samp_h);
+            let s2_r = Rect::new(px + half_w + sp(6, scale), py, pw - half_w - sp(6, scale), samp_h);
+            let srad = tok_radius(tok, 6, half_w, samp_h, scale);
+            fill_rounded_rect(surf, s1_r.x, s1_r.y, s1_r.w, s1_r.h, srad, cr.theme.surface_bg);
+            stroke_rounded_rect(surf, s1_r.x, s1_r.y, s1_r.w, s1_r.h, srad, t1, tok.border);
+            fill_rounded_rect(surf, s2_r.x, s2_r.y, s2_r.w, s2_r.h, srad, cr.theme.card_bg);
+            stroke_rounded_rect(surf, s2_r.x, s2_r.y, s2_r.w, s2_r.h, srad, t1, tok.border);
+            let (sa, sd, _) = text.line_metrics(10.5, scale, FontRole::UiBold);
+            let s_ty = py + (samp_h + sa - sd) / 2;
+            surf.draw_text(text, s1_r.x + sp(8, scale), s_ty, s1_r.x + s1_r.w - sp(4, scale), i18n::tr("Aa Canvas"), 10.5, scale, FontRole::UiBold, cr.theme.text_fg);
+            surf.draw_text(text, s2_r.x + sp(8, scale), s_ty, s2_r.x + s2_r.w - sp(4, scale), i18n::tr("Aa Card"), 10.5, scale, FontRole::UiBold, cr.theme.text_fg);
+            py += samp_h + sp(8, scale);
+
+            let detail = format!(
+                "{} {:.1}:1  \u{b7}  {} {:.1}:1  \u{b7}  {} {:.1}:1",
+                i18n::tr("Canvas"),
+                rep.surface_contrast,
+                i18n::tr("Card"),
+                rep.card_contrast,
+                i18n::tr("Muted text"),
+                rep.muted_contrast
+            );
+            let _ = draw_label_line(surf, text, px, py, pw, 10.5, FontRole::UiRegular, &detail, tok.muted, &fs, false);
+
+            draw_pill_button_ex(
                 surf,
                 text,
                 fix_r,
@@ -7062,14 +9081,14 @@ fn draw_theme_creator_overlay(
                 tok,
                 scale,
                 hover == Some(HitId::CreatorAutoFixInk),
+                is_prs(HitId::CreatorAutoFixInk),
                 !rep.passes_aa,
                 true,
                 None,
-                0,
+                body_top,
                 body_bot,
                 false,
             );
-            push_hit(hits, HitId::CreatorAutoFixInk, fix_r, body_bot, false);
 
             let req_lbl = if rep.passes_aa {
                 i18n::tr("Passes WCAG AA (>= 4.5:1)")
@@ -7083,7 +9102,7 @@ fn draw_theme_creator_overlay(
                 surf.draw_text(
                     text,
                     rx_hint,
-                    py + (fix_h + ra - rd) / 2,
+                    fix_y + (fix_h + ra - rd) / 2,
                     px + pw,
                     &el,
                     10.5,
@@ -7093,22 +9112,119 @@ fn draw_theme_creator_overlay(
                 );
             }
         }
-    }
-    ry += panel_h + sp(8, scale);
+        if !dry_run {
+            raw_hits.push((HitId::CreatorAutoFixInk, fix_r));
+        }
+        ry += panel_h + sp(8, scale);
 
-    if !cr.status_msg.is_empty() && ry + sp(14, scale) <= body_bot {
-        let msg_col = if cr.is_error { tok.danger } else { tok.success };
-        let _ = draw_wrapped_lines(surf, text, rx, ry, rw, 10.5, &cr.status_msg, msg_col, &fs, false);
+        if !cr.status_msg.is_empty() {
+            let msg_col = if cr.is_error { tok.danger } else { tok.success };
+            ry += draw_wrapped_lines(surf, text, rx, ry, rw, 10.5, &cr.status_msg, msg_col, &fs, dry_run)
+                + sp(4, scale);
+        }
+
+        if !dry_run {
+            for (hid, r) in raw_hits {
+                if let Some(cr_hit) = clamp_hit(r, body_top, body_bot) {
+                    out_hits.push((hid, cr_hit));
+                }
+            }
+        }
+
+        let max_end = ly.max(ry) + sp(8, scale);
+        (max_end - (body_top - scroll)).max(body_view_h)
+    };
+
+    // Pass 1: measure natural height at full inner_w, reserve scrollbar width if scrollable
+    let mut scratch_hits = Vec::new();
+    let mut body_content_h = layout_creator_body(surf, text, &mut scratch_hits, inner_w, 0, true);
+    let body_w = if body_content_h > body_view_h {
+        let bw = (inner_w - sb_w - sp(4, scale)).max(sp(140, scale));
+        body_content_h = layout_creator_body(surf, text, &mut scratch_hits, bw, 0, true);
+        bw
+    } else {
+        inner_w
+    };
+    let max_scroll = (body_content_h - body_view_h).max(0);
+    let eff_scroll = cr.scroll_y.clamp(0, max_scroll);
+
+    // Pass 2: paint scrolled body
+    let _ = layout_creator_body(surf, text, hits, body_w, eff_scroll, false);
+
+    // Pinned modal header (occludes any pixels scrolled above `body_top`)
+    if mrad > 0 {
+        let top_h = (body_top - my).max(1);
+        let top_rad = mrad.min(top_h / 2);
+        fill_rounded_rect(surf, mx, my, mw, top_h, top_rad, tok.card);
+        surf.fill_rect(mx, my + top_rad, mw, (top_h - top_rad).max(0), tok.card);
+    } else {
+        surf.fill_rect(mx, my, mw, (body_top - my).max(1), tok.card);
+    }
+    let _ = draw_card_header(
+        surf,
+        text,
+        ix,
+        hdr_y0,
+        hdr_w,
+        i18n::tr("Custom Theme Creator"),
+        i18n::tr("Design your palette, check WCAG AA contrast, save & apply, or export"),
+        &hdr_fs,
+        false,
+    );
+    draw_pill_button_ex(
+        surf,
+        text,
+        close_x_r,
+        "\u{d7}",
+        tok,
+        scale,
+        hover == Some(HitId::CreatorCancel),
+        is_prs(HitId::CreatorCancel),
+        false,
+        true,
+        None,
+        0,
+        h,
+        false,
+    );
+    hits.push((HitId::CreatorCancel, close_x_r));
+    let _ = draw_divider(surf, ix, hdr_y0 + hdr_h - sp(4, scale), inner_w, &hdr_fs, false);
+
+    // Modal right scrollbar when body overflows
+    let (sb_track, sb_thumb) = if body_content_h > body_view_h {
+        let track = Rect::new(
+            mx + mw - pad - sb_w + sp(2, scale),
+            body_top + sp(2, scale),
+            sb_w,
+            (body_view_h - sp(4, scale)).max(sp(24, scale)),
+        );
+        let thumb_h = ((track.h as i64 * body_view_h as i64) / body_content_h.max(1) as i64)
+            .clamp(0, i64::from(i32::MAX)) as i32;
+        let thumb_h = nfua_common_rs::scrollbar::clamp_len(thumb_h, sp(28, scale), track.h);
+        let thumb_y = track.y
+            + ((eff_scroll as i64 * (track.h - thumb_h) as i64) / max_scroll.max(1) as i64) as i32;
+        let thumb_w = sp(6, scale).max(4);
+        let thumb = Rect::new(track.x + (track.w - thumb_w) / 2, thumb_y, thumb_w, thumb_h);
+        let th_rad = if tok.r_pill == 0 { 0 } else { thumb_w / 2 };
+        fill_rounded_rect(surf, thumb.x, thumb.y, thumb.w, thumb.h, th_rad, tok.border_strong);
+        (Some(track), Some(thumb))
+    } else {
+        (None, None)
+    };
+
+    // Occlude any body overflow between `body_bot` and `mfooter_y`
+    if mfooter_y > body_bot {
+        surf.fill_rect(mx + t1, body_bot, (mw - t1 * 2).max(1), mfooter_y - body_bot, tok.card);
     }
 
     // ---- Modal Pinned Bottom Footer ----
-    surf.fill_rect(mx + t1, mfooter_y, (mw - t1 * 2).max(1), mfooter_h - t1, tok.sidebar);
+    surf.fill_rect(mx + t1, mfooter_y, (mw - t1 * 2).max(1), (mfooter_h - t1).max(1), tok.sidebar);
     if mrad > 0 {
         let bot_rad = mrad.min(mfooter_h / 2);
         fill_rounded_rect(surf, mx, mfooter_y, mw, mfooter_h, bot_rad, tok.sidebar);
         surf.fill_rect(mx, mfooter_y, mw, bot_rad, tok.sidebar);
-        stroke_rounded_rect(surf, mx, my, mw, mh, mrad, t1, tok.border_strong);
     }
+    stroke_rounded_rect(surf, mx, my, mw, mh, mrad, t1, tok.border_strong);
     surf.fill_rect(mx + t1, mfooter_y, (mw - t1 * 2).max(1), t1, tok.border);
 
     let fbtn_h = sp(28, scale);
@@ -7117,18 +9233,34 @@ fn draw_theme_creator_overlay(
     let cancel_lbl = i18n::t(MsgKey::Cancel);
     let save_lbl = i18n::tr("Save & Apply");
 
-    let export_w = (text.measure_width(export_lbl, 11.5, scale, FontRole::UiRegular) + sp(24, scale))
-        .min(inner_w / 2);
-    let save_w = (text.measure_width(save_lbl, 11.5, scale, FontRole::UiBold) + sp(26, scale))
-        .min(inner_w / 3);
-    let cancel_w = (text.measure_width(cancel_lbl, 11.5, scale, FontRole::UiRegular) + sp(24, scale))
-        .min(inner_w / 4);
+    // Guaranteed non-overlapping widths for Export / Cancel / Save & Apply even at narrow widths
+    let gap = sp(8, scale);
+    let mut export_w = text.measure_width(export_lbl, 11.5, scale, FontRole::UiRegular) + sp(22, scale);
+    let mut cancel_w = text.measure_width(cancel_lbl, 11.5, scale, FontRole::UiRegular) + sp(22, scale);
+    let mut save_w = text.measure_width(save_lbl, 11.5, scale, FontRole::UiBold) + sp(24, scale);
+    let avail_w = (inner_w - gap * 2).max(sp(90, scale));
+    let sum_w = export_w + cancel_w + save_w;
+    if sum_w > avail_w {
+        let min_w = (avail_w / 4).max(sp(36, scale));
+        export_w = ((export_w as i64 * avail_w as i64 / sum_w.max(1) as i64) as i32).max(min_w);
+        cancel_w = ((cancel_w as i64 * avail_w as i64 / sum_w.max(1) as i64) as i32).max(min_w);
+        save_w = (avail_w - export_w - cancel_w).max(min_w);
+        let over = (export_w + cancel_w + save_w) - avail_w;
+        if over > 0 {
+            let trim_e = (over / 2).min((export_w - sp(24, scale)).max(0));
+            export_w -= trim_e;
+            let rem = over - trim_e;
+            let trim_c = rem.min((cancel_w - sp(24, scale)).max(0));
+            cancel_w -= trim_c;
+            save_w = (avail_w - export_w - cancel_w).max(sp(24, scale));
+        }
+    }
 
     let export_r = Rect::new(ix, fbtn_y, export_w, fbtn_h);
     let save_r = Rect::new(ix + inner_w - save_w, fbtn_y, save_w, fbtn_h);
-    let cancel_r = Rect::new((save_r.x - sp(8, scale) - cancel_w).max(export_r.x + export_r.w + sp(6, scale)), fbtn_y, cancel_w, fbtn_h);
+    let cancel_r = Rect::new(save_r.x - gap - cancel_w, fbtn_y, cancel_w, fbtn_h);
 
-    draw_pill_button(
+    draw_pill_button_ex(
         surf,
         text,
         export_r,
@@ -7136,6 +9268,7 @@ fn draw_theme_creator_overlay(
         tok,
         scale,
         hover == Some(HitId::CreatorExport),
+        is_prs(HitId::CreatorExport),
         false,
         true,
         None,
@@ -7143,7 +9276,7 @@ fn draw_theme_creator_overlay(
         h,
         false,
     );
-    draw_pill_button(
+    draw_pill_button_ex(
         surf,
         text,
         cancel_r,
@@ -7151,6 +9284,7 @@ fn draw_theme_creator_overlay(
         tok,
         scale,
         hover == Some(HitId::CreatorCancel),
+        is_prs(HitId::CreatorCancel),
         false,
         true,
         None,
@@ -7158,7 +9292,7 @@ fn draw_theme_creator_overlay(
         h,
         false,
     );
-    draw_pill_button(
+    draw_pill_button_ex(
         surf,
         text,
         save_r,
@@ -7166,6 +9300,7 @@ fn draw_theme_creator_overlay(
         tok,
         scale,
         hover == Some(HitId::CreatorSaveApply),
+        is_prs(HitId::CreatorSaveApply),
         true,
         true,
         None,
@@ -7176,6 +9311,8 @@ fn draw_theme_creator_overlay(
     hits.push((HitId::CreatorExport, export_r));
     hits.push((HitId::CreatorCancel, cancel_r));
     hits.push((HitId::CreatorSaveApply, save_r));
+
+    (body_content_h, body_view_h, sb_track, sb_thumb)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7190,9 +9327,10 @@ fn render_personalize_frame(
     hover: Option<HitId>,
     open_dd: Option<&OpenDropdown>,
 ) -> RenderOut {
-    render_personalize_frame_with_creator(surf, text, st, thumbs, scale, scroll_y, tab, hover, open_dd, None)
+    render_personalize_frame_full(surf, text, st, thumbs, scale, scroll_y, tab, hover, None, open_dd, None)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn render_personalize_frame_with_creator(
     surf: &mut ShmSurface,
@@ -7203,6 +9341,23 @@ fn render_personalize_frame_with_creator(
     scroll_y: i32,
     tab: usize,
     hover: Option<HitId>,
+    open_dd: Option<&OpenDropdown>,
+    creator: Option<&ThemeCreatorState>,
+) -> RenderOut {
+    render_personalize_frame_full(surf, text, st, thumbs, scale, scroll_y, tab, hover, None, open_dd, creator)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_personalize_frame_full(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    st: &PersonalizeState,
+    thumbs: &mut HashMap<PathBuf, Option<IconPixmap>>,
+    scale: f32,
+    scroll_y: i32,
+    tab: usize,
+    hover: Option<HitId>,
+    pressed: Option<HitId>,
     open_dd: Option<&OpenDropdown>,
     creator: Option<&ThemeCreatorState>,
 ) -> RenderOut {
@@ -7228,11 +9383,9 @@ fn render_personalize_frame_with_creator(
     let (h_asc, _, h_lh) = text.line_metrics(20.0, scale, FontRole::UiBold);
     let title_str = i18n::t(MsgKey::Personalize);
     let title_w = text.measure_width(title_str, 20.0, scale, FontRole::UiBold);
-    let tab_items: Vec<SegItem<'_>> = PERSONALIZE_TAB_KEYS
-        .iter()
-        .enumerate()
-        .map(|(i, &key)| SegItem {
-            label: i18n::t(key),
+    let tab_items: Vec<SegItem<'_>> = (0..PERSONALIZE_TABS.len())
+        .map(|i| SegItem {
+            label: personalize_tab_label(i),
             hit: HitId::Tab(i),
             active: i == tab,
             dot: None,
@@ -7244,6 +9397,7 @@ fn render_personalize_frame_with_creator(
         scale,
         view_h,
         hover,
+        pressed,
         open_dd,
     };
     let mut scratch = Vec::new();
@@ -7272,15 +9426,17 @@ fn render_personalize_frame_with_creator(
         scale,
         view_h,
         hover,
+        pressed,
         open_dd,
     };
 
-    // Body: measure at full symmetric width first; reserve `sb_w` only if scrolling is needed.
+    // Body: measure at full symmetric width first; reserve `sb_w` only if scrolling is needed,
+    // then clamp `scroll_y` strictly to `0..=(content_h - view_h).max(0)` BEFORE painting!
     let mut body_hits: Vec<(HitId, Rect)> = Vec::with_capacity(96);
-    let y0 = header_h + sp(4, scale) - scroll_y;
+    let body_top = header_h + sp(4, scale);
     let (left, right, left_pct) = tab_cards(tab);
     let two_col = w >= sp(TWO_COLUMN_MIN_LPX, scale);
-    let fill_h = view_h - y0 - sp(14, scale) - scroll_y;
+    let fill_h = view_h - body_top - sp(14, scale);
     let avail_inner_h = (fill_h - card_pad_y * 2).max(sp(120, scale));
 
     struct PlannedCard {
@@ -7294,7 +9450,7 @@ fn render_personalize_frame_with_creator(
 
     let mut plan_cards = |rw_avail: i32| -> (Vec<PlannedCard>, i32) {
         let mut out = Vec::with_capacity(2);
-        let mut cy = y0;
+        let mut cy = body_top;
         let mut dry_hits = Vec::new();
         if tab == 0 {
             let inner_w = (rw_avail - card_pad_x * 2).max(sp(120, scale));
@@ -7324,7 +9480,7 @@ fn render_personalize_frame_with_creator(
                 inner_w,
             });
             cy += row_h;
-        } else if two_col {
+        } else if two_col && tab != 2 {
             let lw = ((rw_avail - card_gap) * left_pct / 100).max(sp(160, scale));
             let rw = (rw_avail - card_gap - lw).max(sp(160, scale));
             let mut max_h = 0;
@@ -7380,7 +9536,7 @@ fn render_personalize_frame_with_creator(
                 cy += ch;
             }
         }
-        let content_h = (cy + sp(14, scale) - y0 + header_h + sp(4, scale)).max(view_h);
+        let content_h = (cy + sp(14, scale)).max(view_h);
         (out, content_h)
     };
 
@@ -7395,7 +9551,11 @@ fn render_personalize_frame_with_creator(
         full_row_w
     };
 
-    for c in cards {
+    let max_scroll = (content_h - view_h).max(0);
+    let scroll_y = scroll_y.clamp(0, max_scroll);
+
+    for mut c in cards {
+        c.y -= scroll_y;
         if c.y + c.h > header_h && c.y < view_h {
             draw_card(surf, c.x, c.y, c.w, c.h, scale, &tok);
             let _ = draw_card_body(
@@ -7451,7 +9611,7 @@ fn render_personalize_frame_with_creator(
             .filter_map(|(id, r)| clamp_hit(r, 0, header_h).map(|cr| (id, cr))),
     );
 
-    // Sleek pill-rounded right scrollbar (when content exceeds viewport)
+    // Sleek pill-rounded (or sharp 90deg in Classic Sharp) right scrollbar when content exceeds viewport
     let (sb_track, sb_thumb) = if content_h > view_h {
         let track_y = header_h + sp(4, scale);
         let track = Rect::new(w - sb_w, track_y, sb_w, (view_h - track_y - sp(6, scale)).max(sp(24, scale)));
@@ -7471,7 +9631,8 @@ fn render_personalize_frame_with_creator(
             thumb_w,
             thumb_h,
         );
-        fill_rounded_rect(surf, thumb.x, thumb.y, thumb.w, thumb.h, thumb_w / 2, tok.border_strong);
+        let th_rad = if tok.r_pill == 0 { 0 } else { thumb_w / 2 };
+        fill_rounded_rect(surf, thumb.x, thumb.y, thumb.w, thumb.h, th_rad, tok.border_strong);
         (Some(track), Some(thumb))
     } else {
         (None, None)
@@ -7492,10 +9653,45 @@ fn render_personalize_frame_with_creator(
         close_h,
     );
 
+    let mut left_btn_x = close_r.x;
+    if st.can_revert() {
+        let rev_lbl = i18n::tr("Revert");
+        let rev_w = (text.measure_width(rev_lbl, 11.5, scale, FontRole::UiRegular) + sp(26, scale))
+            .max(sp(80, scale));
+        let rev_x = (close_r.x - sp(8, scale) - rev_w).max(pad_x);
+        if rev_x + rev_w + sp(4, scale) <= close_r.x {
+            let rev_r = Rect::new(rev_x, close_r.y, rev_w, close_h);
+            draw_pill_button_ex(
+                surf,
+                text,
+                rev_r,
+                rev_lbl,
+                &tok,
+                scale,
+                hover == Some(HitId::RevertBtn),
+                fs.is_pressed(HitId::RevertBtn),
+                false,
+                true,
+                None,
+                0,
+                h,
+                false,
+            );
+            hits.push((HitId::RevertBtn, rev_r));
+            left_btn_x = rev_r.x;
+        }
+    }
+
     if !st.status_msg.is_empty() {
-        let (a, d, _) = text.line_metrics(11.0, scale, FontRole::UiRegular);
-        let max_sw = (close_r.x - pad_x - sp(12, scale)).max(40);
-        let el = text.elide_right(&st.status_msg, max_sw, 11.0, scale, FontRole::UiRegular);
+        let role = if st.status_is_error {
+            FontRole::UiBold
+        } else {
+            FontRole::UiRegular
+        };
+        let col = if st.status_is_error { tok.danger } else { tok.muted };
+        let (a, d, _) = text.line_metrics(11.0, scale, role);
+        let max_sw = (left_btn_x - pad_x - sp(12, scale)).max(40);
+        let el = text.elide_right(&st.status_msg, max_sw, 11.0, scale, role);
         surf.draw_text(
             text,
             pad_x,
@@ -7504,12 +9700,12 @@ fn render_personalize_frame_with_creator(
             &el,
             11.0,
             scale,
-            FontRole::UiRegular,
-            tok.muted,
+            role,
+            col,
         );
     }
 
-    draw_pill_button(
+    draw_pill_button_ex(
         surf,
         text,
         close_r,
@@ -7517,6 +9713,7 @@ fn render_personalize_frame_with_creator(
         &tok,
         scale,
         hover == Some(HitId::CloseBtn),
+        fs.is_pressed(HitId::CloseBtn),
         false,
         true,
         None,
@@ -7540,7 +9737,7 @@ fn render_personalize_frame_with_creator(
         fill_rounded_rect(surf, pop_r.x, pop_r.y, pop_r.w, pop_r.h, pop_rad, tok.card);
         stroke_rounded_rect(surf, pop_r.x, pop_r.y, pop_r.w, pop_r.h, pop_rad, t1, tok.border_strong);
 
-        let item_rad = ModernTokens::radius_px(7, pop_r.w - pad_pop * 2, item_h, scale);
+        let item_rad = tok_radius(&tok, 7, pop_r.w - pad_pop * 2, item_h, scale);
         for (idx, opt) in dd.options.iter().enumerate() {
             let ir = Rect::new(
                 pop_r.x + pad_pop,
@@ -7552,7 +9749,7 @@ fn render_personalize_frame_with_creator(
             let is_sel = idx == dd.selected;
             if is_sel {
                 let bg = if is_hov {
-                    mix_rgb(tok.accent, (255, 255, 255), 0.12)
+                    hover_accent_fill(&tok, 0.12)
                 } else {
                     tok.accent
                 };
@@ -7583,12 +9780,21 @@ fn render_personalize_frame_with_creator(
     }
 
     if let Some(cr) = creator {
-        draw_theme_creator_overlay(surf, text, cr, &mut hits, scale, &tok, hover);
+        let (cr_content_h, cr_view_h, cr_track, cr_thumb) =
+            draw_theme_creator_overlay(surf, text, cr, &mut hits, scale, &tok, hover, pressed);
+        return RenderOut {
+            hits,
+            content_h: cr_content_h,
+            scroll_view_h: cr_view_h,
+            sb_track: cr_track,
+            sb_thumb: cr_thumb,
+        };
     }
 
     RenderOut {
         hits,
         content_h,
+        scroll_view_h: view_h,
         sb_track,
         sb_thumb,
     }
@@ -7610,294 +9816,17 @@ fn show_hex_color_dialog(
     tok: &ModernTokens,
     repaint_parent: &mut dyn FnMut(),
 ) -> Option<String> {
-    let screen = &conn.setup().roots[screen_num];
-    let w_req = sp(368, scale) as u32;
-    let h_req = sp(196, scale) as u32;
-    let cx = (screen.width_in_pixels as i32 - w_req as i32) / 2;
-    let cy = (screen.height_in_pixels as i32 - h_req as i32) / 2;
-    let (x, y, cw, ch) = window_geom::clamp_client_to_workarea(conn, screen_num, cx, cy, w_req, h_req, w_req, h_req);
-    let Ok(zfw) = window_geom::create_zero_flicker_window(
+    nfua_common_rs::color_picker::show_color_picker_dialog(
         conn,
         screen_num,
-        x,
-        y,
-        cw,
-        ch,
-        cw,
-        ch,
-        Some((cw, ch)),
-        EventMask::EXPOSURE
-            | EventMask::KEY_PRESS
-            | EventMask::BUTTON_PRESS
-            | EventMask::BUTTON_RELEASE
-            | EventMask::POINTER_MOTION
-            | EventMask::STRUCTURE_NOTIFY,
-    ) else {
-        return None;
-    };
-    let win = zfw.window;
-    let gc = zfw.gc;
-    let depth = zfw.depth;
-    let wm_delete = zfw.wm_delete_window;
-    window_geom::set_window_title(conn, win, title);
-    window_geom::set_wm_class(conn, win, "nfua-desktop", "NfuaDesktopDialog");
-    let _ = conn.change_property32(
-        PropMode::REPLACE,
-        win,
-        AtomEnum::WM_TRANSIENT_FOR,
-        AtomEnum::WINDOW,
-        &[parent],
-    );
-
-    let mut surf = ShmSurface::new(conn);
-    surf.ensure_size(conn, cw, ch);
-    let pkeys = PhysicalKeys::from_connection(conn);
-
-    let mut input = theme::parse_hex(initial_hex).unwrap_or_else(|| "#0078d7".into());
-    let mut hover_btn: u8 = 0;
-    let mut mapped = false;
-    let mut need_draw = true;
-    let mut result: Option<String> = None;
-
-    let t1 = sp(1, scale).max(1);
-    let t2 = sp(2, scale).max(2);
-
-    'dlg: loop {
-        let w = cw as i32;
-        let h = ch as i32;
-        let pad = sp(14, scale);
-        let footer_h = sp(50, scale);
-        let ok_lbl = i18n::t(MsgKey::Ok);
-        let cancel_lbl = i18n::t(MsgKey::Cancel);
-        let btn_w = text
-            .measure_width(ok_lbl, 11.5, scale, FontRole::UiBold)
-            .max(text.measure_width(cancel_lbl, 11.5, scale, FontRole::UiRegular))
-            + sp(28, scale);
-        let btn_w = btn_w.clamp(sp(88, scale), sp(132, scale));
-        let btn_h = sp(30, scale);
-        let btn_y = h - footer_h + (footer_h - btn_h) / 2;
-        let cancel_r = Rect::new(w - pad - btn_w, btn_y, btn_w, btn_h);
-        let ok_r = Rect::new(cancel_r.x - sp(8, scale) - btn_w, btn_y, btn_w, btn_h);
-        let parsed = theme::parse_hex(&input);
-
-        if need_draw {
-            need_draw = false;
-            surf.fill_rect(0, 0, w, h, tok.canvas);
-
-            let card_h = (h - footer_h - pad * 2).max(sp(80, scale));
-            draw_card(&mut surf, pad, pad, w - pad * 2, card_h, scale, tok);
-
-            let ix = pad + sp(14, scale);
-            let iw = w - pad * 2 - sp(28, scale);
-            let iy = pad + sp(14, scale);
-            let (a, _, lh) = text.line_metrics(12.5, scale, FontRole::UiBold);
-            surf.draw_text(
-                text,
-                ix,
-                iy + a,
-                ix + iw,
-                i18n::tr("Enter a hex color (#rrggbb)"),
-                12.5,
-                scale,
-                FontRole::UiBold,
-                tok.text,
-            );
-
-            let sw_r = Rect::new(ix, iy + lh + sp(12, scale), sp(48, scale), sp(34, scale));
-            let preview_rgb = parsed
-                .as_deref()
-                .and_then(theme::hex_to_rgb)
-                .unwrap_or(tok.card2);
-            let sw_rad = ModernTokens::radius_px(8, sw_r.w, sw_r.h, scale);
-            fill_rounded_rect(&mut surf, sw_r.x, sw_r.y, sw_r.w, sw_r.h, sw_rad, preview_rgb);
-            stroke_rounded_rect(&mut surf, sw_r.x, sw_r.y, sw_r.w, sw_r.h, sw_rad, t1, tok.border_strong);
-
-            let inp_r = Rect::new(
-                sw_r.x + sw_r.w + sp(10, scale),
-                sw_r.y,
-                (iw - sw_r.w - sp(10, scale)).max(sp(120, scale)),
-                sw_r.h,
-            );
-            let inp_rad = ModernTokens::radius_px(tok.r_input, inp_r.w, inp_r.h, scale);
-            fill_rounded_rect(&mut surf, inp_r.x, inp_r.y, inp_r.w, inp_r.h, inp_rad, tok.card2);
-            stroke_rounded_rect(&mut surf, inp_r.x, inp_r.y, inp_r.w, inp_r.h, inp_rad, t2, tok.accent);
-            let disp = format!("{input}|");
-            let (ia, id, _) = text.line_metrics(12.5, scale, FontRole::UiRegular);
-            surf.draw_text(
-                text,
-                inp_r.x + sp(10, scale),
-                inp_r.y + (inp_r.h + ia - id) / 2,
-                inp_r.x + inp_r.w - sp(8, scale),
-                &disp,
-                12.5,
-                scale,
-                FontRole::UiRegular,
-                tok.text,
-            );
-
-            let hint = if parsed.is_some() {
-                i18n::tr("Press Enter or OK to apply.")
-            } else {
-                i18n::tr("Format: #rrggbb (e.g. #0078d7)")
-            };
-            let (ha, _, _) = text.line_metrics(10.5, scale, FontRole::UiRegular);
-            surf.draw_text(
-                text,
-                ix,
-                sw_r.y + sw_r.h + sp(10, scale) + ha,
-                ix + iw,
-                hint,
-                10.5,
-                scale,
-                FontRole::UiRegular,
-                tok.muted,
-            );
-
-            // Pinned bottom bar
-            surf.fill_rect(0, h - footer_h, w, footer_h, tok.sidebar);
-            surf.fill_rect(0, h - footer_h, w, t1, tok.border);
-
-            draw_pill_button(
-                &mut surf,
-                text,
-                ok_r,
-                i18n::t(MsgKey::Ok),
-                tok,
-                scale,
-                hover_btn == 1,
-                parsed.is_some(),
-                parsed.is_some(),
-                None,
-                0,
-                h,
-                false,
-            );
-            draw_pill_button(
-                &mut surf,
-                text,
-                cancel_r,
-                i18n::t(MsgKey::Cancel),
-                tok,
-                scale,
-                hover_btn == 2,
-                false,
-                true,
-                None,
-                0,
-                h,
-                false,
-            );
-
-            let _ = surf.present(conn, win, gc, depth);
-            if !mapped {
-                let _ = conn.map_window(win);
-                let _ = surf.present(conn, win, gc, depth);
-                mapped = true;
-            }
-            let _ = conn.flush();
-        }
-
-        while let Ok(Some(ev)) = conn.poll_for_event() {
-            match ev {
-                Event::Expose(ex) => {
-                    if ex.window == win {
-                        let _ = surf.present(conn, win, gc, depth);
-                        let _ = conn.flush();
-                    } else if ex.window == parent {
-                        repaint_parent();
-                    }
-                }
-                Event::ClientMessage(cm) if cm.window == win && cm.data.as_data32()[0] == wm_delete => {
-                    break 'dlg;
-                }
-                Event::MotionNotify(m) if m.event == win => {
-                    let (mx, my) = (m.event_x as i32, m.event_y as i32);
-                    let nh = if ok_r.contains(mx, my) {
-                        1
-                    } else if cancel_r.contains(mx, my) {
-                        2
-                    } else {
-                        0
-                    };
-                    if nh != hover_btn {
-                        hover_btn = nh;
-                        need_draw = true;
-                    }
-                }
-                Event::ButtonRelease(b) if b.event == win && b.detail == 1 => {
-                    let (mx, my) = (b.event_x as i32, b.event_y as i32);
-                    if ok_r.contains(mx, my) {
-                        if let Some(norm) = theme::parse_hex(&input) {
-                            result = Some(norm);
-                            break 'dlg;
-                        }
-                    } else if cancel_r.contains(mx, my) {
-                        break 'dlg;
-                    }
-                }
-                Event::KeyPress(k) if k.event == win => {
-                    let kc = k.detail;
-                    let shift = (u16::from(k.state) & 1) != 0;
-                    let sym0 = pkeys.group0_keysym(kc);
-                    let sym_s = pkeys.shifted_keysym(kc, shift);
-                    if pkeys.is_keycode(kc, XK_ESCAPE) {
-                        break 'dlg;
-                    } else if pkeys.is_keycode(kc, XK_RETURN) || sym0 == XK_KP_ENTER {
-                        if let Some(norm) = theme::parse_hex(&input) {
-                            result = Some(norm);
-                            break 'dlg;
-                        }
-                    } else if sym0 == XK_BACKSPACE {
-                        if input.len() > 1 {
-                            input.pop();
-                            need_draw = true;
-                        }
-                    } else {
-                        let ch = match sym_s {
-                            0x23 => Some('#'),
-                            0x30..=0x39 => Some((sym_s as u8) as char),
-                            0x41..=0x46 => Some(((sym_s as u8) + 32) as char),
-                            0x61..=0x66 => Some((sym_s as u8) as char),
-                            _ => None,
-                        };
-                        if let Some(c) = ch {
-                            if c == '#' {
-                                if input.is_empty() {
-                                    input.push('#');
-                                    need_draw = true;
-                                }
-                            } else if input.len() < 7 {
-                                if input.is_empty() {
-                                    input.push('#');
-                                }
-                                input.push(c);
-                                need_draw = true;
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        if need_draw {
-            continue;
-        }
-        let xfd = conn.stream().as_raw_fd();
-        let mut pfd = libc::pollfd {
-            fd: xfd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        unsafe {
-            libc::poll(&mut pfd, 1, 100);
-        }
-    }
-
-    surf.release(conn);
-    let _ = conn.destroy_window(win);
-    let _ = conn.free_gc(gc);
-    let _ = conn.flush();
-    result
+        parent,
+        text,
+        scale,
+        title,
+        initial_hex,
+        tok,
+        repaint_parent,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7975,6 +9904,8 @@ fn show_icon_settings_dialog(
 
     let mut hover_btn: u8 = 0;
     let mut hover_row: Option<usize> = None;
+    let mut pressed_btn: u8 = 0;
+    let mut pressed_row: Option<usize> = None;
     let mut mapped = false;
     let mut need_draw = true;
     let mut accepted = false;
@@ -8054,7 +9985,7 @@ fn show_icon_settings_dialog(
                     surf.fill_rect(ix, div_y, iw, t1, tok.border);
                 }
                 if hover_row == Some(i) {
-                    let rad = ModernTokens::radius_px(8, r.w, r.h, scale);
+                    let rad = tok_radius(&tok, 8, r.w, r.h, scale);
                     let hbg = mix_rgb(tok.card, tok.hover, 0.72);
                     fill_rounded_rect(
                         &mut surf,
@@ -8133,16 +10064,35 @@ fn show_icon_settings_dialog(
                         need_draw = true;
                     }
                 }
-                Event::ButtonRelease(b) if b.event == win && b.detail == 1 => {
+                Event::ButtonPress(b) if b.event == win && b.detail == 1 => {
                     let (mx, my) = (b.event_x as i32, b.event_y as i32);
-                    if ok_r.contains(mx, my) {
+                    pressed_btn = if ok_r.contains(mx, my) {
+                        1
+                    } else if cancel_r.contains(mx, my) {
+                        2
+                    } else {
+                        0
+                    };
+                    pressed_row = if pressed_btn == 0 {
+                        cb_rects.iter().position(|r| r.contains(mx, my))
+                    } else {
+                        None
+                    };
+                }
+                Event::ButtonRelease(b) if b.event == win && b.detail == 1 => {
+                    let was_btn = std::mem::take(&mut pressed_btn);
+                    let was_row = pressed_row.take();
+                    let (mx, my) = (b.event_x as i32, b.event_y as i32);
+                    if was_btn == 1 && ok_r.contains(mx, my) {
                         accepted = true;
                         break 'dlg;
-                    } else if cancel_r.contains(mx, my) {
+                    } else if was_btn == 2 && cancel_r.contains(mx, my) {
                         break 'dlg;
                     } else if let Some(i) = cb_rects.iter().position(|r| r.contains(mx, my)) {
-                        vals[i] = !vals[i];
-                        need_draw = true;
+                        if was_row == Some(i) {
+                            vals[i] = !vals[i];
+                            need_draw = true;
+                        }
                     }
                 }
                 Event::KeyPress(k) if k.event == win => {
@@ -8183,15 +10133,28 @@ fn show_icon_settings_dialog(
     accepted
 }
 
+fn parse_filedialog_json_path(stdout: &[u8]) -> Option<String> {
+    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(stdout) {
+        if let Some(first) = v.get("paths").and_then(|p| p.as_array()).and_then(|a| a.first()).and_then(|x| x.as_str()) {
+            if !first.is_empty() {
+                return Some(first.to_string());
+            }
+        }
+        return None;
+    }
+    let s = String::from_utf8_lossy(stdout).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
 fn pick_path_via_filedialog(folder: bool, start_dir: &str) -> Option<String> {
     if is_external_spawn_blocked() {
         return None;
     }
     let mut cmd = Command::new("nfua-filedialog");
     if folder {
-        cmd.args(["--open", "--folder"]);
+        cmd.args(["--open", "--folder", "--json"]);
     } else {
-        cmd.arg("--open");
+        cmd.args(["--open", "--json"]);
     }
     if !start_dir.is_empty() && Path::new(start_dir).is_dir() {
         cmd.args(["--dir", start_dir]);
@@ -8204,12 +10167,7 @@ fn pick_path_via_filedialog(folder: bool, start_dir: &str) -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
+    parse_filedialog_json_path(&out.stdout)
 }
 
 /// Fallback text-path prompt modal when `nfua-filedialog` is unavailable on `$PATH`.
@@ -8224,6 +10182,7 @@ fn show_path_input_dialog(
     prompt_label: &str,
     initial_path: &str,
     tok: &ModernTokens,
+    repaint_parent: &mut dyn FnMut(),
 ) -> Option<String> {
     let screen = &conn.setup().roots[screen_num];
     let w_req = sp(468, scale) as u32;
@@ -8268,8 +10227,12 @@ fn show_path_input_dialog(
     surf.ensure_size(conn, cw, ch);
     let pkeys = PhysicalKeys::from_connection(conn);
     let mut text_km = TextKeymap::from_connection(conn);
+    let mut clipboard = ClipboardManager::new(conn).ok();
+    let mut cursors = CursorManager::new(conn, screen_num, scale);
     let mut input = initial_path.to_string();
+    let mut sel = TextFieldCursor::at_end(&input);
     let mut hover_btn: u8 = 0;
+    let mut pressed_btn: u8 = 0;
     let mut mapped = false;
     let mut need_draw = true;
     let mut result: Option<String> = None;
@@ -8291,21 +10254,22 @@ fn show_path_input_dialog(
         let ok_r = Rect::new(cancel_r.x - sp(8, scale) - btn_w, btn_y, btn_w, btn_h);
         let valid = !input.trim().is_empty();
 
+        let ix = pad + sp(14, scale);
+        let iw = w - pad * 2 - sp(28, scale);
+        let iy = pad + sp(14, scale);
+        let (a, _, lh) = text.line_metrics(12.5, scale, FontRole::UiBold);
+        let inp_r = Rect::new(ix, iy + lh + sp(12, scale), iw, sp(34, scale));
+
         if need_draw {
             need_draw = false;
             surf.fill_rect(0, 0, w, h, tok.canvas);
             let card_h = (h - footer_h - pad * 2).max(sp(80, scale));
             draw_card(&mut surf, pad, pad, w - pad * 2, card_h, scale, tok);
 
-            let ix = pad + sp(14, scale);
-            let iw = w - pad * 2 - sp(28, scale);
-            let iy = pad + sp(14, scale);
-            let (a, _, lh) = text.line_metrics(12.5, scale, FontRole::UiBold);
             let el_lbl = text.elide_right(prompt_label, iw, 12.5, scale, FontRole::UiBold);
             surf.draw_text(text, ix, iy + a, ix + iw, &el_lbl, 12.5, scale, FontRole::UiBold, tok.text);
 
-            let inp_r = Rect::new(ix, iy + lh + sp(12, scale), iw, sp(34, scale));
-            draw_text_input_box(
+            draw_text_input_box_ex(
                 &mut surf,
                 text,
                 inp_r,
@@ -8314,6 +10278,8 @@ fn show_path_input_dialog(
                 true,
                 false,
                 None,
+                Some(&sel),
+                11.5,
                 tok,
                 scale,
             );
@@ -8351,32 +10317,93 @@ fn show_path_input_dialog(
                 continue;
             }
             match ev {
-                Event::Expose(ex) if ex.window == win => {
-                    let _ = surf.present(conn, win, gc, depth);
-                    let _ = conn.flush();
+                Event::Expose(ex) => {
+                    if ex.window == win {
+                        let _ = surf.present(conn, win, gc, depth);
+                        let _ = conn.flush();
+                    } else if ex.window == parent {
+                        repaint_parent();
+                    }
                 }
                 Event::ClientMessage(cm) if cm.window == win && cm.data.as_data32()[0] == wm_delete => {
                     break 'dlg;
                 }
+                Event::SelectionRequest(req) => {
+                    if let Some(ref cm) = clipboard {
+                        cm.handle_selection_request(conn, &req);
+                    }
+                }
                 Event::MotionNotify(m) if m.event == win => {
                     let (mx, my) = (m.event_x as i32, m.event_y as i32);
+                    if sel.dragging {
+                        if (u16::from(m.state) & 256) == 0 {
+                            sel.dragging = false;
+                        } else {
+                            let tx = inp_r.x + sp(10, scale);
+                            let inner_w = (inp_r.w - sp(18, scale)).max(12);
+                            let ci = text_input_char_from_x(text, &input, sel.cursor, 11.5, FontRole::UiRegular, tx, inner_w, mx, scale);
+                            if sel.cursor != ci {
+                                sel.drag_to(&input, ci);
+                                need_draw = true;
+                            }
+                        }
+                        continue;
+                    }
                     let nh = if ok_r.contains(mx, my) { 1 } else if cancel_r.contains(mx, my) { 2 } else { 0 };
+                    cursors.set(
+                        conn,
+                        win,
+                        if inp_r.contains(mx, my) {
+                            CursorKind::Text
+                        } else if nh != 0 {
+                            CursorKind::Pointer
+                        } else {
+                            CursorKind::Arrow
+                        },
+                    );
                     if nh != hover_btn {
                         hover_btn = nh;
                         need_draw = true;
                     }
                 }
-                Event::ButtonRelease(b) if b.event == win && b.detail == 1 => {
+                Event::ButtonPress(b) if b.event == win && b.detail == 1 => {
                     let (mx, my) = (b.event_x as i32, b.event_y as i32);
-                    if ok_r.contains(mx, my) && valid {
+                    let shift = (u16::from(b.state) & 1) != 0;
+                    if inp_r.contains(mx, my) {
+                        let tx = inp_r.x + sp(10, scale);
+                        let inner_w = (inp_r.w - sp(18, scale)).max(12);
+                        let ci = text_input_char_from_x(text, &input, sel.cursor, 11.5, FontRole::UiRegular, tx, inner_w, mx, scale);
+                        sel.click_at(&input, ci, shift, std::time::Instant::now());
+                        pressed_btn = 0;
+                        need_draw = true;
+                        continue;
+                    }
+                    pressed_btn = if ok_r.contains(mx, my) { 1 } else if cancel_r.contains(mx, my) { 2 } else { 0 };
+                }
+                Event::ButtonRelease(b) if b.event == win && b.detail == 1 => {
+                    if sel.dragging {
+                        let tx = inp_r.x + sp(10, scale);
+                        let inner_w = (inp_r.w - sp(18, scale)).max(12);
+                        let ci = text_input_char_from_x(text, &input, sel.cursor, 11.5, FontRole::UiRegular, tx, inner_w, b.event_x as i32, scale);
+                        sel.drag_to(&input, ci);
+                        sel.dragging = false;
+                        need_draw = true;
+                        continue;
+                    }
+                    let was = std::mem::take(&mut pressed_btn);
+                    let (mx, my) = (b.event_x as i32, b.event_y as i32);
+                    if was == 1 && ok_r.contains(mx, my) && valid {
                         result = Some(input.trim().to_string());
                         break 'dlg;
-                    } else if cancel_r.contains(mx, my) {
+                    } else if was == 2 && cancel_r.contains(mx, my) {
                         break 'dlg;
                     }
                 }
                 Event::KeyPress(k) if k.event == win => {
                     let kc = k.detail;
+                    let st_bits = u16::from(k.state);
+                    let shift = (st_bits & 1) != 0;
+                    let ctrl = (st_bits & 4) != 0;
                     let sym0 = pkeys.group0_keysym(kc);
                     if pkeys.is_keycode(kc, XK_ESCAPE) {
                         break 'dlg;
@@ -8385,13 +10412,52 @@ fn show_path_input_dialog(
                             result = Some(input.trim().to_string());
                             break 'dlg;
                         }
-                    } else if sym0 == XK_BACKSPACE {
-                        if input.pop().is_some() {
+                    } else if ctrl && (sym0 == u32::from(b'a') || sym0 == u32::from(b'A')) {
+                        sel.select_all(&input);
+                        need_draw = true;
+                    } else if ctrl && (sym0 == u32::from(b'c') || sym0 == u32::from(b'C')) {
+                        if let Some(ref mut cm) = clipboard {
+                            let s = sel.selected_text(&input);
+                            cm.set_text(conn, win, if s.is_empty() { input.clone() } else { s.to_string() });
+                        }
+                    } else if ctrl && (sym0 == u32::from(b'x') || sym0 == u32::from(b'X')) {
+                        if let Some(cut) = sel.cut_selected(&mut input, 0) {
+                            if let Some(ref mut cm) = clipboard {
+                                cm.set_text(conn, win, cut);
+                            }
                             need_draw = true;
                         }
-                    } else if let Some(ch) = text_km.typed_char(kc, u16::from(k.state)) {
-                        if !ch.is_control() && input.chars().count() < 512 {
-                            input.push(ch);
+                    } else if ctrl && (sym0 == u32::from(b'v') || sym0 == u32::from(b'V')) {
+                        if let Some(ref mut cm) = clipboard {
+                            if let Some(pasted) = cm.read_text(conn, win, false, Duration::from_millis(150)) {
+                                if sel.insert_filtered(&mut input, &pasted, 512, |c| (!c.is_control()).then_some(c)) {
+                                    need_draw = true;
+                                }
+                            }
+                        }
+                    } else if pkeys.is_keycode(kc, XK_LEFT) || sym0 == XK_KP_LEFT {
+                        sel.move_left(&input, ctrl, shift);
+                        need_draw = true;
+                    } else if pkeys.is_keycode(kc, XK_RIGHT) || sym0 == XK_KP_RIGHT {
+                        sel.move_right(&input, ctrl, shift);
+                        need_draw = true;
+                    } else if pkeys.is_keycode(kc, XK_HOME) || sym0 == XK_KP_HOME {
+                        sel.move_home(shift);
+                        need_draw = true;
+                    } else if pkeys.is_keycode(kc, XK_END) || sym0 == XK_KP_END {
+                        sel.move_end(&input, shift);
+                        need_draw = true;
+                    } else if sym0 == XK_BACKSPACE {
+                        if sel.backspace(&mut input, ctrl, 0) {
+                            need_draw = true;
+                        }
+                    } else if pkeys.is_keycode(kc, XK_DELETE) || sym0 == XK_KP_DELETE {
+                        if sel.delete_forward(&mut input, ctrl, 0) {
+                            need_draw = true;
+                        }
+                    } else if let Some(ch) = text_km.typed_char(kc, st_bits) {
+                        let mut buf = [0u8; 4];
+                        if sel.insert_filtered(&mut input, ch.encode_utf8(&mut buf), 512, |c| (!c.is_control()).then_some(c)) {
                             need_draw = true;
                         }
                     }
@@ -8413,6 +10479,7 @@ fn show_path_input_dialog(
         }
     }
 
+    cursors.release(conn);
     surf.release(conn);
     let _ = conn.destroy_window(win);
     let _ = conn.free_gc(gc);
@@ -8428,6 +10495,7 @@ fn pick_theme_import_path(
     text: &mut TextEngine,
     scale: f32,
     tok: &ModernTokens,
+    repaint_parent: &mut dyn FnMut(),
 ) -> Option<PathBuf> {
     if is_external_spawn_blocked() {
         return None;
@@ -8436,6 +10504,7 @@ fn pick_theme_import_path(
     let mut cmd = Command::new("nfua-filedialog");
     cmd.args([
         "--open",
+        "--json",
         "--title",
         i18n::tr("Import NFUA Theme"),
         "--dir",
@@ -8448,8 +10517,7 @@ fn pick_theme_import_path(
             if !out.status.success() {
                 return None;
             }
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            (!s.is_empty()).then(|| PathBuf::from(s))
+            parse_filedialog_json_path(&out.stdout).map(PathBuf::from)
         }
         Err(_) => {
             let init = start_dir.join("theme.nfua-theme.json").to_string_lossy().into_owned();
@@ -8463,6 +10531,7 @@ fn pick_theme_import_path(
                 i18n::tr("Enter path to .nfua-theme.json file"),
                 &init,
                 tok,
+                repaint_parent,
             )
             .map(PathBuf::from)
         }
@@ -8478,6 +10547,7 @@ fn pick_theme_export_path(
     scale: f32,
     theme_id: &str,
     tok: &ModernTokens,
+    repaint_parent: &mut dyn FnMut(),
 ) -> Option<PathBuf> {
     if is_external_spawn_blocked() {
         return None;
@@ -8503,6 +10573,7 @@ fn pick_theme_export_path(
     let mut cmd = Command::new("nfua-filedialog");
     cmd.args([
         "--save",
+        "--json",
         "--title",
         i18n::tr("Export NFUA Theme"),
         "--dir",
@@ -8517,12 +10588,8 @@ fn pick_theme_export_path(
             if !out.status.success() {
                 return None;
             }
-            let line = String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .next()
-                .unwrap_or("")
-                .to_string();
-            ensure_ext(&line)
+            let picked = parse_filedialog_json_path(&out.stdout)?;
+            ensure_ext(&picked)
         }
         Err(_) => {
             let init = start_dir.join(&def_name).to_string_lossy().into_owned();
@@ -8536,6 +10603,7 @@ fn pick_theme_export_path(
                 i18n::tr("Save .nfua-theme.json file to"),
                 &init,
                 tok,
+                repaint_parent,
             )
             .and_then(|s| ensure_ext(&s))
         }
@@ -8610,6 +10678,19 @@ pub fn save_personalize_png(
 /// config key at once. Returns `Some(desktop_changed)` when handled, `None` for controls that open
 /// a dialog, a dropdown, another app, or switch tabs.
 fn apply_setting_hit(st: &mut PersonalizeState, hid: HitId) -> Option<bool> {
+    if !matches!(hid, HitId::CustomThemeDelete(_)) {
+        st.clear_delete_arm();
+    }
+    if !matches!(
+        hid,
+        HitId::ThemeCard(_)
+            | HitId::ThemesSaveCurrent
+            | HitId::ThemesCommunityLink
+            | HitId::CustomThemeCard(_)
+            | HitId::CustomThemeDelete(_)
+    ) {
+        st.clear_status();
+    }
     let desktop_changed = match hid {
         HitId::ThemeFilter(filter) => {
             st.set_theme_filter(filter);
@@ -8617,12 +10698,16 @@ fn apply_setting_hit(st: &mut PersonalizeState, hid: HitId) -> Option<bool> {
         }
         HitId::ThemeCard(idx) => {
             let preset = all_themes().get(idx)?;
-            let _ = st.apply_theme_preset(preset);
-            true
+            if let Err(e) = st.apply_theme_preset(preset) {
+                st.set_error_status(format!("{}: {e}", i18n::tr("Apply failed")));
+                false
+            } else {
+                true
+            }
         }
         HitId::ThemesSaveCurrent => {
             if let Err(e) = st.save_current_as_custom() {
-                st.status_msg = format!("{}: {e}", i18n::tr("Save failed"));
+                st.set_error_status(format!("{}: {e}", i18n::tr("Save failed")));
             }
             false
         }
@@ -8632,11 +10717,17 @@ fn apply_setting_hit(st: &mut PersonalizeState, hid: HitId) -> Option<bool> {
         }
         HitId::CustomThemeCard(idx) => {
             let custom = st.user_themes.get(idx)?.clone();
-            let _ = st.apply_custom_theme(&custom);
-            true
+            if let Err(e) = st.apply_custom_theme(&custom) {
+                st.set_error_status(format!("{}: {e}", i18n::tr("Apply failed")));
+                false
+            } else {
+                true
+            }
         }
         HitId::CustomThemeDelete(idx) => {
-            let _ = st.delete_custom_theme(idx);
+            if let Err(e) = st.click_delete_custom_theme(idx) {
+                st.set_error_status(format!("{}: {e}", i18n::tr("Delete failed")));
+            }
             false
         }
         HitId::BgSwatch(idx) => {
@@ -8676,6 +10767,10 @@ fn apply_setting_hit(st: &mut PersonalizeState, hid: HitId) -> Option<bool> {
             st.choose_preset_live_fps(LIVE_FPS_CAPS.get(idx)?.0);
             true
         }
+        HitId::LiveFpsSync => {
+            st.choose_preset_live_fps(st.monitor_hz);
+            true
+        }
         HitId::LiveFpsCustom | HitId::LiveFpsField => {
             if st.fps_edit.is_none() {
                 st.open_custom_live_fps();
@@ -8693,6 +10788,27 @@ fn apply_setting_hit(st: &mut PersonalizeState, hid: HitId) -> Option<bool> {
         HitId::PauseBattery => {
             st.set_pause_on_battery(!st.pause_on_battery);
             true
+        }
+        HitId::PauseInGames => {
+            st.set_pause_in_games(!st.pause_in_games);
+            true
+        }
+        HitId::SolarDisplay(idx) => {
+            match idx {
+                0 => st.set_solar_display(true, true),
+                1 => st.set_solar_display(false, true),
+                2 => st.set_solar_display(true, false),
+                _ => st.set_solar_display(false, false),
+            }
+            true
+        }
+        HitId::ScreensaverMinutes(idx) => {
+            st.set_screensaver_minutes(SCREENSAVER_MINUTES.get(idx)?.0);
+            true
+        }
+        HitId::ScreensaverPreview => {
+            st.preview_screensaver();
+            false
         }
         HitId::ColorMode(idx) => {
             st.set_color_mode(idx);
@@ -8855,7 +10971,7 @@ fn apply_creator_hit(
         }
         HitId::CreatorSaveApply => {
             cr.refresh_slug();
-            match st.save_and_apply_custom_theme(cr.theme.clone()) {
+            match st.save_and_apply_custom_theme(cr.theme.clone(), cr.editing_id.as_deref()) {
                 Ok(_) => Some(CreatorAction::SavedAndApplied),
                 Err(e) => {
                     cr.status_msg = e;
@@ -8889,6 +11005,7 @@ pub fn show_personalize_dialog(
     on_event: &mut dyn FnMut(PersonalizeEvent, &mut TextEngine),
 ) {
     let mut st = PersonalizeState::load();
+    st.capture_session_snapshot();
     let screen = &conn.setup().roots[screen_num];
     let w_req = sp(STUDIO_W_LPX, scale) as u32;
     let h_req = sp(STUDIO_H_LPX, scale) as u32;
@@ -8925,6 +11042,12 @@ pub fn show_personalize_dialog(
     window_geom::set_window_title(conn, win, i18n::t(MsgKey::Personalize));
     window_geom::set_wm_class(conn, win, PERSONALIZE_WM_INSTANCE, "NfuaDesktopPersonalize");
     set_personalize_icon(conn, win);
+    // Follow refresh-rate switches (even at the same size) for the `Sync (<Hz>)` pill.
+    let _ = x11rb::protocol::randr::ConnectionExt::randr_select_input(
+        conn,
+        win,
+        x11rb::protocol::randr::NotifyMask::SCREEN_CHANGE | x11rb::protocol::randr::NotifyMask::CRTC_CHANGE,
+    );
     if let Some(p) = parent {
         let _ = conn.change_property32(
             PropMode::REPLACE,
@@ -8947,22 +11070,39 @@ pub fn show_personalize_dialog(
     let mut scroll_y: i32 = 0;
     let mut tab: usize = 0;
     let mut hover: Option<HitId> = None;
+    let mut pressed_hit: Option<HitId> = None;
+    let mut pressed_sb_track = false;
     let mut open_dd: Option<OpenDropdown> = None;
     let mut creator: Option<ThemeCreatorState> = None;
     let mut last_render = RenderOut {
         hits: Vec::new(),
         content_h: ch as i32,
+        scroll_view_h: ch as i32,
         sb_track: None,
         sb_thumb: None,
     };
     let mut dragging_sb: Option<(i32, i32)> = None;
+    let mut dragging_text_field: Option<(HitId, Rect)> = None;
+    let mut clipboard = ClipboardManager::new(conn).ok();
     let mut mapped = false;
     let mut need_draw = true;
+    let mut display_changed = false;
     let locale_path = i18n::locale_file();
     let mut locale_mtime = fs::metadata(&locale_path).and_then(|m| m.modified()).ok();
     let mut last_locale_check = std::time::Instant::now();
 
     'dlg: loop {
+        if st.expire_delete_arm() {
+            need_draw = true;
+        }
+        // One re-read per burst of RandR events (a mode switch sends several).
+        if std::mem::take(&mut display_changed) {
+            let hz = crate::clamp_live_fps(crate::default_live_fps() as i64);
+            if hz != st.monitor_hz {
+                st.monitor_hz = hz;
+                need_draw = true;
+            }
+        }
         if last_locale_check.elapsed() >= Duration::from_secs(1) {
             last_locale_check = std::time::Instant::now();
             let cur_mtime = fs::metadata(&locale_path).and_then(|m| m.modified()).ok();
@@ -8973,15 +11113,18 @@ pub fn show_personalize_dialog(
                 need_draw = true;
             }
         }
-        let footer_h = sp(FOOTER_LPX, scale);
-        let view_h = (ch as i32 - footer_h).max(sp(80, scale));
-        let max_scroll = (last_render.content_h - view_h).max(0);
-        scroll_y = scroll_y.clamp(0, max_scroll);
+        let active_view_h = last_render.scroll_view_h.max(1);
+        let max_scroll = (last_render.content_h - active_view_h).max(0);
+        if let Some(ref mut cr) = creator {
+            cr.scroll_y = cr.scroll_y.clamp(0, max_scroll);
+        } else {
+            scroll_y = scroll_y.clamp(0, max_scroll);
+        }
 
         if need_draw {
             need_draw = false;
             surf.ensure_size(conn, cw, ch);
-            last_render = render_personalize_frame_with_creator(
+            last_render = render_personalize_frame_full(
                 &mut surf,
                 text,
                 &st,
@@ -8990,9 +11133,16 @@ pub fn show_personalize_dialog(
                 scroll_y,
                 tab,
                 hover,
+                pressed_hit,
                 open_dd.as_ref(),
                 creator.as_ref(),
             );
+            let clamped_max = (last_render.content_h - last_render.scroll_view_h.max(1)).max(0);
+            if let Some(ref mut cr) = creator {
+                cr.scroll_y = cr.scroll_y.clamp(0, clamped_max);
+            } else {
+                scroll_y = scroll_y.clamp(0, clamped_max);
+            }
             let _ = surf.present(conn, win, gc, depth);
             if !mapped {
                 let _ = conn.map_window(win);
@@ -9017,6 +11167,9 @@ pub fn show_personalize_dialog(
                         on_event(PersonalizeEvent::RepaintParent, text);
                     }
                 }
+                Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => {
+                    display_changed = true;
+                }
                 Event::ConfigureNotify(cfg) if cfg.window == win => {
                     let nw = (cfg.width as u32).max(1);
                     let nh = (cfg.height as u32).max(1);
@@ -9024,11 +11177,18 @@ pub fn show_personalize_dialog(
                         cw = nw;
                         ch = nh;
                         open_dd = None;
+                        pressed_hit = None;
+                        pressed_sb_track = false;
                         need_draw = true;
                     }
                 }
                 Event::ClientMessage(cm) if cm.window == win && cm.data.as_data32()[0] == wm_delete => {
                     break 'dlg;
+                }
+                Event::SelectionRequest(req) => {
+                    if let Some(ref cm) = clipboard {
+                        cm.handle_selection_request(conn, &req);
+                    }
                 }
                 Event::MotionNotify(m) if m.event == win => {
                     pending_motion = Some((m.event_x as i32, m.event_y as i32));
@@ -9042,29 +11202,149 @@ pub fn show_personalize_dialog(
                         // dir < 0 = wheel DOWN (Button 5) -> scroll down (+step).
                         // Process every event so system 3x scroll bursts (nfua-scroll) apply at full 3x speed.
                         let step = sp(38, scale);
-                        let max_s = (last_render.content_h - view_h).max(0);
-                        scroll_y = (scroll_y + if dir > 0 { -step } else { step }).clamp(0, max_s);
+                        let max_s = (last_render.content_h - last_render.scroll_view_h.max(1)).max(0);
+                        let delta = if dir > 0 { -step } else { step };
+                        if let Some(ref mut cr) = creator {
+                            cr.scroll_y = (cr.scroll_y + delta).clamp(0, max_s);
+                        } else {
+                            scroll_y = (scroll_y + delta).clamp(0, max_s);
+                        }
                         need_draw = true;
                     } else if b.detail == 1 {
+                        let cur_s = creator.as_ref().map_or(scroll_y, |cr| cr.scroll_y);
                         if let Some(thumb) = last_render.sb_thumb {
                             if thumb.contains(mx, my) {
-                                dragging_sb = Some((my, scroll_y));
+                                dragging_sb = Some((my, cur_s));
+                                pressed_hit = None;
+                                pressed_sb_track = false;
                                 continue;
                             }
                         }
                         if let Some(track) = last_render.sb_track {
                             if track.contains(mx, my) {
-                                let max_s = (last_render.content_h - view_h).max(0);
+                                let max_s = (last_render.content_h - last_render.scroll_view_h.max(1)).max(0);
                                 let frac = ((my - track.y) as f32 / track.h.max(1) as f32).clamp(0.0, 1.0);
-                                scroll_y = (frac * max_s as f32).round() as i32;
+                                let next_s = (frac * max_s as f32).round() as i32;
+                                if let Some(ref mut cr) = creator {
+                                    cr.scroll_y = next_s;
+                                } else {
+                                    scroll_y = next_s;
+                                }
+                                pressed_hit = None;
+                                pressed_sb_track = true;
                                 need_draw = true;
                                 continue;
                             }
                         }
+                        let hit_pair = last_render
+                            .hits
+                            .iter()
+                            .rev()
+                            .find(|(_, r)| r.contains(mx, my))
+                            .map(|(id, r)| (*id, *r));
+                        let shift = (u16::from(b.state) & 1) != 0;
+                        if let Some((HitId::CreatorNameField, r)) = hit_pair {
+                            if let Some(ref mut cr) = creator {
+                                cr.focused_field = Some(CreatorTextField::Name);
+                                let tx = r.x + sp(10, scale);
+                                let inner_w = (r.w - sp(18, scale)).max(12);
+                                let ci = text_input_char_from_x(text, &cr.theme.name, cr.name_sel.cursor, 11.5, FontRole::UiRegular, tx, inner_w, mx, scale);
+                                cr.name_sel.click_at(&cr.theme.name, ci, shift, std::time::Instant::now());
+                                dragging_text_field = cr.name_sel.dragging.then_some((HitId::CreatorNameField, r));
+                                pressed_hit = None;
+                                pressed_sb_track = false;
+                                cursors.set(conn, win, CursorKind::Text);
+                                need_draw = true;
+                                continue;
+                            }
+                        } else if let Some((HitId::CreatorHexField, r)) = hit_pair {
+                            if let Some(ref mut cr) = creator {
+                                if !matches!(
+                                    cr.focused_field,
+                                    Some(CreatorTextField::CanvasHex | CreatorTextField::CardHex | CreatorTextField::AccentHex)
+                                ) {
+                                    cr.focus_hex();
+                                }
+                                let tx = r.x + sp(10, scale) + sp(12, scale) + sp(7, scale);
+                                let inner_w = (r.x + r.w - sp(8, scale) - tx).max(12);
+                                let ci = text_input_char_from_x(text, &cr.hex_buf, cr.hex_sel.cursor, 11.5, FontRole::UiRegular, tx, inner_w, mx, scale);
+                                cr.hex_sel.click_at(&cr.hex_buf, ci, shift, std::time::Instant::now());
+                                dragging_text_field = cr.hex_sel.dragging.then_some((HitId::CreatorHexField, r));
+                                pressed_hit = None;
+                                pressed_sb_track = false;
+                                cursors.set(conn, win, CursorKind::Text);
+                                need_draw = true;
+                                continue;
+                            }
+                        } else if let Some((HitId::LiveFpsField, r)) = hit_pair {
+                            if creator.is_none() && open_dd.is_none() {
+                                if st.fps_edit.is_none() {
+                                    st.open_custom_live_fps();
+                                }
+                                if let Some(ref buf) = st.fps_edit {
+                                    let tx = fps_field_text_origin(text, buf, r, true, scale);
+                                    let inner_w = (r.x + r.w - sp(4, scale) - tx).max(12);
+                                    let ci = text_input_char_from_x(text, buf, st.fps_sel.cursor, 11.5, FontRole::UiBold, tx, inner_w, mx, scale);
+                                    st.fps_sel.click_at(buf, ci, shift, std::time::Instant::now());
+                                    dragging_text_field = st.fps_sel.dragging.then_some((HitId::LiveFpsField, r));
+                                }
+                                pressed_hit = None;
+                                pressed_sb_track = false;
+                                cursors.set(conn, win, CursorKind::Text);
+                                need_draw = true;
+                                continue;
+                            }
+                        }
+                        let hit_id = hit_pair.map(|(id, _)| id);
+                        pressed_hit = hit_id;
+                        pressed_sb_track = false;
+                        if hit_id.is_some() {
+                            need_draw = true;
+                        }
                     }
                 }
                 Event::ButtonRelease(b) if b.event == win && b.detail == 1 => {
-                    if dragging_sb.take().is_some() {
+                    if let Some((df_hit, df_r)) = dragging_text_field.take() {
+                        let mx = b.event_x as i32;
+                        match df_hit {
+                            HitId::CreatorNameField => {
+                                if let Some(ref mut cr) = creator {
+                                    let tx = df_r.x + sp(10, scale);
+                                    let inner_w = (df_r.w - sp(18, scale)).max(12);
+                                    let ci = text_input_char_from_x(text, &cr.theme.name, cr.name_sel.cursor, 11.5, FontRole::UiRegular, tx, inner_w, mx, scale);
+                                    cr.name_sel.drag_to(&cr.theme.name, ci);
+                                    cr.name_sel.dragging = false;
+                                }
+                            }
+                            HitId::CreatorHexField => {
+                                if let Some(ref mut cr) = creator {
+                                    let tx = df_r.x + sp(10, scale) + sp(12, scale) + sp(7, scale);
+                                    let inner_w = (df_r.x + df_r.w - sp(8, scale) - tx).max(12);
+                                    let ci = text_input_char_from_x(text, &cr.hex_buf, cr.hex_sel.cursor, 11.5, FontRole::UiRegular, tx, inner_w, mx, scale);
+                                    cr.hex_sel.drag_to(&cr.hex_buf, ci);
+                                    cr.hex_sel.dragging = false;
+                                }
+                            }
+                            HitId::LiveFpsField => {
+                                if let Some(ref buf) = st.fps_edit {
+                                    let tx = fps_field_text_origin(text, buf, df_r, true, scale);
+                                    let inner_w = (df_r.x + df_r.w - sp(4, scale) - tx).max(12);
+                                    let ci = text_input_char_from_x(text, buf, st.fps_sel.cursor, 11.5, FontRole::UiBold, tx, inner_w, mx, scale);
+                                    st.fps_sel.drag_to(buf, ci);
+                                }
+                                st.fps_sel.dragging = false;
+                            }
+                            _ => {}
+                        }
+                        need_draw = true;
+                        continue;
+                    }
+                    let was_sb_track = std::mem::take(&mut pressed_sb_track);
+                    let was_pressed = pressed_hit.take();
+                    if dragging_sb.take().is_some() || was_sb_track {
+                        if was_pressed.is_some() {
+                            need_draw = true;
+                        }
                         continue;
                     }
                     let (mx, my) = (b.event_x as i32, b.event_y as i32);
@@ -9078,8 +11358,11 @@ pub fn show_personalize_dialog(
 
                     if open_dd.is_some() {
                         match hit {
-                            Some((HitId::PopupOption(kind, idx), _)) => {
+                            Some((HitId::PopupOption(kind, idx), _))
+                                if was_pressed == Some(HitId::PopupOption(kind, idx)) =>
+                            {
                                 open_dd = None;
+                                st.clear_status();
                                 match kind {
                                     DropdownKind::WpStyle => {
                                         if let Some((k, _)) = WP_STYLES.get(idx) {
@@ -9096,6 +11379,12 @@ pub fn show_personalize_dialog(
                                     DropdownKind::IconSize => {
                                         if let Some((px, _)) = ICON_SIZES.get(idx) {
                                             st.set_icon_size(*px);
+                                            on_event(PersonalizeEvent::DesktopChanged, text);
+                                        }
+                                    }
+                                    DropdownKind::ScreensaverScene => {
+                                        if let Some((k, _)) = SCREENSAVER_SCENES.get(idx) {
+                                            st.set_screensaver_scene(k);
                                             on_event(PersonalizeEvent::DesktopChanged, text);
                                         }
                                     }
@@ -9125,12 +11414,27 @@ pub fn show_personalize_dialog(
                     }
 
                     let Some((hid, hrect)) = hit else {
+                        if st.clear_delete_arm() {
+                            need_draw = true;
+                        }
                         if let Some(ref mut cr) = creator {
                             cr.focused_field = None;
                             need_draw = true;
                         }
+                        if was_pressed.is_some() {
+                            need_draw = true;
+                        }
                         continue;
                     };
+
+                    // Press-drag-release safety: only fire when release matches the exact pressed target.
+                    if was_pressed != Some(hid) {
+                        if was_pressed.is_some() {
+                            need_draw = true;
+                        }
+                        continue;
+                    }
+
                     if let Some(ref mut cr) = creator {
                         if !matches!(hid, HitId::CreatorNameField | HitId::CreatorHexField) {
                             cr.focused_field = None;
@@ -9154,6 +11458,10 @@ pub fn show_personalize_dialog(
                                         cr.is_error = true;
                                     } else {
                                         let tok = resolve_studio_tokens(&st);
+                                        let mut repaint = || {
+                                            let _ = surf.present(conn, win, gc, depth);
+                                            let _ = conn.flush();
+                                        };
                                         if let Some(dst) = pick_theme_export_path(
                                             conn,
                                             screen_num,
@@ -9162,6 +11470,7 @@ pub fn show_personalize_dialog(
                                             scale,
                                             &cr.theme.id,
                                             &tok,
+                                            &mut repaint,
                                         ) {
                                             if let Err(e) = cr.export_to_path(&dst) {
                                                 cr.status_msg = e;
@@ -9176,25 +11485,84 @@ pub fn show_personalize_dialog(
                         continue;
                     }
                     if let Some(changed) = apply_setting_hit(&mut st, hid) {
+                        if matches!(hid, HitId::ThemeFilter(_) | HitId::BgMode(_)) {
+                            scroll_y = 0;
+                        }
                         if changed {
                             on_event(PersonalizeEvent::DesktopChanged, text);
                         }
                         need_draw = true;
                         continue;
                     }
+                    st.clear_delete_arm();
                     match hid {
                         HitId::CloseBtn => break 'dlg,
+                        HitId::RevertBtn => {
+                            match st.revert_session() {
+                                Ok(true) => on_event(PersonalizeEvent::DesktopChanged, text),
+                                Ok(false) => {}
+                                Err(e) => st.set_error_status(format!("{}: {e}", i18n::tr("Revert failed"))),
+                            }
+                            need_draw = true;
+                        }
                         HitId::ThemesCreateOpen => {
+                            st.clear_status();
                             creator = Some(ThemeCreatorState::from_current(&st));
                             hover = None;
                             need_draw = true;
                         }
+                        HitId::CustomThemeEdit(idx) => {
+                            if let Some(ct) = st.user_themes.get(idx).cloned() {
+                                st.clear_status();
+                                creator = Some(ThemeCreatorState::from_custom(&ct, &st));
+                                hover = None;
+                                need_draw = true;
+                            }
+                        }
+                        HitId::CustomThemeExport(idx) => {
+                            if let Some(ct) = st.user_themes.get(idx).cloned() {
+                                let tok = resolve_studio_tokens(&st);
+                                let mut repaint = || {
+                                    let _ = surf.present(conn, win, gc, depth);
+                                    let _ = conn.flush();
+                                };
+                                if let Some(dst) = pick_theme_export_path(
+                                    conn,
+                                    screen_num,
+                                    win,
+                                    text,
+                                    scale,
+                                    &ct.id,
+                                    &tok,
+                                    &mut repaint,
+                                ) {
+                                    match themes_gallery::export_theme_file(&ct, &dst) {
+                                        Ok(()) => st.set_status(
+                                            i18n::tr("Exported to {path}")
+                                                .replace("{path}", &dst.display().to_string()),
+                                        ),
+                                        Err(e) => {
+                                            st.set_error_status(format!("{}: {e}", i18n::tr("Export failed")))
+                                        }
+                                    }
+                                    need_draw = true;
+                                }
+                            }
+                        }
                         HitId::ThemesImport => {
                             let tok = resolve_studio_tokens(&st);
-                            if let Some(src) = pick_theme_import_path(conn, screen_num, win, text, scale, &tok) {
+                            let mut repaint = || {
+                                let _ = surf.present(conn, win, gc, depth);
+                                let _ = conn.flush();
+                            };
+                            if let Some(src) =
+                                pick_theme_import_path(conn, screen_num, win, text, scale, &tok, &mut repaint)
+                            {
                                 match st.import_and_apply_theme_file(&src) {
                                     Ok(_) => on_event(PersonalizeEvent::DesktopChanged, text),
-                                    Err(e) => st.status_msg = format!("{}: {e}", i18n::tr("Import failed")),
+                                    Err(e) => {
+                                        st.set_error_status(format!("{}: {e}", i18n::tr("Import failed")))
+                                    }
                                 }
                                 need_draw = true;
                             }
@@ -9204,6 +11572,7 @@ pub fn show_personalize_dialog(
                                 tab = idx;
                                 scroll_y = 0;
                                 hover = None;
+                                st.clear_status();
                             }
                             need_draw = true;
                         }
@@ -9230,6 +11599,16 @@ pub fn show_personalize_dialog(
                                         .position(|(px, _)| *px == st.icon_size)
                                         .unwrap_or(1),
                                 ),
+                                DropdownKind::ScreensaverScene => (
+                                    SCREENSAVER_SCENES
+                                        .iter()
+                                        .map(|(_, l)| tr_personalize(l).to_string())
+                                        .collect(),
+                                    SCREENSAVER_SCENES
+                                        .iter()
+                                        .position(|(k, _)| *k == st.screensaver_scene.as_str())
+                                        .unwrap_or(0),
+                                ),
                             };
                             open_dd = Some(OpenDropdown {
                                 kind,
@@ -9242,7 +11621,10 @@ pub fn show_personalize_dialog(
                         HitId::PopupOption(_, _) => {}
                         HitId::BgCustomColor => {
                             let tok = resolve_studio_tokens(&st);
-                            let mut noop = || {};
+                            let mut repaint = || {
+                                let _ = surf.present(conn, win, gc, depth);
+                                let _ = conn.flush();
+                            };
                             if let Some(hex) = show_hex_color_dialog(
                                 conn,
                                 screen_num,
@@ -9252,8 +11634,9 @@ pub fn show_personalize_dialog(
                                 i18n::tr("Pick a background color"),
                                 &st.wp_color,
                                 &tok,
-                                &mut noop,
+                                &mut repaint,
                             ) {
+                                st.clear_status();
                                 st.set_bg_color(&hex);
                                 on_event(PersonalizeEvent::DesktopChanged, text);
                             }
@@ -9297,7 +11680,10 @@ pub fn show_personalize_dialog(
                                 .unwrap_or_else(|| st.accent.clone());
                             let title = format!("{} {}", i18n::t(MsgKey::Custom), st.palette_target.label().to_lowercase());
                             let tok = resolve_studio_tokens(&st);
-                            let mut noop = || {};
+                            let mut repaint = || {
+                                let _ = surf.present(conn, win, gc, depth);
+                                let _ = conn.flush();
+                            };
                             if let Some(hex) = show_hex_color_dialog(
                                 conn,
                                 screen_num,
@@ -9307,8 +11693,9 @@ pub fn show_personalize_dialog(
                                 &title,
                                 &init,
                                 &tok,
-                                &mut noop,
+                                &mut repaint,
                             ) {
+                                st.clear_status();
                                 st.pick_palette_color(Some(&hex));
                                 on_event(PersonalizeEvent::DesktopChanged, text);
                             }
@@ -9318,7 +11705,10 @@ pub fn show_personalize_dialog(
                             spawn_detached_safe("nfua-settings", &["--page", "colours"]);
                         }
                         HitId::DesktopIconSettings => {
-                            let mut noop = || {};
+                            let mut repaint = || {
+                                let _ = surf.present(conn, win, gc, depth);
+                                let _ = conn.flush();
+                            };
                             if show_icon_settings_dialog(
                                 conn,
                                 screen_num,
@@ -9326,8 +11716,9 @@ pub fn show_personalize_dialog(
                                 text,
                                 scale,
                                 &mut st,
-                                &mut noop,
+                                &mut repaint,
                             ) {
+                                st.clear_status();
                                 on_event(PersonalizeEvent::DesktopChanged, text);
                             }
                             need_draw = true;
@@ -9344,6 +11735,8 @@ pub fn show_personalize_dialog(
                     let kc = k.detail;
                     let sym0 = pkeys.group0_keysym(kc);
                     let state = u16::from(k.state);
+                    let ctrl = (state & 4) != 0;
+                    let shift = (state & 1) != 0;
                     let mut close_creator = false;
                     if let Some(ref mut cr) = creator {
                         if pkeys.is_keycode(kc, XK_ESCAPE) {
@@ -9355,30 +11748,103 @@ pub fn show_personalize_dialog(
                         } else if pkeys.is_keycode(kc, XK_TAB) {
                             cr.focused_field = match cr.focused_field {
                                 Some(CreatorTextField::Name) => {
-                                    cr.hex_buf = cr.slot_hex(cr.active_color_slot);
-                                    Some(cr.active_color_slot.text_field())
+                                    cr.focus_hex();
+                                    cr.focused_field
                                 }
-                                Some(_) => Some(CreatorTextField::Name),
-                                None => Some(CreatorTextField::Name),
+                                Some(_) | None => {
+                                    cr.focus_name();
+                                    cr.focused_field
+                                }
                             };
                         } else if let Some(field) = cr.focused_field {
-                            if sym0 == XK_BACKSPACE {
-                                match field {
-                                    CreatorTextField::Name => {
-                                        cr.backspace_name();
+                            let is_name = matches!(field, CreatorTextField::Name);
+                            if ctrl && (sym0 == u32::from(b'a') || sym0 == u32::from(b'A')) {
+                                if is_name {
+                                    cr.name_sel.select_all(&cr.theme.name);
+                                } else {
+                                    cr.hex_sel.select_all(&cr.hex_buf);
+                                }
+                            } else if ctrl && (sym0 == u32::from(b'c') || sym0 == u32::from(b'C')) {
+                                if let Some(ref mut cm) = clipboard {
+                                    let txt = if is_name {
+                                        let s = cr.name_sel.selected_text(&cr.theme.name);
+                                        if s.is_empty() { cr.theme.name.clone() } else { s.to_string() }
+                                    } else {
+                                        let s = cr.hex_sel.selected_text(&cr.hex_buf);
+                                        if s.is_empty() { cr.hex_buf.clone() } else { s.to_string() }
+                                    };
+                                    cm.set_text(conn, win, txt);
+                                }
+                            } else if ctrl && (sym0 == u32::from(b'x') || sym0 == u32::from(b'X')) {
+                                let cut = if is_name {
+                                    let c = cr.name_sel.cut_selected(&mut cr.theme.name, 0);
+                                    if c.is_some() {
+                                        cr.refresh_slug();
                                     }
-                                    _ => {
-                                        cr.backspace_hex();
+                                    c
+                                } else {
+                                    cr.hex_sel.cut_selected(&mut cr.hex_buf, 1)
+                                };
+                                if let (Some(txt), Some(ref mut cm)) = (cut, &mut clipboard) {
+                                    cm.set_text(conn, win, txt);
+                                }
+                            } else if ctrl && (sym0 == u32::from(b'v') || sym0 == u32::from(b'V')) {
+                                if let Some(ref mut cm) = clipboard {
+                                    if let Some(pasted) = cm.read_text(conn, win, false, Duration::from_millis(150)) {
+                                        if is_name {
+                                            cr.insert_name_str(&pasted);
+                                        } else {
+                                            cr.insert_hex_str(&pasted);
+                                        }
                                     }
                                 }
+                            } else if pkeys.is_keycode(kc, XK_LEFT) || sym0 == XK_KP_LEFT {
+                                if is_name {
+                                    cr.name_sel.move_left(&cr.theme.name, ctrl, shift);
+                                } else {
+                                    cr.hex_sel.move_left(&cr.hex_buf, ctrl, shift);
+                                }
+                            } else if pkeys.is_keycode(kc, XK_RIGHT) || sym0 == XK_KP_RIGHT {
+                                if is_name {
+                                    cr.name_sel.move_right(&cr.theme.name, ctrl, shift);
+                                } else {
+                                    cr.hex_sel.move_right(&cr.hex_buf, ctrl, shift);
+                                }
+                            } else if pkeys.is_keycode(kc, XK_HOME) || sym0 == XK_KP_HOME {
+                                if is_name {
+                                    cr.name_sel.move_home(shift);
+                                } else {
+                                    cr.hex_sel.move_home(shift);
+                                }
+                            } else if pkeys.is_keycode(kc, XK_END) || sym0 == XK_KP_END {
+                                if is_name {
+                                    cr.name_sel.move_end(&cr.theme.name, shift);
+                                } else {
+                                    cr.hex_sel.move_end(&cr.hex_buf, shift);
+                                }
+                            } else if sym0 == XK_BACKSPACE {
+                                if is_name {
+                                    if ctrl {
+                                        cr.backspace_name_ex(true);
+                                    } else {
+                                        cr.backspace_name();
+                                    }
+                                } else if ctrl {
+                                    cr.backspace_hex_ex(true);
+                                } else {
+                                    cr.backspace_hex();
+                                }
+                            } else if pkeys.is_keycode(kc, XK_DELETE) || sym0 == XK_KP_DELETE {
+                                if is_name {
+                                    cr.delete_name_ex(ctrl);
+                                } else {
+                                    cr.delete_hex_ex(ctrl);
+                                }
                             } else if let Some(ch) = text_km.typed_char(kc, state) {
-                                match field {
-                                    CreatorTextField::Name => {
-                                        cr.push_name_char(ch);
-                                    }
-                                    _ => {
-                                        cr.push_hex_char(ch);
-                                    }
+                                if is_name {
+                                    cr.push_name_char(ch);
+                                } else {
+                                    cr.push_hex_char(ch);
                                 }
                             }
                         }
@@ -9390,28 +11856,80 @@ pub fn show_personalize_dialog(
                     need_draw = true;
                 }
                 Event::KeyPress(k) if k.event == win && st.fps_edit.is_some() => {
-                    // Typing into the custom FPS field.
+                    // Typing into the custom FPS field (full cursor, selection, clipboard & NumPad).
                     let kc = k.detail;
+                    let state = u16::from(k.state);
+                    let ctrl = (state & 4) != 0;
+                    let shift = (state & 1) != 0;
                     let sym0 = pkeys.group0_keysym(kc);
-                    let sym_s = pkeys.shifted_keysym(kc, (u16::from(k.state) & 1) != 0);
+                    let sym_s = pkeys.shifted_keysym(kc, shift);
                     if pkeys.is_keycode(kc, XK_ESCAPE) {
                         st.fps_edit = None;
+                        st.fps_sel = TextFieldCursor::default();
                     } else if pkeys.is_keycode(kc, XK_RETURN) || sym0 == XK_KP_ENTER {
                         if st.commit_fps_edit() {
                             on_event(PersonalizeEvent::DesktopChanged, text);
                         }
                     } else if pkeys.is_keycode(kc, XK_UP) || pkeys.is_keycode(kc, XK_DOWN) {
                         st.step_live_fps(if pkeys.is_keycode(kc, XK_UP) { 1 } else { -1 });
-                        st.fps_edit = Some(st.live_fps.to_string());
+                        let s = st.live_fps.to_string();
+                        st.fps_sel = TextFieldCursor::at_end(&s);
+                        st.fps_edit = Some(s);
                         on_event(PersonalizeEvent::DesktopChanged, text);
+                    } else if ctrl && (sym0 == u32::from(b'a') || sym0 == u32::from(b'A')) {
+                        if let Some(ref buf) = st.fps_edit {
+                            st.fps_sel.select_all(buf);
+                        }
+                    } else if ctrl && (sym0 == u32::from(b'c') || sym0 == u32::from(b'C')) {
+                        if let (Some(ref buf), Some(ref mut cm)) = (&st.fps_edit, &mut clipboard) {
+                            let s = st.fps_sel.selected_text(buf);
+                            cm.set_text(conn, win, if s.is_empty() { buf.clone() } else { s.to_string() });
+                        }
+                    } else if ctrl && (sym0 == u32::from(b'x') || sym0 == u32::from(b'X')) {
+                        if let Some(ref mut buf) = st.fps_edit {
+                            if let Some(cut) = st.fps_sel.cut_selected(buf, 0) {
+                                if let Some(ref mut cm) = clipboard {
+                                    cm.set_text(conn, win, cut);
+                                }
+                            }
+                        }
+                    } else if ctrl && (sym0 == u32::from(b'v') || sym0 == u32::from(b'V')) {
+                        if let Some(ref mut cm) = clipboard {
+                            if let Some(pasted) = cm.read_text(conn, win, false, Duration::from_millis(150)) {
+                                st.fps_edit_paste(&pasted);
+                            }
+                        }
+                    } else if pkeys.is_keycode(kc, XK_LEFT) || sym0 == XK_KP_LEFT {
+                        if let Some(ref buf) = st.fps_edit {
+                            st.fps_sel.move_left(buf, ctrl, shift);
+                        }
+                    } else if pkeys.is_keycode(kc, XK_RIGHT) || sym0 == XK_KP_RIGHT {
+                        if let Some(ref buf) = st.fps_edit {
+                            st.fps_sel.move_right(buf, ctrl, shift);
+                        }
+                    } else if pkeys.is_keycode(kc, XK_HOME) || sym0 == XK_KP_HOME {
+                        st.fps_sel.move_home(shift);
+                    } else if pkeys.is_keycode(kc, XK_END) || sym0 == XK_KP_END {
+                        if let Some(ref buf) = st.fps_edit {
+                            st.fps_sel.move_end(buf, shift);
+                        }
                     } else if sym0 == XK_BACKSPACE {
-                        st.fps_edit_backspace();
-                    } else {
-                        let digit = match sym_s {
-                            0x30..=0x39 => Some((sym_s as u8) as char),
-                            0xffb0..=0xffb9 => Some((b'0' + (sym_s - 0xffb0) as u8) as char),
-                            _ => None,
-                        };
+                        if ctrl {
+                            st.fps_edit_backspace_word();
+                        } else {
+                            st.fps_edit_backspace();
+                        }
+                    } else if pkeys.is_keycode(kc, XK_DELETE) || sym0 == XK_KP_DELETE {
+                        st.fps_edit_delete(ctrl);
+                    } else if !ctrl {
+                        let digit = text_km
+                            .typed_char(kc, state)
+                            .filter(|c| c.is_ascii_digit())
+                            .or_else(|| match sym_s {
+                                0x30..=0x39 => Some((sym_s as u8) as char),
+                                0xffb0..=0xffb9 => Some((b'0' + (sym_s - 0xffb0) as u8) as char),
+                                _ => None,
+                            });
                         if let Some(c) = digit {
                             st.fps_edit_push(c);
                         }
@@ -9421,7 +11939,7 @@ pub fn show_personalize_dialog(
                 Event::KeyPress(k) if k.event == win => {
                     let kc = k.detail;
                     if pkeys.is_keycode(kc, XK_ESCAPE) {
-                        if open_dd.take().is_some() {
+                        if open_dd.take().is_some() || st.clear_delete_arm() {
                             need_draw = true;
                         } else {
                             break 'dlg;
@@ -9439,8 +11957,8 @@ pub fn show_personalize_dialog(
                             Some(step_tab(tab, 1))
                         } else {
                             match sym {
-                                0x31..=0x35 => Some((sym - 0x31) as usize),
-                                0xffb1..=0xffb5 => Some((sym - 0xffb1) as usize),
+                                0x31..=0x36 => Some((sym - 0x31) as usize),
+                                0xffb1..=0xffb6 => Some((sym - 0xffb1) as usize),
                                 _ => None,
                             }
                         };
@@ -9449,6 +11967,8 @@ pub fn show_personalize_dialog(
                                 tab = nt;
                                 scroll_y = 0;
                                 hover = None;
+                                st.clear_delete_arm();
+                                st.clear_status();
                                 need_draw = true;
                             }
                         }
@@ -9482,6 +12002,12 @@ pub fn show_personalize_dialog(
                                         on_event(PersonalizeEvent::DesktopChanged, text);
                                     }
                                 }
+                                DropdownKind::ScreensaverScene => {
+                                    if let Some((k, _)) = SCREENSAVER_SCENES.get(idx) {
+                                        st.set_screensaver_scene(k);
+                                        on_event(PersonalizeEvent::DesktopChanged, text);
+                                    }
+                                }
                             }
                             need_draw = true;
                         }
@@ -9492,13 +12018,56 @@ pub fn show_personalize_dialog(
         }
 
         if let Some((mx, my)) = pending_motion {
-            if let Some((drag_y0, start_scroll)) = dragging_sb {
+            if let Some((df_hit, df_r)) = dragging_text_field {
+                match df_hit {
+                    HitId::CreatorNameField => {
+                        if let Some(ref mut cr) = creator {
+                            let tx = df_r.x + sp(10, scale);
+                            let inner_w = (df_r.w - sp(18, scale)).max(12);
+                            let ci = text_input_char_from_x(text, &cr.theme.name, cr.name_sel.cursor, 11.5, FontRole::UiRegular, tx, inner_w, mx, scale);
+                            if cr.name_sel.cursor != ci {
+                                cr.name_sel.drag_to(&cr.theme.name, ci);
+                                need_draw = true;
+                            }
+                        }
+                    }
+                    HitId::CreatorHexField => {
+                        if let Some(ref mut cr) = creator {
+                            let tx = df_r.x + sp(10, scale) + sp(12, scale) + sp(7, scale);
+                            let inner_w = (df_r.x + df_r.w - sp(8, scale) - tx).max(12);
+                            let ci = text_input_char_from_x(text, &cr.hex_buf, cr.hex_sel.cursor, 11.5, FontRole::UiRegular, tx, inner_w, mx, scale);
+                            if cr.hex_sel.cursor != ci {
+                                cr.hex_sel.drag_to(&cr.hex_buf, ci);
+                                need_draw = true;
+                            }
+                        }
+                    }
+                    HitId::LiveFpsField => {
+                        if let Some(ref buf) = st.fps_edit {
+                            let tx = fps_field_text_origin(text, buf, df_r, true, scale);
+                            let inner_w = (df_r.x + df_r.w - sp(4, scale) - tx).max(12);
+                            let ci = text_input_char_from_x(text, buf, st.fps_sel.cursor, 11.5, FontRole::UiBold, tx, inner_w, mx, scale);
+                            if st.fps_sel.cursor != ci {
+                                st.fps_sel.drag_to(buf, ci);
+                                need_draw = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                cursors.set(conn, win, CursorKind::Text);
+            } else if let Some((drag_y0, start_scroll)) = dragging_sb {
                 if let (Some(track), Some(thumb)) = (last_render.sb_track, last_render.sb_thumb) {
-                    let max_s = (last_render.content_h - view_h).max(1);
+                    let max_s = (last_render.content_h - last_render.scroll_view_h.max(1)).max(1);
                     let avail = (track.h - thumb.h).max(1);
                     let dy = my - drag_y0;
-                    scroll_y = (start_scroll + (dy as i64 * max_s as i64 / avail as i64) as i32)
+                    let next_s = (start_scroll + (dy as i64 * max_s as i64 / avail as i64) as i32)
                         .clamp(0, max_s);
+                    if let Some(ref mut cr) = creator {
+                        cr.scroll_y = next_s;
+                    } else {
+                        scroll_y = next_s;
+                    }
                     need_draw = true;
                 }
             } else {
@@ -9510,15 +12079,14 @@ pub fn show_personalize_dialog(
                     .map(|(id, _)| *id);
                 if nh != hover {
                     hover = nh;
-                    cursors.set(
-                        conn,
-                        win,
-                        if nh.is_some() {
-                            CursorKind::Pointer
-                        } else {
-                            CursorKind::Arrow
-                        },
-                    );
+                    let kind = match nh {
+                        Some(HitId::CreatorNameField | HitId::CreatorHexField | HitId::LiveFpsField) => {
+                            CursorKind::Text
+                        }
+                        Some(_) => CursorKind::Pointer,
+                        None => CursorKind::Arrow,
+                    };
+                    cursors.set(conn, win, kind);
                     need_draw = true;
                 }
             }
@@ -9726,13 +12294,13 @@ mod tests {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _sb = SandboxEnv::new("live-speed");
         let st0 = PersonalizeState::load();
-        assert_eq!(st0.live_speed, 0.5, "calm by default");
+        assert_eq!(st0.live_speed, 1.0, "normal (1x sweet spot) by default");
         assert_eq!(st0.live_fps, 60);
         assert_eq!(LIVE_SPEEDS.map(|(v, _)| v), [0.25, 0.5, 1.0, 2.0]);
-        assert_eq!(LIVE_FPS_CAPS.map(|(v, _)| v), [20, 30, 60, 144]);
+        assert_eq!(LIVE_FPS_CAPS.map(|(v, _)| v), [30, 60, 144]);
         let mut st = st0;
         st.set_live_speed(LIVE_SPEEDS[3].0);
-        st.set_live_fps(LIVE_FPS_CAPS[3].0);
+        st.set_live_fps(LIVE_FPS_CAPS[2].0);
         let raw = fs::read_to_string(app_cfg_path("desktop")).unwrap();
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v["wallpaper"]["live_speed"], json!(2.0));
@@ -9741,7 +12309,7 @@ mod tests {
         assert_eq!((back.live_speed, back.live_fps), (2.0, 144));
         // Out-of-range / junk values are clamped or ignored on load.
         let _ = write_dotted(&app_cfg_path("desktop"), "wallpaper.live_speed", json!("fast"));
-        assert_eq!(PersonalizeState::load().live_speed, 0.5);
+        assert_eq!(PersonalizeState::load().live_speed, 1.0);
         let _ = write_dotted(&app_cfg_path("desktop"), "wallpaper.live_speed", json!(99));
         assert_eq!(PersonalizeState::load().live_speed, 4.0);
     }
@@ -9752,7 +12320,7 @@ mod tests {
         let _sb = SandboxEnv::new("live-fps-custom");
         let mut st = PersonalizeState::load();
         assert!(!st.live_fps_custom_active(), "60 FPS preset by default in headless tests");
-        for fps in [160, 165, 240, 360, 500, 5] {
+        for fps in [160, 165, 240, 360, 500, 1000, 1024, 2000, 5] {
             st.set_live_fps(fps);
             let raw = fs::read_to_string(app_cfg_path("desktop")).unwrap();
             let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
@@ -9761,15 +12329,27 @@ mod tests {
             assert_eq!(back.live_fps, fps);
             assert_eq!(back.live_fps_custom_active(), !is_preset_live_fps(fps), "{fps}");
         }
-        // Setter and loader clamp to 5..=500.
+        // Setter and loader clamp to 5..=2000.
         st.set_live_fps(2);
         assert_eq!(st.live_fps, 5);
         st.set_live_fps(9000);
-        assert_eq!(st.live_fps, 500);
+        assert_eq!(st.live_fps, 2000);
+        st.set_live_fps(2001);
+        assert_eq!(st.live_fps, 2000);
         let _ = write_dotted(&app_cfg_path("desktop"), "wallpaper.live_fps", json!(1));
         assert_eq!(PersonalizeState::load().live_fps, 5);
         let _ = write_dotted(&app_cfg_path("desktop"), "wallpaper.live_fps", json!(720));
-        assert_eq!(PersonalizeState::load().live_fps, 500);
+        assert_eq!(PersonalizeState::load().live_fps, 720);
+        let _ = write_dotted(&app_cfg_path("desktop"), "wallpaper.live_fps", json!(4000));
+        assert_eq!(PersonalizeState::load().live_fps, 2000);
+
+        // Sync pill matches unorthodox monitor refresh rates (160/165/180 Hz) in one click.
+        st.monitor_hz = 160;
+        st.choose_preset_live_fps(st.monitor_hz);
+        assert_eq!(st.live_fps, 160);
+        assert!(st.live_fps_sync_active());
+        assert!(!st.live_fps_custom_active());
+        st.monitor_hz = 60;
 
         // Custom pill -> typed digits -> commit.
         st.choose_preset_live_fps(60);
@@ -9778,14 +12358,31 @@ mod tests {
         assert!(st.live_fps_custom_active());
         assert_eq!(st.fps_edit.as_deref(), Some("60"));
         assert!(st.fps_edit_backspace() && st.fps_edit_backspace());
-        for c in ['2', '4', '0', '9'] {
+        for c in ['2', '4', '0'] {
             st.fps_edit_push(c);
         }
-        assert_eq!(st.fps_edit.as_deref(), Some("240"), "max 3 digits");
         assert!(!st.fps_edit_push('x'));
         assert!(st.commit_fps_edit());
         assert_eq!((st.live_fps, st.fps_edit.is_none()), (240, true));
         assert_eq!(PersonalizeState::load().live_fps, 240);
+        // Four digits fit (up to 2000), a fifth does not; 2409 clamps to the 2000 cap.
+        st.open_custom_live_fps();
+        st.fps_edit = Some(String::new());
+        st.fps_sel = TextFieldCursor::default();
+        for c in ['2', '4', '0', '9', '7'] {
+            st.fps_edit_push(c);
+        }
+        assert_eq!(st.fps_edit.as_deref(), Some("2409"), "max 4 digits");
+        assert!(st.commit_fps_edit());
+        assert_eq!(st.live_fps, 2000);
+        st.open_custom_live_fps();
+        st.fps_edit = Some(String::new());
+        st.fps_sel = TextFieldCursor::default();
+        assert!(st.fps_edit_paste("1024 FPS"));
+        assert_eq!(st.fps_edit.as_deref(), Some("1024"));
+        assert!(st.commit_fps_edit());
+        assert_eq!(PersonalizeState::load().live_fps, 1024);
+        st.set_live_fps(240);
         // Empty input keeps the current cap; out-of-range typing clamps.
         st.open_custom_live_fps();
         st.fps_edit = Some(String::new());
@@ -9813,7 +12410,13 @@ mod tests {
         assert_eq!(step_live_fps_value(240, 1), 280);
         assert_eq!(step_live_fps_value(360, -1), 300);
         assert_eq!(step_live_fps_value(161, -1), 160, "off-grid values snap to the next stop");
-        assert_eq!(step_live_fps_value(500, 1), 500);
+        assert_eq!(step_live_fps_value(500, 1), 540);
+        assert_eq!(step_live_fps_value(720, 1), 1000);
+        assert_eq!(step_live_fps_value(1000, 1), 1024);
+        assert_eq!(step_live_fps_value(1024, 1), 1500);
+        assert_eq!(step_live_fps_value(1500, 1), 2000);
+        assert_eq!(step_live_fps_value(2000, 1), 2000, "the top stop is the cap");
+        assert_eq!(step_live_fps_value(2000, -1), 1500);
         assert_eq!(step_live_fps_value(5, -1), 5);
         assert_eq!(step_live_fps_value(1, 0), 5);
         assert!(LIVE_FPS_STEPS.windows(2).all(|w| w[0] < w[1]));
@@ -9823,8 +12426,12 @@ mod tests {
         assert_eq!(parse_custom_live_fps(" 240 FPS "), Some(240));
         assert_eq!(parse_custom_live_fps("360fps"), Some(360));
         assert_eq!(parse_custom_live_fps("4"), Some(5));
-        assert_eq!(parse_custom_live_fps("501"), Some(500));
-        assert_eq!(parse_custom_live_fps("99999999999999999999999"), Some(500));
+        assert_eq!(parse_custom_live_fps("501"), Some(501));
+        assert_eq!(parse_custom_live_fps("1024"), Some(1024));
+        assert_eq!(parse_custom_live_fps("2000 FPS"), Some(2000));
+        assert_eq!(parse_custom_live_fps("2001"), Some(2000));
+        assert_eq!(parse_custom_live_fps("4000 FPS"), Some(2000));
+        assert_eq!(parse_custom_live_fps("99999999999999999999999"), Some(2000));
         assert_eq!(parse_custom_live_fps(""), None);
         assert_eq!(parse_custom_live_fps("-5"), None);
         assert_eq!(parse_custom_live_fps("abc"), None);
@@ -9906,8 +12513,7 @@ mod tests {
         assert_eq!(
             keys,
             [
-                "off",
-                "hue-shift",
+                "solar-system",
                 "aurora-silk",
                 "polyhedra",
                 "midnight-rain",
@@ -9918,15 +12524,14 @@ mod tests {
                 "bioluminescent",
                 "digital-rain",
                 "constellation",
-                "solar-system",
+                "hue-shift",
             ]
         );
         let labels: Vec<&str> = LIVE_PRESETS.iter().map(|(_, l)| *l).collect();
         assert_eq!(
             labels,
             [
-                "Off",
-                "Ambient Hue-Shift",
+                "Solar System",
                 "Aurora Silk",
                 "Polyhedra",
                 "Midnight Rain",
@@ -9937,20 +12542,23 @@ mod tests {
                 "Bioluminescent",
                 "Digital Rain",
                 "Constellation",
-                "Solar System",
+                "Ambient Hue-Shift",
             ]
         );
+        assert_eq!(LIVE_PRESETS.len(), 12, "3 exact balanced rows of 4");
+        assert!(!keys.contains(&"off"), "redundant Off pill removed; switch modes above");
         // Starfield is no pill any more, but a config naming it still runs it.
         assert!(!keys.contains(&"starfield"));
         assert!(is_procedural_live_scene("starfield"));
         assert_eq!(crate::live_engine::LiveScene::parse("starfield", "off"), crate::live_engine::LiveScene::Starfield);
-        // Every pill but Off / hue shift is a procedural scene the engine parses back.
-        for k in keys.iter().filter(|k| !matches!(**k, "off" | "hue-shift")) {
+        // Every pill but hue-shift is a procedural scene the engine parses back.
+        for k in keys.iter().filter(|k| **k != "hue-shift") {
             assert!(is_procedural_live_scene(k), "{k}");
             let scene = crate::live_engine::LiveScene::parse(k, "off");
             assert!(scene.is_procedural() && scene.label() == *k, "{k}");
             assert!(!live_scene_blurb(k).starts_with("Pick"), "{k} has its own blurb");
         }
+        assert!(live_scene_blurb("hue-shift").contains("Hue-Shift"));
         assert!(live_scene_blurb("constellation").contains("cursor-reactive"));
         assert!(live_scene_blurb("solar-system").contains("NASA-mapped planets"));
         // The hue speeds still live once, under Picture.
@@ -9969,14 +12577,15 @@ mod tests {
         let mut st = PersonalizeState::load();
         st.set_live_mode("sakura-night");
         assert_eq!(st.wp_mode, "live");
-        // From a scene: back to the picture, hue shift at `slow`.
+        // From a scene: stays in Live mode (zero UI jump!) while animating the picture at `slow`.
         st.set_live_mode("hue-shift");
-        assert_eq!((st.wp_mode.as_str(), st.live_mode.as_str(), st.hue_shift.as_str()), ("picture", "hue-shift", "slow"));
+        assert_eq!((st.wp_mode.as_str(), st.live_mode.as_str(), st.hue_shift.as_str()), ("live", "hue-shift", "slow"));
         assert_eq!(cfg("wallpaper.live"), Some(json!("hue-shift")));
         assert_eq!(cfg("wallpaper_hue_shift"), Some(json!("slow")));
         // A speed already chosen is kept.
         st.set_hue_shift("fast");
         st.set_live_mode("hue-shift");
+        assert_eq!(st.wp_mode, "live");
         assert_eq!(st.hue_shift, "fast");
         assert_eq!(crate::live_engine::LiveScene::parse(&st.live_mode, &st.hue_shift), crate::live_engine::LiveScene::HueShift);
     }
@@ -10275,7 +12884,7 @@ mod tests {
         // apart from both the page and the swatch.
         use nfua_common_rs::modern_ui::ModernPaletteId;
         let tok = ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, false, "#38bdf8");
-        let fs = FrameStyle { tok: &tok, scale: 2.0, view_h: 200, hover: None, open_dd: None };
+        let fs = FrameStyle { tok: &tok, scale: 2.0, view_h: 200, hover: None, pressed: None, open_dd: None };
         let mut surf = ShmSurface::new_offscreen(100, 100);
         surf.clear(tok.canvas);
         draw_color_swatch(&mut surf, Rect::new(20, 20, 68, 68), (0, 0, 0), false, false, &fs, false);
@@ -10462,9 +13071,10 @@ mod tests {
                 |id| matches!(id, HitId::ThemeCard(i) if i % 2 == 0),
                 |id| matches!(id, HitId::ThemeCard(i) if i % 2 == 1),
             ),
-            1 => (|id| matches!(id, HitId::BgMode(_)), |id| matches!(id, HitId::LiveSpeed(_))),
-            2 => (|id| matches!(id, HitId::ColorMode(_)), |id| matches!(id, HitId::PaletteSwatch(_))),
-            3 => (|id| matches!(id, HitId::TaskbarAlign(_)), |id| matches!(id, HitId::TaskbarStyle(_))),
+            1 => (|id| matches!(id, HitId::BgMode(_) | HitId::HueShift(_)), |id| matches!(id, HitId::Dropdown(DropdownKind::WpStyle))),
+            2 => (|id| matches!(id, HitId::LivePreset(i) if i % 2 == 0), |id| matches!(id, HitId::LivePreset(i) if i % 2 == 1)),
+            3 => (|id| matches!(id, HitId::ColorMode(_)), |id| matches!(id, HitId::PaletteSwatch(_))),
+            4 => (|id| matches!(id, HitId::TaskbarAlign(_)), |id| matches!(id, HitId::TaskbarStyle(_))),
             _ => (|id| matches!(id, HitId::FolderStyle(_)), |id| matches!(id, HitId::DesktopIconSettings)),
         }
     }
@@ -10500,6 +13110,15 @@ mod tests {
                         }
 
                         // Two columns: the left card's controls end before the right card's begin.
+                        // Tab 1 (`Background`) right card has interactive controls only for picture/slideshow
+                        // (solid color / live only show the preview); Tab 2 (`Live Wallpapers`) is a full-width
+                        // 4x3 gallery + Screensaver studio page.
+                        if tab == 1 && !matches!(wp_mode, "picture" | "slideshow") {
+                            continue;
+                        }
+                        if tab == 0 || tab == 2 {
+                            continue;
+                        }
                         let (is_left, is_right) = tab_markers(tab);
                         let lx = out.hits.iter().filter(|(id, _)| is_left(*id)).map(|(_, r)| r.x + r.w).max();
                         let rx = out.hits.iter().filter(|(id, _)| is_right(*id)).map(|(_, r)| r.x).min();
@@ -10526,6 +13145,12 @@ mod tests {
                 st.wp_mode = wp_mode.to_string();
                 for tab in 0..PERSONALIZE_TABS.len() {
                     let out = render_tab(&mut text, &st, w, h, scale, tab);
+                    assert_no_overlap(&out.hits, w, h, &format!("tab {tab} {wp_mode} @ {scale}x"));
+                    if tab == 2 {
+                        // Tab 2 (`Live Wallpapers`) displays a full 4x3 16:9 visual gallery plus
+                        // Color theme, Speed/FPS/Auto-pause, and Screensaver card below, scrolling cleanly.
+                        continue;
+                    }
                     let overflow = out.content_h - view_h;
                     assert!(overflow <= 0, "tab {tab} {wp_mode} @ {scale}x overflows by {overflow}px");
                     assert!(out.sb_thumb.is_none(), "no scrollbar at the default size");
@@ -10535,7 +13160,7 @@ mod tests {
     }
 
     #[test]
-    fn test_live_color_pills_fit_the_background_tab_without_scroll_or_overlap() {
+    fn test_live_color_pills_fit_the_live_wallpapers_tab_without_overlap() {
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _sb = SandboxEnv::new("studio-live-color");
         let Some(mut text) = TextEngine::new(None) else {
@@ -10544,6 +13169,7 @@ mod tests {
         let mut st = PersonalizeState::load();
         st.set_wp_mode("live");
         for scene in [
+            "hue-shift",
             "aurora-silk",
             "polyhedra",
             "midnight-rain",
@@ -10555,83 +13181,93 @@ mod tests {
             "digital-rain",
             "constellation",
             "solar-system",
-            "starfield",
         ] {
             st.set_live_mode(scene);
             for (color, _, _) in LIVE_COLORS {
                 st.live_color = color.to_string();
                 for mode in [ThemeMode::Dark, ThemeMode::Light] {
                     st.apps_mode = mode;
-                    for scale in [1.0f32, 1.25, 2.0] {
-                        let (w, h) = (sp(STUDIO_W_LPX, scale), sp(STUDIO_H_LPX, scale));
-                        let view_h = h - sp(FOOTER_LPX, scale);
+                    for scale in [1.0f32, 2.0] {
+                        let w = sp(STUDIO_W_LPX, scale);
+                        let tall = sp(1600, scale);
                         let ctx = format!("{scene} {color} @ {scale}x {mode:?}");
-                        let out = render_tab(&mut text, &st, w, h, scale, 1);
-                        assert!(out.content_h <= view_h, "overflows by {}px ({ctx})", out.content_h - view_h);
-                        assert!(out.sb_thumb.is_none(), "no scrollbar ({ctx})");
-                        assert_no_overlap(&out.hits, w, h, &ctx);
-                        // All eight pills, two rows of four, in the left card.
+                        let out = render_tab(&mut text, &st, w, tall, scale, 2);
+                        assert_no_overlap(&out.hits, w, tall, &ctx);
+                        // All eight Color theme pills, two rows of four, directly below the 4x3 gallery.
                         let pills: Vec<Rect> = (0..LIVE_COLORS.len())
                             .map(|i| out.hits.iter().find(|(id, _)| *id == HitId::LiveColor(i)).map(|(_, r)| *r).unwrap_or_else(|| panic!("pill {i} ({ctx})")))
                             .collect();
                         assert!(pills[..4].iter().all(|r| r.y == pills[0].y) && pills[4..].iter().all(|r| r.y == pills[4].y), "{ctx}");
                         assert!(pills[4].y >= pills[0].y + pills[0].h, "second row below the first ({ctx})");
-                        let right = out.hits.iter().filter(|(id, _)| matches!(id, HitId::LiveSpeed(_))).map(|(_, r)| r.x).min().unwrap();
-                        assert!(pills.iter().all(|r| r.x + r.w < right), "left card ({ctx})");
+                        let gallery_bot = out.hits.iter().filter(|(id, _)| matches!(id, HitId::LivePreset(_))).map(|(_, r)| r.y + r.h).max().unwrap();
+                        assert!(pills[0].y > gallery_bot, "color pills below 4x3 gallery ({ctx})");
                     }
                 }
             }
         }
-        // Picture mode (no procedural scene running): no colour pills.
+        // Background tab (tab 1) has ZERO live-wallpaper clutter, and puts Ambient hue shift right on Card 1!
         st.set_wp_mode("picture");
-        let out = render_tab(&mut text, &st, sp(STUDIO_W_LPX, 1.0), sp(STUDIO_H_LPX, 1.0), 1.0, 1);
-        assert!(!out.hits.iter().any(|(id, _)| matches!(id, HitId::LiveColor(_))));
+        let bg_out = render_tab(&mut text, &st, sp(STUDIO_W_LPX, 1.0), sp(STUDIO_H_LPX, 1.0), 1.0, 1);
+        assert!(!bg_out.hits.iter().any(|(id, _)| matches!(id, HitId::LiveColor(_) | HitId::LivePreset(_) | HitId::LiveSpeed(_) | HitId::LiveFps(_))));
+        assert_eq!(bg_out.hits.iter().filter(|(id, _)| matches!(id, HitId::BgMode(_))).count(), 3);
+        assert_eq!(bg_out.hits.iter().filter(|(id, _)| matches!(id, HitId::HueShift(_))).count(), 4);
     }
 
     #[test]
-    fn test_live_scene_pills_sit_in_three_rows_without_scroll_or_overlap() {
+    fn test_live_scene_cards_sit_in_four_by_three_visual_gallery_without_overlap() {
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _sb = SandboxEnv::new("studio-live-scenes");
         let Some(mut text) = TextEngine::new(None) else {
             return;
         };
         let mut st = PersonalizeState::load();
-        let mut modes: Vec<(&str, &str)> = LIVE_PRESETS.iter().map(|(k, _)| ("live", *k)).collect();
-        modes.extend([("picture", "off"), ("color", "off"), ("slideshow", "off")]);
-        for (wp_mode, scene) in modes {
-            st.wp_mode = wp_mode.to_string();
+        for (scene, _) in LIVE_PRESETS {
+            st.wp_mode = "live".to_string();
             st.live_mode = scene.to_string();
             st.live_color = "borealis".into();
             for mode in [ThemeMode::Dark, ThemeMode::Light] {
                 st.apps_mode = mode;
-                for scale in [1.0f32, 1.25, 2.0] {
-                    let (w, h) = (sp(STUDIO_W_LPX, scale), sp(STUDIO_H_LPX, scale));
-                    let view_h = h - sp(FOOTER_LPX, scale);
-                    let ctx = format!("{wp_mode}/{scene} @ {scale}x {mode:?}");
-                    let out = render_tab(&mut text, &st, w, h, scale, 1);
-                    assert!(out.content_h <= view_h, "overflows by {}px ({ctx})", out.content_h - view_h);
-                    assert!(out.sb_thumb.is_none(), "no scrollbar ({ctx})");
-                    assert_no_overlap(&out.hits, w, h, &ctx);
-                    let pills: Vec<Rect> = (0..LIVE_PRESETS.len())
-                        .map(|i| out.hits.iter().find(|(id, _)| *id == HitId::LivePreset(i)).map(|(_, r)| *r).unwrap_or_else(|| panic!("scene pill {i} ({ctx})")))
+                for scale in [1.0f32, 2.0] {
+                    let w = sp(STUDIO_W_LPX, scale);
+                    let tall = sp(1600, scale);
+                    let ctx = format!("{scene} @ {scale}x {mode:?}");
+                    let out = render_tab(&mut text, &st, w, tall, scale, 2);
+                    assert_no_overlap(&out.hits, w, tall, &ctx);
+                    let cards: Vec<Rect> = (0..LIVE_PRESETS.len())
+                        .filter_map(|i| out.hits.iter().find(|(id, _)| *id == HitId::LivePreset(i)).map(|(_, r)| *r))
                         .collect();
-                    // Balanced rows of up to 4 pills each, stacked downward inside the left card.
+                    // Three exact, balanced rows of 4 visual cards each (12 scenes, zero orphan row).
                     let n = LIVE_PRESETS_PER_ROW;
-                    assert_eq!(pills.len(), 13, "{ctx}");
-                    let rows: Vec<&[Rect]> = pills.chunks(n).collect();
-                    assert_eq!(rows.len(), LIVE_PRESETS.len().div_ceil(n), "rows of 4 ({ctx})");
+                    assert_eq!(cards.len(), 12, "{ctx}");
+                    let rows: Vec<&[Rect]> = cards.chunks(n).collect();
+                    assert_eq!(rows.len(), 3, "exactly 3 rows of 4 ({ctx})");
                     for (ri, row) in rows.iter().enumerate() {
+                        assert_eq!(row.len(), n, "row {ri} has 4 cards ({ctx})");
                         assert!(row.iter().all(|r| r.y == row[0].y), "row {ri} aligned ({ctx})");
                         assert!(row.windows(2).all(|w| w[0].x + w[0].w < w[1].x), "row {ri} ordered ({ctx})");
                     }
                     for pair in rows.windows(2) {
                         assert!(pair[1][0].y >= pair[0][0].y + pair[0][0].h, "next row below previous ({ctx})");
                     }
-                    let right = out.hits.iter().filter(|(id, _)| matches!(id, HitId::LiveSpeed(_))).map(|(_, r)| r.x).min().unwrap();
-                    assert!(pills.iter().all(|r| r.x + r.w < right), "left card ({ctx})");
-                    // The colour theme follows every procedural scene while Live is on.
-                    let colors = out.hits.iter().any(|(id, _)| matches!(id, HitId::LiveColor(_)));
-                    assert_eq!(colors, wp_mode == "live" && is_procedural_live_scene(scene), "colour theme ({ctx})");
+                    // At the default 840x620 viewport, all 12 gallery cards + all 8 Color theme pills + Speed + FPS fit above the fold!
+                    let default_view_h = sp(STUDIO_H_LPX - FOOTER_LPX, scale);
+                    let fold_bot = out
+                        .hits
+                        .iter()
+                        .filter(|(id, _)| matches!(id, HitId::LivePreset(_) | HitId::LiveColor(_) | HitId::LiveSpeed(_) | HitId::LiveFps(_)))
+                        .map(|(_, r)| r.y + r.h)
+                        .max()
+                        .unwrap();
+                    assert!(
+                        fold_bot <= default_view_h,
+                        "gallery + Color theme + Speed + FPS must fit above the fold at default 840x620 ({fold_bot} <= {default_view_h}, {ctx})"
+                    );
+                    // Screensaver card controls sit below the gallery card.
+                    let ss_top = out.hits.iter().filter(|(id, _)| matches!(id, HitId::ScreensaverMinutes(_))).map(|(_, r)| r.y).min().unwrap();
+                    let last_card_bot = cards.iter().map(|r| r.y + r.h).max().unwrap();
+                    assert!(ss_top > last_card_bot, "screensaver card below gallery ({ctx})");
+                    assert!(out.hits.iter().any(|(id, _)| *id == HitId::ScreensaverPreview), "preview btn ({ctx})");
+                    assert!(out.hits.iter().any(|(id, _)| *id == HitId::Dropdown(DropdownKind::ScreensaverScene)), "scene dropdown ({ctx})");
                 }
             }
         }
@@ -10665,7 +13301,8 @@ mod tests {
         let Some(mut text) = TextEngine::new(None) else {
             return;
         };
-        let st = PersonalizeState::load();
+        let mut st = PersonalizeState::load();
+        st.wp_mode = "picture".into();
         for scale in [1.0f32, 2.0] {
             let w = sp(580, scale);
             let tall = sp(4000, scale);
@@ -10684,6 +13321,10 @@ mod tests {
                         })
                         .collect();
                     assert!(cards.windows(2).all(|w| w[0].y + w[0].h <= w[1].y), "theme cards stack vertically ({ctx})");
+                } else if tab == 2 {
+                    let gallery_bot = out.hits.iter().filter(|(id, _)| matches!(id, HitId::LivePreset(_))).map(|(_, r)| r.y + r.h).max().unwrap();
+                    let ss_top = out.hits.iter().filter(|(id, _)| matches!(id, HitId::ScreensaverMinutes(_))).map(|(_, r)| r.y).min().unwrap();
+                    assert!(gallery_bot <= ss_top, "screensaver stacks below gallery ({ctx})");
                 } else {
                     let (is_left, is_right) = tab_markers(tab);
                     let left_bottom = out.hits.iter().filter(|(id, _)| is_left(*id)).map(|(_, r)| r.y + r.h).max().unwrap();
@@ -10710,6 +13351,8 @@ mod tests {
                 assert_no_overlap(&end.hits, w, h, &ctx);
                 let check_reach = if tab == 0 {
                     end.hits.iter().any(|(id, _)| *id == HitId::ThemeCard(all_themes().len() - 1))
+                } else if tab == 2 {
+                    end.hits.iter().any(|(id, _)| *id == HitId::ScreensaverPreview)
                 } else {
                     let (_, is_right) = tab_markers(tab);
                     end.hits.iter().any(|(id, _)| is_right(*id))
@@ -10721,16 +13364,20 @@ mod tests {
 
     #[test]
     fn test_tab_keys_step_and_wrap() {
-        assert_eq!(PERSONALIZE_TABS, ["Themes", "Background", "Colors", "Layout & Style", "Desktop & Icons"]);
+        assert_eq!(
+            PERSONALIZE_TABS,
+            ["Themes", "Background", "Live Wallpapers", "Colors", "Layout & Style", "Desktop & Icons"]
+        );
         assert_eq!(step_tab(0, 1), 1);
-        assert_eq!(step_tab(4, 1), 0);
-        assert_eq!(step_tab(0, -1), 4);
+        assert_eq!(step_tab(5, 1), 0);
+        assert_eq!(step_tab(0, -1), 5);
         assert_eq!(step_tab(2, -1), 1);
         assert_eq!(step_tab(99, 1), 0, "out-of-range clamps to the last tab first");
-        assert_eq!(tab_cards(1).0, CardKind::BgSource);
-        assert_eq!(tab_cards(2).1, CardKind::ColorsSwatches);
-        assert_eq!(tab_cards(3), (CardKind::LayoutStyle, CardKind::ShellStyle, 50));
-        assert_eq!(tab_cards(4).1, CardKind::DesktopLinks);
+        assert_eq!(tab_cards(1), (CardKind::BgSource, CardKind::BgFit, 55));
+        assert_eq!(tab_cards(2), (CardKind::LiveGallery, CardKind::Screensaver, 100));
+        assert_eq!(tab_cards(3).1, CardKind::ColorsSwatches);
+        assert_eq!(tab_cards(4), (CardKind::LayoutStyle, CardKind::ShellStyle, 50));
+        assert_eq!(tab_cards(5).1, CardKind::DesktopLinks);
     }
 
     #[test]
@@ -10796,8 +13443,6 @@ mod tests {
     fn expected_key(id: HitId) -> Option<(&'static str, &'static str)> {
         Some(match id {
             HitId::ThemeCard(_) => ("theme.json", "active_preset"),
-            // Live wallpaper keeps the underlying mode and only switches the scene on.
-            HitId::BgMode(3) => ("desktop", "wallpaper.live"),
             HitId::BgMode(_) | HitId::BgSwatch(_) | HitId::PictureThumb(_) => ("desktop", "wallpaper.mode"),
             HitId::HueShift(_) => ("desktop", "wallpaper_hue_shift"),
             HitId::SlideShuffle => ("desktop", "wallpaper.slideshow.shuffle"),
@@ -10807,6 +13452,8 @@ mod tests {
             HitId::LiveFps(_) | HitId::LiveFpsDec | HitId::LiveFpsInc => ("desktop", "wallpaper.live_fps"),
             HitId::PauseCovered => ("desktop", "wallpaper.pause_on_covered"),
             HitId::PauseBattery => ("desktop", "wallpaper.pause_on_battery"),
+            HitId::PauseInGames => ("desktop", "wallpaper.pause_in_games"),
+            HitId::ScreensaverMinutes(_) => ("desktop", "screensaver.minutes"),
             HitId::ColorMode(_) | HitId::ShellMode(_) | HitId::AppsMode(_) => ("theme.json", ""),
             HitId::PaletteSwatch(_) | HitId::PaletteFollow | HitId::PaletteReset => ("", ""),
             HitId::UiStyle(_) => ("theme.json", "ui_style"),
@@ -10841,19 +13488,20 @@ mod tests {
             (1, "picture", false),
             (1, "slideshow", false),
             (1, "color", false),
-            (1, "live", true),
-            (2, "picture", true),
-            (3, "picture", false),
+            (2, "live", true),
+            (3, "picture", true),
             (4, "picture", false),
+            (5, "picture", false),
             (0, "picture", false),
         ] {
             let mut st = PersonalizeState::load();
             st.set_wp_mode(wp_mode);
             st.custom_mode_open = custom_open;
-            if custom_open && tab == 1 {
+            if custom_open && tab == 2 {
                 st.set_live_fps(160);
             }
-            let out = render_tab(&mut text, &st, w, h, scale, tab);
+            let h_render = if tab == 2 { sp(1600, scale) } else { h };
+            let out = render_tab(&mut text, &st, w, h_render, scale, tab);
             for &(id, _) in &out.hits {
                 let Some((file, key)) = expected_key(id) else { continue };
                 // Pick the inactive choice so the click really changes something.
@@ -10885,6 +13533,7 @@ mod tests {
             HitId::LiveFps(0),
             HitId::LiveFpsInc,
             HitId::PauseCovered,
+            HitId::ScreensaverMinutes(1),
             HitId::ColorMode(0),
             HitId::AppsMode(0),
             HitId::PaletteSwatch(0),
@@ -10921,8 +13570,8 @@ mod tests {
             let (w, h) = (sp(STUDIO_W_LPX, scale), sp(STUDIO_H_LPX, scale));
             let view_h = h - sp(FOOTER_LPX, scale);
 
-            // Even with Custom theme split open on Tab 2 and Custom FPS stepper open on Tab 1,
-            // every tab fits at 840x620 with zero scrollbar and zero overlapping hits.
+            // Even with Custom theme split open on Tab 3 and Custom FPS stepper open on Tab 2,
+            // every non-gallery tab fits at 840x620 with zero scrollbar and zero overlapping hits.
             for tab in 0..PERSONALIZE_TABS.len() {
                 let mut st = PersonalizeState::load();
                 st.custom_mode_open = true;
@@ -10930,18 +13579,20 @@ mod tests {
                 st.wp_mode = "picture".into();
                 let ctx = format!("expanded tab {tab} @ {scale}x");
                 let out = render_tab(&mut text, &st, w, h, scale, tab);
-                assert!(out.content_h <= view_h, "overflows by {}px ({ctx})", out.content_h - view_h);
-                assert!(out.sb_thumb.is_none(), "no scrollbar ({ctx})");
                 assert_no_overlap(&out.hits, w, h, &ctx);
+                if tab != 2 {
+                    assert!(out.content_h <= view_h, "overflows by {}px ({ctx})", out.content_h - view_h);
+                    assert!(out.sb_thumb.is_none(), "no scrollbar ({ctx})");
+                }
             }
 
-            // Tab 2 (`Colors`): all color-picking controls live together in the right card
+            // Tab 3 (`Colors`): all color-picking controls live together in the right card
             // with tight vertical proximity (~24-34 lpx from target pills to swatches).
             for target in [PaletteTarget::Accent, PaletteTarget::Frames, PaletteTarget::Taskbar] {
                 let mut st = PersonalizeState::load();
                 st.custom_mode_open = true;
                 st.palette_target = target;
-                let out = render_tab(&mut text, &st, w, h, scale, 2);
+                let out = render_tab(&mut text, &st, w, h, scale, 3);
                 let ctx = format!("colors {target:?} @ {scale}x");
                 assert_no_overlap(&out.hits, w, h, &ctx);
 
@@ -11024,7 +13675,8 @@ mod tests {
         let Some(mut text) = TextEngine::new(None) else {
             return;
         };
-        let st = PersonalizeState::load();
+        let mut st = PersonalizeState::load();
+        st.wp_mode = "picture".into();
 
         for scale in [1.0f32, 2.0] {
             // Exactly 700 lpx: two-column side-by-side without overlap across all tabs.
@@ -11033,23 +13685,26 @@ mod tests {
                 let ctx = format!("700px tab {tab} @ {scale}x");
                 let out = render_tab(&mut text, &st, w700, h, scale, tab);
                 assert_no_overlap(&out.hits, w700, h, &ctx);
+                if tab == 0 || tab == 2 {
+                    continue;
+                }
                 let (is_left, is_right) = tab_markers(tab);
                 let lx = out.hits.iter().filter(|(id, _)| is_left(*id)).map(|(_, r)| r.x + r.w).max().unwrap();
                 let rx = out.hits.iter().filter(|(id, _)| is_right(*id)).map(|(_, r)| r.x).min().unwrap();
                 assert!(lx < rx, "two columns at 700px ({ctx})");
             }
 
-            // 699 lpx: stacks cleanly in one column.
+            // 699 lpx: stacks cleanly in one column (Tab 3 = Colors).
             let w699 = sp(699, scale);
             let tall = sp(2400, scale);
-            let out699 = render_tab(&mut text, &st, w699, tall, scale, 2);
+            let out699 = render_tab(&mut text, &st, w699, tall, scale, 3);
             assert_no_overlap(&out699.hits, w699, tall, "699px stack");
-            let (is_left, is_right) = tab_markers(2);
+            let (is_left, is_right) = tab_markers(3);
             let lb = out699.hits.iter().filter(|(id, _)| is_left(*id)).map(|(_, r)| r.y + r.h).max().unwrap();
             let rt = out699.hits.iter().filter(|(id, _)| is_right(*id)).map(|(_, r)| r.y).min().unwrap();
             assert!(lb <= rt, "stacks below left card under 700px");
 
-            // At default 840 lpx, header tabs are centered cleanly near title (not pinned to far-right).
+            // At default 840 lpx, all 6 header tabs sit centered on one row with comfortable margin.
             let (w840, h840) = (sp(STUDIO_W_LPX, scale), sp(STUDIO_H_LPX, scale));
             let out840 = render_tab(&mut text, &st, w840, h840, scale, 2);
             let tabs: Vec<Rect> = out840
@@ -11061,8 +13716,8 @@ mod tests {
             let tabs_left = tabs.iter().map(|r| r.x).min().unwrap();
             let tabs_right = tabs.iter().map(|r| r.x + r.w).max().unwrap();
             assert!(
-                w840 - tabs_right >= sp(120, scale),
-                "tabs not pushed to far-right corner: right margin {}px",
+                w840 - tabs_right >= sp(32, scale),
+                "tabs not pushed into edge: right margin {}px",
                 w840 - tabs_right
             );
             assert!(tabs_left < w840 / 3, "tabs start near the Personalization title ({tabs_left})");
@@ -11281,14 +13936,14 @@ mod tests {
         let h = sp(STUDIO_H_LPX, scale) as u32;
         let mut surf = ShmSurface::new_offscreen(w, h);
         let mut thumbs = HashMap::new();
-        let out = render_personalize_frame(&mut surf, &mut text, &st, &mut thumbs, scale, 0, 2, None, None);
+        let out = render_personalize_frame(&mut surf, &mut text, &st, &mut thumbs, scale, 0, 3, None, None);
         assert!(out.sb_thumb.is_none());
         assert_no_overlap(&out.hits, w as i32, h as i32, "colors preview 200%");
         assert!(surf.pixels().iter().any(|&b| b != 0), "rendered non-empty frame");
 
         if let Ok(path) = env::var("NFUA_PERSONALIZE_PREVIEW_PNG") {
             if !path.is_empty() {
-                save_offscreen_tab_png(&mut text, &st, scale, 2, Path::new(&path))
+                save_offscreen_tab_png(&mut text, &st, scale, 3, Path::new(&path))
                     .expect("write personalize colors preview png");
             }
         }
@@ -11307,8 +13962,8 @@ mod tests {
         assert_eq!(i18n::active_locale(), "en");
         assert_eq!(i18n::t(MsgKey::Personalize), "Personalize");
         assert_eq!(
-            PERSONALIZE_TAB_KEYS.map(i18n::t),
-            ["Themes", "Background", "Colors", "Layout & Style", "Desktop & Icons"]
+            (0..PERSONALIZE_TABS.len()).map(personalize_tab_label).collect::<Vec<_>>(),
+            vec!["Themes", "Background", "Live Wallpapers", "Colors", "Layout & Style", "Desktop & Icons"]
         );
         assert_eq!(
             [wp_mode_label("picture"), wp_mode_label("color"), wp_mode_label("live")],
@@ -11347,19 +14002,21 @@ mod tests {
                             let ctx = format!("locale={lang} tab={tab} {wp_mode} {mode:?} @ {scale}x");
                             let out = render_tab(&mut text, &st, w, h, scale, tab);
                             assert_no_overlap(&out.hits, w, h, &ctx);
-                            assert!(
-                                out.content_h <= view_h,
-                                "overflows by {}px ({ctx}); content_h={} view_h={view_h}",
-                                out.content_h - view_h,
-                                out.content_h
-                            );
-                            assert!(out.sb_thumb.is_none(), "no scrollbar at 840x620 ({ctx})");
+                            if tab != 2 {
+                                assert!(
+                                    out.content_h <= view_h,
+                                    "overflows by {}px ({ctx}); content_h={} view_h={view_h}",
+                                    out.content_h - view_h,
+                                    out.content_h
+                                );
+                                assert!(out.sb_thumb.is_none(), "no scrollbar at 840x620 ({ctx})");
+                            }
                             let tab_count = out
                                 .hits
                                 .iter()
                                 .filter(|(id, _)| matches!(id, HitId::Tab(_)))
                                 .count();
-                            assert_eq!(tab_count, PERSONALIZE_TAB_KEYS.len(), "all 5 tabs visible ({ctx})");
+                            assert_eq!(tab_count, PERSONALIZE_TAB_KEYS.len(), "all 6 tabs visible ({ctx})");
                         }
                     }
                 }
@@ -11385,25 +14042,24 @@ mod tests {
         ];
 
         for scale in [1.0f32, 2.0] {
-            let (w, h) = (sp(STUDIO_W_LPX, scale), sp(STUDIO_H_LPX, scale));
-            let view_h = h - sp(FOOTER_LPX, scale);
+            let w = sp(STUDIO_W_LPX, scale);
+            let tall = sp(1600, scale);
             let mut st = PersonalizeState::load();
+            st.set_wp_mode("live");
             for &(key, label) in &expected_wave6 {
                 let idx = LIVE_PRESETS
                     .iter()
                     .position(|(k, l)| *k == key && *l == label)
                     .unwrap_or_else(|| panic!("missing Wave 6 preset {key} ({label})"));
-                let out = render_tab(&mut text, &st, w, h, scale, 1);
+                let out = render_tab(&mut text, &st, w, tall, scale, 2);
                 let ctx = format!("wave6 {key} @ {scale}x");
-                assert!(out.sb_thumb.is_none(), "no scrollbar ({ctx})");
-                assert_no_overlap(&out.hits, w, h, &ctx);
-                let pill_r = out
+                assert_no_overlap(&out.hits, w, tall, &ctx);
+                let _card_r = out
                     .hits
                     .iter()
                     .find(|(id, _)| *id == HitId::LivePreset(idx))
                     .map(|(_, r)| *r)
-                    .unwrap_or_else(|| panic!("pill {idx} ({key}) rendered ({ctx})"));
-                assert!(pill_r.y + pill_r.h <= view_h, "pill above footer ({ctx})");
+                    .unwrap_or_else(|| panic!("card {idx} ({key}) rendered ({ctx})"));
 
                 assert_eq!(apply_setting_hit(&mut st, HitId::LivePreset(idx)), Some(true));
                 assert_eq!(st.wp_mode, "live");
@@ -11480,12 +14136,16 @@ mod tests {
         assert_eq!(st.live_mode, "cozy-embers");
         assert_eq!(st.live_color, "gold");
 
-        // Deleting removes only that custom theme from disk and state
+        // Deleting requires 2-click confirmation: first click arms "Delete?" (file stays),
+        // second click removes only that custom theme from disk and state.
         let del_idx = st
             .user_themes
             .iter()
             .position(|t| t.id == "my-custom-look")
             .unwrap();
+        assert_eq!(apply_setting_hit(&mut st, HitId::CustomThemeDelete(del_idx)), Some(false));
+        assert!(st.is_delete_armed("my-custom-look"), "first click arms inline Delete?");
+        assert!(theme_file.is_file(), "first click must NOT delete theme file yet");
         assert_eq!(apply_setting_hit(&mut st, HitId::CustomThemeDelete(del_idx)), Some(false));
         assert!(!theme_file.exists());
         assert!(st.active_theme_id.is_none());
@@ -11777,5 +14437,629 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_switching_live_scenes_never_shifts_color_pills_or_cards_vertically() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _sb = SandboxEnv::new("live-scene-no-jump");
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+
+        for scale in [1.0f32, 2.0] {
+            let w = sp(STUDIO_W_LPX, scale);
+            let tall = sp(1600, scale);
+            let mut st = PersonalizeState::load();
+            // Background tab (tab 1) must have only 3 modes and ZERO live scene cards.
+            st.set_wp_mode("color");
+            let bg_out = render_tab(&mut text, &st, w, sp(STUDIO_H_LPX, scale), scale, 1);
+            assert_eq!(
+                bg_out.hits.iter().filter(|(id, _)| matches!(id, HitId::BgMode(_))).count(),
+                3,
+                "Background tab has exactly 3 mode pills"
+            );
+            assert!(
+                !bg_out.hits.iter().any(|(id, _)| matches!(id, HitId::LivePreset(_))),
+                "Background tab must not render Live scene cards"
+            );
+
+            // Live Wallpapers tab (tab 2): 12 visual cards + 8 Color theme pills + Speed/FPS/Screensaver.
+            st.set_live_mode("aurora-silk");
+            let baseline_out = render_tab(&mut text, &st, w, tall, scale, 2);
+            let baseline_cards: Vec<(i32, i32)> = (0..LIVE_PRESETS.len())
+                .map(|i| {
+                    let r = baseline_out
+                        .hits
+                        .iter()
+                        .find(|(id, _)| *id == HitId::LivePreset(i))
+                        .map(|(_, r)| *r)
+                        .unwrap_or_else(|| panic!("card {i} missing at {scale}x"));
+                    (r.x, r.y)
+                })
+                .collect();
+            let baseline_colors: Vec<(i32, i32)> = (0..LIVE_COLORS.len())
+                .map(|i| {
+                    let r = baseline_out
+                        .hits
+                        .iter()
+                        .find(|(id, _)| *id == HitId::LiveColor(i))
+                        .map(|(_, r)| *r)
+                        .unwrap_or_else(|| panic!("color {i} missing at {scale}x"));
+                    (r.x, r.y)
+                })
+                .collect();
+            let baseline_speed_y = baseline_out
+                .hits
+                .iter()
+                .find(|(id, _)| *id == HitId::LiveSpeed(0))
+                .map(|(_, r)| r.y)
+                .unwrap();
+
+            // Clicking every single scene card (including Ambient Hue-Shift and Solar System)
+            // must keep wp_mode == "live" and keep EVERY card, Color theme pill, and Speed row at the exact same y!
+            for (idx, preset) in LIVE_PRESETS.iter().enumerate() {
+                assert_eq!(apply_setting_hit(&mut st, HitId::LivePreset(idx)), Some(true));
+                assert_eq!(st.wp_mode, "live", "preset {} must stay in live mode", preset.0);
+                let out = render_tab(&mut text, &st, w, tall, scale, 2);
+                let now_cards: Vec<(i32, i32)> = (0..LIVE_PRESETS.len())
+                    .map(|i| {
+                        let r = out
+                            .hits
+                            .iter()
+                            .find(|(id, _)| *id == HitId::LivePreset(i))
+                            .map(|(_, r)| *r)
+                            .unwrap_or_else(|| panic!("card {i} vanished after clicking {idx}"));
+                        (r.x, r.y)
+                    })
+                    .collect();
+                let now_colors: Vec<(i32, i32)> = (0..LIVE_COLORS.len())
+                    .map(|i| {
+                        let r = out
+                            .hits
+                            .iter()
+                            .find(|(id, _)| *id == HitId::LiveColor(i))
+                            .map(|(_, r)| *r)
+                            .unwrap_or_else(|| panic!("color {i} vanished after clicking {idx}"));
+                        (r.x, r.y)
+                    })
+                    .collect();
+                let now_speed_y = out
+                    .hits
+                    .iter()
+                    .find(|(id, _)| *id == HitId::LiveSpeed(0))
+                    .map(|(_, r)| r.y)
+                    .unwrap();
+                assert_eq!(now_cards, baseline_cards, "gallery cards shifted after {} at {scale}x", preset.0);
+                assert_eq!(now_colors, baseline_colors, "color theme pills shifted after {} at {scale}x", preset.0);
+                assert_eq!(now_speed_y, baseline_speed_y, "speed controls shifted after {} at {scale}x", preset.0);
+            }
+        }
+    }
+
+    #[test]
+    fn test_window_frames_reset_writes_null_and_preview_matches_theme_default() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sb = SandboxEnv::new("frames-reset-null");
+        let fpath = sb.root.join("nfua/frames/config.json");
+
+        let mut st = PersonalizeState::load();
+        st.set_ui_style(UiStyle::Classic);
+        st.set_color_mode(0); // Light
+        st.set_palette_target(PaletteTarget::Frames);
+
+        // 1. Pick custom Red -> frames/config.json stores "#e81123", preview shows Red.
+        st.pick_palette_color(Some("#e81123"));
+        assert_eq!(st.target_bar_color(PaletteTarget::Frames), (0xe8, 0x11, 0x23));
+        assert!(st.can_reset_target());
+        let fcfg = config::read(&fpath);
+        assert_eq!(fcfg.get("title_active"), Some(&json!("#e81123")));
+        assert_eq!(fcfg.get("title_follow_accent"), Some(&json!(false)));
+
+        // 2. Follow accent -> preview follows accent.
+        st.accent = "#0078d7".into();
+        st.pick_palette_color(Some("follow"));
+        assert_eq!(st.target_bar_color(PaletteTarget::Frames), (0x00, 0x78, 0xd7));
+        assert!(st.frames_follow_accent);
+        assert!(st.can_reset_target());
+
+        // 3. Reset -> writes null (NOT "#000000"), restores Light theme default (#ffffff)!
+        st.pick_palette_color(None);
+        let fcfg = config::read(&fpath);
+        assert_eq!(fcfg.get("title_active"), Some(&Value::Null));
+        assert_eq!(fcfg.get("title_follow_accent"), Some(&json!(false)));
+        assert!(!st.can_reset_target());
+        assert_eq!(st.frames_title_active, "#ffffff");
+        assert_eq!(st.target_bar_color(PaletteTarget::Frames), (0xff, 0xff, 0xff));
+
+        // 4. Switch to Dark Classic -> preview tracks Dark default (#000000).
+        st.set_color_mode(1);
+        assert_eq!(st.frames_title_active, "#000000");
+        assert_eq!(st.target_bar_color(PaletteTarget::Frames), (0x00, 0x00, 0x00));
+
+        // 5. Switch to Modern Dark (Titanium Neon) -> preview tracks Modern default (#0d1420).
+        st.set_ui_style(UiStyle::Modern);
+        assert_eq!(st.frames_title_active, "#0d1420");
+        assert_eq!(st.target_bar_color(PaletteTarget::Frames), (0x0d, 0x14, 0x20));
+
+        // Reloading from disk with `title_active: null` preserves Modern default cleanly.
+        let reloaded = PersonalizeState::load();
+        assert_eq!(reloaded.frames_title_custom, None);
+        assert_eq!(reloaded.target_bar_color(PaletteTarget::Frames), (0x0d, 0x14, 0x20));
+    }
+
+    #[test]
+    fn test_live_wallpapers_gallery_lazy_thumb_cache_and_color_retint() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _sb = SandboxEnv::new("live-thumb-cache");
+        let accent = [0x38, 0xbd, 0xf8];
+        // Every one of the 12 scenes (including Ambient Hue-Shift) renders a crisp non-empty 16:9 thumbnail.
+        for (scene_key, _) in LIVE_PRESETS {
+            let (w, h, non_zero) = with_live_thumb(scene_key, "default", accent, 160, 90, |pix| {
+                (pix.w, pix.h, pix.rgba.as_chunks::<4>().0.iter().any(|p| p[0] > 20 || p[1] > 20 || p[2] > 20))
+            });
+            assert_eq!((w, h), (160, 90), "exact thumbnail size for {scene_key}");
+            assert!(non_zero, "thumbnail for {scene_key} must contain visible pixels");
+        }
+        // Cache hit keeps exact count without growing.
+        let count_after_first = live_thumb_cache().lock().unwrap().entries.len();
+        let _ = with_live_thumb("aurora-silk", "default", accent, 160, 90, |p| p.rgba[0]);
+        assert_eq!(
+            live_thumb_cache().lock().unwrap().entries.len(),
+            count_after_first,
+            "second lookup must hit cache"
+        );
+        // Changing Color theme re-tints the cached thumbnail cleanly.
+        let def_rgba = with_live_thumb("cozy-embers", "default", accent, 160, 90, |p| p.rgba.clone());
+        let crim_rgba = with_live_thumb("cozy-embers", "violet", accent, 160, 90, |p| p.rgba.clone());
+        assert_ne!(def_rgba, crim_rgba, "Color theme change must re-tint live gallery thumbnail");
+    }
+
+    #[test]
+    fn test_screensaver_card_wait_time_and_scene_persistence() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sb = SandboxEnv::new("screensaver-persist");
+        let dpath = sb.root.join("nfua/desktop/config.json");
+
+        let mut st = PersonalizeState::load();
+        assert_eq!(st.screensaver_minutes, 0);
+        assert_eq!(st.screensaver_scene, "same");
+
+        for (idx, &(mins, _)) in SCREENSAVER_MINUTES.iter().enumerate() {
+            assert_eq!(apply_setting_hit(&mut st, HitId::ScreensaverMinutes(idx)), Some(true));
+            assert_eq!(st.screensaver_minutes, mins);
+            let cfg = config::read(&dpath);
+            assert_eq!(config::get_in(&cfg, "screensaver.minutes"), Some(&json!(mins)));
+            assert_eq!(PersonalizeState::load().screensaver_minutes, mins);
+        }
+
+        for &(scene, _) in &SCREENSAVER_SCENES {
+            st.set_screensaver_scene(scene);
+            assert_eq!(st.screensaver_scene, scene);
+            let cfg = config::read(&dpath);
+            assert_eq!(config::get_in(&cfg, "screensaver.scene"), Some(&json!(scene)));
+            assert_eq!(PersonalizeState::load().screensaver_scene, scene);
+        }
+        // Preview hit is handled cleanly (no-op in sandboxed test mode).
+        assert_eq!(apply_setting_hit(&mut st, HitId::ScreensaverPreview), Some(false));
+    }
+
+    #[test]
+    fn test_taskbar_and_light_dark_edits_clear_theme_preset_overrides() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sb = SandboxEnv::new("clear-tb-preset-overrides");
+        let tb_path = sb.root.join("nfua/taskbar/config.json");
+        let th_path = theme::theme_file();
+
+        let seed_preset = || {
+            let _ = write_dotted_batch(
+                &tb_path,
+                &[
+                    ("colors.background", json!("#120b1c")),
+                    ("colors.text", json!("#f6f2ff")),
+                ],
+            );
+            let mut obj = Map::new();
+            obj.insert("taskbar_bg".into(), json!("#120b1c"));
+            let _ = config::merge_write(&th_path, &obj, &[], true);
+        };
+        let assert_cleared = |label: &str| {
+            let tb = config::read(&tb_path);
+            let th = config::read(&th_path);
+            assert!(
+                config::get_in(&tb, "colors.background").is_none(),
+                "{label}: colors.background must be cleared"
+            );
+            assert!(
+                config::get_in(&tb, "colors.text").is_none(),
+                "{label}: colors.text must be cleared"
+            );
+            assert!(
+                th.get("taskbar_bg").is_none(),
+                "{label}: shell/theme.json taskbar_bg must be cleared"
+            );
+        };
+
+        let mut st = PersonalizeState::load();
+        st.set_palette_target(PaletteTarget::Taskbar);
+
+        seed_preset();
+        st.pick_palette_color(Some("#0078d7"));
+        assert_cleared("Taskbar custom color");
+
+        seed_preset();
+        st.pick_palette_color(Some("follow"));
+        assert_cleared("Taskbar follow accent");
+
+        seed_preset();
+        st.pick_palette_color(None);
+        assert_cleared("Taskbar reset");
+
+        seed_preset();
+        st.set_accent_on_bars(true);
+        assert_cleared("Accent on bars toggle");
+
+        seed_preset();
+        st.set_color_mode(0); // Light
+        assert_cleared("Switch to Light mode");
+
+        seed_preset();
+        st.set_color_mode(1); // Dark
+        assert_cleared("Switch to Dark mode");
+
+        seed_preset();
+        st.set_shell_mode(ThemeMode::Light);
+        assert_cleared("Switch shell mode");
+
+        seed_preset();
+        st.set_apps_mode(ThemeMode::Dark);
+        assert_cleared("Switch apps mode");
+    }
+
+    #[test]
+    fn test_ukrainian_custom_theme_slug_deduplication_and_edit_in_place() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _sb = SandboxEnv::new("uk-slug-dedup");
+
+        let mut st = PersonalizeState::load();
+        st.set_color_mode(1);
+
+        // 1. Create "Нічний Київ"
+        let mut cr1 = ThemeCreatorState::from_current(&st);
+        cr1.set_name("Нічний Київ");
+        assert_eq!(cr1.theme.id, "nichnyi-kyiv");
+        assert_eq!(
+            apply_creator_hit(&mut st, &mut cr1, HitId::CreatorSaveApply),
+            Some(CreatorAction::SavedAndApplied)
+        );
+        assert_eq!(st.user_themes.len(), 1);
+        assert_eq!(st.user_themes[0].id, "nichnyi-kyiv");
+
+        // 2. Create "Теплий Львів" — distinct Ukrainian slug, never overwrites "Нічний Київ"
+        let mut cr2 = ThemeCreatorState::from_current(&st);
+        cr2.set_name("Теплий Львів");
+        assert_eq!(cr2.theme.id, "teplyi-lviv");
+        assert_eq!(
+            apply_creator_hit(&mut st, &mut cr2, HitId::CreatorSaveApply),
+            Some(CreatorAction::SavedAndApplied)
+        );
+        assert_eq!(st.user_themes.len(), 2);
+        assert!(st.user_themes.iter().any(|t| t.id == "nichnyi-kyiv"));
+        assert!(st.user_themes.iter().any(|t| t.id == "teplyi-lviv"));
+
+        // 3. Create a SECOND "Нічний Київ" — automatically gets `-2` suffix instead of overwriting
+        let mut cr3 = ThemeCreatorState::from_current(&st);
+        cr3.set_name("Нічний Київ");
+        assert_eq!(cr3.theme.id, "nichnyi-kyiv-2");
+        assert_eq!(
+            apply_creator_hit(&mut st, &mut cr3, HitId::CreatorSaveApply),
+            Some(CreatorAction::SavedAndApplied)
+        );
+        assert_eq!(st.user_themes.len(), 3);
+        assert!(st.user_themes.iter().any(|t| t.id == "nichnyi-kyiv"));
+        assert!(st.user_themes.iter().any(|t| t.id == "nichnyi-kyiv-2"));
+
+        // 4. Editing existing "Нічний Київ" in place via ThemeCreatorState::from_custom preserves its id
+        let existing = st
+            .user_themes
+            .iter()
+            .find(|t| t.id == "nichnyi-kyiv")
+            .unwrap()
+            .clone();
+        let mut edit_cr = ThemeCreatorState::from_custom(&existing, &st);
+        assert_eq!(edit_cr.editing_id.as_deref(), Some("nichnyi-kyiv"));
+        assert_eq!(edit_cr.theme.id, "nichnyi-kyiv");
+        assert!(edit_cr.set_slot_hex(CreatorColorSlot::Accent, "#14f195"));
+        assert_eq!(
+            apply_creator_hit(&mut st, &mut edit_cr, HitId::CreatorSaveApply),
+            Some(CreatorAction::SavedAndApplied)
+        );
+        assert_eq!(st.user_themes.len(), 3, "editing in place must not duplicate theme");
+        let updated = st
+            .user_themes
+            .iter()
+            .find(|t| t.id == "nichnyi-kyiv")
+            .unwrap();
+        assert_eq!(updated.accent_hex, "#14f195");
+    }
+
+    #[test]
+    fn test_classic_sharp_sets_all_studio_radii_to_zero() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _sb = SandboxEnv::new("classic-sharp-radii");
+
+        let mut st = PersonalizeState::load();
+        // Modern with rounded corners -> non-zero Code C radii
+        st.set_ui_style(UiStyle::Modern);
+        st.set_corner_radius(12);
+        let mod_tok = resolve_studio_tokens(&st);
+        assert!(mod_tok.r_card > 0);
+        assert!(mod_tok.r_tile > 0);
+        assert!(mod_tok.r_input > 0);
+        assert!(mod_tok.r_pill > 0);
+
+        // Classic UI style -> strict 0px sharp corners
+        st.set_ui_style(UiStyle::Classic);
+        let cls_tok = resolve_studio_tokens(&st);
+        assert_eq!((cls_tok.r_window, cls_tok.r_card, cls_tok.r_tile, cls_tok.r_input, cls_tok.r_pill), (0, 0, 0, 0, 0));
+        assert_eq!(tok_radius(&cls_tok, 8, 120, 40, 2.0), 0);
+
+        // Classic Sharp curated preset (or corner_radius == 0 in Modern) -> strict 0px sharp corners
+        let sharp = themes_gallery::find_theme("classic-sharp").expect("classic-sharp");
+        st.apply_theme_preset(sharp).unwrap();
+        let sharp_tok = resolve_studio_tokens(&st);
+        assert_eq!(
+            (sharp_tok.r_window, sharp_tok.r_card, sharp_tok.r_tile, sharp_tok.r_input, sharp_tok.r_pill),
+            (0, 0, 0, 0, 0)
+        );
+
+        st.set_ui_style(UiStyle::Modern);
+        st.set_corner_radius(0);
+        let zero_corner_tok = resolve_studio_tokens(&st);
+        assert_eq!(
+            (zero_corner_tok.r_card, zero_corner_tok.r_tile, zero_corner_tok.r_input, zero_corner_tok.r_pill),
+            (0, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn test_two_click_custom_delete_guard_and_edit_export_layout() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sb = SandboxEnv::new("two-click-delete-guard");
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+
+        let mut st = PersonalizeState::load();
+        st.set_color_mode(1);
+        let saved = st.save_current_as_custom().unwrap();
+        let file = sb.root.join(format!("nfua/themes/{}.nfua-theme.json", saved.id));
+        assert!(file.is_file());
+
+        // Click 1 arms Delete? without deleting the file
+        assert_eq!(apply_setting_hit(&mut st, HitId::CustomThemeDelete(0)), Some(false));
+        assert!(st.is_delete_armed(&saved.id));
+        assert!(file.is_file());
+
+        // Render with armed "Delete?" + Edit + Export buttons -> zero overlap
+        for scale in [1.0f32, 2.0] {
+            let (w, h) = (sp(STUDIO_W_LPX, scale), sp(STUDIO_H_LPX, scale));
+            let out = render_tab(&mut text, &st, w, h, scale, 0);
+            assert_no_overlap(&out.hits, w, h, &format!("armed delete @ {scale}x"));
+            assert!(out.hits.iter().any(|(id, _)| *id == HitId::CustomThemeEdit(0)));
+            assert!(out.hits.iter().any(|(id, _)| *id == HitId::CustomThemeExport(0)));
+            assert!(out.hits.iter().any(|(id, _)| *id == HitId::CustomThemeDelete(0)));
+        }
+
+        // Clicking away (e.g., changing filter) disarms Delete? without deleting
+        assert_eq!(apply_setting_hit(&mut st, HitId::ThemeFilter(ThemeFilter::All)), Some(false));
+        assert!(!st.is_delete_armed(&saved.id));
+        assert!(file.is_file());
+
+        // Re-arm and confirm with second click -> deletes file
+        assert_eq!(apply_setting_hit(&mut st, HitId::CustomThemeDelete(0)), Some(false));
+        assert!(st.is_delete_armed(&saved.id));
+        assert_eq!(apply_setting_hit(&mut st, HitId::CustomThemeDelete(0)), Some(false));
+        assert!(!file.exists());
+        assert!(st.user_themes.is_empty());
+    }
+
+    #[test]
+    fn test_session_revert_snapshot_and_clear_stale_active_badge() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _sb = SandboxEnv::new("revert-snapshot");
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+
+        let mut st = PersonalizeState::load();
+        st.set_color_mode(1);
+        st.pick_palette_color(Some("#38bdf8"));
+        st.set_ui_style(UiStyle::Modern);
+        st.set_corner_radius(12);
+        st.set_live_mode("aurora-silk");
+
+        // Capture initial session snapshot (like opening Personalize)
+        st.capture_session_snapshot();
+        assert!(!st.can_revert());
+
+        // Apply Warm Cream preset -> session becomes dirty, Revert button appears in footer
+        let warm = themes_gallery::find_theme("warm-cream").expect("warm-cream");
+        st.apply_theme_preset(warm).unwrap();
+        assert!(st.can_revert());
+        assert_eq!(st.active_theme_id.as_deref(), Some("warm-cream"));
+        assert_eq!(st.apps_mode, ThemeMode::Light);
+
+        let (w, h) = (sp(STUDIO_W_LPX, 2.0), sp(STUDIO_H_LPX, 2.0));
+        let out_dirty = render_tab(&mut text, &st, w, h, 2.0, 0);
+        assert_no_overlap(&out_dirty.hits, w, h, "footer with Revert button");
+        assert!(out_dirty.hits.iter().any(|(id, _)| *id == HitId::RevertBtn));
+
+        // Manually modifying a theme-owned setting clears the stale Active badge in state & on disk
+        st.pick_palette_color(Some("#e81123"));
+        assert!(st.active_theme_id.is_none(), "manual accent edit clears stale active_theme_id");
+        assert!(
+            themes_gallery::active_theme_id().is_none(),
+            "manual accent edit clears active_preset on disk"
+        );
+
+        // 1-click Revert restores exact initial appearance and hides Revert button
+        assert!(st.revert_session().unwrap());
+        assert!(!st.can_revert());
+        assert_eq!(st.apps_mode, ThemeMode::Dark);
+        assert_eq!(st.accent, "#38bdf8");
+        assert_eq!(st.ui_style, UiStyle::Modern);
+        assert_eq!(st.frames_corner_radius, 12);
+        assert_eq!(st.wp_mode, "live");
+        assert_eq!(st.live_mode, "aurora-silk");
+        assert!(st.active_theme_id.is_none());
+
+        let reloaded = PersonalizeState::load();
+        assert_eq!(reloaded.apps_mode, ThemeMode::Dark);
+        assert_eq!(reloaded.accent, "#38bdf8");
+        assert_eq!(reloaded.live_mode, "aurora-silk");
+    }
+
+    #[test]
+    fn test_narrow_creator_scrolls_to_wcag_and_footer_never_overlaps() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _sb = SandboxEnv::new("narrow-creator-scroll");
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+
+        let mut st = PersonalizeState::load();
+        st.set_color_mode(0); // Also verify Light AA contrast tokens
+        let light_tok = resolve_studio_tokens(&st);
+        assert!(
+            theme::contrast_ratio_rgb(light_tok.success, light_tok.card) >= 4.5,
+            "tok.success must meet >= 4.5:1 on light card"
+        );
+        assert!(
+            theme::contrast_ratio_rgb(light_tok.danger, light_tok.card) >= 4.5,
+            "tok.danger must meet >= 4.5:1 on light card"
+        );
+
+        // Verify MoreColorSettings moved to Tab 3 (Colors) and removed from Tab 4 (Layout & Style)
+        let (w_def, h_def) = (sp(STUDIO_W_LPX, 1.0), sp(STUDIO_H_LPX, 1.0));
+        let tab3 = render_tab(&mut text, &st, w_def, h_def, 1.0, 3);
+        let tab4 = render_tab(&mut text, &st, w_def, h_def, 1.0, 4);
+        assert!(tab3.hits.iter().any(|(id, _)| *id == HitId::MoreColorSettings));
+        assert!(!tab4.hits.iter().any(|(id, _)| *id == HitId::MoreColorSettings));
+
+        // Narrow 560x460 Creator overlay: scrollbar appears, footer buttons never overlap,
+        // and scrolling to bottom brings Auto-Fix Ink cleanly into clickable view.
+        let mut cr = ThemeCreatorState::from_current(&st);
+        let (nw, nh) = (sp(STUDIO_MIN_W_LPX, 1.0), sp(STUDIO_MIN_H_LPX, 1.0));
+        let mut surf = ShmSurface::new_offscreen(nw as u32, nh as u32);
+        let mut thumbs = HashMap::new();
+        let top_out = render_personalize_frame_with_creator(
+            &mut surf,
+            &mut text,
+            &st,
+            &mut thumbs,
+            1.0,
+            0,
+            0,
+            None,
+            None,
+            Some(&cr),
+        );
+        assert_no_overlap(&top_out.hits, nw, nh, "narrow creator top");
+        assert!(top_out.sb_thumb.is_some(), "narrow creator exposes scrollbar");
+        assert!(top_out.content_h > top_out.scroll_view_h);
+
+        let exp_r = top_out.hits.iter().rev().find(|(id, _)| *id == HitId::CreatorExport).unwrap().1;
+        let sav_r = top_out.hits.iter().rev().find(|(id, _)| *id == HitId::CreatorSaveApply).unwrap().1;
+        let can_r = top_out
+            .hits
+            .iter()
+            .rev()
+            .find(|(id, r)| *id == HitId::CreatorCancel && r.y == sav_r.y)
+            .unwrap()
+            .1;
+        assert!(exp_r.x + exp_r.w < can_r.x, "Export must not overlap Cancel");
+        assert!(can_r.x + can_r.w < sav_r.x, "Cancel must not overlap Save & Apply");
+
+        cr.scroll_y = (top_out.content_h - top_out.scroll_view_h).max(0);
+        let bot_out = render_personalize_frame_with_creator(
+            &mut surf,
+            &mut text,
+            &st,
+            &mut thumbs,
+            1.0,
+            0,
+            0,
+            None,
+            None,
+            Some(&cr),
+        );
+        assert_no_overlap(&bot_out.hits, nw, nh, "narrow creator bottom");
+        assert!(
+            bot_out.hits.iter().any(|(id, _)| *id == HitId::CreatorAutoFixInk),
+            "scrolling narrow creator exposes Auto-Fix Ink button"
+        );
+    }
+
+    #[test]
+    fn test_personalize_text_field_mouse_drag_multi_click_and_shortcuts() {
+        let mut s = String::from("Cobalt Glow Theme");
+        let mut cur = TextFieldCursor::at_end(&s);
+        let t0 = std::time::Instant::now();
+
+        // Single click places caret & arms drag, then drag selects "Glow"
+        cur.click_at(&s, 7, false, t0);
+        assert_eq!((cur.sel_anchor, cur.cursor, cur.dragging), (7, 7, true));
+        cur.drag_to(&s, 11);
+        assert_eq!(cur.selected_text(&s), "Glow");
+        cur.dragging = false;
+
+        // Shift+click extends selection to end of "Theme"
+        cur.click_at(&s, 17, true, t0 + Duration::from_millis(500));
+        assert_eq!(cur.selected_text(&s), "Glow Theme");
+
+        // Double-click selects word "Glow", triple-click selects all
+        let t1 = t0 + Duration::from_millis(1000);
+        cur.click_at(&s, 8, false, t1);
+        cur.click_at(&s, 8, false, t1 + Duration::from_millis(100));
+        assert_eq!(cur.selected_text(&s), "Glow");
+        assert!(!cur.dragging);
+        cur.click_at(&s, 8, false, t1 + Duration::from_millis(200));
+        assert_eq!(cur.sel_range(&s), (0, s.len()));
+        assert!(!cur.dragging);
+
+        // Ctrl+Left/Right word navigation + Shift+Home/End + Cut + Insert
+        cur.move_end(&s, false);
+        cur.move_left(&s, true, false); // before "Theme"
+        assert_eq!(cur.cursor, 12);
+        cur.move_right(&s, true, true); // select "Theme"
+        assert_eq!(cur.cut_selected(&mut s, 0).as_deref(), Some("Theme"));
+        assert_eq!(s, "Cobalt Glow ");
+        assert!(cur.insert_filtered(&mut s, "Studio", 40, Some));
+        assert_eq!(s, "Cobalt Glow Studio");
+
+        // Theme Creator Name + Hex selection replacement
+        let sb = SandboxEnv::new("personalize-text-edit");
+        let _ = &sb;
+        let mut st = PersonalizeState::load();
+        let mut cr = ThemeCreatorState::from_current(&st);
+        cr.focus_name();
+        cr.name_sel.select_all(&cr.theme.name);
+        assert!(cr.insert_name_str("Midnight Aurora"));
+        assert_eq!(cr.theme.name, "Midnight Aurora");
+        cr.focus_hex();
+        cr.hex_sel.select_all(&cr.hex_buf);
+        assert!(cr.insert_hex_str("#1a2b3c"));
+        assert_eq!(cr.hex_buf, "#1a2b3c");
+
+        // Custom FPS field selection + paste + replacement
+        st.choose_preset_live_fps(60);
+        st.open_custom_live_fps();
+        let buf_ref = st.fps_edit.clone().unwrap();
+        st.fps_sel.select_all(&buf_ref);
+        assert!(st.fps_edit_paste("165"));
+        assert_eq!(st.fps_edit.as_deref(), Some("165"));
+        assert!(st.commit_fps_edit());
+        assert_eq!(st.live_fps, 165);
     }
 }

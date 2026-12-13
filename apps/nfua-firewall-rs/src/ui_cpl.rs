@@ -1,7 +1,7 @@
 //! Main NFUA Firewall window (`NFUA Firewall` / `firewall.cpl`) — modernized with the official
 //! **NFUA OS Modern Design Code: C6 — Titanium Neon** (Code C plush shapes + high-contrast dark
 //! & clean light surfaces) while preserving 100% of UFW / `io.github.nfuaos.Firewall1` behavior,
-//! polkit elevation, `CLAUDE*` read-only gating, and pixel-exact `TableGeom` clipping invariants.
+//! polkit elevation, agent-session read-only gating, and pixel-exact `TableGeom` clipping invariants.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -16,7 +16,7 @@ use crate::icons::{
 };
 use crate::model::{
     allowed_apps, rows_for_direction, verdicts, AllowedAppRow, FirewallState, ListeningSocket,
-    NetInfo, Settings, STATE_DIR,
+    LiveStatus, NetInfo, Settings, STATE_DIR,
 };
 use crate::theme::{px, Palette, Rgb};
 use crate::ui_draw::{
@@ -24,8 +24,8 @@ use crate::ui_draw::{
     draw_card_tinted_clipped, draw_chevron_clipped, draw_danger_button_clipped,
     draw_search_box_clipped, draw_text_centered_y_clipped, draw_text_elided_cy_clipped,
     draw_text_top_clipped, draw_vscrollbar_clipped, draw_wrapped_clipped, fill_rect_clipped,
-    fill_rounded_rect_clipped, measure_wrapped_height, stroke_rect_clipped,
-    stroke_rounded_rect_clipped, PixelTarget, TableGeom, UiRect,
+    fill_rounded_rect_clipped, measure_wrapped_height, strip_legacy_applet_tags,
+    stroke_rect_clipped, stroke_rounded_rect_clipped, PixelTarget, TableGeom, UiRect,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -378,7 +378,7 @@ impl CplView {
                 self.expanded_public
             }
         } else {
-            has_active && (!state.enabled || state.block_all.get(prof))
+            has_active && (!state.is_live_active() || state.block_all.get(prof))
         }
     }
 
@@ -434,6 +434,7 @@ impl CplView {
         surf.clear(pal.cp_page);
 
         // 1. Sleek Left Navigation Sidebar (#0c0e13 dark / #eff1f6 light)
+        let adv_nav_lbl = strip_legacy_applet_tags(i18n::tr("Advanced Security (wf.msc)"));
         let nav_lbls = [
             i18n::tr("Overview"),
             i18n::tr("Inbound Rules"),
@@ -442,11 +443,7 @@ impl CplView {
             i18n::tr("Policies & Alerts"),
             i18n::tr("Logs & Activity"),
             i18n::tr("Restore Defaults"),
-            if i18n::current_locale() == "en" {
-                "Advanced Security"
-            } else {
-                i18n::tr("Advanced Security (wf.msc)")
-            },
+            adv_nav_lbl.as_str(),
         ];
         let max_nav_w = nav_lbls
             .iter()
@@ -640,7 +637,7 @@ impl CplView {
             px(16, scale),
             btw,
             inner_clip,
-            i18n::tr("UFW Protection"),
+            i18n::tr("Firewall Protection"),
             11.0,
             scale,
             FontRole::UiRegular,
@@ -652,12 +649,13 @@ impl CplView {
         let in_count = rows_for_direction(state, "in").len();
         let out_count = rows_for_direction(state, "out").len();
 
+        let adv_nav_lbl = strip_legacy_applet_tags(i18n::tr("Advanced Security (wf.msc)"));
         type SidebarNavItem<'a> = (&'a str, &'a str, &'a str, Option<CplPage>, Option<usize>);
         let items: &[SidebarNavItem<'_>] = &[
             (
                 "status",
                 i18n::tr("Overview"),
-                if state.enabled { "shield_on" } else { "shield_amber" },
+                if state.is_live_active() { "shield_on" } else { "shield_amber" },
                 Some(CplPage::Status),
                 None,
             ),
@@ -673,17 +671,7 @@ impl CplView {
                 None,
             ),
             ("defaults", i18n::tr("Restore Defaults"), "restore", Some(CplPage::Defaults), None),
-            (
-                "advanced",
-                if i18n::current_locale() == "en" {
-                    "Advanced Security"
-                } else {
-                    i18n::tr("Advanced Security (wf.msc)")
-                },
-                "shield_uac",
-                None,
-                None,
-            ),
+            ("advanced", adv_nav_lbl.as_str(), "shield_uac", None, None),
         ];
 
         let row_h = px(34, scale);
@@ -800,7 +788,7 @@ impl CplView {
         let badge_y = foot_top + px(12, scale);
         let badge_h = px(36, scale);
         let badge_r = UiRect::new(pad_x, badge_y, item_w, badge_h);
-        let st_col = if state.enabled {
+        let st_col = if state.is_live_active() {
             pal.tok.success
         } else {
             pal.tok.warning
@@ -827,38 +815,20 @@ impl CplView {
             st_col,
         );
 
-        let st_txt = if state.enabled {
-            i18n::tr("Firewall Active")
-        } else {
-            i18n::tr("Firewall Off")
-        };
-        let ufw_w = text.measure_width("UFW", 10.0, scale, FontRole::UiBold) + px(10, scale);
+        let st_txt = crate::status_short_in(i18n::current_locale(), state.live_status());
         draw_text_elided_cy_clipped(
             surf,
             text,
             dot_r.right() + px(8, scale),
             badge_r.y,
             badge_h,
-            (badge_r.right() - dot_r.right() - px(16, scale) - ufw_w).max(20),
+            (badge_r.right() - dot_r.right() - px(16, scale)).max(20),
             inner_clip,
             st_txt,
             12.0,
             scale,
             FontRole::UiBold,
             pal.tok.text,
-        );
-        draw_text_centered_y_clipped(
-            surf,
-            text,
-            badge_r.right() - ufw_w - px(4, scale),
-            badge_r.y,
-            badge_h,
-            inner_clip,
-            "UFW",
-            10.0,
-            scale,
-            FontRole::UiBold,
-            st_col,
         );
         self.push_hit(badge_r, inner_clip, CplHit::Nav("status".into()), CplCursor::Pointer);
 
@@ -1115,7 +1085,7 @@ impl CplView {
             } else {
                 i18n::tr("local network blocked")
             };
-            let ks_enforcing = state.enabled;
+            let ks_enforcing = state.is_live_active();
             let msg = if ks_enforcing {
                 if i18n::current_locale() == "en" {
                     format!(
@@ -1128,6 +1098,12 @@ impl CplView {
                         i18n::tr("While the Kill Switch is active, all outgoing Internet traffic outside the VPN tunnel is blocked by NFUA Firewall.")
                     )
                 }
+            } else if state.live_status() == LiveStatus::Unknown {
+                format!(
+                    "{}: {name} — {}.",
+                    i18n::tr("VPN Kill Switch"),
+                    i18n::tr("Firewall Status Unknown")
+                )
             } else if i18n::current_locale() == "en" {
                 format!(
                     "VPN Kill Switch ({name}) is paused while NFUA Firewall is Off: traffic outside the VPN is NOT currently blocked."
@@ -1254,7 +1230,9 @@ impl CplView {
         scale: f32,
         pal: &Palette,
     ) -> i32 {
-        let on = state.enabled;
+        let on = state.is_live_active();
+        let live = state.live_status();
+        let lang = i18n::current_locale();
         let status_col = if on { pal.tok.success } else { pal.tok.warning };
         let in_word = if state.block_all.any() {
             i18n::tr("Block all inbound")
@@ -1271,7 +1249,10 @@ impl CplView {
             i18n::tr("Block outbound")
         };
         let policy_summary = format!("{in_word}  \u{00b7}  {out_word}");
-        let detail_line = if on {
+        let detail_line = if live == LiveStatus::Unknown {
+            // Never "Off, everything is let in" for a state that could not be read.
+            crate::unknown_detail_in(lang, state)
+        } else if on {
             if state.kill_switch.active {
                 i18n::tr("While the Kill Switch is active, all outgoing Internet traffic outside the VPN tunnel is blocked by NFUA Firewall.").to_string()
             } else if state.block_all.any() {
@@ -1332,15 +1313,15 @@ impl CplView {
 
         let can_add = gate.is_none() && state.rules.is_some();
         let adv_btn_lbl = if i18n::current_locale() == "en" {
-            "Advanced Rules"
+            "Advanced Rules".to_string()
         } else {
-            i18n::tr("Advanced Security (wf.msc)")
+            strip_legacy_applet_tags(i18n::tr("Advanced Security (wf.msc)"))
         };
         let actions: &[(&str, Option<&str>, bool, bool, CplHit)] = &[
             (i18n::tr("+ Add Rule"), None, can_add, true, CplHit::AddRule),
             (i18n::tr("Allow an App"), Some("wall"), true, false, CplHit::QuickTile("apps".into())),
             (i18n::tr("Restore Defaults"), Some("restore"), true, false, CplHit::QuickTile("defaults".into())),
-            (adv_btn_lbl, Some("shield_uac"), true, false, CplHit::QuickTile("advanced".into())),
+            (adv_btn_lbl.as_str(), Some("shield_uac"), true, false, CplHit::QuickTile("advanced".into())),
         ];
         struct LaidHeroAction<'a> {
             lbl: &'a str,
@@ -1431,13 +1412,9 @@ impl CplView {
 
             // Title + inline status pill
             let mut ty = y + pad;
-            let title_str = if on {
-                i18n::tr("Firewall Active")
-            } else {
-                i18n::tr("Firewall Off (Manual)")
-            };
+            let title_str = crate::status_title_in(lang, live);
             let title_w = text.measure_width(title_str, 16.5, scale, FontRole::UiBold);
-            let badge_txt = if on { i18n::tr("ACTIVE") } else { i18n::tr("OFF") };
+            let badge_txt = crate::status_badge_in(lang, live);
             let badge_w = text.measure_width(badge_txt, 10.0, scale, FontRole::UiBold) + px(16, scale);
             let badge_h = px(20, scale);
             let title_max = (text_w - badge_w - px(10, scale)).max(60);
@@ -1618,8 +1595,9 @@ impl CplView {
 
         let gap = px(12, scale);
         let card_w = (w - gap * 2) / 3;
-        let card_h = px(74, scale);
-        let pad = px(14, scale);
+        let pad = px(12, scale);
+        let ic_box = px(34, scale);
+        let ic_gap = px(10, scale);
         let ic_sz = px(20, scale);
 
         let cards: [(String, &str, &str, CplHit); 3] = [
@@ -1647,6 +1625,18 @@ impl CplView {
             ),
         ];
 
+        // Measure wrapped label height across all 3 KPI cards so long localized titles
+        // (e.g. UK "Правила для вхідних підключень") wrap cleanly to 2 lines without clipping.
+        let mut max_lbl_h = 0i32;
+        for (i, (_, label, _, _)) in cards.iter().enumerate() {
+            let cx = x + i as i32 * (card_w + gap);
+            let cw = if i == 2 { x + w - cx } else { card_w };
+            let tw = (cw - pad * 2 - ic_box - ic_gap).max(24);
+            let lh = measure_wrapped_height(text, label, tw, 11.5, scale, FontRole::UiRegular);
+            max_lbl_h = max_lbl_h.max(lh);
+        }
+        let card_h = px(74, scale).max(px(14, scale) + px(24, scale) + px(4, scale) + max_lbl_h + px(12, scale));
+
         if !UiRect::new(x, y, w, card_h).intersect(clip).is_empty() {
             for (i, (val, label, icon, hit)) in cards.iter().enumerate() {
                 let cx = x + i as i32 * (card_w + gap);
@@ -1666,7 +1656,6 @@ impl CplView {
                 } else {
                     draw_card_clipped(surf, r, clip, scale, &pal.tok);
                 }
-                let ic_box = px(34, scale);
                 let ic_r = UiRect::new(r.x + pad, r.y + (card_h - ic_box) / 2, ic_box, ic_box);
                 let ic_rad = ModernTokens::radius_px(pal.tok.r_input, ic_box, ic_box, scale);
                 fill_rounded_rect_clipped(surf, ic_r, ic_rad, clip, pal.tok.card2);
@@ -1679,7 +1668,7 @@ impl CplView {
                     ic_sz as u32,
                     pal,
                 );
-                let tx = ic_r.right() + px(12, scale);
+                let tx = ic_r.right() + ic_gap;
                 let tw = (r.right() - tx - pad).max(24);
                 let val_px = if i == 2 { 14.5 } else { 18.0 };
                 draw_text_elided_cy_clipped(
@@ -1696,12 +1685,11 @@ impl CplView {
                     FontRole::UiBold,
                     pal.tok.text,
                 );
-                draw_text_elided_cy_clipped(
+                draw_wrapped_clipped(
                     surf,
                     text,
                     tx,
                     r.y + px(40, scale),
-                    px(18, scale),
                     tw,
                     r.intersect(clip),
                     label,
@@ -1709,6 +1697,7 @@ impl CplView {
                     scale,
                     FontRole::UiRegular,
                     pal.tok.muted,
+                    false,
                 );
                 self.push_hit(r, clip, hit.clone(), CplCursor::Pointer);
             }
@@ -1732,14 +1721,35 @@ impl CplView {
         pal: &Palette,
     ) -> i32 {
         let pad = px(16, scale);
-        let card_h = px(66, scale);
+        let btn_lbl = i18n::tr("Customize");
+        let btn_w = button_width(text, btn_lbl, false, scale);
+        let btn_h = px(28, scale);
+
+        let avail = (w - pad * 2 - btn_w - px(16, scale)).max(160);
+        let blk_lbl = i18n::tr("Block");
+        let alw_lbl = i18n::tr("Allow");
+        let seg_min_w = text.measure_width(blk_lbl, 11.0, scale, FontRole::UiBold)
+            + text.measure_width(alw_lbl, 11.0, scale, FontRole::UiBold)
+            + px(38, scale);
+        let seg_w = px(136, scale).max(seg_min_w);
+        let seg_h = px(26, scale);
+        let in_block = state.defaults.incoming != "accept" || state.block_all.any();
+        let out_allow = state.defaults.outgoing == "accept";
+
+        let in_lbl = i18n::tr("Default Inbound");
+        let out_lbl = i18n::tr("Default Outbound");
+        let in_lbl_w = text.measure_width(in_lbl, 12.5, scale, FontRole::UiBold);
+        let out_lbl_w = text.measure_width(out_lbl, 12.5, scale, FontRole::UiBold);
+        let max_lbl_w = in_lbl_w.max(out_lbl_w);
+
+        let col_w = (avail / 2).max(seg_w);
+        let inline_lbl_w = col_w - seg_w - px(16, scale);
+        let stacked = inline_lbl_w < max_lbl_w;
+        let card_h = if stacked { px(82, scale) } else { px(66, scale) };
         let card_r = UiRect::new(x, y, w, card_h);
         if !card_r.intersect(clip).is_empty() {
             draw_card_clipped(surf, card_r, clip, scale, &pal.tok);
 
-            let btn_lbl = i18n::tr("Customize");
-            let btn_w = button_width(text, btn_lbl, false, scale);
-            let btn_h = px(28, scale);
             let btn_r = UiRect::new(x + w - pad - btn_w, y + (card_h - btn_h) / 2, btn_w, btn_h);
             let bhov = btn_r.intersect(clip).contains(self.hover_x, self.hover_y);
             draw_button_clipped(
@@ -1747,46 +1757,66 @@ impl CplView {
             );
             self.push_hit(btn_r, clip, CplHit::Nav("onoff".into()), CplCursor::Pointer);
 
-            let avail = (btn_r.x - (x + pad) - px(16, scale)).max(160);
-            let blk_lbl = i18n::tr("Block");
-            let alw_lbl = i18n::tr("Allow");
-            let seg_min_w = text.measure_width(blk_lbl, 11.0, scale, FontRole::UiBold)
-                + text.measure_width(alw_lbl, 11.0, scale, FontRole::UiBold)
-                + px(38, scale);
-            let seg_w = px(136, scale).max(seg_min_w);
-            let seg_h = px(26, scale);
-            let in_block = state.defaults.incoming != "accept" || state.block_all.any();
-            let out_allow = state.defaults.outgoing == "accept";
-
-            let col_w = (avail / 2).max(seg_w);
             let policies = [
-                (i18n::tr("Default Inbound"), in_block, !in_block),
-                (i18n::tr("Default Outbound"), !out_allow, out_allow),
+                (in_lbl, in_block, !in_block),
+                (out_lbl, !out_allow, out_allow),
             ];
-            for (i, (lbl, is_block, is_allow)) in policies.iter().enumerate() {
-                let px_x = x + pad + i as i32 * col_w;
-                let lbl_w = (col_w - seg_w - px(16, scale)).max(50);
-                if px_x + seg_w > btn_r.x - px(8, scale) {
-                    break;
-                }
-                draw_text_elided_cy_clipped(
-                    surf,
-                    text,
-                    px_x,
-                    y,
-                    card_h,
-                    lbl_w,
-                    card_r.intersect(clip),
-                    lbl,
-                    12.5,
-                    scale,
-                    FontRole::UiBold,
-                    pal.tok.text,
-                );
-                let sx = px_x + text.measure_width(lbl, 12.5, scale, FontRole::UiBold).min(lbl_w) + px(10, scale);
-                if sx + seg_w <= btn_r.x - px(8, scale) {
-                    let sr = UiRect::new(sx, y + (card_h - seg_h) / 2, seg_w, seg_h);
+            if stacked {
+                // Stack each localized label cleanly above its [Block | Allow] toggle
+                // so neither label ever truncates (e.g. UK "Типово для вхідних" / "Типово для вихідних").
+                let col_gap = px(16, scale);
+                let stack_col_w = ((avail - col_gap) / 2).max(seg_w);
+                for (i, (lbl, is_block, is_allow)) in policies.iter().enumerate() {
+                    let px_x = x + pad + i as i32 * (stack_col_w + col_gap);
+                    let col_avail = (btn_r.x - px(8, scale) - px_x).min(stack_col_w);
+                    if col_avail < seg_w.min(px(90, scale)) {
+                        break;
+                    }
+                    draw_text_elided_cy_clipped(
+                        surf,
+                        text,
+                        px_x,
+                        y + px(12, scale),
+                        px(20, scale),
+                        col_avail,
+                        card_r.intersect(clip),
+                        lbl,
+                        12.5,
+                        scale,
+                        FontRole::UiBold,
+                        pal.tok.text,
+                    );
+                    let sr = UiRect::new(px_x, y + px(38, scale), seg_w.min(col_avail), seg_h);
                     draw_segmented_block_allow(surf, text, sr, clip, *is_block, *is_allow, scale, pal);
+                }
+            } else {
+                for (i, (lbl, is_block, is_allow)) in policies.iter().enumerate() {
+                    let px_x = x + pad + i as i32 * col_w;
+                    let lbl_w = inline_lbl_w.max(50);
+                    if px_x + seg_w > btn_r.x - px(8, scale) {
+                        break;
+                    }
+                    draw_text_elided_cy_clipped(
+                        surf,
+                        text,
+                        px_x,
+                        y,
+                        card_h,
+                        lbl_w,
+                        card_r.intersect(clip),
+                        lbl,
+                        12.5,
+                        scale,
+                        FontRole::UiBold,
+                        pal.tok.text,
+                    );
+                    let sx = px_x
+                        + text.measure_width(lbl, 12.5, scale, FontRole::UiBold).min(lbl_w)
+                        + px(10, scale);
+                    if sx + seg_w <= btn_r.x - px(8, scale) {
+                        let sr = UiRect::new(sx, y + (card_h - seg_h) / 2, seg_w, seg_h);
+                        draw_segmented_block_allow(surf, text, sr, clip, *is_block, *is_allow, scale, pal);
+                    }
                 }
             }
         }
@@ -1811,7 +1841,7 @@ impl CplView {
         scale: f32,
         pal: &Palette,
     ) -> i32 {
-        let on = state.enabled;
+        let on = state.is_live_active();
         let active: Vec<&crate::model::NetworkItem> = state
             .networks
             .iter()
@@ -2133,7 +2163,20 @@ impl CplView {
             if rhov { pal.link_hover } else { pal.link }, rhov,
         );
         self.push_hit(rr, clip, CplHit::RisksLink, CplCursor::Pointer);
-        y += rh + px(10, scale);
+        y += rh + px(4, scale);
+
+        // Outgoing access per app lives in the Advanced window (App Guard).
+        let ag_txt = crate::tr_tpl("Control app internet access\u{2026}", "Керувати доступом програм до інтернету\u{2026}");
+        let aw = text.measure_width(ag_txt, 11.5, scale, FontRole::UiRegular);
+        let ah = measure_wrapped_height(text, ag_txt, w, 11.5, scale, FontRole::UiRegular);
+        let ar = UiRect::new(x, y, aw.min(w), ah);
+        let ahov = ar.intersect(clip).contains(self.hover_x, self.hover_y);
+        draw_wrapped_clipped(
+            surf, text, x, y, w, clip, ag_txt, 11.5, scale, FontRole::UiRegular,
+            if ahov { pal.link_hover } else { pal.link }, ahov,
+        );
+        self.push_hit(ar, clip, CplHit::Nav("adv_apps".into()), CplCursor::Pointer);
+        y += ah + px(10, scale);
 
         y = self.draw_note_box(surf, text, icons, state, gate, read_error, x, y, w, clip, scale, pal);
 
@@ -2697,7 +2740,10 @@ impl CplView {
 
         let dim_h = draw_wrapped_clipped(
             surf, text, x, y, w, clip,
-            i18n::tr("UFW uses one global switch across network profiles: turning the firewall on or off here applies to both profiles. Notification preferences are saved locally."),
+            crate::tr_tpl(
+                "NFUA Firewall has one switch for both network profiles: turning it on or off here applies to both. Notification preferences are saved locally.",
+                "Брандмауер NFUA має один перемикач для обох мережевих профілів: увімкнення або вимкнення тут діє на обидва. Параметри сповіщень зберігаються локально.",
+            ),
             11.5, scale, FontRole::UiRegular, pal.cp_dim, false,
         );
         y += dim_h + px(16, scale);
@@ -2763,11 +2809,12 @@ impl CplView {
         let t1 = i18n::tr("Restoring defaults removes all custom NFUA Firewall rules across every network profile. Some apps may stop accepting incoming connections until re-allowed.");
         let t2 = if i18n::current_locale() == "en" {
             format!(
-                "This runs ufw reset: an export of your current rules is saved first in {STATE_DIR}/backups, default policies return to /etc/default/ufw (block inbound, allow outbound), and the firewall is turned OFF."
+                "An export of your current rules is saved first in {STATE_DIR}/backups, the default policies return to block inbound and allow outbound, and the firewall is turned OFF."
             )
         } else {
             format!(
-                "ufw reset -> {STATE_DIR}/backups, /etc/default/ufw ({}, {}), {}",
+                "{} {STATE_DIR}/backups · {}, {} · {}",
+                crate::tr_tpl("Rules are exported first to", "Спершу правила буде експортовано до"),
                 i18n::tr("Block inbound"),
                 i18n::tr("Allow outbound"),
                 i18n::tr("Firewall Off")
@@ -2872,7 +2919,7 @@ impl CplView {
         let summary = if i18n::current_locale() == "en" {
             format!(
                 "Firewall: {}  \u{00b7}  Logging: {}  \u{00b7}  Inbound: {}  \u{00b7}  Outbound: {}  (read-only diagnostic view)",
-                if state.enabled { "Active" } else { "Off" },
+                if state.is_live_active() { "Active" } else if state.status == "inactive" { "Off" } else { "Unknown" },
                 state.logging,
                 state.defaults.incoming,
                 state.defaults.outgoing
@@ -2881,7 +2928,11 @@ impl CplView {
             format!(
                 "{}: {}  \u{00b7}  {}: {}  \u{00b7}  {}: {}  \u{00b7}  {}: {}",
                 i18n::tr("Firewall"),
-                if state.enabled { i18n::tr("Active") } else { i18n::tr("Off") },
+                match state.live_status() {
+                    LiveStatus::Active => i18n::tr("Active"),
+                    LiveStatus::Off => i18n::tr("Off"),
+                    LiveStatus::Unknown => i18n::tr("Unknown"),
+                },
                 i18n::tr("Kernel Log Level"),
                 state.logging,
                 i18n::tr("Inbound"),
@@ -2945,7 +2996,7 @@ impl CplView {
             i18n::tr("Protocol"),
             i18n::tr("Port"),
             i18n::tr("Address"),
-            if state.enabled {
+            if state.is_live_active() {
                 i18n::tr("Firewall Now")
             } else {
                 i18n::tr("When Turned On")
@@ -3286,5 +3337,95 @@ pub(crate) fn short_port_badge(ports: &str) -> String {
         format!("{head}\u{2026}")
     } else {
         clean
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::Palette;
+    use crate::ui_draw::MemSurface;
+    use std::sync::Mutex;
+
+    static LOCALE_LOCK: Mutex<()> = Mutex::new(());
+
+    struct LocaleRestore(&'static str);
+    impl Drop for LocaleRestore {
+        fn drop(&mut self) {
+            let _ = i18n::set_active_locale(self.0);
+        }
+    }
+
+    #[test]
+    fn test_strip_legacy_applet_tags_en_and_uk() {
+        let _lock = LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = LocaleRestore(i18n::current_locale());
+
+        let _ = i18n::set_active_locale("en");
+        let en_about = strip_legacy_applet_tags(i18n::tr(
+            "Control Panel overview (firewall.cpl) + Advanced Security console (wf.msc).",
+        ));
+        assert!(!en_about.contains("firewall.cpl"));
+        assert!(!en_about.contains("wf.msc"));
+        let en_adv = strip_legacy_applet_tags(i18n::tr("Advanced Security (wf.msc)"));
+        assert_eq!(en_adv, "Advanced Security");
+
+        let _ = i18n::set_active_locale("uk");
+        let uk_about = strip_legacy_applet_tags(i18n::tr(
+            "Control Panel overview (firewall.cpl) + Advanced Security console (wf.msc).",
+        ));
+        assert!(!uk_about.contains("firewall.cpl"));
+        assert!(!uk_about.contains("wf.msc"));
+        let uk_adv = strip_legacy_applet_tags(i18n::tr("Advanced Security (wf.msc)"));
+        assert!(!uk_adv.contains("wf.msc"));
+        assert_eq!(uk_adv, "Розширена безпека");
+    }
+
+    #[test]
+    fn test_uk_policy_card_stacks_and_kpi_cards_wrap_cleanly() {
+        let _lock = LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = LocaleRestore(i18n::current_locale());
+        let _ = i18n::set_active_locale("uk");
+
+        let scale = 2.0f32;
+        let mut surf = MemSurface::new(1600, 1200);
+        let mut text = TextEngine::new(None).expect("TextEngine init");
+        let mut icons = FirewallIcons::new();
+        let state = FirewallState::default();
+        let pal = Palette::from_mode(false, "#38bdf8");
+        let mut view = CplView::new(CplPage::Status);
+        let clip = UiRect::new(0, 0, 1600, 1200);
+        let card_w = px(620, scale);
+
+        let y0 = px(20, scale);
+        let y_after_stats = view.draw_stats_row(
+            &mut surf, &mut text, &mut icons, &state, px(20, scale), y0, card_w, clip, scale, &pal,
+        );
+        // UK "Правила для вхідних підключень" wraps to 2 lines -> card expands beyond 74 lpx.
+        let stats_card_h = y_after_stats - y0 - px(14, scale);
+        assert!(
+            stats_card_h > px(74, scale),
+            "expected UK KPI cards to expand for 2-line wrap, got {stats_card_h}px"
+        );
+
+        let y_after_pol = view.draw_policy_summary_card(
+            &mut surf,
+            &mut text,
+            &mut icons,
+            &state,
+            px(20, scale),
+            y_after_stats,
+            card_w,
+            clip,
+            scale,
+            &pal,
+        );
+        // UK "Типово для вхідних" / "Типово для вихідних" stack cleanly above [Block | Allow] -> 82 lpx card.
+        let pol_card_h = y_after_pol - y_after_stats - px(16, scale);
+        assert_eq!(
+            pol_card_h,
+            px(82, scale),
+            "expected UK policy summary card to use stacked 82 lpx layout, got {pol_card_h}px"
+        );
     }
 }

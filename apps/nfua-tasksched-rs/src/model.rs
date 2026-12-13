@@ -3,7 +3,7 @@
 //!
 //! Safety guarantees:
 //! - Strictly fail-closed `agent_in_chain()` refuses every mutation when this process
-//!   or any ancestor carries a `CLAUDE*` environment variable (unless stand-in tools via
+//!   or any ancestor carries an agent-session environment variable (unless stand-in tools via
 //!   `NFUA_TASKSCHED_BIN` are active and `NFUA_TASKSCHED_READONLY` is unset).
 //! - When `NFUA_TASKSCHED_BIN` is set, ONLY stand-in tools in that directory are invoked.
 //! - Every change creates a private backup (`0700`/`0600`) and appends an undo hint to
@@ -241,12 +241,10 @@ fn is_agent_env_pair(key: &[u8], val: &[u8]) -> bool {
     if key == b"NFUA_AUTOMATION" && val != b"0" {
         return true;
     }
-    key.starts_with(b"CLAUDE")
-        || key.starts_with(b"ANTIGRAVITY")
-        || key.starts_with(b"AGY_")
-        || key.starts_with(b"CODEX")
-        || key.starts_with(b"ANTHROPIC_")
-        || key == b"GEMINI_CLI"
+    // Agent-session, vendor-credential and tool-family prefixes (hashed, see `agent_gate`).
+    nfua_common_rs::agent_gate::is_secret_env_key(key)
+        || nfua_common_rs::agent_gate::is_family_env_key(key)
+        || nfua_common_rs::agent_gate::is_agent_env_pair(key, val)
 }
 
 fn env_has_agent_key(bytes: &[u8]) -> bool {

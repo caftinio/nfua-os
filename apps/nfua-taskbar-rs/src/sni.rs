@@ -359,6 +359,10 @@ impl SniWatcher {
         }
     }
 
+    pub fn has_bus(&self) -> bool {
+        self.handle.is_some()
+    }
+
     pub fn wake_fd(&self) -> c_int {
         self.wake_rx
     }
@@ -1858,8 +1862,8 @@ unsafe fn run_dbus_worker(
     let c_noc = CString::new("NameOwnerChanged").unwrap();
     let c_sig_reg = CString::new("StatusNotifierItemRegistered").unwrap();
     let c_sig_unreg = CString::new("StatusNotifierItemUnregistered").unwrap();
-    let c_ac_bus = CString::new("net.local.ActionCenter").unwrap();
-    let c_ac_path = CString::new("/ActionCenter").unwrap();
+    let c_ac_bus = CString::new("io.github.nfuaos.ActionCenter1").unwrap();
+    let c_ac_path = CString::new("/io/github/nfuaos/ActionCenter1").unwrap();
     let c_props_changed = CString::new("PropertiesChanged").unwrap();
     let c_sni_iface = CString::new("org.kde.StatusNotifierItem").unwrap();
     let c_sig_new_icon = CString::new("NewIcon").unwrap();
@@ -1885,7 +1889,9 @@ unsafe fn run_dbus_worker(
     add_match("type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged'");
     add_match("type='signal',interface='org.kde.StatusNotifierWatcher'");
     add_match("type='signal',interface='org.kde.StatusNotifierItem'");
-    add_match("type='signal',interface='org.freedesktop.DBus.Properties',path='/ActionCenter'");
+    add_match(
+        "type='signal',interface='org.freedesktop.DBus.Properties',path='/io/github/nfuaos/ActionCenter1'",
+    );
 
     let mut items_map: HashMap<String, SniItem> = HashMap::new();
     let mut owner_by_key: HashMap<String, String> = HashMap::new();
@@ -1896,9 +1902,9 @@ unsafe fn run_dbus_worker(
     let mut unread = dbus_get_prop_u32(
         &d,
         conn,
-        "net.local.ActionCenter",
-        "/ActionCenter",
-        "net.local.ActionCenter",
+        "io.github.nfuaos.ActionCenter1",
+        "/io/github/nfuaos/ActionCenter1",
+        "io.github.nfuaos.ActionCenter1",
         "Unseen",
     )
     .unwrap_or(0);
@@ -2085,9 +2091,26 @@ unsafe fn run_dbus_worker(
                         c_ac_bus.as_ptr(),
                         c_tog.as_ptr(),
                     );
+                    let mut ok = false;
                     if !m.is_null() {
-                        (d.conn_send)(conn, m, std::ptr::null_mut());
+                        let mut e: DBusError = std::mem::zeroed();
+                        (d.error_init)(&mut e);
+                        let rep = (d.conn_send_with_reply_block)(conn, m, 300, &mut e);
                         (d.msg_unref)(m);
+                        if (d.error_is_set)(&e) == 0 && !rep.is_null() {
+                            ok = true;
+                        }
+                        (d.error_free)(&mut e);
+                        if !rep.is_null() {
+                            (d.msg_unref)(rep);
+                        }
+                    }
+                    if !ok {
+                        let mut cmd = std::process::Command::new("nfua-actioncenter");
+                        cmd.stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null());
+                        let _ = nfua_common_rs::paths::spawn_reaped(&mut cmd);
                     }
                 }
             }
@@ -2392,9 +2415,9 @@ unsafe fn run_dbus_worker(
                     if let Some(u) = dbus_get_prop_u32(
                         &d,
                         conn,
-                        "net.local.ActionCenter",
-                        "/ActionCenter",
-                        "net.local.ActionCenter",
+                        "io.github.nfuaos.ActionCenter1",
+                        "/io/github/nfuaos/ActionCenter1",
+                        "io.github.nfuaos.ActionCenter1",
                         "Unseen",
                     ) {
                         if u != unread {
@@ -2570,7 +2593,7 @@ mod tests {
                     &[("label", RawMenuProp::Str("_Dota 2".into()))],
                     vec![],
                 ),
-                // Disabled status item (like Claude's "Ultra plan")
+                // Disabled status item (like a subscription "Ultra plan" label)
                 node(
                     11,
                     &[

@@ -694,7 +694,6 @@ pub fn place_corner_hud(
 
 /// Convert a dragged HUD screen coordinate `(x, y)` back into `(hud_position, hud_offset_x, hud_offset_y)`
 /// so `place_corner_hud` reproduces `(x, y)` cleanly.
-#[cfg(test)]
 pub fn hud_placement_from_coords(
     scr: (i32, i32, i32, i32),
     pos: (i32, i32),
@@ -728,6 +727,16 @@ pub fn hud_placement_from_coords(
     }
     .clamp(0, 4000) as i64;
     (corner.to_string(), ox, oy)
+}
+
+/// Alias for [`hud_placement_from_coords`] used by the interactive HUD preview drag-to-place flow.
+pub fn coords_to_hud_offset(
+    scr: (i32, i32, i32, i32),
+    pos: (i32, i32),
+    size: (i32, i32),
+    scale: f32,
+) -> (String, i64, i64) {
+    hud_placement_from_coords(scr, pos, size, scale)
 }
 
 /// Build an X11 `ClipOrdering::YX_BANDED` run-length-encoded `Vec<Rectangle>` mask
@@ -847,7 +856,8 @@ pub fn render_corner_hud_area(
 
     // Always render the in-game Performance HUD in C6 Titanium Neon dark armor for max contrast.
     let hud_tok = ModernTokens::from_mode_accent(false, &nfua_common_rs::theme::current_theme().accent);
-    let transparent = settings::is_transparent_backdrop(&m.hud_backdrop);
+    let eff_opacity = cfg.hud_opacity.clamp(0, 100);
+    let transparent = settings::is_transparent_backdrop(&m.hud_backdrop) || eff_opacity <= 0;
     if transparent {
         let stride_bytes = (surf.width() as usize) * 4;
         let clear_bytes = (h as usize).saturating_mul(stride_bytes);
@@ -855,7 +865,7 @@ pub fn render_corner_hud_area(
         let cap = clear_bytes.min(buf.len());
         buf[..cap].fill(0);
     } else {
-        let alpha_t = (m.hud_opacity as f32 / 100.0).clamp(0.0, 1.0);
+        let alpha_t = (eff_opacity as f32 / 100.0).clamp(0.0, 1.0);
         let bg_rgb = mix_rgb(hud_tok.card2, hud_tok.canvas, 0.35 + alpha_t * 0.65);
         let r_card = ModernTokens::radius_px(hud_tok.r_card, w, h, scale);
         surf.fill_rect(0, 0, w, h, hud_tok.canvas);

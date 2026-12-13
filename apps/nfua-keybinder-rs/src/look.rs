@@ -433,10 +433,8 @@ pub fn save_setting(value: &str) -> Result<String, String> {
     let dir = config_dir();
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let dst = settings_file();
-    let tmp = dst.with_extension("json.tmp");
     let body = serde_json::to_string_pretty(&json!({"theme": value})).map_err(|e| e.to_string())?;
-    fs::write(&tmp, body).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, &dst).map_err(|e| e.to_string())?;
+    crate::store::durable_write(&dst, &body).map_err(|e| e.to_string())?;
     Ok(value.to_string())
 }
 

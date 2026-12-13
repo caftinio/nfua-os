@@ -86,6 +86,11 @@ pub enum HitAction {
     OpenDiagnosePrimary,
     OpenReset,
 
+    // USB Tethering (iPhone & Android)
+    UsbTetherConnect(String),
+    UsbTetherDisconnect(String),
+    UsbTrustIPhone,
+
     // Ethernet page
     EthSelect(String),
     EthBack,

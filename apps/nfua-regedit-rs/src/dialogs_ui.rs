@@ -2163,7 +2163,8 @@ pub fn show_changes_dialog(ctx: &mut DialogCtx<'_>, entries: &[JournalEntry]) ->
                 Some("partial") => crate::i18n::tr("partial"),
                 _ => crate::i18n::tr("failed"),
             };
-            format!(" ({tag}: {})", e.error.as_deref().unwrap_or(""))
+            let err_tr = crate::i18n::tr_dyn_or(e.error.as_deref().unwrap_or(""));
+            format!(" ({tag}: {err_tr})")
         } else {
             format!(" ({})", crate::i18n::tr("not finished"))
         };

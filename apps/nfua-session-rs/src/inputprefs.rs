@@ -252,6 +252,17 @@ pub fn device_added(ev: &xinput::HierarchyEvent) -> bool {
     ev.flags.contains(xinput::HierarchyMask::SLAVE_ADDED)
 }
 
+/// Whether a hierarchy event brings a keyboard: a slave keyboard that was added, attached or
+/// enabled. A new mouse needs no keyboard layouts (a flapping wireless mouse used to set them
+/// again every time).
+pub fn keyboard_added(ev: &xinput::HierarchyEvent) -> bool {
+    use xinput::{DeviceType, HierarchyMask};
+    let fresh = HierarchyMask::SLAVE_ADDED | HierarchyMask::SLAVE_ATTACHED | HierarchyMask::DEVICE_ENABLED;
+    ev.infos
+        .iter()
+        .any(|i| i.type_ == DeviceType::SLAVE_KEYBOARD && u32::from(i.flags) & u32::from(fresh) != 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,5 +324,28 @@ mod tests {
         assert_eq!(prefs(json!({"a11y_mouse_keys": "on"})).controls(), (both, both));
         let off = (BoolCtrl::MOUSE_KEYS, BoolCtrl::default());
         assert_eq!(prefs(json!({"a11y_mouse_keys": "off"})).controls(), off);
+    }
+
+    #[test]
+    fn only_a_new_keyboard_sets_the_layouts_again() {
+        use xinput::{DeviceType, HierarchyEvent, HierarchyInfo, HierarchyMask};
+        let ev = |type_: DeviceType, flags: HierarchyMask| HierarchyEvent {
+            response_type: 35,
+            extension: 0,
+            sequence: 0,
+            length: 0,
+            event_type: 11,
+            deviceid: 0,
+            time: 0,
+            flags,
+            infos: vec![HierarchyInfo { deviceid: 12, attachment: 3, type_, enabled: true, flags }],
+        };
+        let kbd = DeviceType::SLAVE_KEYBOARD;
+        assert!(keyboard_added(&ev(kbd, HierarchyMask::SLAVE_ATTACHED | HierarchyMask::DEVICE_ENABLED)));
+        assert!(keyboard_added(&ev(kbd, HierarchyMask::SLAVE_ADDED)));
+        assert!(!keyboard_added(&ev(kbd, HierarchyMask::SLAVE_REMOVED)));
+        assert!(!keyboard_added(&ev(DeviceType::SLAVE_POINTER, HierarchyMask::DEVICE_ENABLED)), "a mouse");
+        assert!(!keyboard_added(&ev(DeviceType::FLOATING_SLAVE, HierarchyMask::SLAVE_ADDED)));
+        assert!(device_added(&ev(DeviceType::SLAVE_POINTER, HierarchyMask::SLAVE_ADDED)));
     }
 }

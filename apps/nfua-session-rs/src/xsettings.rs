@@ -225,13 +225,9 @@ impl Sources {
         ]
     }
 
+    /// The session scale; an absurd or missing value is 1.0 (96 DPI), exactly as every app reads it.
     fn scale_factor(&self) -> f64 {
-        let raw = self.scale.get("scale");
-        raw.and_then(Value::as_f64)
-            .or_else(|| raw.and_then(Value::as_str).and_then(|s| s.trim().parse().ok()))
-            .filter(|v: &f64| v.is_finite() && *v > 0.0)
-            .unwrap_or(1.0)
-            .clamp(1.0, 4.0)
+        nfua_common_rs::monitor_scale::shell_scale_of(&self.scale).unwrap_or(1.0)
     }
 }
 
@@ -248,8 +244,11 @@ fn clean(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).collect::<String>().trim().to_string()
 }
 
-/// Derive the published values. The scale is split the way toolkits expect it: the whole part
-/// is the window scaling factor, the rest goes into the DPI (150 % = factor 1 at 144 DPI).
+/// Derive the published values. XSETTINGS split the scale the way GTK expects it: the whole part
+/// is `Gdk/WindowScalingFactor`, the rest goes into `Xft/DPI` (150 % = factor 1 at 144 DPI,
+/// 200 % = factor 2 at 96 DPI). The `Xft.dpi` X resource carries the full scale instead
+/// (200 % = 192): its readers (Qt without `QT_*` env, Xft-only apps, GPUI, pkexec'd tools such as
+/// the installer that cannot see `scale.json`) have no window scaling factor to combine it with.
 pub fn desired(src: &Sources, cfg: &SessionConfig) -> Desired {
     let dark = src
         .theme
@@ -328,10 +327,15 @@ pub fn desired(src: &Sources, cfg: &SessionConfig) -> Desired {
         ("Gtk/MonospaceFontName".into(), Str(mono_font_name)),
         ("Gdk/WindowScalingFactor".into(), Int(factor as i32)),
         ("Gtk/EnableAnimations".into(), Int(cfg.flag("animations").into())),
+        ("Gtk/EnablePrimaryPaste".into(), Int(0)),
     ];
-    // An explicit `xsettings_extra` monospace font keeps winning over the font role.
+    // Explicit `xsettings_extra` entries override built-in defaults (e.g. opting back in to
+    // middle-click primary paste or overriding the monospace font role).
     if cfg.xsettings_extra.contains_key("Gtk/MonospaceFontName") {
         settings.retain(|(n, _)| n != "Gtk/MonospaceFontName");
+    }
+    if cfg.xsettings_extra.contains_key("Gtk/EnablePrimaryPaste") {
+        settings.retain(|(n, _)| n != "Gtk/EnablePrimaryPaste");
     }
     for (name, raw) in &cfg.xsettings_extra {
         let value = match raw {
@@ -350,7 +354,7 @@ pub fn desired(src: &Sources, cfg: &SessionConfig) -> Desired {
     }
 
     let resources = vec![
-        ("Xft.dpi".to_string(), format!("{}", (dpi * 100.0).round() / 100.0)),
+        ("Xft.dpi".to_string(), format!("{}", (dpi * factor * 100.0).round() / 100.0)),
         ("Xft.antialias".into(), u8::from(smooth).to_string()),
         ("Xft.hinting".into(), u8::from(hinting).to_string()),
         ("Xft.hintstyle".into(), hint_style),
@@ -925,10 +929,12 @@ mod tests {
         assert_eq!(*get(&d, "Net/ThemeName"), SettingValue::Str("Adwaita-dark".into()));
         assert_eq!(*get(&d, "Gtk/CursorThemeSize"), SettingValue::Int(64));
         assert_eq!(*get(&d, "Gtk/FontName"), SettingValue::Str("Test Sans 10".into()));
-        assert_eq!(res(&d, "Xft.dpi"), "96");
+        // Full scale in the X resource: no window scaling factor exists there.
+        assert_eq!(res(&d, "Xft.dpi"), "192");
         assert_eq!(res(&d, "Xcursor.size"), "64");
         assert_eq!(*get(&d, "Gtk/MonospaceFontName"), SettingValue::Str("Monospace 10".into()));
-        assert_eq!(d.settings.len(), 13);
+        assert_eq!(*get(&d, "Gtk/EnablePrimaryPaste"), SettingValue::Int(0));
+        assert_eq!(d.settings.len(), 14);
 
         let mut src = sources(json!({}), json!({}), json!({}));
         src.mono_family = Some("Test Mono".into());
@@ -978,10 +984,12 @@ mod tests {
         assert_eq!(*get(&d, "Gtk/FontName"), SettingValue::Str("Mono 12".into()));
         assert_eq!(*get(&d, "Gtk/EnableAnimations"), SettingValue::Int(0));
         assert_eq!(*get(&d, "Xft/DPI"), SettingValue::Int(120 * 1024));
+        assert_eq!(res(&d, "Xft.dpi"), "120");
         assert_eq!(*get(&d, "Xft/HintStyle"), SettingValue::Str("hintnone".into()));
         assert_eq!(*get(&d, "Gtk/MenuImages"), SettingValue::Int(1));
         assert_eq!(*get(&d, "X/Accent"), SettingValue::Color([0, 0x8080, 0xffff, 0xffff]));
-        assert_eq!(d.settings.len(), 16);
+        assert_eq!(*get(&d, "Gtk/EnablePrimaryPaste"), SettingValue::Int(0));
+        assert_eq!(d.settings.len(), 17);
     }
 
     #[test]

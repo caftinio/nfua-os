@@ -3,7 +3,7 @@
 //! Styled with the official NFUA OS Modern Design Code (**C6 — Titanium Neon**,
 //! Code C Plush Shapes) via `nfua_common_rs::modern_ui`, while preserving 100% of
 //! Disk Cleanup's scanners, safety fences, polkit system cleanup, Storage Sense,
-//! Restore Points, CLI flags, `CLAUDE*`/automation safety gate, and keyboard/wheel
+//! Restore Points, CLI flags, agent-session/automation safety gate, and keyboard/wheel
 //! interactions:
 //! - Drive Selection dialog (when multiple local Linux drives exist)
 //! - Scan / Clean Progress dialog (Cancel during system rescan drops late answer)
@@ -32,6 +32,7 @@ use nfua_common_rs::dialogs::{self, AboutInfo};
 use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::modern_ui::{
     draw_card, draw_toggle_switch, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
 };
@@ -44,9 +45,10 @@ use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
 use serde_json::{json, Value};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConnectionExt, EventMask};
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, EventMask, PropMode};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 use crate::categories::{self, JOURNAL_DEFAULT_SIZE};
 use crate::cli::ParsedArgs;
@@ -58,6 +60,7 @@ use crate::icons::{CleanupIcon, IconCache};
 use crate::model::{CategoryReport, Ctx, DriveInfo, KernelRow, ScanReport, APP, NAME, VERSION};
 use crate::restore::{self, RestoreState};
 use crate::sense;
+use crate::strings;
 use crate::theme::{Palette, Rgb};
 
 const DEFAULT_LOGICAL_W: f32 = 700.0;
@@ -473,7 +476,7 @@ fn display_cat_name(e: &CategoryReport) -> String {
     if i18n::current_locale() == "en" {
         return e.name.clone();
     }
-    let tr = i18n::tr_dyn(&e.name);
+    let tr = strings::tr_dyn(&e.name);
     if tr != e.name.as_str() {
         return tr.into_owned();
     }
@@ -605,7 +608,7 @@ pub fn run_gui(args: &ParsedArgs) -> i32 {
             return 1;
         }
     };
-    let scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
+    let scale = WindowScale::guess(&conn, screen_num, None);
     let mut text = match TextEngine::new(None) {
         Some(t) => t,
         None => {
@@ -690,7 +693,7 @@ pub fn run_gui(args: &ParsedArgs) -> i32 {
                 let msg = if i18n::current_locale() == "en" {
                     format!("Could not scan {dname}: {e}")
                 } else {
-                    format!("{dname}: {}", i18n::tr_dyn(&e))
+                    format!("{dname}: {}", strings::tr_dyn(&e))
                 };
                 show_message_box(
                     &conn,
@@ -1219,7 +1222,7 @@ fn run_scan_with_progress(
                 let step = if name.is_empty() {
                     String::new()
                 } else {
-                    i18n::tr_dyn(&name).into_owned()
+                    strings::tr_dyn(&name).into_owned()
                 };
                 latest = Some((pct as u32, step));
             }
@@ -1295,7 +1298,7 @@ fn run_clean_with_progress(
                 let step = if name.is_empty() {
                     String::new()
                 } else {
-                    i18n::tr_dyn(&name).into_owned()
+                    strings::tr_dyn(&name).into_owned()
                 };
                 latest = Some((pct as u32, step));
             }
@@ -2120,6 +2123,7 @@ struct MainDialog {
     keys: PhysicalKeys,
     wheel: WheelCoalescer,
     scale: f32,
+    win_scale: WindowScale,
     theme_cache: ThemeCache,
     theme_override: Option<String>,
     pal: Palette,
@@ -2155,12 +2159,17 @@ impl MainDialog {
         theme_cache: ThemeCache,
     ) -> Self {
         let pal = Palette::from_snapshot(theme_cache.snapshot(), theme_override.as_deref());
+        let geom_store = WindowGeomStore::for_app(APP).ok();
+        let place_hint = geom_store
+            .as_ref()
+            .and_then(|st| st.load("main", scale))
+            .map(|g| (g.x + g.w as i32 / 2, g.y + g.h as i32 / 2));
+        let scale = WindowScale::guess(conn, screen_num, place_hint);
         let def_w = s(DEFAULT_LOGICAL_W, scale).max(540) as u32;
         let def_h = s(DEFAULT_LOGICAL_H, scale).max(480) as u32;
         let min_w = s(MIN_LOGICAL_W, scale).max(460) as u32;
         let min_h = s(MIN_LOGICAL_H, scale).max(420) as u32;
 
-        let geom_store = WindowGeomStore::for_app(APP).ok();
         let screen = &conn.setup().roots[screen_num];
         let centered_x = ((screen.width_in_pixels as i32) - (def_w as i32)) / 2;
         let centered_y = ((screen.height_in_pixels as i32) - (def_h as i32)) / 2;
@@ -2212,6 +2221,7 @@ impl MainDialog {
         };
         window_geom::set_window_title(conn, win.window, &win_title);
         window_geom::set_wm_class(conn, win.window, APP, APP);
+        let win_scale = WindowScale::attach(conn, win.root, win.window, scale);
 
         let mut surf = ShmSurface::new(conn);
         surf.ensure_size(conn, w, h);
@@ -2226,6 +2236,7 @@ impl MainDialog {
             keys,
             wheel: WheelCoalescer::new(),
             scale,
+            win_scale,
             theme_cache,
             theme_override,
             pal,
@@ -3224,9 +3235,9 @@ impl MainDialog {
             let line2_y = card.y + s(31.0, sc);
             let line2_h = s(18.0, sc);
             let (desc_cow, desc_col) = if !e.available && !e.reason.is_empty() {
-                (i18n::tr_dyn(&e.reason), pal.warn_text)
+                (strings::tr_dyn(&e.reason), pal.warn_text)
             } else {
-                (i18n::tr_dyn(&e.description), pal.text_muted)
+                (strings::tr_dyn(&e.description), pal.text_muted)
             };
             let shown_desc = text.elide_right(&desc_cow, mid_w, FONT_SMALL_LPX, sc, FontRole::UiRegular);
             let desc_base = center_baseline(text, line2_y, line2_h, FONT_SMALL_LPX, sc, FontRole::UiRegular);
@@ -3856,7 +3867,7 @@ impl MainDialog {
                 sc,
             );
         } else if !self.restore_state.reason.is_empty() {
-            let reason_tr = i18n::tr_dyn(&self.restore_state.reason);
+            let reason_tr = strings::tr_dyn(&self.restore_state.reason);
             let shown = text.elide_right(
                 &reason_tr,
                 tw_avail,
@@ -4142,6 +4153,30 @@ impl MainDialog {
                         break;
                     }
                 };
+                if let Some(ch) = self.win_scale.on_event(conn, &ev) {
+                    self.scale = ch.new;
+                    icons.clear();
+                    icon_loader.clear();
+                    self.cursors.release(conn);
+                    self.cursors = CursorManager::new(conn, screen_num, self.scale);
+                    let min_w = s(MIN_LOGICAL_W, self.scale).max(460) as u32;
+                    let min_h = s(MIN_LOGICAL_H, self.scale).max(420) as u32;
+                    let mut hints = [0u32; 18];
+                    hints[0] = 1 << 4; // PMinSize
+                    hints[5] = min_w;
+                    hints[6] = min_h;
+                    let _ = conn.change_property32(
+                        PropMode::REPLACE,
+                        self.win.window,
+                        AtomEnum::WM_NORMAL_HINTS,
+                        AtomEnum::WM_SIZE_HINTS,
+                        &hints,
+                    );
+                    self.sb_drag = None;
+                    self.hover = Hit::None;
+                    self.pressed = Hit::None;
+                    self.render(conn, text, icons);
+                }
                 match ev {
                     Event::Expose(e) if e.count == 0 => {
                         let _ = self.surf.present(conn, self.win.window, self.win.gc, self.win.depth);
@@ -4716,7 +4751,7 @@ impl MainDialog {
                         i18n::tr("Navigation & Actions"),
                         &[
                             (i18n::tr("Up / Down"), i18n::tr("Move selection across category cards")),
-                            (i18n::tr("Home / End"), i18n::tr("Jump to first / last category")),
+                            ("Home / End", i18n::tr("Jump to first / last category")),
                             ("Space", i18n::tr("Toggle selected category")),
                             ("F5", i18n::tr("Rescan drive")),
                             ("Tab", i18n::tr("Switch Disk Cleanup / More Options tab")),
@@ -4776,7 +4811,7 @@ impl MainDialog {
         icons: &mut IconCache,
     ) {
         if let Some(why) = gate::refusal(Some(&self.ctx.env)) {
-            let why_tr = i18n::tr_dyn(why);
+            let why_tr = strings::tr_dyn(why);
             show_message_box(conn, screen_num, text, icons, &why_tr, self.scale, &self.pal);
             self.render(conn, text, icons);
             return;
@@ -4793,7 +4828,7 @@ impl MainDialog {
             }
             Err(e) => {
                 self.refresh_sense_ui();
-                let tr_e = i18n::tr_dyn(&e);
+                let tr_e = strings::tr_dyn(&e);
                 show_message_box(conn, screen_num, text, icons, &tr_e, self.scale, &self.pal);
                 self.render(conn, text, icons);
             }
@@ -4808,7 +4843,7 @@ impl MainDialog {
         icons: &mut IconCache,
     ) {
         if let Some(why) = gate::refusal(Some(&self.ctx.env)) {
-            let why_tr = i18n::tr_dyn(why);
+            let why_tr = strings::tr_dyn(why);
             show_message_box(conn, screen_num, text, icons, &why_tr, self.scale, &self.pal);
             return;
         }
@@ -4841,9 +4876,9 @@ impl MainDialog {
             Ok(c) => match c.authorize() {
                 Ok(true) => Ok(()),
                 Ok(false) => Err(i18n::tr(dbus_client::MSG_NOT_AUTHORIZED).to_string()),
-                Err(e) => Err(i18n::tr_dyn(&e.words()).into_owned()),
+                Err(e) => Err(strings::tr_dyn(&e.words()).into_owned()),
             },
-            Err(e) => Err(i18n::tr_dyn(&e.words()).into_owned()),
+            Err(e) => Err(strings::tr_dyn(&e.words()).into_owned()),
         };
         self.cursors.set(conn, self.win.window, CursorKind::Arrow);
 
@@ -4893,7 +4928,7 @@ impl MainDialog {
             return true;
         }
         if let Some(why) = gate::refusal(Some(&self.ctx.env)) {
-            let why_tr = i18n::tr_dyn(why);
+            let why_tr = strings::tr_dyn(why);
             show_message_box(conn, screen_num, text, icons, &why_tr, self.scale, &self.pal);
             return false;
         }
@@ -4997,13 +5032,13 @@ impl MainDialog {
         icons: &mut IconCache,
     ) {
         if let Some(why) = gate::refusal(Some(&self.ctx.env)) {
-            let why_tr = i18n::tr_dyn(why);
+            let why_tr = strings::tr_dyn(why);
             show_message_box(conn, screen_num, text, icons, &why_tr, self.scale, &self.pal);
             return;
         }
         self.restore_state = restore::state();
         if !self.restore_state.available {
-            let reason_tr = i18n::tr_dyn(&self.restore_state.reason);
+            let reason_tr = strings::tr_dyn(&self.restore_state.reason);
             show_message_box(
                 conn,
                 screen_num,
@@ -5072,7 +5107,7 @@ impl MainDialog {
         let (_ok, msg) = restore::delete_all_but_newest(&self.restore_state.delete);
         self.cursors.set(conn, self.win.window, CursorKind::Arrow);
         self.restore_state = restore::state();
-        let msg_tr = i18n::tr_dyn(&msg);
+        let msg_tr = strings::tr_dyn(&msg);
         show_message_box(conn, screen_num, text, icons, &msg_tr, self.scale, &self.pal);
     }
 

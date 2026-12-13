@@ -74,6 +74,32 @@ usage: nfua-keybinder [--list [--json] [--all] [--layer L] [--key K]] [--plan \"
   --shot FILE       render window offscreen at current HiDPI scale, save PNG, and exit
 ";
 
+/// Every command word other than `--list`: with one of these, `--json` is only an output format.
+const COMMANDS: [&str; 15] = [
+    "--changes",
+    "--status",
+    "--undo",
+    "--import",
+    "--restore-backup",
+    "--reset-remaps",
+    "--apply-remaps",
+    "--plan",
+    "--plan-restore-all",
+    "--export",
+    "--backups",
+    "--changed-keys",
+    "--overlay",
+    "--overlay-status",
+    "--version",
+];
+
+/// Whether the arguments ask for the binding list: `--list`, or `--json` alone. Next to another
+/// command `--json` only shapes that command's output (`--import F --json`, `--changes --json`).
+fn lists_bindings(args: &[String]) -> bool {
+    has_flag(args, "--list")
+        || (has_flag(args, "--json") && !COMMANDS.iter().any(|c| has_flag(args, c)))
+}
+
 fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
@@ -208,6 +234,36 @@ fn setup_running(display: &str) -> bool {
     false
 }
 
+/// Exclusive lock for loading the remaps, released when the returned file closes. `None` (no
+/// lock file possible) still loads: the lock only orders loaders, it guards no data.
+fn apply_lock() -> Option<fs::File> {
+    use std::os::fd::AsRawFd;
+    let dir = env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(store::folder);
+    let f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC)
+        .open(dir.join("nfua-keybinder-remaps.lock"))
+        .ok()?;
+    // Bounded: a loader holds the lock for at most a few tool runs of `xkbapply::CMD_TIMEOUT`.
+    let end = Instant::now() + xkbapply::CMD_TIMEOUT * 4;
+    loop {
+        // SAFETY: `f` is an open descriptor.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Some(f);
+        }
+        if Instant::now() >= end {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn cmd_apply_remaps(after_login: bool) -> i32 {
     let rem = store::read_remaps();
     if rem.is_empty() {
@@ -219,6 +275,14 @@ fn cmd_apply_remaps(after_login: bool) -> i32 {
         return 1;
     }
     let disp = env::var("DISPLAY").unwrap_or_default();
+    if disp.is_empty() {
+        eprintln!("{APP}: no X display to load the remaps into");
+        return 1;
+    }
+    // One loader at a time (a keyboard that is plugged in and out quickly starts several): the
+    // next one waits for the running one, then loads on top of the newest keyboard map. Every
+    // step below has a time limit, so the wait is bounded.
+    let _lock = apply_lock();
     if after_login {
         let end = Instant::now() + Duration::from_secs(30);
         std::thread::sleep(Duration::from_secs(2));
@@ -403,15 +467,16 @@ fn write_command(word: &str, args: &[String]) -> i32 {
             }
             match apply::reset_remaps() {
                 Ok(e) => {
-                    println!(
-                        "the own key remaps are gone (journal entry {}){}",
-                        e["id"],
-                        if has_disp {
-                            ""
-                        } else {
-                            "; no X display here: sign in again for a clean keyboard"
+                    let tail = match apply::x_reload_error(&e) {
+                        Some(why) => format!(
+                            "; the X display could not be reached ({why}): sign in again for a clean keyboard"
+                        ),
+                        None if !has_disp => {
+                            "; no X display here: sign in again for a clean keyboard".to_string()
                         }
-                    );
+                        None => String::new(),
+                    };
+                    println!("the own key remaps are gone (journal entry {}){tail}", e["id"]);
                     0
                 }
                 Err(apply::ApplyError::Permission(why)) => {
@@ -438,7 +503,7 @@ fn dispatch(args: &[String]) -> i32 {
         println!("{APP} {VERSION}");
         return 0;
     }
-    if has_flag(args, "--list") || (has_flag(args, "--json") && !has_flag(args, "--changes")) {
+    if lists_bindings(args) {
         let r = readers::collect();
         let bs = match filter_bindings(&r, args) {
             Ok(v) => v,

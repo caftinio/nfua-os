@@ -132,17 +132,20 @@ pub fn new_id() -> String {
 // Automation / read-only gate
 // ---------------------------------------------------------------------------
 
-const AUTOMATION_PREFIXES: &[&str] = &["CLAUDE", "ANTIGRAVITY", "AGY"];
 const MAX_PROC_DEPTH: usize = 64;
 
+/// Agent-session or tool-family key in any letter case (hashed prefixes, see `agent_gate`).
 fn is_automation_var(key: &str) -> bool {
     let up = key.to_ascii_uppercase();
-    AUTOMATION_PREFIXES.iter().any(|p| up.starts_with(p))
+    nfua_common_rs::agent_gate::is_agent_env_key(up.as_bytes())
+        || nfua_common_rs::agent_gate::is_family_env_key(up.as_bytes())
 }
 
 pub fn gate_reason() -> Option<String> {
     for (k, v) in env::vars() {
-        if !v.is_empty() && is_automation_var(&k) {
+        if (!v.is_empty() && is_automation_var(&k))
+            || nfua_common_rs::agent_gate::is_agent_env_pair(k.as_bytes(), v.as_bytes())
+        {
             return Some(
                 i18n::tr("Started from an automation session: Sticky Notes only reads here. To write notes, open Sticky Notes yourself.").to_owned(),
             );
@@ -215,7 +218,9 @@ fn peer_gate_in_proc(pid: u32, proc_root: &Path) -> Option<String> {
                     if let Some(eq) = entry.iter().position(|&b| b == b'=') {
                         let k = String::from_utf8_lossy(&entry[..eq]);
                         let v = &entry[eq + 1..];
-                        if !v.is_empty() && is_automation_var(&k) {
+                        if (!v.is_empty() && is_automation_var(&k))
+                            || nfua_common_rs::agent_gate::is_agent_env_pair(&entry[..eq], v)
+                        {
                             return Some(
                                 i18n::tr("Started from an automation session: Sticky Notes only reads here. To write notes, open Sticky Notes yourself.").to_owned(),
                             );

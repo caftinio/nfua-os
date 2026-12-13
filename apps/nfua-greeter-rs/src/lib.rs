@@ -14,7 +14,7 @@
 
 mod artwork;
 mod conf;
-mod ldm;
+pub mod ldm;
 mod render;
 mod xkb;
 
@@ -22,7 +22,7 @@ use std::env;
 use std::fs;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use nfua_common_rs::cli::{self, KeySpec, KeyTable};
@@ -46,7 +46,8 @@ use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 use crate::conf::{GreeterConfig, GreeterTheme, ScaleSetting};
 use crate::ldm::{
-    GreeterBackend, LdmEvent, MockBackend, PowerAction, RealLightDmBackend, SecretBuf,
+    GreeterBackend, LdmEvent, MockBackend, NfuaDmBackend, PowerAction, RealLightDmBackend,
+    SecretBuf,
 };
 use crate::render::{
     phrase_for, BandPresenter, GreeterAssets, GreeterModel, GreeterPhrase, OpenMenu, ViewState,
@@ -76,12 +77,45 @@ const XK_MENU: u32 = 0xff67;
 const XK_ISO_LEVEL3_SHIFT: u32 = 0xfe03;
 
 static STOP: AtomicBool = AtomicBool::new(false);
+/// Write end of the signal self-pipe: a signal wakes the main `poll()` at once (no timed polling).
+static SIG_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn on_sig(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
+    let fd = SIG_WAKE_FD.load(Ordering::SeqCst);
+    if fd >= 0 {
+        let b = 1u8;
+        // SAFETY: `write(2)` is async-signal-safe; the pipe is non-blocking.
+        unsafe {
+            let _ = libc::write(fd, (&b as *const u8).cast::<libc::c_void>(), 1);
+        }
+    }
 }
 
-/// Overwrite a plain-text password copy with zeros before its memory is freed.
+/// Non-blocking CLOEXEC self-pipe for signal wake-ups: `(read_fd, write_fd)`.
+fn signal_wake_pipe() -> Option<(i32, i32)> {
+    let mut fds = [-1 as libc::c_int; 2];
+    // SAFETY: `pipe2` writes two descriptors into the provided 2-element array.
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+    (rc == 0).then_some((fds[0], fds[1]))
+}
+
+/// Point libXcursor at the configured theme / size before any cursor is loaded.
+/// `cursor-size` is in logical pixels, so it follows the HiDPI scale.
+fn apply_cursor_env(cfg: &GreeterConfig, scale: f32) {
+    if !cfg.cursor_theme.trim().is_empty() {
+        env::set_var("XCURSOR_THEME", cfg.cursor_theme.trim());
+    }
+    match cfg.cursor_size {
+        conf::CursorSizeSetting::Fixed(px) => {
+            let phys = ((px as f32) * scale.max(1.0)).round().clamp(16.0, 256.0) as u32;
+            env::set_var("XCURSOR_SIZE", phys.to_string());
+        }
+        conf::CursorSizeSetting::Auto => env::remove_var("XCURSOR_SIZE"),
+    }
+}
+
+/// Overwrite a plain-text password copy (including spare capacity) with zeros before freeing.
 fn zeroize_string(s: String) {
     let mut bytes = s.into_bytes();
     for b in bytes.iter_mut() {
@@ -89,7 +123,11 @@ fn zeroize_string(s: String) {
         // being optimized away as a dead store.
         unsafe { std::ptr::write_volatile(b, 0) };
     }
+    for slot in bytes.spare_capacity_mut() {
+        unsafe { std::ptr::write_volatile(slot.as_mut_ptr(), 0) };
+    }
     std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    bytes.clear();
 }
 
 fn log_msg(msg: &str) {
@@ -176,6 +214,12 @@ struct Controller<B: GreeterBackend> {
     should_exit_ok: bool,
     ui_state_path: Option<PathBuf>,
     last_state_json: String,
+    /// The display-manager link is gone: the greeter must wipe and exit.
+    disconnected: bool,
+    /// The current attempt was started by the autologin timer (failures get their own text).
+    autologin_attempt: bool,
+    /// When the view entered `Busy` (drives the stuck-PAM watchdog).
+    busy_since: Option<Instant>,
 }
 
 impl<B: GreeterBackend> Controller<B> {
@@ -198,6 +242,9 @@ impl<B: GreeterBackend> Controller<B> {
             should_exit_ok: false,
             ui_state_path,
             last_state_json: String::new(),
+            disconnected: false,
+            autologin_attempt: false,
+            busy_since: None,
         }
     }
 
@@ -352,12 +399,14 @@ impl<B: GreeterBackend> Controller<B> {
             let _ = self.backend.cancel_authentication();
         }
         let user = self.selected_user_name();
+        self.autologin_attempt = false;
         match self.backend.authenticate(user.as_deref()) {
             Ok(()) => {
                 self.in_signin_auth = true;
             }
             Err(e) => {
-                self.show_notice(&format!("Couldn't start signing in.\n{e}"));
+                let head = phrase_for(&self.model.locale_code, GreeterPhrase::CantStartSignin);
+                self.show_notice(&format!("{head}\n{e}"));
             }
         }
     }
@@ -376,7 +425,11 @@ impl<B: GreeterBackend> Controller<B> {
         self.model.open_menu = OpenMenu::None;
     }
 
+    /// Disarm the autologin timer. The IPC round trip happens once, never per key press.
     fn cancel_autologin(&mut self) {
+        if self.autologin_cancelled {
+            return;
+        }
         self.autologin_cancelled = true;
         if self.backend.hints().autologin_timeout > 0 {
             self.backend.cancel_autologin();
@@ -439,7 +492,8 @@ impl<B: GreeterBackend> Controller<B> {
         self.wipe_secret();
         self.model.text.clear();
         if let Err(e) = res {
-            self.show_notice(&format!("Couldn't sign in.\n{e}"));
+            let head = phrase_for(&self.model.locale_code, GreeterPhrase::CantSignIn);
+            self.show_notice(&format!("{head}\n{e}"));
         }
     }
 
@@ -535,7 +589,8 @@ impl<B: GreeterBackend> Controller<B> {
         let sess = self.selected_session_key(user);
         if let Err(e) = self.backend.start_session(sess.as_deref()) {
             self.starting = false;
-            self.show_notice(&format!("Couldn't start the session.\n{e}"));
+            let head = phrase_for(&self.model.locale_code, GreeterPhrase::CantStartSession);
+            self.show_notice(&format!("{head}\n{e}"));
             return;
         }
         if !self.preview_mode {
@@ -549,7 +604,7 @@ impl<B: GreeterBackend> Controller<B> {
         }
     }
 
-    fn open_sessions_text(&self, verb: &str) -> String {
+    fn open_sessions_text(&self, action: PowerAction) -> String {
         let names: Vec<String> = self
             .model
             .users
@@ -563,20 +618,7 @@ impl<B: GreeterBackend> Controller<B> {
                 }
             })
             .collect();
-        if names.is_empty() {
-            format!("A session is still open on this PC.\nSign it out first, or {verb} from its desktop.")
-        } else if names.len() == 1 {
-            format!(
-                "{} is still signed in to this PC.\nSign out of {} first, or {verb} from its desktop.",
-                names[0], names[0]
-            )
-        } else {
-            let last = names.last().cloned().unwrap_or_default();
-            let head = names[..names.len() - 1].join(", ");
-            format!(
-                "{head} and {last} are still signed in to this PC.\nSign out of them first, or {verb} from their desktops."
-            )
-        }
+        render::open_sessions_text(&self.model.locale_code, &names, action)
     }
 
     fn do_power(&mut self, action: PowerAction) {
@@ -602,11 +644,12 @@ impl<B: GreeterBackend> Controller<B> {
             Err(e) => {
                 self.model.state = ViewState::Signin;
                 let why = if e.auth_refused {
-                    self.open_sessions_text(action.verb())
+                    self.open_sessions_text(action)
                 } else {
                     e.message
                 };
-                self.show_notice(&format!("Couldn't {}.\n{why}", action.verb()));
+                let head = render::power_failed_text(&self.model.locale_code, action);
+                self.show_notice(&format!("{head}\n{why}"));
             }
         }
     }
@@ -663,7 +706,17 @@ impl<B: GreeterBackend> Controller<B> {
                 }
                 LdmEvent::AuthComplete => {
                     self.in_signin_auth = false;
-                    if self.backend.is_authenticated() {
+                    let was_autologin = std::mem::take(&mut self.autologin_attempt);
+                    if !self.backend.is_authenticated() && was_autologin {
+                        // Nobody typed a password: never claim it was wrong.
+                        self.wipe_secret();
+                        self.model.text.clear();
+                        self.said_before.clear();
+                        self.model.message.clear();
+                        let msg =
+                            phrase_for(&self.model.locale_code, GreeterPhrase::AutologinFailed);
+                        self.show_notice(msg);
+                    } else if self.backend.is_authenticated() {
                         let user = self.backend.authentication_user();
                         self.model.state = ViewState::Welcome;
                         self.pending_session_user =
@@ -674,7 +727,7 @@ impl<B: GreeterBackend> Controller<B> {
                         let default_msg = if self.model.sel >= 0 {
                             phrase_for(&self.model.locale_code, GreeterPhrase::WrongPassword)
                         } else {
-                            "The user name or password is incorrect. Try again."
+                            phrase_for(&self.model.locale_code, GreeterPhrase::WrongNameOrPassword)
                         };
                         let msg = if !self.model.message.is_empty() {
                             self.model.message.clone()
@@ -703,7 +756,10 @@ impl<B: GreeterBackend> Controller<B> {
                         && !self.starting
                         && self.model.state == ViewState::Lock
                     {
-                        let _ = self.backend.authenticate_autologin();
+                        self.autologin_attempt = true;
+                        if self.backend.authenticate_autologin().is_err() {
+                            self.autologin_attempt = false;
+                        }
                     }
                 }
                 LdmEvent::Idle | LdmEvent::Reset => {
@@ -719,6 +775,15 @@ impl<B: GreeterBackend> Controller<B> {
                     self.load_users_and_sessions(&hints);
                     self.refresh_power_items();
                 }
+                LdmEvent::Disconnected => {
+                    if !self.preview_mode {
+                        log_msg("display manager closed the connection; exiting");
+                    }
+                    self.wipe_secret();
+                    self.model.text.clear();
+                    self.pending_session_user = None;
+                    self.disconnected = true;
+                }
             }
         }
         if let Some((ref user, when)) = self.pending_session_user {
@@ -732,9 +797,42 @@ impl<B: GreeterBackend> Controller<B> {
         dirty
     }
 
-    /// Earliest controller deadline: the delayed session start or the idle return to the clock.
+    /// Escape while `Busy`: back out of a sign-in stuck waiting on PAM (sends CancelAuth).
+    fn cancel_busy(&mut self) -> bool {
+        if self.model.state != ViewState::Busy || self.starting {
+            return false;
+        }
+        self.back_to_clock();
+        self.touch();
+        true
+    }
+
+    /// Track how long the view has sat in `Busy`; a PAM module that never answers (offline
+    /// directory, fingerprint reader) must not trap the user. Returns true when it fired.
+    fn busy_watchdog(&mut self) -> bool {
+        if self.model.state != ViewState::Busy {
+            self.busy_since = None;
+            return false;
+        }
+        let since = *self.busy_since.get_or_insert_with(Instant::now);
+        if since.elapsed() < BUSY_WATCHDOG {
+            return false;
+        }
+        self.busy_since = None;
+        self.cancel_auth();
+        let msg = phrase_for(&self.model.locale_code, GreeterPhrase::SigninTimedOut);
+        self.show_notice(msg);
+        true
+    }
+
+    /// Earliest controller deadline: the delayed session start, the Busy watchdog, or the idle
+    /// return to the clock.
     fn next_deadline(&self, idle_timeout_live: bool) -> Option<Instant> {
         let mut dl = self.pending_session_user.as_ref().map(|(_, when)| *when);
+        if let Some(since) = self.busy_since {
+            let wd = since + BUSY_WATCHDOG;
+            dl = Some(dl.map_or(wd, |d| d.min(wd)));
+        }
         if idle_timeout_live
             && matches!(
                 self.model.state,
@@ -822,6 +920,9 @@ impl<B: GreeterBackend> Controller<B> {
             return self.sync_xkb(xkb_h);
         }
 
+        if base_ks == XK_ESCAPE && self.cancel_busy() {
+            return true;
+        }
         if matches!(
             self.model.state,
             ViewState::Busy | ViewState::Welcome | ViewState::Bye
@@ -833,11 +934,21 @@ impl<B: GreeterBackend> Controller<B> {
         let effective_caps = caps_mod || self.model.caps;
         let level3 = xkb_h.is_some_and(|xh| u16::from(state) & xh.level3_mask() != 0);
         let char_ks = xkb_h
-            .map(|xh| xh.keysym_for(keycode, self.model.layout_index, shift, effective_caps, level3))
+            .map(|xh| {
+                let mods = u16::from(state);
+                xh.keysym_for(keycode, self.model.layout_index, mods, shift, effective_caps, level3)
+            })
             .filter(|&k| k != 0)
             .unwrap_or_else(|| pkeys.shifted_keysym(keycode, shift || effective_caps));
         let typed = xkb::keysym_to_char(char_ks);
         let ctrl_only = ctrl && !alt;
+        // A keypad key acts as what XKB resolved it to: the decimal key types '.' while NumLock
+        // is on and deletes (KP_Delete) while it is off.
+        let key_ks = if xkb::is_keypad_keysym(base_ks) && xkb::is_keypad_keysym(char_ks) {
+            char_ks
+        } else {
+            base_ks
+        };
 
         if self.model.state == ViewState::Lock {
             self.lift(false);
@@ -852,7 +963,7 @@ impl<B: GreeterBackend> Controller<B> {
         self.touch();
 
         if self.model.open_menu == OpenMenu::Language {
-            match base_ks {
+            match key_ks {
                 XK_ESCAPE => {
                     self.model.open_menu = OpenMenu::None;
                     self.model.lang_filter.clear();
@@ -921,14 +1032,14 @@ impl<B: GreeterBackend> Controller<B> {
         }
 
         if matches!(self.model.state, ViewState::Wrong | ViewState::Notice) {
-            if matches!(base_ks, XK_RETURN | XK_KP_ENTER | XK_ESCAPE | XK_SPACE) {
+            if matches!(key_ks, XK_RETURN | XK_KP_ENTER | XK_ESCAPE | XK_SPACE) {
                 self.ok();
                 return true;
             }
             return false;
         }
 
-        match base_ks {
+        match key_ks {
             XK_ESCAPE => {
                 self.back_to_clock();
                 true
@@ -1423,7 +1534,8 @@ impl SecondaryCurtain {
                     | EventMask::ENTER_WINDOW
                     | EventMask::POINTER_MOTION
                     | EventMask::BUTTON_PRESS
-                    | EventMask::KEY_PRESS,
+                    | EventMask::KEY_PRESS
+                    | EventMask::KEY_RELEASE,
             );
         conn.create_window(
             depth,
@@ -1514,11 +1626,12 @@ impl SecondaryCurtain {
     }
 }
 
+/// Scale for a window on `target` (`None` = no RandR geometry known), clamped to `win_h`.
 fn resolve_scale_for_outputs(
     cfg: &GreeterConfig,
     conn: &RustConnection,
     screen_num: usize,
-    outs: &[ScreenOutput],
+    target: Option<&ScreenOutput>,
     win_h: u32,
 ) -> f32 {
     let mut s = if env::var_os("NFUA_SCALE_FACTOR").is_some()
@@ -1530,10 +1643,9 @@ fn resolve_scale_for_outputs(
         match cfg.scale {
             ScaleSetting::Fixed(v) => v,
             ScaleSetting::Auto => {
-                if !outs.is_empty() {
-                    xkb::fit_outputs(outs)
-                } else {
-                    detect_scale_strict(Some(conn), screen_num)
+                match target {
+                    Some(o) => xkb::fit_output(o),
+                    None => detect_scale_strict(Some(conn), screen_num),
                 }
             }
         }
@@ -1548,6 +1660,20 @@ fn resolve_scale_for_outputs(
     s.clamp(1.0, 4.0)
 }
 
+/// Disable core dumps and same-UID ptrace/memory inspection when running as the real greeter.
+fn harden_process_memory() {
+    // SAFETY: `setrlimit(RLIMIT_CORE, {0, 0})` and `prctl(PR_SET_DUMPABLE, 0)` are process-wide
+    // hardening syscalls with no pointer aliasing hazards.
+    unsafe {
+        let rl = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let _ = libc::setrlimit(libc::RLIMIT_CORE, &rl);
+        let _ = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+    }
+}
+
 fn run_with_backend<B: GreeterBackend>(
     backend: B,
     mut cfg: GreeterConfig,
@@ -1555,7 +1681,14 @@ fn run_with_backend<B: GreeterBackend>(
     setup_extra: impl FnOnce(&mut Controller<B>),
 ) -> i32 {
     let t0 = Instant::now();
+    if !opts.preview && opts.demo.is_none() {
+        harden_process_memory();
+    }
     shm_surface::configure_glibc_allocator();
+    let sig_pipe = signal_wake_pipe();
+    if let Some((_, wfd)) = sig_pipe {
+        SIG_WAKE_FD.store(wfd, Ordering::SeqCst);
+    }
     unsafe {
         libc::signal(libc::SIGTERM, on_sig as *const () as usize as libc::sighandler_t);
         libc::signal(libc::SIGINT, on_sig as *const () as usize as libc::sighandler_t);
@@ -1578,7 +1711,7 @@ fn run_with_backend<B: GreeterBackend>(
     let depth = screen.root_depth;
     let visual = screen.root_visual;
 
-    let outs = xkb::query_outputs(&conn, screen_num);
+    let mut outs = xkb::query_outputs(&conn, screen_num);
     let mut active_idx = xkb::pick_primary_index(&outs).unwrap_or(0);
     let primary = outs.get(active_idx);
     let (scr_x, scr_y, scr_w, scr_h, scr_name) = match primary {
@@ -1597,16 +1730,26 @@ fn run_with_backend<B: GreeterBackend>(
     } else {
         (scr_x, scr_y, scr_w, scr_h, true)
     };
-    let scale = resolve_scale_for_outputs(&cfg, &conn, screen_num, &outs, win_h);
+    let scale = resolve_scale_for_outputs(&cfg, &conn, screen_num, primary, win_h);
 
-    let xkb_h = XkbHandle::open();
-    if cfg.numlock && !opts.preview && opts.demo.is_none() {
+    let mut xkb_h = XkbHandle::open();
+    if let Some(ref mut xh) = xkb_h {
+        xh.set_numlock_vmod(xkb::numlock_vmod_mask(&conn));
+    }
+    // NumLock on at start (`numlock=` in the greeter conf, default true), and again for a
+    // keyboard attached to the core keyboard below (it starts with NumLock off). Keymap
+    // reloads, switching between attached keyboards and layout switches keep the lock state,
+    // so a NumLock the user turned off stays off.
+    let want_numlock = cfg.numlock && !opts.preview && opts.demo.is_none();
+    if want_numlock {
         if let Some(ref xh) = xkb_h {
-            let _ = xh.enable_numlock();
+            if !xh.enable_numlock() {
+                log_msg("numlock: XkbLockModifiers failed");
+            }
         }
     }
 
-    let pkeys = PhysicalKeys::from_connection(&conn);
+    let mut pkeys = PhysicalKeys::from_connection(&conn);
     let mut text = match TextEngine::new(None) {
         Some(t) => t,
         None => {
@@ -1743,7 +1886,13 @@ fn run_with_backend<B: GreeterBackend>(
         );
     }
 
+    apply_cursor_env(&ctl.model.cfg, scale);
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
+    let live_screen = !opts.preview && opts.size_override.is_none();
+    if live_screen {
+        // A bare greeter X server would otherwise show its built-in "X" until the first motion.
+        cursors.set_root_arrow(&conn);
+    }
     let mut presenter = match BandPresenter::new(&conn, win, depth, win_w, win_h) {
         Ok(p) => p,
         Err(e) => {
@@ -1757,7 +1906,7 @@ fn run_with_backend<B: GreeterBackend>(
     let mut curtains: Vec<SecondaryCurtain> = Vec::new();
     if opts.size_override.is_none() && outs.len() > 1 {
         for (idx, out) in xkb::secondary_outputs(&outs, active_idx) {
-            let c_scale = resolve_scale_for_outputs(&ctl.model.cfg, &conn, screen_num, &outs, out.h);
+            let c_scale = resolve_scale_for_outputs(&ctl.model.cfg, &conn, screen_num, Some(&out), out.h);
             match SecondaryCurtain::create(
                 &conn,
                 (root, depth, visual),
@@ -1792,8 +1941,12 @@ fn run_with_backend<B: GreeterBackend>(
     if !opts.preview && opts.demo.is_none() {
         write_ready_marker(scale);
         let nl = xkb_h.as_ref().and_then(|xh| xh.numlock_on()).unwrap_or(false);
+        let nl_mask = xkb_h.as_ref().map_or_else(String::new, |xh| {
+            let from = if xh.numlock_from_vmod() { "NumLock vmod" } else { "fallback" };
+            format!(" (mask 0x{:02x} from {from})", xh.numlock_mask())
+        });
         log_msg(&format!(
-            "ready in {open_ms:.1} ms (screen {scr_name} {win_w}x{win_h}, scale {scale}, outputs {}, numlock {nl}, layouts {})",
+            "ready in {open_ms:.1} ms (screen {scr_name} {win_w}x{win_h}, scale {scale}, outputs {}, numlock {nl}{nl_mask}, layouts {})",
             outs.len(),
             ctl.model.layout_codes.join(",")
         ));
@@ -1841,24 +1994,53 @@ fn run_with_backend<B: GreeterBackend>(
     let xfd = conn.stream().as_raw_fd();
     // Caps Lock / layout changes arrive as XKB StateNotify; poll XkbGetState only without them.
     let xkb_events = if opts.preview { None } else { xkb::enable_xkb_state_events(&conn) };
+    // XI2 HierarchyChanged: a keyboard attached to the core keyboard gets NumLock locked on.
+    let core_kbd = if want_numlock { xkb::watch_keyboard_attach(&conn, root) } else { None };
     let mut last_minute = current_minute_key();
     let mut last_kbd_poll = Instant::now();
-    let mut last_ptr_poll = Instant::now();
     let mut running = true;
+    // Set when the X server connection is gone: the greeter wipes its secrets and exits.
+    let mut x_dead = false;
     // An event x11rb buffered while waiting for a reply: `poll()` on the socket can't see it.
     let mut carried_event: Option<Event> = None;
+    // Monitor hot-plug / mode changes (a 4K panel waking from DPMS after the greeter started).
+    if live_screen {
+        use x11rb::protocol::randr::{ConnectionExt as _, NotifyMask};
+        let _ = conn.randr_select_input(
+            root,
+            NotifyMask::SCREEN_CHANGE | NotifyMask::CRTC_CHANGE | NotifyMask::OUTPUT_CHANGE,
+        );
+    }
 
-    while running && !STOP.load(Ordering::SeqCst) {
+    while running && !x_dead && !STOP.load(Ordering::SeqCst) {
         let mut need_redraw = false;
         let mut last_motion: Option<(i32, i32)> = None;
         let mut switch_output: Option<usize> = None;
         let mut xkb_state_changed = false;
+        // A keymap change arrived: both key maps are re-read before the next key event.
+        let mut keymap_stale = false;
+        let mut keyboard_attached = false;
+        let mut outputs_changed = false;
+        // Typing that only changed the input row (dots / text / caret / selection).
+        let mut input_dirty = false;
 
-        while let Some(ev) = carried_event
-            .take()
-            .or_else(|| conn.poll_for_event().ok().flatten())
-        {
+        loop {
+            let ev = match carried_event.take() {
+                Some(ev) => ev,
+                None => match conn.poll_for_event() {
+                    Ok(Some(ev)) => ev,
+                    Ok(None) => break,
+                    Err(e) => {
+                        log_msg(&format!("X server connection lost: {e}"));
+                        x_dead = true;
+                        break;
+                    }
+                },
+            };
             match ev {
+                Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => {
+                    outputs_changed = true;
+                }
                 Event::Expose(ex) => {
                     if ex.window == win {
                         // Instant 0.05ms VRAM repaint from back_pix (zero re-render, zero flicker)
@@ -1892,6 +2074,8 @@ fn run_with_backend<B: GreeterBackend>(
                     }
                 }
                 Event::MotionNotify(mn) => {
+                    // Moving the mouse is activity: it holds off the idle return to the clock.
+                    ctl.touch();
                     if mn.event == win {
                         // Coalesce high-rate mouse motion bursts
                         last_motion = Some((mn.event_x as i32, mn.event_y as i32));
@@ -1933,16 +2117,26 @@ fn run_with_backend<B: GreeterBackend>(
                             need_redraw = true;
                         } else {
                             ctl.touch();
-                            let h = ctl.model.hit(bp.event_x as i32, bp.event_y as i32);
-                            if ctl.model.pressed != h {
-                                ctl.model.pressed = h;
+                            let (bx, by) = (bp.event_x as i32, bp.event_y as i32);
+                            if ctl.model.open_menu == OpenMenu::Language && ctl.model.lang_sb_press(bx, by) {
+                                ctl.model.pressed = None;
                                 need_redraw = true;
+                            } else {
+                                let h = ctl.model.hit(bx, by);
+                                if ctl.model.pressed != h {
+                                    ctl.model.pressed = h;
+                                    need_redraw = true;
+                                }
                             }
                         }
                     }
                 }
                 Event::ButtonRelease(br) => {
                     if br.event == win && br.detail == 1 && ctl.model.state != ViewState::Lock {
+                        if ctl.model.lang_sb_release() {
+                            need_redraw = true;
+                            continue;
+                        }
                         let h = ctl.model.hit(br.event_x as i32, br.event_y as i32);
                         let pressed = ctl.model.pressed.take();
                         if let (Some(p), Some(hit_name)) = (pressed, h.as_deref()) {
@@ -1956,11 +2150,22 @@ fn run_with_backend<B: GreeterBackend>(
                     }
                 }
                 Event::KeyPress(kp) => {
+                    if std::mem::take(&mut keymap_stale) {
+                        refresh_keymaps(&conn, &mut pkeys, &mut xkb_h);
+                    }
+                    let before = ctl.model.layout_signature();
                     if ctl.on_key_press(kp.detail, kp.state, &pkeys, xkb_h.as_ref()) {
-                        need_redraw = true;
+                        if ctl.model.layout_signature() == before {
+                            input_dirty = true;
+                        } else {
+                            need_redraw = true;
+                        }
                     }
                 }
                 Event::KeyRelease(kr) => {
+                    if std::mem::take(&mut keymap_stale) {
+                        refresh_keymaps(&conn, &mut pkeys, &mut xkb_h);
+                    }
                     if ctl.on_key_release(kr.detail, &pkeys, xkb_h.as_ref()) {
                         need_redraw = true;
                     }
@@ -1970,24 +2175,114 @@ fn run_with_backend<B: GreeterBackend>(
                 {
                     xkb_state_changed = true;
                 }
+                Event::Unknown(ref raw)
+                    if xkb_events.is_some_and(|first| {
+                        nfua_common_rs::xkb::is_xkb_keymap_change(raw, first)
+                    }) =>
+                {
+                    keymap_stale = true;
+                    xkb_state_changed = true;
+                }
+                // x11rb parses XKB events itself once its `xkb` feature is on.
+                Event::XkbStateNotify(_) if xkb_events.is_some() => {
+                    xkb_state_changed = true;
+                }
+                Event::XkbMapNotify(_) | Event::XkbNewKeyboardNotify(_) if xkb_events.is_some() => {
+                    keymap_stale = true;
+                    xkb_state_changed = true;
+                }
+                Event::XinputHierarchy(ref h)
+                    if core_kbd.is_some_and(|kbd| xkb::is_keyboard_attach(h, kbd)) =>
+                {
+                    keyboard_attached = true;
+                }
                 _ => {}
             }
         }
 
-        // Also poll root pointer position periodically when multiple outputs exist so monitor
-        // transitions are never missed even if an EnterNotify was coalesced or grabbed.
-        if opts.size_override.is_none()
-            && outs.len() > 1
-            && switch_output.is_none()
-            && last_ptr_poll.elapsed() >= Duration::from_millis(120)
-        {
-            last_ptr_poll = Instant::now();
-            if let Ok(Ok(qp)) = conn.query_pointer(root).map(|c| c.reply()) {
-                if let Some(ptr_idx) = xkb::output_index_at(&outs, qp.root_x as i32, qp.root_y as i32) {
-                    if ptr_idx != active_idx {
-                        switch_output = Some(ptr_idx);
+        if x_dead {
+            break;
+        }
+
+        // Outputs were added, removed or re-moded: rebuild every window for the new layout.
+        if outputs_changed && live_screen {
+            let fresh = xkb::query_outputs(&conn, screen_num);
+            if fresh != outs {
+                let keep_name = outs.get(active_idx).map(|o| o.name.clone());
+                let new_active = keep_name
+                    .and_then(|n| fresh.iter().position(|o| o.name == n))
+                    .or_else(|| xkb::pick_primary_index(&fresh))
+                    .unwrap_or(0);
+                for c in curtains.drain(..) {
+                    c.release(&conn);
+                }
+                outs = fresh;
+                active_idx = new_active.min(outs.len().saturating_sub(1));
+                if let Some(target) = outs.get(active_idx).cloned() {
+                    let new_scale = resolve_scale_for_outputs(
+                        &ctl.model.cfg,
+                        &conn,
+                        screen_num,
+                        Some(&target),
+                        target.h,
+                    );
+                    let (tw, th) = (target.w.max(1), target.h.max(1));
+                    let size_changed = ctl.model.width != tw || ctl.model.height != th;
+                    let scale_changed = (ctl.model.scale - new_scale).abs() > f32::EPSILON;
+                    ctl.model.width = tw;
+                    ctl.model.height = th;
+                    ctl.model.scale = new_scale;
+                    ctl.model.open_menu = OpenMenu::None;
+                    ctl.model.hover = None;
+                    ctl.model.pressed = None;
+                    let _ = conn.configure_window(
+                        win,
+                        &ConfigureWindowAux::new()
+                            .x(target.x)
+                            .y(target.y)
+                            .width(tw)
+                            .height(th)
+                            .stack_mode(StackMode::ABOVE),
+                    );
+                    if size_changed || scale_changed {
+                        assets =
+                            GreeterAssets::build(tw, th, new_scale, &ctl.model.cfg, &ctl.model.theme);
+                        let _ = presenter.resize(&conn, win, tw, th);
+                    }
+                    if scale_changed {
+                        cursors.release(&conn);
+                        apply_cursor_env(&ctl.model.cfg, new_scale);
+                        cursors = CursorManager::new(&conn, screen_num, new_scale);
+                        cursors.set_root_arrow(&conn);
                     }
                 }
+                if outs.len() > 1 {
+                    for (idx, out) in xkb::secondary_outputs(&outs, active_idx) {
+                        let c_scale = resolve_scale_for_outputs(
+                            &ctl.model.cfg,
+                            &conn,
+                            screen_num,
+                            Some(&out),
+                            out.h,
+                        );
+                        match SecondaryCurtain::create(
+                            &conn,
+                            (root, depth, visual),
+                            idx,
+                            out,
+                            c_scale,
+                            &ctl.model.cfg,
+                            &ctl.model.theme,
+                            (ctl.model.high_contrast, frameless),
+                        ) {
+                            Ok(c) => curtains.push(c),
+                            Err(e) => log_msg(&format!("secondary curtain init failed: {e}")),
+                        }
+                    }
+                }
+                let _ = conn.set_input_focus(InputFocus::POINTER_ROOT, win, x11rb::CURRENT_TIME);
+                switch_output = None;
+                need_redraw = true;
             }
         }
 
@@ -2000,7 +2295,7 @@ fn run_with_backend<B: GreeterBackend>(
                 active_idx = new_idx;
                 let size_changed = ctl.model.width != target.w || ctl.model.height != target.h;
                 let new_scale =
-                    resolve_scale_for_outputs(&ctl.model.cfg, &conn, screen_num, &outs, target.h);
+                    resolve_scale_for_outputs(&ctl.model.cfg, &conn, screen_num, Some(&target), target.h);
                 ctl.model.width = target.w.max(1);
                 ctl.model.height = target.h.max(1);
                 ctl.model.scale = new_scale;
@@ -2032,7 +2327,7 @@ fn run_with_backend<B: GreeterBackend>(
                         &ctl.model.cfg,
                         &conn,
                         screen_num,
-                        &outs,
+                        Some(&old_out),
                         old_out.h,
                     );
                     curtain.move_to(
@@ -2067,24 +2362,31 @@ fn run_with_backend<B: GreeterBackend>(
         // Process coalesced pointer motion + HiDPI CursorManager
         if let Some((mx, my)) = last_motion {
             if ctl.model.slide > 0.0 {
-                let h = ctl.model.hit(mx, my);
-                if h != ctl.model.hover {
-                    ctl.model.hover = h.clone();
-                    need_redraw = true;
-                }
-                let kind = if ctl.model.in_text_field(mx, my) {
-                    CursorKind::Text
-                } else if h.is_some()
-                    && !matches!(
-                        h.as_deref(),
-                        Some("menu" | "lmenu" | "langmenu" | "smenu" | "amenu")
-                    )
-                {
-                    CursorKind::Pointer
+                if ctl.model.lang_sb_drag.is_some() {
+                    if ctl.model.lang_sb_drag(my) {
+                        need_redraw = true;
+                    }
+                    cursors.set(&conn, win, CursorKind::Pointer);
                 } else {
-                    CursorKind::Arrow
-                };
-                cursors.set(&conn, win, kind);
+                    let h = ctl.model.hit(mx, my);
+                    if h != ctl.model.hover {
+                        ctl.model.hover = h.clone();
+                        need_redraw = true;
+                    }
+                    let kind = if ctl.model.in_text_field(mx, my) {
+                        CursorKind::Text
+                    } else if h.is_some()
+                        && !matches!(
+                            h.as_deref(),
+                            Some("menu" | "lmenu" | "langmenu" | "smenu" | "amenu")
+                        )
+                    {
+                        CursorKind::Pointer
+                    } else {
+                        CursorKind::Arrow
+                    };
+                    cursors.set(&conn, win, kind);
+                }
             } else {
                 cursors.set(&conn, win, CursorKind::Arrow);
             }
@@ -2096,6 +2398,13 @@ fn run_with_backend<B: GreeterBackend>(
         }
         if ctl.should_exit_ok {
             break;
+        }
+        if ctl.disconnected || ctl.backend.disconnected() {
+            ctl.disconnected = true;
+            break;
+        }
+        if ctl.busy_watchdog() {
+            need_redraw = true;
         }
 
         // Step slide animation (~120 Hz smooth curtain)
@@ -2110,6 +2419,18 @@ fn run_with_backend<B: GreeterBackend>(
             && last_kbd_poll.elapsed() >= Duration::from_millis(KBD_POLL_MS);
         if kbd_poll_due {
             last_kbd_poll = Instant::now();
+        }
+        if keymap_stale {
+            refresh_keymaps(&conn, &mut pkeys, &mut xkb_h);
+        }
+        // A newly attached keyboard starts with NumLock off: lock it on like at start.
+        if keyboard_attached {
+            if let Some(ref xh) = xkb_h {
+                if !xh.enable_numlock() {
+                    log_msg("numlock: XkbLockModifiers failed after keyboard attach");
+                }
+            }
+            xkb_state_changed = true;
         }
         if !opts.preview && (xkb_state_changed || kbd_poll_due) && ctl.sync_xkb(xkb_h.as_ref()) {
             need_redraw = true;
@@ -2136,15 +2457,51 @@ fn run_with_backend<B: GreeterBackend>(
             }
         }
 
-        if need_redraw && running {
-            let _ = presenter.render_and_present(
+        // Typing only touches the input row: repaint that strip, not the whole frame.
+        let strip = if !need_redraw && input_dirty {
+            ctl.model.input_row_span()
+        } else {
+            None
+        };
+        if input_dirty && strip.is_none() {
+            need_redraw = true;
+        }
+        if let (Some(rows), true) = (strip, running) {
+            if let Err(e) = presenter.render_rows_and_present(
                 &conn,
                 win,
                 gc,
                 &mut text,
                 &mut ctl.model,
                 &mut assets,
-            );
+                rows,
+            ) {
+                if conn.sync().is_err() {
+                    log_msg(&format!("X server connection lost while painting: {e}"));
+                    x_dead = true;
+                    break;
+                }
+                log_msg(&format!("paint failed: {e}"));
+            }
+            ctl.dump_state(false);
+        }
+        if need_redraw && running {
+            if let Err(e) = presenter.render_and_present(
+                &conn,
+                win,
+                gc,
+                &mut text,
+                &mut ctl.model,
+                &mut assets,
+            ) {
+                // A dead X server fails the round trip too; anything else is logged and retried.
+                if conn.sync().is_err() {
+                    log_msg(&format!("X server connection lost while painting: {e}"));
+                    x_dead = true;
+                    break;
+                }
+                log_msg(&format!("paint failed: {e}"));
+            }
             ctl.dump_state(false);
         }
 
@@ -2165,11 +2522,19 @@ fn run_with_backend<B: GreeterBackend>(
         if xkb_events.is_none() && !opts.preview {
             deadlines.push(last_kbd_poll + Duration::from_millis(KBD_POLL_MS));
         }
-        if opts.size_override.is_none() && outs.len() > 1 {
-            deadlines.push(last_ptr_poll + Duration::from_millis(PTR_POLL_MS));
+        if let Err(e) = conn.flush() {
+            log_msg(&format!("X server connection lost: {e}"));
+            x_dead = true;
+            break;
         }
-        let _ = conn.flush();
-        carried_event = conn.poll_for_event().ok().flatten();
+        carried_event = match conn.poll_for_event() {
+            Ok(ev) => ev,
+            Err(e) => {
+                log_msg(&format!("X server connection lost: {e}"));
+                x_dead = true;
+                break;
+            }
+        };
         let mut timeout_ms = loop_timeout_ms(
             now,
             &deadlines,
@@ -2184,6 +2549,14 @@ fn run_with_backend<B: GreeterBackend>(
             events: libc::POLLIN,
             revents: 0,
         });
+        if let Some((rfd, _)) = sig_pipe {
+            pfds.push(libc::pollfd {
+                fd: rfd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        let backend_start = pfds.len();
         let n_backend = match backend_poll {
             Some((fds, backend_timeout)) => {
                 timeout_ms = merge_timeout(timeout_ms, backend_timeout);
@@ -2200,12 +2573,30 @@ fn run_with_backend<B: GreeterBackend>(
         unsafe {
             libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
         }
+        // A hung-up X socket stays "ready" forever: treat it as a dead server, never spin.
+        if (pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+            log_msg("X server socket hung up");
+            x_dead = true;
+            break;
+        }
         if n_backend.is_some() {
-            ctl.backend.poll_finish(&mut pfds[1..]);
+            ctl.backend.poll_finish(&mut pfds[backend_start..]);
         }
     }
 
     ctl.wipe_secret();
+    if let Some((rfd, wfd)) = sig_pipe {
+        SIG_WAKE_FD.store(-1, Ordering::SeqCst);
+        // SAFETY: both descriptors were created by `signal_wake_pipe` and are closed once.
+        unsafe {
+            libc::close(rfd);
+            libc::close(wfd);
+        }
+    }
+    if x_dead {
+        // Nothing to release on a dead connection.
+        return EXIT_FAIL;
+    }
     for c in curtains {
         c.release(&conn);
     }
@@ -2215,23 +2606,28 @@ fn run_with_backend<B: GreeterBackend>(
     let _ = conn.destroy_window(win);
     let _ = conn.flush();
 
-    if ctl.should_exit_ok || STOP.load(Ordering::SeqCst) || opts.preview {
+    if ctl.should_exit_ok {
+        EXIT_OK
+    } else if ctl.disconnected {
+        EXIT_FAIL
+    } else if STOP.load(Ordering::SeqCst) || opts.preview {
         EXIT_OK
     } else {
         EXIT_FAIL
     }
 }
 
+/// A sign-in stuck in `Busy` this long is cancelled and reported.
+const BUSY_WATCHDOG: Duration = Duration::from_secs(90);
 /// Fallback XKB state poll period when XKB StateNotify isn't available.
 const KBD_POLL_MS: u64 = 250;
-/// Multi-monitor pointer re-check period (catches EnterNotify lost under a grab).
-const PTR_POLL_MS: u64 = 120;
 /// Poll period when the backend can't expose its file descriptors.
 const FALLBACK_POLL_MS: i32 = 25;
 /// Slide animation frame period (~120 Hz).
 const ANIM_FRAME_MS: i32 = 8;
-/// Safety cap for a single wait (also bounds a signal that lands just before `poll`).
-const MAX_WAIT_MS: i32 = 30_000;
+/// Safety cap for a single wait. Longer than a minute, so on an idle login screen the minute
+/// clock tick is the only wake-up (signals arrive through the self-pipe, not by timeout).
+const MAX_WAIT_MS: i32 = 120_000;
 
 /// `poll()` timeout for one loop pass: 0 with work queued, one frame while animating, otherwise
 /// the time until the earliest deadline (rounded up so the deadline has passed on wake-up).
@@ -2343,7 +2739,8 @@ fn __nfua_orig_main() {
 
     let cfg = GreeterConfig::load(None);
     if args.iter().any(|a| a == "--check") {
-        let (rep, ok) = conf::self_check(&cfg, ldm::probe_liblightdm());
+        let (rep, ok) =
+            conf::self_check_with_dm(&cfg, ldm::probe_liblightdm(), ldm::probe_nfua_dm());
         println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
         std::process::exit(if ok { EXIT_OK } else { EXIT_FAIL });
     }
@@ -2358,7 +2755,7 @@ fn __nfua_orig_main() {
     keys.insert("signin_picture", KeySpec::bool(true, "Blurred picture behind sign-in view"));
     keys.insert("clock_24h", KeySpec::bool(true, "24-hour clock format"));
     keys.insert("show_date", KeySpec::bool(true, "Show date under clock"));
-    keys.insert("smooth_text", KeySpec::bool(true, "Smooth anti-aliased text on login screen"));
+    keys.insert("smooth_text", KeySpec::bool(false, "Smooth anti-aliased text on login screen (off = hard pixels)"));
     keys.insert("show_power", KeySpec::bool(true, "Show power menu button"));
     keys.insert("show_network", KeySpec::bool(false, "Show network indicator"));
     keys.insert("idle_seconds", KeySpec::int(60, 10, 600, "Idle timeout back to clock curtain"));
@@ -2476,12 +2873,28 @@ fn __nfua_orig_main() {
         std::process::exit(code);
     }
 
-    // Real LightDM greeter mode (fail-closed!)
+    // Real display manager greeter mode (fail-closed!):
+    // Prefer native `nfua-dm` over inherited Unix socketpair (`NFUA_DM_FD`),
+    // keeping `RealLightDmBackend` fallback when `LIGHTDM_TO_SERVER_FD` is present.
     if !check_test_guard() {
         std::process::exit(EXIT_GUARD);
     }
+    if env::var_os("NFUA_DM_FD").is_some() {
+        let mut backend = match NfuaDmBackend::from_env() {
+            Ok(b) => b,
+            Err(e) => {
+                log_msg(&format!("failed to initialize nfua-dm backend: {e}"));
+                std::process::exit(EXIT_FAIL);
+            }
+        };
+        backend.set_stop_flag(&STOP);
+        let code = run_with_backend(backend, cfg, &opts, |_| {});
+        std::process::exit(code);
+    }
     if env::var_os("LIGHTDM_TO_SERVER_FD").is_none() || env::var_os("LIGHTDM_FROM_SERVER_FD").is_none() {
-        log_msg("not started by LightDM (missing LIGHTDM_TO_SERVER_FD / LIGHTDM_FROM_SERVER_FD)");
+        log_msg(
+            "not started by a display manager (missing NFUA_DM_FD or LIGHTDM_TO_SERVER_FD / LIGHTDM_FROM_SERVER_FD)",
+        );
         std::process::exit(EXIT_USAGE);
     }
 
@@ -2496,6 +2909,16 @@ fn __nfua_orig_main() {
     std::process::exit(code);
 }
 
+/// Re-read the core key map (shortcut keys) and reopen the Xlib XKB handle (its keymap cache
+/// and the `NumLock` virtual modifier) after a keymap change.
+fn refresh_keymaps(conn: &RustConnection, pkeys: &mut PhysicalKeys, xkb_h: &mut Option<XkbHandle>) {
+    *pkeys = PhysicalKeys::from_connection(conn);
+    if let Some(mut xh) = XkbHandle::open() {
+        xh.set_numlock_vmod(xkb::numlock_vmod_mask(conn));
+        *xkb_h = Some(xh);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Comprehensive Unit + Pixel + Live X11 xtest Integration Tests
 // ---------------------------------------------------------------------------
@@ -2503,6 +2926,8 @@ fn __nfua_orig_main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nfua_common_rs::i18n::MsgKey;
+    use nfua_common_rs::text::FontRole;
     use std::collections::HashMap;
 
     #[test]
@@ -2524,7 +2949,7 @@ mod tests {
             cursor-size=48\n\
             idle-seconds=9999\n\
             font-family=Arial\n\
-            session=xfce\n\
+            session=nfua-rust\n\
             resettable=false\n";
         let c = GreeterConfig::parse_ini(ini);
         assert_eq!(c.picture, "/tmp/bg.png");
@@ -2541,7 +2966,7 @@ mod tests {
         assert_eq!(c.cursor_size, conf::CursorSizeSetting::Fixed(48));
         assert_eq!(c.idle_seconds, 600); // clamped to 600
         assert_eq!(c.font_family, "Arial");
-        assert_eq!(c.session, "xfce");
+        assert_eq!(c.session, "nfua-rust");
         assert!(!c.resettable);
     }
 
@@ -2584,11 +3009,16 @@ mod tests {
     #[test]
     fn test_secret_buf_utf8_and_wipe() {
         let mut sb = SecretBuf::new();
+        assert!(sb.is_mmap_backed());
         sb.push_char('A');
         sb.push_char('Ї'); // 2-byte UTF-8 Ukrainian letter
         sb.push_char('!');
         assert_eq!(sb.len_chars(), 3);
         assert_eq!(sb.as_str(), "AЇ!");
+        sb.with_c_ptr(|p| {
+            let cstr = unsafe { std::ffi::CStr::from_ptr(p) };
+            assert_eq!(cstr.to_str().unwrap(), "AЇ!");
+        });
         sb.pop_char();
         assert_eq!(sb.as_str(), "AЇ");
         sb.pop_char();
@@ -2728,13 +3158,19 @@ mod tests {
     #[test]
     fn test_clock_and_fixed_time_formatting() {
         let ft = render::parse_fixed_time("2026-12-02 10:24").expect("valid date");
-        let (t24, ap24, d24) = render::format_clock_date(true, Some(ft));
+        // Explicit locale: the active locale is process-global and other tests switch it.
+        let (t24, ap24, d24) = render::format_clock_date_for("en", true, Some(ft));
         assert_eq!(t24, "10:24");
         assert_eq!(ap24, None);
         assert_eq!(d24, "Wednesday, December 2");
 
+        let (_, _, d_uk) = render::format_clock_date_for("uk", true, Some(ft));
+        assert_eq!(d_uk, "Середа, 2 грудня");
+        let jan = render::parse_fixed_time("2027-01-01 09:00").expect("valid jan");
+        assert_eq!(render::format_clock_date_for("uk", true, Some(jan)).2, "П'ятниця, 1 січня");
+
         let ft_pm = render::parse_fixed_time("2026-12-02 15:05").expect("valid pm");
-        let (t12, ap12, _) = render::format_clock_date(false, Some(ft_pm));
+        let (t12, ap12, _) = render::format_clock_date_for("en", false, Some(ft_pm));
         assert_eq!(t12, "3:05");
         assert_eq!(ap12, Some("PM"));
     }
@@ -3207,7 +3643,7 @@ mod tests {
 
     #[test]
     fn test_greeter_50_language_picker_no_russian_filter_and_safe_persistence() {
-        use nfua_common_rs::i18n::{MsgKey, LOCALES};
+        use nfua_common_rs::i18n::LOCALES;
 
         let model = GreeterModel::new(1280, 720, 1.0, GreeterConfig::default());
         assert_eq!(LOCALES.len(), 111);
@@ -3249,11 +3685,13 @@ mod tests {
         // Safety guard refuses real ~/.config / /etc paths in test/preview mode, allows /tmp
         assert!(!conf::is_safe_locale_write_target(std::path::Path::new("/etc/xdg/nfua/locale.json"), true));
         assert!(!conf::is_safe_locale_write_target(std::path::Path::new("/home/someuser/.config/nfua/locale.json"), true));
-        let tmp_loc = env::temp_dir().join(format!("nfua-greeter-loc-test-{}.json", std::process::id()));
+        let tmp_dir = env::temp_dir().join(format!("nfua-greeter-loc-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let tmp_loc = tmp_dir.join("locale.json");
         assert!(conf::is_safe_locale_write_target(&tmp_loc, true));
         assert!(i18n::save_locale_to(&tmp_loc, "uk").is_ok());
         assert_eq!(i18n::load_locale_from(&tmp_loc).as_deref(), Some("uk"));
-        let _ = fs::remove_file(&tmp_loc);
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
@@ -3305,8 +3743,9 @@ mod tests {
         assert_eq!(xkb::output_index_at(&outs, -100, 500), Some(2));
         assert_eq!(xkb::output_index_at(&outs, 9999, 9999), None);
 
-        // fit_outputs clamps 4K 2.0 scale down so secondary 1080p still has >= 720 logical height (1080 / 1.5 = 720)
-        assert!((xkb::fit_outputs(&outs) - 1.5).abs() < 0.01);
+        // Each output is scaled on its own: a 1080p secondary never drags the 4K panel down.
+        assert!((xkb::fit_output(&outs[0]) - 2.0).abs() < 0.01);
+        assert!((xkb::fit_output(&outs[1]) - 1.0).abs() < 0.01);
     }
 
     #[test]
@@ -3374,6 +3813,20 @@ mod tests {
         fs::write(&bomb_path, &bomb_png).unwrap();
         let av_bomb = artwork::AvatarBitmap::load(bomb_path.to_str().unwrap(), 96);
         assert_eq!(av_bomb.size, 96);
+
+        // A real picture loads; the same picture behind a symlink is refused (O_NOFOLLOW) and the
+        // greeter falls back to the default avatar.
+        let real = tmp.join("real.png");
+        image::RgbImage::from_pixel(32, 32, image::Rgb([200, 30, 40]))
+            .save(&real)
+            .unwrap();
+        let link = tmp.join(".face");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let fallback = artwork::AvatarBitmap::load("", 96);
+        let av_real = artwork::AvatarBitmap::load(real.to_str().unwrap(), 96);
+        let av_link = artwork::AvatarBitmap::load(link.to_str().unwrap(), 96);
+        assert_ne!(av_real.rgba, fallback.rgba, "regular picture must load");
+        assert_eq!(av_link.rgba, fallback.rgba, "symlinked ~/.face must not be followed");
         let _ = fs::remove_dir_all(&tmp);
 
         // 4. Clock & date localize cleanly for Ukrainian (not stuck in English).
@@ -3382,5 +3835,617 @@ mod tests {
         let (_, _, date_uk) = render::format_clock_date_for("uk", true, fixed);
         assert_eq!(date_en, "Monday, December 7");
         assert_ne!(date_uk, date_en);
+    }
+
+    #[test]
+    fn test_nfua_dm_backend_socketpair_roundtrip() {
+        use std::io::{Read, Write};
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::net::UnixStream;
+
+        let (mut srv, cli) = UnixStream::pair().expect("socketpair");
+        let cli_fd = cli.into_raw_fd();
+
+        fn write_frame(s: &mut UnixStream, v: &serde_json::Value) {
+            let b = serde_json::to_vec(v).unwrap();
+            s.write_all(&(b.len() as u32).to_be_bytes()).unwrap();
+            s.write_all(&b).unwrap();
+        }
+        fn read_frame(s: &mut UnixStream) -> serde_json::Value {
+            let mut hdr = [0u8; 4];
+            s.read_exact(&mut hdr).unwrap();
+            let len = u32::from_be_bytes(hdr) as usize;
+            let mut buf = vec![0u8; len];
+            s.read_exact(&mut buf).unwrap();
+            serde_json::from_slice(&buf).unwrap()
+        }
+
+        let server = std::thread::spawn(move || {
+            let req = read_frame(&mut srv);
+            assert_eq!(req["type"], "connect");
+            write_frame(
+                &mut srv,
+                &json!({
+                    "type": "hints",
+                    "default_session": "nfua-rust",
+                    "hide_users": false,
+                    "show_manual_login": true,
+                    "lock_hint": false,
+                    "select_user": "alice",
+                    "autologin_user": "alice",
+                    "autologin_timeout": 0
+                }),
+            );
+            assert_eq!(read_frame(&mut srv)["type"], "list_users");
+            write_frame(
+                &mut srv,
+                &json!({
+                    "type": "users",
+                    "users": [{
+                        "name": "alice",
+                        "display_name": "Alice",
+                        "image": "",
+                        "session": "nfua-rust",
+                        "logged_in": false,
+                        "login_time": 12345
+                    }]
+                }),
+            );
+            assert_eq!(read_frame(&mut srv)["type"], "list_sessions");
+            write_frame(
+                &mut srv,
+                &json!({
+                    "type": "sessions",
+                    "sessions": [{"key": "nfua-rust", "name": "NFUA OS (Pure Rust)"}]
+                }),
+            );
+            assert_eq!(read_frame(&mut srv)["type"], "can_power");
+            write_frame(
+                &mut srv,
+                &json!({
+                    "type": "power_caps",
+                    "suspend": true,
+                    "shutdown": true,
+                    "restart": true
+                }),
+            );
+
+            // Authenticate -> emit prompt + ok
+            let req = read_frame(&mut srv);
+            assert_eq!(req["type"], "authenticate");
+            assert_eq!(req["user"], "alice");
+            write_frame(
+                &mut srv,
+                &json!({"type": "event", "event": "prompt", "text": "Password:", "secret": true}),
+            );
+            write_frame(&mut srv, &json!({"type": "ok"}));
+
+            // Respond with password -> emit auth_complete + ok
+            let req = read_frame(&mut srv);
+            assert_eq!(req["type"], "respond");
+            assert_eq!(req["response"], "s3cr3t");
+            assert_eq!(req["secret"], true);
+            write_frame(&mut srv, &json!({"type": "ok"}));
+            write_frame(
+                &mut srv,
+                &json!({"type": "event", "event": "auth_complete", "authenticated": true, "user": "alice"}),
+            );
+
+            // Start session
+            let req = read_frame(&mut srv);
+            assert_eq!(req["type"], "start_session");
+            assert_eq!(req["session"], "nfua-rust");
+            write_frame(&mut srv, &json!({"type": "ok"}));
+        });
+
+        let mut backend = NfuaDmBackend::from_fd(cli_fd).unwrap();
+        let hints = backend.connect(false).unwrap();
+        assert_eq!(hints.default_session, "nfua-rust");
+        assert_eq!(hints.select_user, "alice");
+        assert_eq!(backend.users().len(), 1);
+        assert_eq!(backend.login_times(&["alice".into()]).get("alice"), Some(&12345));
+        assert_eq!(backend.sessions()[0].key, "nfua-rust");
+        assert!(backend.can_power(PowerAction::Restart));
+
+        backend.authenticate(Some("alice")).unwrap();
+        let evs = backend.pump_events();
+        assert!(matches!(evs.first(), Some(LdmEvent::Prompt { secret: true, .. })));
+
+        let mut sb = SecretBuf::new();
+        for ch in "s3cr3t".chars() {
+            sb.push_char(ch);
+        }
+        backend.respond_secret(&mut sb).unwrap();
+        assert!(sb.is_empty(), "respond_secret must wipe SecretBuf immediately");
+
+        // Poll directly via zero-GLib poll_prepare/poll_finish
+        let (mut pfds, _) = backend.poll_prepare().unwrap();
+        assert_eq!(pfds.len(), 1);
+        unsafe {
+            libc::poll(pfds.as_mut_ptr(), 1, 2000);
+        }
+        backend.poll_finish(&mut pfds);
+        let evs = backend.pump_events();
+        assert!(matches!(evs.first(), Some(LdmEvent::AuthComplete)));
+        assert!(backend.is_authenticated());
+        assert_eq!(backend.authentication_user(), "alice");
+
+        backend.start_session(Some("nfua-rust")).unwrap();
+        server.join().unwrap();
+
+        // Also check self_check_with_dm succeeds when nfua-dm is available even without liblightdm
+        let cfg = GreeterConfig::default();
+        let (rep, ok) = conf::self_check_with_dm(&cfg, false, true);
+        assert!(ok);
+        assert_eq!(rep["nfua_dm"], true);
+    }
+
+    /// Render a whole frame offscreen (no X server) exactly as the band presenter would.
+    fn render_frame_offscreen(
+        text: &mut TextEngine,
+        model: &mut GreeterModel,
+        assets: &mut GreeterAssets,
+    ) -> nfua_common_rs::shm_surface::ShmSurface {
+        model.recompute_rects(text);
+        let mut surf =
+            nfua_common_rs::shm_surface::ShmSurface::new_offscreen(model.width, model.height);
+        render::render_band(&mut surf, text, model, assets, 0, model.height as i32);
+        surf
+    }
+
+    fn px_at(surf: &nfua_common_rs::shm_surface::ShmSurface, x: i32, y: i32) -> (u8, u8, u8) {
+        let i = ((y as usize) * (surf.width() as usize) + x as usize) * 4;
+        let p = surf.pixels();
+        (p[i + 2], p[i + 1], p[i])
+    }
+
+    fn hidpi_model(scale: f32, smooth: bool) -> GreeterModel {
+        let (w, h) = ((1280.0 * scale).round() as u32, (720.0 * scale).round() as u32);
+        let cfg = GreeterConfig {
+            smooth_text: smooth,
+            ..GreeterConfig::default()
+        };
+        let mut m = GreeterModel::new(w, h, scale, cfg);
+        m.high_contrast = true; // flat black backdrop: every non-black pixel is ink
+        m.state = ViewState::Lock;
+        m.slide = 0.0;
+        m.fixed_time = render::parse_fixed_time("2026-12-09 10:24");
+        m
+    }
+
+    /// Distinct colours in the clock + date block (bottom-left), where only text is painted.
+    fn clock_colours(surf: &nfua_common_rs::shm_surface::ShmSurface, m: &GreeterModel) -> usize {
+        let mut set = std::collections::HashSet::new();
+        let y0 = m.height as i32 - m.px(300.0);
+        let y1 = m.height as i32 - m.px(60.0);
+        for y in y0.max(0)..y1 {
+            for x in m.px(40.0)..(m.width as i32 / 2) {
+                set.insert(px_at(surf, x, y));
+            }
+        }
+        set.len()
+    }
+
+    #[test]
+    fn test_hidpi_hard_pixel_text_and_sharp_logo_at_every_scale() {
+        let Some(mut text) = TextEngine::new(None) else {
+            eprintln!("no FreeType: skipped");
+            return;
+        };
+        for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+            let mut m = hidpi_model(scale, false);
+            let mut assets = GreeterAssets::build(m.width, m.height, scale, &m.cfg, &m.theme);
+            let surf = render_frame_offscreen(&mut text, &mut m, &mut assets);
+
+            // (a) Hard-pixel text: the clock block is strictly two colours (no AA greys).
+            let n = clock_colours(&surf, &m);
+            assert!(n == 2, "scale {scale}: clock text has {n} colours, expected 2 (hard pixels)");
+
+            // (b) NFUA 3x3 logo: nine exact squares, 90-degree corners, integer edges.
+            let (lx, ly, lsz) = (m.px(28.0), m.px(24.0), m.px(26.0));
+            let gap = (lsz / 14).max(1);
+            let sq = ((lsz - 2 * gap) / 3).max(1);
+            let total = sq * 3 + gap * 2;
+            let (x0, y0) = (lx + (lsz - total) / 2, ly + (lsz - total) / 2);
+            let blue = nfua_common_rs::dialogs::NFUA_LOGO_BLUE;
+            let yellow = nfua_common_rs::dialogs::NFUA_LOGO_YELLOW;
+            let (mut nb, mut ny) = (0usize, 0usize);
+            for y in ly..ly + lsz {
+                for x in lx..lx + lsz {
+                    match px_at(&surf, x, y) {
+                        c if c == blue => nb += 1,
+                        c if c == yellow => ny += 1,
+                        (0, 0, 0) => {}
+                        other => panic!("scale {scale}: blended logo pixel {other:?} at ({x},{y})"),
+                    }
+                }
+            }
+            assert_eq!(ny as i32, sq * sq, "scale {scale}: centre square area");
+            assert_eq!(nb as i32, 8 * sq * sq, "scale {scale}: outer squares area");
+            for r in 0..3 {
+                for c in 0..3 {
+                    let col = if r == 1 && c == 1 { yellow } else { blue };
+                    let (sx, sy) = (x0 + c * (sq + gap), y0 + r * (sq + gap));
+                    for (cx, cy) in [(sx, sy), (sx + sq - 1, sy), (sx, sy + sq - 1), (sx + sq - 1, sy + sq - 1)] {
+                        assert_eq!(px_at(&surf, cx, cy), col, "scale {scale}: square corner must be filled");
+                    }
+                    // The pixel diagonally outside the top-left corner is background: no rounding,
+                    // no AA fringe.
+                    assert_eq!(px_at(&surf, sx - 1, sy - 1), (0, 0, 0), "scale {scale}: corner fringe");
+                }
+            }
+        }
+
+        // The check is sensitive: smoothing on yields antialiased greys in the same block.
+        let mut m = hidpi_model(1.5, true);
+        let mut assets = GreeterAssets::build(m.width, m.height, 1.5, &m.cfg, &m.theme);
+        let surf = render_frame_offscreen(&mut text, &mut m, &mut assets);
+        assert!(clock_colours(&surf, &m) > 2, "smooth text should antialias");
+    }
+
+    #[test]
+    fn test_input_strip_repaint_matches_full_frame() {
+        let Some(mut text) = TextEngine::new(None) else {
+            eprintln!("no FreeType: skipped");
+            return;
+        };
+        for scale in [1.0f32, 1.25, 2.0] {
+            let mut m = hidpi_model(scale, false);
+            m.high_contrast = false;
+            m.state = ViewState::Signin;
+            m.slide = 1.0;
+            m.secret = true;
+            m.dots = 3;
+            let mut assets = GreeterAssets::build(m.width, m.height, scale, &m.cfg, &m.theme);
+            let before = render_frame_offscreen(&mut text, &mut m, &mut assets);
+            let sig = m.layout_signature();
+            m.dots = 4;
+            assert_eq!(m.layout_signature(), sig, "typing must not change the layout signature");
+            let after = render_frame_offscreen(&mut text, &mut m, &mut assets);
+            let (y0, y1) = m.input_row_span().expect("field on screen");
+
+            let stride = m.width as usize * 4;
+            for y in 0..m.height as i32 {
+                let a = &before.pixels()[y as usize * stride..(y as usize + 1) * stride];
+                let b = &after.pixels()[y as usize * stride..(y as usize + 1) * stride];
+                if a != b {
+                    assert!(y >= y0 && y < y1, "scale {scale}: row {y} changed outside strip {y0}..{y1}");
+                }
+            }
+            // Rendering only the strip reproduces the full frame's rows.
+            let mut strip =
+                nfua_common_rs::shm_surface::ShmSurface::new_offscreen(m.width, (y1 - y0) as u32);
+            render::render_band(&mut strip, &mut text, &m, &mut assets, y0, y1 - y0);
+            for y in y0..y1 {
+                let full = &after.pixels()[y as usize * stride..(y as usize + 1) * stride];
+                let part = &strip.pixels()[(y - y0) as usize * stride..(y - y0 + 1) as usize * stride];
+                assert!(full == part, "scale {scale}: strip row {y} differs from full render");
+            }
+        }
+    }
+
+    /// Keystroke repaint cost at 4K 200 %: full frame vs the input strip.
+    /// `cargo test --release -p nfua-greeter-rs --lib -- --ignored bench_keystroke --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_keystroke_repaint_4k() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut m = hidpi_model(2.0, false);
+        m.high_contrast = false;
+        m.state = ViewState::Signin;
+        m.slide = 1.0;
+        m.dots = 5;
+        let mut assets = GreeterAssets::build(m.width, m.height, 2.0, &m.cfg, &m.theme);
+        m.recompute_rects(&mut text);
+        let mut band = nfua_common_rs::shm_surface::ShmSurface::new_offscreen(m.width, 120);
+        let (y0, y1) = m.input_row_span().unwrap();
+        let runs = 20;
+        let t = Instant::now();
+        for _ in 0..runs {
+            let mut y = 0;
+            while y < m.height as i32 {
+                let h = (m.height as i32 - y).min(120);
+                render::render_band(&mut band, &mut text, &m, &mut assets, y, h);
+                y += h;
+            }
+        }
+        let full = t.elapsed() / runs;
+        let t = Instant::now();
+        for _ in 0..runs {
+            render::render_band(&mut band, &mut text, &m, &mut assets, y0, (y1 - y0).min(120));
+        }
+        let strip = t.elapsed() / runs;
+        eprintln!("4K keystroke repaint: full {full:?}, strip {strip:?} ({} rows)", y1 - y0);
+    }
+
+    #[test]
+    fn test_nfua_dm_backend_drops_stale_auth_ids_and_reports_eof_once() {
+        use std::io::{Read, Write};
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::net::UnixStream;
+
+        let (mut srv, cli) = UnixStream::pair().expect("socketpair");
+        let cli_fd = cli.into_raw_fd();
+        fn write_frame(s: &mut UnixStream, v: &serde_json::Value) {
+            let b = serde_json::to_vec(v).unwrap();
+            s.write_all(&(b.len() as u32).to_be_bytes()).unwrap();
+            s.write_all(&b).unwrap();
+        }
+        fn read_frame(s: &mut UnixStream) -> serde_json::Value {
+            let mut hdr = [0u8; 4];
+            s.read_exact(&mut hdr).unwrap();
+            let mut buf = vec![0u8; u32::from_be_bytes(hdr) as usize];
+            s.read_exact(&mut buf).unwrap();
+            serde_json::from_slice(&buf).unwrap()
+        }
+
+        let server = std::thread::spawn(move || {
+            let req = read_frame(&mut srv);
+            assert_eq!(req["type"], "authenticate");
+            let first = req["auth_id"].as_u64().expect("auth_id sent");
+            // A frame left over from an older attempt, then the real one.
+            write_frame(
+                &mut srv,
+                &json!({"type": "event", "event": "prompt", "text": "Old:", "secret": true, "auth_id": first - 1}),
+            );
+            write_frame(
+                &mut srv,
+                &json!({"type": "event", "event": "prompt", "text": "Password:", "secret": true, "auth_id": first}),
+            );
+            write_frame(&mut srv, &json!({"type": "ok"}));
+
+            assert_eq!(read_frame(&mut srv)["type"], "cancel_auth");
+            write_frame(&mut srv, &json!({"type": "ok"}));
+
+            let req = read_frame(&mut srv);
+            let second = req["auth_id"].as_u64().unwrap();
+            assert!(second > first);
+            // Late completion of the cancelled attempt must not land on the new one.
+            write_frame(
+                &mut srv,
+                &json!({"type": "event", "event": "auth_complete", "authenticated": true, "user": "alice", "auth_id": first}),
+            );
+            write_frame(&mut srv, &json!({"type": "ok"}));
+            // Display manager goes away mid-conversation.
+            drop(srv);
+        });
+
+        let mut backend = NfuaDmBackend::from_fd(cli_fd).unwrap();
+        backend.authenticate(Some("alice")).unwrap();
+        let evs = backend.pump_events();
+        assert_eq!(evs.len(), 1);
+        assert!(matches!(&evs[0], LdmEvent::Prompt { text, .. } if text == "Password:"));
+
+        backend.cancel_authentication().unwrap();
+        backend.authenticate(Some("alice")).unwrap();
+        server.join().unwrap();
+
+        let (mut pfds, timeout) = backend.poll_prepare().unwrap();
+        assert_eq!(timeout, -1);
+        unsafe {
+            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 2000);
+        }
+        backend.poll_finish(&mut pfds);
+        let evs = backend.pump_events();
+        assert!(!evs.iter().any(|e| matches!(e, LdmEvent::AuthComplete)));
+        assert_eq!(evs.iter().filter(|e| matches!(e, LdmEvent::Disconnected)).count(), 1);
+        assert!(backend.disconnected());
+        assert!(!backend.is_authenticated());
+        // A dead link asks the caller to wake at once (so it exits), and never repeats the event.
+        let (fds, timeout) = backend.poll_prepare().unwrap();
+        assert!(fds.is_empty());
+        assert_eq!(timeout, 0);
+        assert!(backend.pump_events().is_empty());
+    }
+
+    const ALL_PHRASES: [GreeterPhrase; 21] = [
+        GreeterPhrase::Password,
+        GreeterPhrase::UserName,
+        GreeterPhrase::Welcome,
+        GreeterPhrase::OtherUser,
+        GreeterPhrase::SignedIn,
+        GreeterPhrase::CapsLockOn,
+        GreeterPhrase::WrongPassword,
+        GreeterPhrase::HighContrast,
+        GreeterPhrase::LargeText,
+        GreeterPhrase::SmoothText,
+        GreeterPhrase::On,
+        GreeterPhrase::Off,
+        GreeterPhrase::ShuttingDown,
+        GreeterPhrase::Restarting,
+        GreeterPhrase::FilterHint,
+        GreeterPhrase::CantStartSignin,
+        GreeterPhrase::CantSignIn,
+        GreeterPhrase::CantStartSession,
+        GreeterPhrase::WrongNameOrPassword,
+        GreeterPhrase::AutologinFailed,
+        GreeterPhrase::SigninTimedOut,
+    ];
+
+    /// Letters that exist in Russian but never in Ukrainian.
+    fn has_russian_letters(s: &str) -> bool {
+        s.chars().any(|c| "ыэёъЫЭЁЪ".contains(c))
+    }
+
+    #[test]
+    fn test_every_greeter_text_is_ukrainian_in_uk_and_never_russian() {
+        let acts = [PowerAction::Suspend, PowerAction::Shutdown, PowerAction::Restart];
+        for p in ALL_PHRASES {
+            let (en, uk) = (phrase_for("en", p), phrase_for("uk", p));
+            assert_ne!(en, uk, "{p:?} has no Ukrainian text");
+            assert!(uk.chars().any(|c| ('а'..='я').contains(&c) || "іїєґІЇЄҐ".contains(c)), "{p:?}: {uk}");
+            assert!(!has_russian_letters(uk), "{p:?}: {uk}");
+            // The POSIX form the greeter may read from the system resolves the same way.
+            assert_eq!(phrase_for("uk_UA.UTF-8", p), uk);
+        }
+        let names = ["alex".to_string(), "olena".to_string(), "ivan".to_string()];
+        for act in acts {
+            let uk = render::power_failed_text("uk", act);
+            assert_ne!(uk, render::power_failed_text("en", act));
+            assert!(!has_russian_letters(uk), "{uk}");
+            for n in 0..=names.len() {
+                let uk = render::open_sessions_text("uk", &names[..n], act);
+                assert_ne!(uk, render::open_sessions_text("en", &names[..n], act));
+                assert!(!has_russian_letters(&uk), "{uk}");
+                assert!(!uk.contains(" and ") && !uk.contains("Sign out"), "{uk}");
+            }
+            let label = render::power_action_label("uk", act);
+            assert_ne!(label, render::power_action_label("en", act));
+            assert!(!has_russian_letters(label), "{label}");
+        }
+        assert_ne!(i18n::t_for("uk", MsgKey::Ok), i18n::t_for("en", MsgKey::Ok));
+    }
+
+    #[test]
+    fn test_autologin_failure_notice_follows_the_greeter_locale() {
+        let backend = MockBackend::new("alice", false, "");
+        let model = GreeterModel::new(1280, 720, 1.0, GreeterConfig::default());
+        let mut ctl = Controller::new(backend, model, true, None);
+        ctl.select_locale("uk");
+        ctl.model.state = ViewState::Lock;
+        ctl.autologin_attempt = true;
+        ctl.backend.push_test_event(LdmEvent::AuthComplete);
+        ctl.pump_backend();
+        assert_eq!(ctl.model.state, ViewState::Notice);
+        assert_eq!(ctl.model.notice, phrase_for("uk", GreeterPhrase::AutologinFailed));
+    }
+
+    /// Notices (autologin failure, timeouts, power refusals) and the accessibility menu fit
+    /// in English and Ukrainian at every scale, with and without large text.
+    #[test]
+    fn test_notice_and_a11y_menu_fit_en_and_uk_at_every_scale() {
+        let Some(mut text) = TextEngine::new(None) else {
+            eprintln!("no FreeType: skipped");
+            return;
+        };
+        let names = vec!["Олександра Коваленко".to_string(), "olena".to_string()];
+        for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+            for loc in ["en", "uk"] {
+                for large in [false, true] {
+                    let mut notices: Vec<String> = [
+                        GreeterPhrase::AutologinFailed,
+                        GreeterPhrase::SigninTimedOut,
+                        GreeterPhrase::WrongNameOrPassword,
+                    ]
+                    .iter()
+                    .map(|&p| phrase_for(loc, p).to_string())
+                    .collect();
+                    notices.push(format!(
+                        "{}\n{}",
+                        phrase_for(loc, GreeterPhrase::CantStartSession),
+                        "org.freedesktop.DisplayManager: session failed"
+                    ));
+                    for act in [PowerAction::Shutdown, PowerAction::Restart] {
+                        notices.push(format!(
+                            "{}\n{}",
+                            render::power_failed_text(loc, act),
+                            render::open_sessions_text(loc, &names, act)
+                        ));
+                    }
+                    for msg in notices {
+                        let mut m = hidpi_model(scale, false);
+                        m.locale_code = loc.to_string();
+                        m.large_text = large;
+                        m.state = ViewState::Notice;
+                        m.slide = 1.0;
+                        m.notice = msg.clone();
+                        m.recompute_rects(&mut text);
+                        let fs = m.font_scale();
+                        let max_w = m.width as i32 - m.px(96.0);
+                        let lines = render::wrap_text(&mut text, &msg, 15.0, fs, max_w);
+                        for ln in &lines {
+                            let lw = text.measure_width(ln, 15.0, fs, FontRole::UiRegular);
+                            assert!(lw <= max_w, "{loc} @{scale} large={large}: {ln:?} {lw} > {max_w}");
+                        }
+                        // The OK button sits below the last line, inside the screen, and its label fits.
+                        let ok = m.rects["ok"];
+                        let (ma, md, mlh) = text.line_metrics(15.0, fs, FontRole::UiRegular);
+                        let step = mlh.max(m.px(22.0));
+                        let av = m.px(192.0);
+                        let top = m.height as i32 / 2 - m.px(192.0 + 24.0 + 52.0 + 32.0 + 32.0) / 2 - m.px(24.0);
+                        let row = top + av + m.px(18.0) + m.px(56.0) + m.px(28.0);
+                        let last_bottom = row - m.px(8.0) + ma + (lines.len() as i32 - 1) * step + md;
+                        assert!(last_bottom <= ok.y, "{loc} @{scale}: notice overlaps OK ({last_bottom} > {})", ok.y);
+                        assert!(ok.bottom() <= m.height as i32, "{loc} @{scale}: OK off screen");
+                        let ow = text.measure_width(i18n::t_for(loc, MsgKey::Ok), 15.0, fs, FontRole::UiRegular);
+                        assert!(ow + m.px(16.0) <= ok.w, "{loc} @{scale}: OK label");
+                    }
+
+                    // Accessibility menu: label and On/Off state never touch.
+                    let mut m = hidpi_model(scale, false);
+                    m.locale_code = loc.to_string();
+                    m.large_text = large;
+                    m.state = ViewState::Signin;
+                    m.slide = 1.0;
+                    m.open_menu = OpenMenu::Accessibility;
+                    m.recompute_rects(&mut text);
+                    let fs = m.font_scale();
+                    for (key, p) in [
+                        ("amenu:high_contrast", GreeterPhrase::HighContrast),
+                        ("amenu:large_text", GreeterPhrase::LargeText),
+                        ("amenu:smooth_text", GreeterPhrase::SmoothText),
+                    ] {
+                        let ir = m.rects[key];
+                        let lw = text.measure_width(phrase_for(loc, p), 15.0, fs, FontRole::UiRegular);
+                        let label_end = ir.x + m.px(16.0) + lw;
+                        for st in [GreeterPhrase::On, GreeterPhrase::Off] {
+                            let sw = text.measure_width(phrase_for(loc, st), 13.0, fs, FontRole::UiRegular);
+                            let state_x = ir.right() - sw - m.px(14.0);
+                            assert!(
+                                label_end + m.px(8.0) <= state_x,
+                                "{loc} @{scale} large={large}: {key} {label_end} vs {state_x}"
+                            );
+                        }
+                        assert!(ir.x >= 0 && ir.right() <= m.width as i32, "{loc} @{scale}: {key} off screen");
+                    }
+
+                    // Power menu: every action label fits its row.
+                    m.power_items = vec![PowerAction::Suspend, PowerAction::Shutdown, PowerAction::Restart];
+                    m.cfg.show_power = true;
+                    m.open_menu = OpenMenu::Power;
+                    m.recompute_rects(&mut text);
+                    for act in [PowerAction::Suspend, PowerAction::Shutdown, PowerAction::Restart] {
+                        let ir = m.rects[&format!("menu:{}", act.label())];
+                        let lw = text.measure_width(render::power_action_label(loc, act), 15.0, fs, FontRole::UiRegular);
+                        assert!(m.px(16.0) + lw + m.px(8.0) <= ir.w, "{loc} @{scale}: power {act:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_controller_exits_on_disconnect_and_busy_watchdog_and_escape() {
+        let backend = MockBackend::new("alice", false, "");
+        let model = GreeterModel::new(1280, 720, 1.0, GreeterConfig::default());
+        let mut ctl = Controller::new(backend, model, true, None);
+
+        // Busy that never ends: Escape backs out to the clock (not while a session starts).
+        ctl.model.state = ViewState::Busy;
+        ctl.starting = true;
+        assert!(!ctl.cancel_busy());
+        ctl.starting = false;
+        assert!(ctl.cancel_busy());
+        assert_eq!(ctl.model.state, ViewState::Lock);
+        assert!(!ctl.cancel_busy());
+
+        // Watchdog: arms on entering Busy, fires after the limit, shows a notice.
+        ctl.model.state = ViewState::Busy;
+        assert!(!ctl.busy_watchdog());
+        assert!(ctl.next_deadline(true).is_some());
+        ctl.busy_since = Some(Instant::now() - BUSY_WATCHDOG - Duration::from_secs(1));
+        assert!(ctl.busy_watchdog());
+        assert_eq!(ctl.model.state, ViewState::Notice);
+        assert!(ctl.busy_since.is_none());
+
+        // Disconnected wipes the secret and flags the exit.
+        ctl.model.state = ViewState::Signin;
+        ctl.pw.push_char('x');
+        ctl.backend.push_test_event(LdmEvent::Disconnected);
+        ctl.pump_backend();
+        assert!(ctl.disconnected);
+        assert!(ctl.pw.is_empty());
     }
 }

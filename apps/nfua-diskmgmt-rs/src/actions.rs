@@ -7,7 +7,7 @@
 //! - Tier B (other bootable OS disks, ESPs, installed OS, kept backups, `protected.json`,
 //!   converting a disk with volumes) requires red warning + typed `confirm_word` + countdown.
 //! - Tier C (data volumes) requires normal confirmation dialog.
-//! - Any process with `CLAUDE*`, `ANTIGRAVITY*`, `CODEX*`, `NFUA_DISKMGMT_READONLY`, or
+//! - Any process with agent-session env markers (see `agent_gate`), `NFUA_DISKMGMT_READONLY`, or
 //!   running in a test harness without a stand-in bus is strictly gated read-only.
 //! - Never executes `sudo`, `pkexec`, `parted`, `mkfs*`, `wipefs`, or `dd`.
 
@@ -46,7 +46,11 @@ const SOFT_DANGER: &[&str] = &[
     "holds an installed OS",
 ];
 
-const AGENT_ENV_PREFIXES: &[&str] = &["CLAUDE", "ANTIGRAVITY", "CODEX", "MCP_"];
+/// Agent-session or tool-family env key (hashed prefixes, see `agent_gate`) or `MCP_*`.
+fn is_agent_env_name(up: &str) -> bool {
+    use nfua_common_rs::agent_gate::{is_agent_env_key, is_family_env_key};
+    is_agent_env_key(up.as_bytes()) || is_family_env_key(up.as_bytes()) || up.starts_with("MCP_")
+}
 
 const SYSTEM_BUS_SOCKETS: &[&str] = &[
     "/run/dbus/system_bus_socket",
@@ -211,8 +215,7 @@ pub fn in_harness() -> bool {
 
 fn has_agent_env_pairs<'a>(iter: impl Iterator<Item = &'a str>) -> bool {
     for k in iter {
-        let up = k.to_ascii_uppercase();
-        if AGENT_ENV_PREFIXES.iter().any(|p| up.starts_with(p)) {
+        if is_agent_env_name(&k.to_ascii_uppercase()) {
             return true;
         }
     }
@@ -220,10 +223,13 @@ fn has_agent_env_pairs<'a>(iter: impl Iterator<Item = &'a str>) -> bool {
 }
 
 /// Returns true if this process or any ancestor up to 128 levels carries an
-/// agent session marker variable (`CLAUDE*`, `ANTIGRAVITY*`, `CODEX*`, `MCP_*`).
+/// agent session marker variable (hashed agent-session / tool-family prefixes, `MCP_*`,
+/// `NFUA_AGENT_READONLY`).
 pub fn agent_ancestry() -> bool {
     let keys: Vec<String> = env::vars().map(|(k, _)| k).collect();
-    if has_agent_env_pairs(keys.iter().map(|s| s.as_str())) {
+    if has_agent_env_pairs(keys.iter().map(|s| s.as_str()))
+        || nfua_common_rs::agent_gate::current_env_is_agent()
+    {
         return true;
     }
     let mut pid = unsafe { libc::getppid() };
@@ -235,9 +241,10 @@ pub fn agent_ancestry() -> bool {
         if let Ok(bytes) = fs::read(&env_path) {
             for entry in bytes.split(|&b| b == 0) {
                 if let Ok(s) = std::str::from_utf8(entry) {
-                    if let Some((k, _)) = s.split_once('=') {
-                        let up = k.to_ascii_uppercase();
-                        if AGENT_ENV_PREFIXES.iter().any(|p| up.starts_with(p)) {
+                    if let Some((k, v)) = s.split_once('=') {
+                        if is_agent_env_name(&k.to_ascii_uppercase())
+                            || nfua_common_rs::agent_gate::is_agent_env_pair(k.as_bytes(), v.as_bytes())
+                        {
                             return true;
                         }
                     }

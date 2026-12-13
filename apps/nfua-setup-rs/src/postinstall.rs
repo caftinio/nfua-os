@@ -3,13 +3,15 @@
 //! is the only function that touches the file system (below a given root).
 //!
 //! Parity notes (the shipped installer's settings and live-side steps):
-//! - fstab: btrfs subvolumes by name (`subvol=@`, `@home`, `@log`, `@restore`), `noatime,
-//!   compress=zstd:1`, the restore snapshots mount `nosuid,nodev`; ESP `umask=0077`; no swap
-//!   line (zram is configured by nfua-hwsetup's distro mode).
+//! - fstab: btrfs subvolumes by name (layout v2: `subvol=@`, `@home`, `@var_log`, `@var_cache`,
+//!   `@snapshots`), `noatime,compress=zstd:1`, the snapshots mount `nosuid,nodev,noexec`; ESP
+//!   `umask=0077`; no swap line (zram is configured by nfua-hwsetup's distro mode).
+//! - btrfs installs get system protection on from the first start (`restore.json`): a snapshot
+//!   before every package change and the boot menu's "previous working snapshot".
 //! - users: groups adm cdrom dip lpadmin plugdev sudo (+ sambashare, systemd-journal when
 //!   present), shell /bin/bash, `%sudo` sudoers drop-in, root stays locked; autologin adds the
 //!   `autologin` group and LightDM's `autologin-user`.
-//! - LightDM: `/etc/lightdm/lightdm.conf` `[Seat:*]` with the NFUA greeter and session.
+//! - LightDM: `/etc/lightdm/lightdm.conf` `[SeatDefaults]` with the NFUA greeter, session and autologin.
 //! - GRUB: `GRUB_DISTRIBUTOR="NFUA OS"`, os-prober on, the shipped defaults for missing keys,
 //!   `mitigations=off` removed; EFI folder `ubuntu` (the signed GRUB's built-in prefix).
 
@@ -24,14 +26,30 @@ pub const DISTRIBUTOR: &str = "NFUA OS";
 /// relabelled [`DISTRIBUTOR`] by the finish step.
 pub const EFI_BOOTLOADER_ID: &str = "ubuntu";
 /// Mount options of the btrfs subvolumes.
-pub const BTRFS_OPTS: &str = "defaults,noatime,compress=zstd:1";
+pub const BTRFS_OPTS: &str = nfua_btrfs::layout::OPTS;
 pub const EXT4_ROOT_OPTS: &str = "defaults,noatime,errors=remount-ro";
-pub const ESP_OPTS: &str = "defaults,umask=0077";
-/// Restore snapshots folder (btrfs `@restore`).
+/// Mounted at boot without holding it up (`nofail`: no local-fs.target dependency), and always
+/// mounted afterwards: grub-install (on every grub upgrade) and nfua-bootctl need a real mount,
+/// and an automount point can make grub-install fail ("failed to get canonical path of
+/// systemd-1") before anything has touched /boot/efi.
+pub const ESP_OPTS: &str = "umask=0077,nofail";
+/// The subvolume layout (v2), shared with the snapshot engine.
+pub use nfua_btrfs::layout::LAYOUT_V2 as BTRFS_LAYOUT;
+/// The snapshot store of layout v2 (btrfs `@snapshots`).
+pub const SNAPSHOTS: &str = "/.snapshots";
+/// The snapshot store of older installs (btrfs `@restore`).
 pub const RESTORE_SNAPSHOTS: &str = "/var/lib/nfua-restore/snapshots";
-/// Subvolumes on the btrfs top level: (name, mount point).
-pub const BTRFS_SUBVOLS: &[(&str, &str)] =
-    &[("@", "/"), ("@home", "/home"), ("@log", "/var/log"), ("@restore", RESTORE_SNAPSHOTS)];
+const L: &[nfua_btrfs::layout::Subvol] = BTRFS_LAYOUT;
+/// Subvolumes on the btrfs top level: (name, mount point), in mount order.
+pub const BTRFS_SUBVOLS: &[(&str, &str)] = &[
+    (L[0].name, L[0].mount),
+    (L[1].name, L[1].mount),
+    (L[2].name, L[2].mount),
+    (L[3].name, L[3].mount),
+    (L[4].name, L[4].mount),
+];
+/// Where system protection is configured.
+pub const RESTORE_CONF: &str = "etc/nfua-restore/restore.json";
 /// Groups every new user joins (must exist in the image).
 pub const USER_GROUPS: &[&str] = &["adm", "cdrom", "dip", "lpadmin", "plugdev", "sudo"];
 /// Groups joined when present, created as system groups when missing.
@@ -71,7 +89,7 @@ pub fn crypttab(name: &str, luks_uuid: &str) -> String {
     format!(
         "# /etc/crypttab: encrypted block devices (written by the NFUA OS installer).\n\
          # <target name>\t<source device>\t<key file>\t<options>\n\
-         {name}\tUUID={luks_uuid}\tnone\tluks,discard\n"
+         {name}\tUUID={luks_uuid}\tnone\tluks,discard,initramfs\n"
     )
 }
 
@@ -100,6 +118,16 @@ fn opts_for(fstype: &str) -> &'static str {
     }
 }
 
+/// `restore.json` of a btrfs install (the same keys the snapshot engine validates).
+pub fn restore_settings() -> String {
+    let v = serde_json::json!({
+        "enabled": true, "auto_before_changes": true, "rate_minutes": 0, "keep_count": 10, "floor_gb": 15,
+        "max_age_days": 90, "strict_apt": false, "keep_identity": true, "boot_entries": true,
+        "boot_entries_count": 5,
+    });
+    serde_json::to_string_pretty(&v).unwrap_or_default() + "\n"
+}
+
 pub fn fstab(spec: &FstabSpec) -> String {
     let mut out = String::from(
         "# /etc/fstab: static file system information (written by the NFUA OS installer).\n\
@@ -113,7 +141,7 @@ pub fn fstab(spec: &FstabSpec) -> String {
                 if *mp == "/home" && spec.home.is_some() {
                     continue;
                 }
-                let extra = if *mp == RESTORE_SNAPSHOTS { ",nosuid,nodev" } else { "" };
+                let extra = BTRFS_LAYOUT.iter().find(|l| l.mount == *mp).map_or("", |l| l.extra_opts);
                 out += &format!("UUID={r}\t{mp}\tbtrfs\t{BTRFS_OPTS},subvol={sv}{extra}\t0\t0\n");
             }
         } else {
@@ -154,7 +182,8 @@ pub fn default_locale(locale: &str) -> String {
 }
 
 /// Enable `locales` in `/etc/locale.gen` (uncomment, or append when missing). en_US.UTF-8 and
-/// uk_UA.UTF-8 (the ISO's languages) stay enabled as well.
+/// uk_UA.UTF-8 (the ISO's languages) stay enabled as well. Matches both `xx_YY.UTF-8 UTF-8` and
+/// bare `xx_YY UTF-8` lines (used by 41 Ubuntu `SUPPORTED` locales such as `vi_VN UTF-8`).
 pub fn update_locale_gen(existing: &str, locales: &[&str]) -> String {
     let mut want: Vec<&str> = vec!["en_US.UTF-8", "uk_UA.UTF-8"];
     for l in locales {
@@ -166,12 +195,21 @@ pub fn update_locale_gen(existing: &str, locales: &[&str]) -> String {
     let mut out = String::new();
     for line in existing.lines() {
         let bare = line.trim_start_matches('#').trim();
-        let name = bare.split_whitespace().next().unwrap_or("");
-        if let Some(w) = want.iter().find(|w| **w == name && bare.ends_with("UTF-8")) {
-            if done.insert(w) {
-                out += &format!("{w} UTF-8\n");
+        let mut parts = bare.split_whitespace();
+        let name = parts.next().unwrap_or("");
+        let charset = parts.next().unwrap_or("");
+        let extra = parts.next();
+        if charset == "UTF-8" && extra.is_none() {
+            if let Some(w) = want.iter().find(|w| {
+                **w == name
+                    || w.strip_suffix(".UTF-8") == Some(name)
+                    || name.strip_suffix(".UTF-8") == Some(**w)
+            }) {
+                if done.insert(*w) {
+                    out += &format!("{name} UTF-8\n");
+                }
+                continue;
             }
-            continue;
         }
         out += line;
         out.push('\n');
@@ -296,17 +334,21 @@ pub fn display_mode_json(o: &crate::plan::OobeConfig) -> Option<String> {
 /// `meta.posix_locale` otherwise. Any locale missing from glibc is mapped via
 /// [`crate::system::glibc_posix_locale`].
 pub fn target_posix_locale(plan: &InstallPlan) -> String {
+    let region_loc = plan.region.locale.trim();
+    let region_valid = !region_loc.is_empty()
+        && !nfua_common_rs::i18n::is_blocked_locale_tag(region_loc)
+        && !crate::system::is_missing_glibc_posix_locale(region_loc);
     let raw = if let Some(meta) = nfua_common_rs::i18n::try_resolve_locale(&plan.locale_code) {
-        if nfua_common_rs::i18n::try_resolve_locale(&plan.region.locale).map(|m| m.code) == Some(meta.code)
-            && !plan.region.locale.is_empty()
-            && !crate::system::is_missing_glibc_posix_locale(&plan.region.locale)
-        {
-            plan.region.locale.as_str()
+        let region_resolved = nfua_common_rs::i18n::try_resolve_locale(region_loc).map(|m| m.code);
+        if region_valid && (region_resolved == Some(meta.code) || (region_resolved.is_none() && meta.code == nfua_common_rs::i18n::DEFAULT_LOCALE)) {
+            region_loc
         } else {
             meta.posix_locale
         }
+    } else if !region_loc.is_empty() {
+        region_loc
     } else {
-        plan.region.locale.as_str()
+        "en_US.UTF-8"
     };
     crate::system::glibc_posix_locale(raw).to_string()
 }
@@ -318,12 +360,13 @@ pub fn locale_json(code: &str) -> Result<String, String> {
     Ok(serde_json::to_string_pretty(&serde_json::json!({ "locale": meta.code })).unwrap_or_default() + "\n")
 }
 
-/// Write `/home/<user>/.config/nfua/locale.json` under `root` using
-/// `nfua_common_rs::i18n::save_locale_to`.
+/// Write `/home/<user>/.config/nfua/locale.json` under `root` atomically with `0644` file
+/// permissions, `0755` directories, zero `.lock` file, and `O_NOFOLLOW` symlink checks.
 pub fn write_target_user_locale(root: &Path, plan: &InstallPlan) -> Result<String, String> {
     let rel = format!("home/{}/.config/nfua/locale.json", plan.account.username);
-    let dst = root.join(&rel);
-    nfua_common_rs::i18n::save_locale_to(&dst, &plan.locale_code)?;
+    let body = locale_json(&plan.locale_code)?;
+    let mut written = Vec::new();
+    write(root, &rel, body.as_bytes(), 0o644, &mut written)?;
     Ok(format!("/{rel}"))
 }
 
@@ -503,20 +546,104 @@ pub fn set_ini_keys(existing: &str, section: &str, keys: &[(&str, Option<&str>)]
     s
 }
 
-/// `/etc/lightdm/lightdm.conf` (it wins over conf.d): NFUA greeter + session, autologin.
+/// `/etc/lightdm/lightdm.conf`: NFUA greeter + session, autologin.
+/// Writes `autologin-user` under `[SeatDefaults]` so Ubuntu's `accounts-daemon` natively recognizes
+/// and updates it, while stripping any legacy `[Seat:*]` `autologin-*` keys that would shadow it.
+/// When autologin is disabled (`None`), writes an explicit empty `autologin-user=` override instead
+/// of deleting the key so inherited drop-in defaults (LightDM / `nfua-dm`) cannot remain active.
 pub fn lightdm_conf(existing: Option<&str>, greeter: &str, autologin_user: Option<&str>) -> String {
     let base = existing.unwrap_or("# LightDM settings of the installed system (NFUA OS installer).\n");
+    let has_seat_star = base.lines().any(|l| l.trim() == "[Seat:*]");
+    let cleaned = if has_seat_star {
+        set_ini_keys(
+            base,
+            "Seat:*",
+            &[
+                ("greeter-session", Some(greeter)),
+                ("user-session", Some(SESSION)),
+                ("autologin-user", None),
+                ("autologin-user-timeout", None),
+                ("autologin-session", None),
+            ],
+        )
+    } else {
+        base.to_string()
+    };
+    let mut keys: Vec<(&str, Option<&str>)> = Vec::new();
+    if !has_seat_star {
+        keys.push(("greeter-session", Some(greeter)));
+        keys.push(("user-session", Some(SESSION)));
+    }
+    keys.push(("autologin-user", Some(autologin_user.unwrap_or(""))));
+    keys.push(("autologin-user-timeout", autologin_user.map(|_| "0")));
+    keys.push(("autologin-session", autologin_user.map(|_| SESSION)));
+    set_ini_keys(&cleaned, "SeatDefaults", &keys)
+}
+
+/// `/var/lib/AccountsService/users/<username>` (`[User]` section): explicitly sets `AutomaticLogin`
+/// (`true` or `false`) and `SystemAccount=false`, preserving any other existing fields.
+pub fn accounts_service_user_conf(existing: Option<&str>, autologin: bool) -> String {
+    let base = existing.unwrap_or("");
     set_ini_keys(
         base,
-        "Seat:*",
+        "User",
         &[
-            ("greeter-session", Some(greeter)),
-            ("user-session", Some(SESSION)),
-            ("autologin-user", autologin_user),
-            ("autologin-user-timeout", autologin_user.map(|_| "0")),
-            ("autologin-session", autologin_user.map(|_| SESSION)),
+            ("AutomaticLogin", Some(if autologin { "true" } else { "false" })),
+            ("SystemAccount", Some("false")),
         ],
     )
+}
+
+/// Neutralize inherited `autologin-*` keys in a higher-precedence LightDM / `nfua-dm` config file.
+/// When `disable_explicitly` is true, active `autologin-user=...` entries are replaced with an
+/// explicit empty `autologin-user=`; otherwise stale drop-in keys are stripped so
+/// `/etc/lightdm/lightdm.conf` takes effect cleanly. Returns `Some(updated)` only if changed.
+fn sanitize_dm_autologin_override(content: &str, disable_explicitly: bool) -> Option<String> {
+    let mut out = String::with_capacity(content.len() + 1);
+    let mut in_seat = false;
+    let mut changed = false;
+    for line in content.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            let sec = t[1..t.len() - 1].trim();
+            in_seat = sec.eq_ignore_ascii_case("Seat:*")
+                || sec.eq_ignore_ascii_case("SeatDefaults")
+                || sec.eq_ignore_ascii_case("Seat:seat0");
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        if in_seat && !t.starts_with('#') && !t.starts_with(';') {
+            if let Some((k, v)) = t.split_once('=') {
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim();
+                match key.as_str() {
+                    "autologin-user" => {
+                        if disable_explicitly {
+                            if !val.is_empty() {
+                                out.push_str("autologin-user=\n");
+                                changed = true;
+                            } else {
+                                out.push_str(line);
+                                out.push('\n');
+                            }
+                        } else {
+                            changed = true;
+                        }
+                        continue;
+                    }
+                    "autologin-user-timeout" | "autologin-session" => {
+                        changed = true;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    changed.then_some(out)
 }
 
 pub fn sudoers_dropin() -> String {
@@ -635,12 +762,6 @@ pub fn update_grub_default_with(existing: &str, dual_boot: bool) -> String {
 
 pub fn update_grub_default(existing: &str) -> String {
     update_grub_default_with(existing, false)
-}
-
-/// `/etc/default/grub.d/50-nfua.cfg` (written only when the image has none): other systems are
-/// listed in the boot menu.
-pub fn grub_osprober_dropin() -> String {
-    "# NFUA OS: list the other systems of this computer in the boot menu.\nGRUB_DISABLE_OS_PROBER=false\n".into()
 }
 
 /// `EFI/ubuntu/BOOTX64.CSV` (shim's fallback rebuilds a lost entry from it): UCS-2 LE with BOM.
@@ -843,6 +964,8 @@ pub enum GpuDriverDecision {
 
 /// Keep the NVIDIA driver when an NVIDIA display device is driven by it, or (no
 /// `nfua.freegpu`) when an unbound NVIDIA device is one the driver supports; otherwise remove.
+/// Explicit `nfua.freegpu` boot choice always takes precedence so opting into open-source drivers
+/// never leaves the proprietary NVIDIA driver installed.
 pub fn gpu_driver_decision(
     has_list: bool,
     devices: &[PciDisplay],
@@ -853,26 +976,26 @@ pub fn gpu_driver_decision(
     if !has_list {
         return GpuDriverDecision::NoDriverImage;
     }
-    let words: Vec<&str> = cmdline.split_whitespace().collect();
-    let freegpu = words.contains(&"nfua.freegpu");
-    let safe = words.contains(&"nomodeset");
+    let freegpu = crate::gpu_warning::cmdline_has_freegpu(cmdline);
+    if freegpu {
+        return GpuDriverDecision::Remove {
+            reason: "the open-source graphics entry (nfua.freegpu) was chosen".into(),
+        };
+    }
+    let safe = cmdline.split_whitespace().any(|w| w == "nomodeset");
     let nv: Vec<&PciDisplay> = devices
         .iter()
-        .filter(|d| d.vendor == "0x10de" && (d.class.starts_with("0x0300") || d.class.starts_with("0x0302")))
+        .filter(|d| crate::gpu_warning::is_nvidia_display(&d.vendor, &d.class))
         .collect();
     if nv.iter().any(|d| d.driver.as_deref() == Some("nvidia")) || nvidia_proc_gpus {
         return GpuDriverDecision::Keep { reason: "an NVIDIA display device is driven by the NVIDIA driver".into() };
     }
-    if !freegpu {
-        if let Some(d) = nv.iter().find(|d| !d.modalias.is_empty() && patterns.iter().any(|p| glob_match(p, &d.modalias))) {
-            let why = if safe { "Safe Graphics (nomodeset)" } else { "driver not bound in the live session" };
-            return GpuDriverDecision::Keep { reason: format!("supported NVIDIA card {} ({why})", d.slot) };
-        }
+    if let Some(d) = nv.iter().find(|d| !d.modalias.is_empty() && patterns.iter().any(|p| glob_match(p, &d.modalias))) {
+        let why = if safe { "Safe Graphics (nomodeset)" } else { "driver not bound in the live session" };
+        return GpuDriverDecision::Keep { reason: format!("supported NVIDIA card {} ({why})", d.slot) };
     }
     let reason = if nv.is_empty() {
         "no NVIDIA display device on this computer".to_string()
-    } else if freegpu {
-        "the open-source graphics entry (nfua.freegpu) was chosen".to_string()
     } else {
         "the NVIDIA device is not one the image's driver supports (the free driver stays)".to_string()
     };
@@ -927,52 +1050,209 @@ fn atomic_tmp_seq() -> u64 {
     SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Atomically create/replace `p` without following symlinks at `p`: starts at `0600` (`O_EXCL | O_NOFOLLOW`),
-/// sets `mode`, fsyncs, and renames into place.
-pub(crate) fn write_atomic_secure(p: &Path, data: &[u8], mode: u32) -> Result<(), String> {
+/// Atomically write `leaf` inside open directory fd `dir_fd` without following symlinks at `leaf`:
+/// checks `fstatat(AT_SYMLINK_NOFOLLOW)`, creates temp file at `0600` (`O_EXCL | O_NOFOLLOW`),
+/// sets `mode` via `fchmod`, fsyncs, and `renameat`s into place.
+fn write_leaf_in_dirfd(
+    dir_fd: std::os::fd::RawFd,
+    leaf: &std::ffi::OsStr,
+    display_path: &Path,
+    data: &[u8],
+    mode: u32,
+) -> Result<(), String> {
+    use std::ffi::CString;
     use std::io::Write as _;
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-    match std::fs::symlink_metadata(p) {
-        Ok(m) if m.file_type().is_symlink() => {
-            return Err(format!("refusing to write through symlink {}", p.display()));
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let c_leaf = CString::new(leaf.as_bytes()).map_err(|_| format!("invalid filename in {}", display_path.display()))?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatat(dir_fd, c_leaf.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } == 0 {
+        let kind = st.st_mode & libc::S_IFMT;
+        if kind == libc::S_IFLNK {
+            return Err(format!("refusing to write through symlink {}", display_path.display()));
         }
-        Ok(m) if m.is_dir() => {
-            return Err(format!("refusing to overwrite directory {}", p.display()));
+        if kind == libc::S_IFDIR {
+            return Err(format!("refusing to overwrite directory {}", display_path.display()));
         }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("stat {}: {e}", p.display())),
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("stat {}: {err}", display_path.display()));
+        }
     }
-    let dir = p.parent().ok_or_else(|| format!("no parent for {}", p.display()))?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let tmp = dir.join(format!(".{name}.nfua-new.{}.{}", std::process::id(), atomic_tmp_seq()));
+
+    let name = leaf.to_str().unwrap_or("file");
+    let tmp_name = format!(".{name}.nfua-new.{}.{}", std::process::id(), atomic_tmp_seq());
+    let c_tmp = CString::new(tmp_name.as_str()).map_err(|_| "invalid temp filename".to_string())?;
+    let tmp_raw = unsafe {
+        libc::openat(
+            dir_fd,
+            c_tmp.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if tmp_raw < 0 {
+        return Err(format!("create {}: {}", display_path.display(), std::io::Error::last_os_error()));
+    }
+    // SAFETY: `tmp_raw` was just returned by `openat`.
+    let mut f = unsafe { std::fs::File::from_raw_fd(tmp_raw) };
     let res = (|| -> Result<(), String> {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&tmp)
-            .map_err(|e| format!("create {}: {e}", tmp.display()))?;
-        f.write_all(data).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        f.write_all(data).map_err(|e| format!("write {}: {e}", display_path.display()))?;
         f.set_permissions(std::fs::Permissions::from_mode(mode))
-            .map_err(|e| format!("chmod {}: {e}", tmp.display()))?;
-        f.sync_all().map_err(|e| format!("sync {}: {e}", tmp.display()))?;
+            .map_err(|e| format!("chmod {}: {e}", display_path.display()))?;
+        f.sync_all().map_err(|e| format!("sync {}: {e}", display_path.display()))?;
+        let _ = f.as_raw_fd();
         drop(f);
-        std::fs::rename(&tmp, p).map_err(|e| format!("rename {}: {e}", p.display()))?;
+        if unsafe { libc::renameat(dir_fd, c_tmp.as_ptr(), dir_fd, c_leaf.as_ptr()) } != 0 {
+            return Err(format!("rename {}: {}", display_path.display(), std::io::Error::last_os_error()));
+        }
+        let _ = unsafe { libc::fsync(dir_fd) };
         Ok(())
     })();
     if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+        unsafe {
+            libc::unlinkat(dir_fd, c_tmp.as_ptr(), 0);
+        }
     }
     res
 }
 
+/// Walk relative path components below an open directory fd with `O_NOFOLLOW | O_DIRECTORY`,
+/// creating missing subdirectories at exact `0755` permissions (immune to restrictive `0077` umask).
+fn open_or_create_parent_dirfd(
+    mut cur: std::os::fd::OwnedFd,
+    parents: &[&std::ffi::OsStr],
+    display_path: &Path,
+) -> Result<std::os::fd::OwnedFd, String> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    for part in parents {
+        let c_part = CString::new(part.as_bytes()).map_err(|_| format!("invalid parent component in {}", display_path.display()))?;
+        let sub_raw = unsafe { libc::openat(cur.as_raw_fd(), c_part.as_ptr(), flags) };
+        cur = if sub_raw >= 0 {
+            // SAFETY: valid fd returned by `openat`.
+            unsafe { OwnedFd::from_raw_fd(sub_raw) }
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!(
+                    "refusing symlink or non-directory parent for {}: {err}",
+                    display_path.display()
+                ));
+            }
+            if unsafe { libc::mkdirat(cur.as_raw_fd(), c_part.as_ptr(), 0o755) } != 0 {
+                let mk_err = std::io::Error::last_os_error();
+                if mk_err.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(format!("mkdir {}: {mk_err}", display_path.display()));
+                }
+            }
+            let new_raw = unsafe { libc::openat(cur.as_raw_fd(), c_part.as_ptr(), flags) };
+            if new_raw < 0 {
+                return Err(format!(
+                    "refusing symlink or non-directory parent for {}: {}",
+                    display_path.display(),
+                    std::io::Error::last_os_error()
+                ));
+            }
+            // SAFETY: valid fd returned by `openat`.
+            let sub = unsafe { OwnedFd::from_raw_fd(new_raw) };
+            // Explicitly set 0755 regardless of caller umask (e.g. 0077).
+            if unsafe { libc::fchmod(sub.as_raw_fd(), 0o755) } != 0 {
+                return Err(format!("fchmod 0755 {}: {}", display_path.display(), std::io::Error::last_os_error()));
+            }
+            sub
+        };
+    }
+    Ok(cur)
+}
+
+/// Atomically create/replace `rel` below `root`, enforcing `O_NOFOLLOW | O_DIRECTORY` on every
+/// parent component below `root`, creating missing directories at `0755` (regardless of umask),
+/// and refusing symlinks or directories at the leaf.
+pub(crate) fn write_atomic_secure_under(root: &Path, rel: &str, data: &[u8], mode: u32) -> Result<(), String> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let full = root.join(rel.trim_start_matches('/'));
+    let parts: Vec<&std::ffi::OsStr> = Path::new(rel.trim_start_matches('/'))
+        .components()
+        .map(|comp| match comp {
+            std::path::Component::Normal(p) => Ok(p),
+            _ => Err(format!("invalid relative path {rel:?}")),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let (leaf, parents) = parts.split_last().ok_or_else(|| format!("empty relative path {rel:?}"))?;
+
+    let c_root = CString::new(root.as_os_str().as_bytes()).map_err(|_| format!("invalid root {}", root.display()))?;
+    let root_raw = unsafe { libc::open(c_root.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if root_raw < 0 {
+        return Err(format!("open root {}: {}", root.display(), std::io::Error::last_os_error()));
+    }
+    // SAFETY: `root_raw` was just returned by `open`.
+    let root_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+    let parent_fd = open_or_create_parent_dirfd(root_fd, parents, &full)?;
+    write_leaf_in_dirfd(parent_fd.as_raw_fd(), leaf, &full, data, mode)
+}
+
+/// Atomically create/replace `p` without following symlinks at `p` or its parent directory:
+/// enforces `O_NOFOLLOW | O_DIRECTORY` on created/opened parent components, ensures `0755` perms
+/// on newly created directories (regardless of umask), starts leaf at `0600` (`O_EXCL | O_NOFOLLOW`),
+/// sets `mode`, fsyncs, and renames into place.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn write_atomic_secure(p: &Path, data: &[u8], mode: u32) -> Result<(), String> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let dir = p.parent().ok_or_else(|| format!("no parent for {}", p.display()))?;
+    let leaf = p.file_name().ok_or_else(|| format!("no filename for {}", p.display()))?;
+    // Find the deepest existing ancestor so we can safely create any missing subdirs with O_NOFOLLOW + 0755.
+    let mut existing = dir;
+    let mut missing: Vec<&std::ffi::OsStr> = Vec::new();
+    while !existing.as_os_str().is_empty() {
+        match std::fs::symlink_metadata(existing) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(name) = existing.file_name() {
+                    missing.push(name);
+                }
+                existing = existing.parent().unwrap_or(Path::new("/"));
+            }
+            Err(e) => return Err(format!("stat {}: {e}", existing.display())),
+        }
+    }
+    missing.reverse();
+    let base_path = if existing.as_os_str().is_empty() { Path::new(".") } else { existing };
+    let c_base = CString::new(base_path.as_os_str().as_bytes()).map_err(|_| format!("invalid parent {}", base_path.display()))?;
+    let base_raw = unsafe {
+        libc::open(
+            c_base.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if base_raw < 0 {
+        return Err(format!(
+            "refusing symlink or non-directory parent for {}: {}",
+            p.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `base_raw` was just returned by `open`.
+    let base_fd = unsafe { OwnedFd::from_raw_fd(base_raw) };
+    let parent_fd = open_or_create_parent_dirfd(base_fd, &missing, p)?;
+    write_leaf_in_dirfd(parent_fd.as_raw_fd(), leaf, p, data, mode)
+}
+
 fn write(root: &Path, rel: &str, data: &[u8], mode: u32, written: &mut Vec<String>) -> Result<(), String> {
-    let p = root.join(rel);
-    write_atomic_secure(&p, data, mode)?;
-    written.push(format!("/{rel}"));
+    write_atomic_secure_under(root, rel, data, mode)?;
+    written.push(format!("/{}", rel.trim_start_matches('/')));
     Ok(())
 }
 
@@ -1002,10 +1282,34 @@ pub fn write_config_tree(root: &Path, inp: &ConfigInputs) -> Result<Vec<String>,
             let _ = std::fs::remove_file(root.join("etc/default/grub.d/60-nfua-luks.cfg"));
         }
     }
+    // Btrfs installs are protected from the first start; ext4 installs keep today's behaviour.
+    if inp.fstab.root_fstype == "btrfs" && inp.fstab.btrfs_subvols {
+        write(root, RESTORE_CONF, restore_settings().as_bytes(), 0o644, &mut w)?;
+    }
     write(root, "etc/hostname", hostname_file(&a.hostname).as_bytes(), 0o644, &mut w)?;
     write(root, "etc/hosts", hosts_file(&a.hostname).as_bytes(), 0o644, &mut w)?;
     let posix_locale = target_posix_locale(plan);
-    write(root, "etc/default/locale", default_locale(&posix_locale).as_bytes(), 0o644, &mut w)?;
+    let locale_bytes = default_locale(&posix_locale);
+    write(root, "etc/locale.conf", locale_bytes.as_bytes(), 0o644, &mut w)?;
+    // Ubuntu 26.04 ships /etc/default/locale as a relative symlink to ../locale.conf; keep that
+    // canonical link intact, normalize an absolute /etc/locale.conf symlink to relative
+    // ../locale.conf (so host-side reads never escape the chroot), and refuse any other symlink.
+    let def_loc_path = root.join("etc/default/locale");
+    let def_loc_link = std::fs::symlink_metadata(&def_loc_path)
+        .ok()
+        .filter(|m| m.file_type().is_symlink())
+        .and_then(|_| std::fs::read_link(&def_loc_path).ok());
+    if def_loc_link.as_deref() == Some(Path::new("../locale.conf")) {
+        w.push("/etc/default/locale".into());
+    } else if def_loc_link.as_deref() == Some(Path::new("/etc/locale.conf")) {
+        std::fs::remove_file(&def_loc_path)
+            .map_err(|e| format!("remove absolute symlink {}: {e}", def_loc_path.display()))?;
+        std::os::unix::fs::symlink("../locale.conf", &def_loc_path)
+            .map_err(|e| format!("symlink {}: {e}", def_loc_path.display()))?;
+        w.push("/etc/default/locale".into());
+    } else {
+        write(root, "etc/default/locale", locale_bytes.as_bytes(), 0o644, &mut w)?;
+    }
     let lg = update_locale_gen(&read(root, "etc/locale.gen").unwrap_or_default(), &[posix_locale.as_str()]);
     write(root, "etc/locale.gen", lg.as_bytes(), 0o644, &mut w)?;
     write(root, "etc/timezone", timezone_file(&r.timezone).as_bytes(), 0o644, &mut w)?;
@@ -1018,43 +1322,80 @@ pub fn write_config_tree(root: &Path, inp: &ConfigInputs) -> Result<Vec<String>,
     let auto = a.autologin.then_some(a.username.as_str());
     let ld = lightdm_conf(read(root, "etc/lightdm/lightdm.conf").as_deref(), &inp.greeter, auto);
     write(root, "etc/lightdm/lightdm.conf", ld.as_bytes(), 0o644, &mut w)?;
+    // Neutralize any inherited higher-precedence autologin drop-ins (`lightdm.conf.d`, `nfua-dm`)
+    // so disabling autologin cannot leave an image-inherited `autologin-user` active.
+    let mut dm_files: Vec<PathBuf> = Vec::new();
+    for dir in ["etc/lightdm/lightdm.conf.d", "etc/nfua-dm/nfua-dm.conf.d"] {
+        if let Ok(rd) = std::fs::read_dir(root.join(dir)) {
+            let mut found: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "conf"))
+                .collect();
+            found.sort();
+            dm_files.extend(found);
+        }
+    }
+    dm_files.push(root.join("etc/nfua-dm/nfua-dm.conf"));
+    for f in dm_files {
+        let Ok(md) = std::fs::symlink_metadata(&f) else { continue };
+        if !md.file_type().is_file() {
+            continue;
+        }
+        let Ok(t) = std::fs::read_to_string(&f) else { continue };
+        if let Some(updated) = sanitize_dm_autologin_override(&t, !a.autologin) {
+            let rel = f.strip_prefix(root).unwrap_or(&f).to_string_lossy().to_string();
+            write(root, &rel, updated.as_bytes(), 0o644, &mut w)?;
+        }
+    }
+    // AccountsService: explicitly record AutomaticLogin for the new user and remove stale live user entry.
+    let acct_rel = format!("var/lib/AccountsService/users/{}", a.username);
+    let acct_body = accounts_service_user_conf(read(root, &acct_rel).as_deref(), a.autologin);
+    write(root, &acct_rel, acct_body.as_bytes(), 0o644, &mut w)?;
+    if a.username != LIVE_USER {
+        let _ = std::fs::remove_file(root.join(format!("var/lib/AccountsService/users/{LIVE_USER}")));
+    }
     write(root, "etc/sudoers.d/10-installer", sudoers_dropin().as_bytes(), 0o440, &mut w)?;
     let g = update_grub_default_with(&read(root, "etc/default/grub").unwrap_or_default(), inp.dual_boot);
     write(root, "etc/default/grub", g.as_bytes(), 0o644, &mut w)?;
-    if !root.join("etc/default/grub.d/50-nfua.cfg").exists() {
-        write(root, "etc/default/grub.d/50-nfua.cfg", grub_osprober_dropin().as_bytes(), 0o644, &mut w)?;
-    }
     // other drop-ins of the image: the kernel line keeps the mitigations on; dual-boot keeps menu visible
     if let Ok(rd) = std::fs::read_dir(root.join("etc/default/grub.d")) {
         let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "cfg")).collect();
         files.sort();
         for f in files {
+            // Skip symlinks and non-regular files cleanly.
+            let Ok(md) = std::fs::symlink_metadata(&f) else { continue };
+            if !md.file_type().is_file() {
+                continue;
+            }
             let Ok(t) = std::fs::read_to_string(&f) else { continue };
-            let fixed: String = t
-                .lines()
-                .map(|l| {
-                    let mut s = strip_mitigations_off(l);
-                    if inp.dual_boot {
-                        let trim = s.trim_start();
-                        if trim.starts_with("GRUB_TIMEOUT_STYLE=") {
-                            s = "GRUB_TIMEOUT_STYLE=menu".to_string();
-                        } else if trim.starts_with("GRUB_TIMEOUT=") {
-                            s = "GRUB_TIMEOUT=5".to_string();
-                        }
+            let mut changed = false;
+            let mut fixed = String::with_capacity(t.len() + 1);
+            for l in t.lines() {
+                let mut s = strip_mitigations_off(l);
+                if inp.dual_boot {
+                    let trim = s.trim_start();
+                    if trim.starts_with("GRUB_TIMEOUT_STYLE=") {
+                        s = "GRUB_TIMEOUT_STYLE=menu".to_string();
+                    } else if trim.starts_with("GRUB_TIMEOUT=") {
+                        s = "GRUB_TIMEOUT=5".to_string();
                     }
-                    s + "\n"
-                })
-                .collect();
-            if fixed != t && !(t.ends_with('\n') && fixed == t) {
+                }
+                if s != l {
+                    changed = true;
+                }
+                fixed.push_str(&s);
+                fixed.push('\n');
+            }
+            if changed {
                 let rel = f.strip_prefix(root).unwrap_or(&f).to_string_lossy().to_string();
                 write(root, &rel, fixed.as_bytes(), 0o644, &mut w)?;
             }
         }
     }
     let _ = std::fs::remove_file(root.join("etc/skel/.config/nfua/welcome/done"));
-    let skel_locale = root.join("etc/skel/.config/nfua/locale.json");
-    nfua_common_rs::i18n::save_locale_to(&skel_locale, &plan.locale_code)?;
-    w.push("/etc/skel/.config/nfua/locale.json".into());
+    let skel_locale_json = locale_json(&plan.locale_code)?;
+    write(root, "etc/skel/.config/nfua/locale.json", skel_locale_json.as_bytes(), 0o644, &mut w)?;
     Ok(w)
 }
 
@@ -1076,6 +1417,16 @@ mod tests {
     }
 
     #[test]
+    fn btrfs_subvols_follow_the_shared_layout() {
+        assert_eq!(BTRFS_SUBVOLS.len(), BTRFS_LAYOUT.len());
+        for (a, b) in BTRFS_SUBVOLS.iter().zip(BTRFS_LAYOUT) {
+            assert_eq!((a.0, a.1), (b.name, b.mount));
+        }
+        let v: serde_json::Value = serde_json::from_str(&restore_settings()).unwrap();
+        assert_eq!((&v["enabled"], &v["keep_identity"], &v["rate_minutes"]), (&serde_json::json!(true), &serde_json::json!(true), &serde_json::json!(0)));
+    }
+
+    #[test]
     fn fstab_btrfs_subvolumes() {
         let s = fstab(&FstabSpec {
             root_uuid: "R".into(),
@@ -1087,10 +1438,14 @@ mod tests {
         });
         assert!(s.contains("UUID=R\t/\tbtrfs\tdefaults,noatime,compress=zstd:1,subvol=@\t0\t0\n"));
         assert!(s.contains("UUID=R\t/home\tbtrfs\tdefaults,noatime,compress=zstd:1,subvol=@home\t0\t0\n"));
-        assert!(s.contains("UUID=R\t/var/log\tbtrfs\tdefaults,noatime,compress=zstd:1,subvol=@log\t0\t0\n"));
-        assert!(s.contains("UUID=R\t/var/lib/nfua-restore/snapshots\tbtrfs\tdefaults,noatime,compress=zstd:1,subvol=@restore,nosuid,nodev\t0\t0\n"));
+        assert!(s.contains("UUID=R\t/var/log\tbtrfs\tdefaults,noatime,compress=zstd:1,subvol=@var_log\t0\t0\n"));
+        assert!(s.contains("UUID=R\t/var/cache\tbtrfs\tdefaults,noatime,compress=zstd:1,subvol=@var_cache\t0\t0\n"));
+        assert!(s.contains("UUID=R\t/.snapshots\tbtrfs\tdefaults,noatime,compress=zstd:1,subvol=@snapshots,nosuid,nodev,noexec\t0\t0\n"));
+        assert!(!s.contains("subvolid"));
+        assert_eq!(s.lines().filter(|l| l.contains("\tbtrfs\t")).count(), 5);
         assert!(s.contains("UUID=BOOT-EXT4\t/boot\text4\tdefaults\t0\t2\n"));
-        assert!(s.contains("UUID=ABCD-1234\t/boot/efi\tvfat\tdefaults,umask=0077\t0\t2\n"));
+        assert!(s.contains("UUID=ABCD-1234\t/boot/efi\tvfat\tumask=0077,nofail\t0\t2\n"));
+        assert!(!s.contains("automount"), "grub-install needs a real mount of /boot/efi");
         assert!(!s.contains("subvolid"), "subvolumes by name only");
         assert!(!s.contains("swap\t"), "no swap line (zram)");
     }
@@ -1231,20 +1586,24 @@ mod tests {
     #[test]
     fn lightdm() {
         let fresh = lightdm_conf(None, GREETER, Some("anna"));
-        assert!(fresh.contains("[Seat:*]\ngreeter-session=nfua-greeter\nuser-session=nfua\nautologin-user=anna\nautologin-user-timeout=0\nautologin-session=nfua\n"), "{fresh}");
+        assert!(fresh.contains("[SeatDefaults]\ngreeter-session=nfua-greeter\nuser-session=nfua\nautologin-user=anna\nautologin-user-timeout=0\nautologin-session=nfua\n"), "{fresh}");
         let no = lightdm_conf(None, GREETER, None);
-        assert!(!no.contains("autologin"));
+        assert!(no.contains("autologin-user=\n"), "disabled autologin must write explicit empty override: {no}");
+        assert!(!no.contains("autologin-session"), "{no}");
         let existing = "[LightDM]\nx=1\n\n[Seat:*]\n#autologin-user=\ngreeter-session=old\nautologin-user=live\nother=keep\n\n[XDMCPServer]\nenabled=false\n";
         let out = lightdm_conf(Some(existing), "lightdm-gtk-greeter", Some("anna"));
         assert!(out.contains("[LightDM]\nx=1\n"));
         assert!(out.contains("greeter-session=lightdm-gtk-greeter"));
         assert!(!out.contains("autologin-user=live"));
         assert_eq!(out.matches("autologin-user=anna").count(), 1);
+        assert!(out.contains("[SeatDefaults]\nautologin-user=anna\nautologin-user-timeout=0\nautologin-session=nfua\n"), "{out}");
         assert!(out.contains("other=keep"));
         assert!(out.contains("[XDMCPServer]\nenabled=false"));
         let sec = out.split("[XDMCPServer]").next().unwrap();
         assert!(sec.contains("user-session=nfua"), "missing keys land in [Seat:*]");
+        assert!(!sec.contains("autologin-user=anna"), "autologin must live under [SeatDefaults], not [Seat:*]");
         let off = lightdm_conf(Some(&out), GREETER, None);
+        assert!(off.contains("\nautologin-user=\n"), "disabled autologin writes explicit empty autologin-user=: {off}");
         assert!(!off.contains("autologin-user=anna") && !off.contains("autologin-session"), "{off}");
         assert!(off.contains("#autologin-user="), "comments are kept");
     }
@@ -1343,6 +1702,8 @@ mod tests {
         assert!(matches!(gpu_driver_decision(true, &[dev(Some("nvidia"), "")], false, "", &pats), GpuDriverDecision::Keep { .. }));
         assert!(matches!(gpu_driver_decision(true, &[dev(None, supported)], false, "nomodeset", &pats), GpuDriverDecision::Keep { reason } if reason.contains("Safe Graphics")));
         assert!(matches!(gpu_driver_decision(true, &[dev(Some("nouveau"), supported)], false, "nfua.freegpu", &pats), GpuDriverDecision::Remove { reason } if reason.contains("freegpu")));
+        // Explicit nfua.freegpu ALWAYS wins even if nvidia kernel module bound or /proc/driver/nvidia/gpus exists
+        assert!(matches!(gpu_driver_decision(true, &[dev(Some("nvidia"), supported)], true, "boot=casper nfua.freegpu quiet", &pats), GpuDriverDecision::Remove { reason } if reason.contains("freegpu")));
         assert!(matches!(gpu_driver_decision(true, &[dev(Some("nouveau"), "pci:v000010DEd00001C82")], false, "", &pats), GpuDriverDecision::Remove { .. }));
         assert!(matches!(gpu_driver_decision(true, &[], false, "", &pats), GpuDriverDecision::Remove { reason } if reason.contains("no NVIDIA")));
         assert!(matches!(gpu_driver_decision(true, &[], true, "", &pats), GpuDriverDecision::Keep { .. }));
@@ -1373,7 +1734,7 @@ mod tests {
         let written = write_config_tree(root, &inp).unwrap();
         let rd = |rel: &str| std::fs::read_to_string(root.join(rel)).unwrap();
         assert!(rd("etc/fstab").contains("UUID=RU\t/\tbtrfs\t"));
-        assert!(rd("etc/fstab").contains("UUID=EF-01\t/boot/efi\tvfat\tdefaults,umask=0077"));
+        assert!(rd("etc/fstab").contains("UUID=EF-01\t/boot/efi\tvfat\tumask=0077,nofail\t"));
         assert_eq!(rd("etc/hostname"), "anna-pc\n");
         assert!(rd("etc/hosts").contains("127.0.1.1\tanna-pc"));
         assert_eq!(rd("etc/default/locale"), "LANG=uk_UA.UTF-8\n");
@@ -1389,7 +1750,7 @@ mod tests {
         assert_eq!(std::fs::metadata(root.join("etc/sudoers.d/10-installer")).unwrap().permissions().mode() & 0o777, 0o440);
         let g = rd("etc/default/grub");
         assert!(g.contains("GRUB_DISTRIBUTOR=\"NFUA OS\"") && g.contains("GRUB_DISABLE_OS_PROBER=false"));
-        assert_eq!(rd("etc/default/grub.d/50-nfua.cfg"), grub_osprober_dropin());
+        assert!(!root.join("etc/default/grub.d/50-nfua.cfg").exists(), "os-prober lives only in /etc/default/grub");
         assert_eq!(rd("etc/default/grub.d/40-x.cfg"), "GRUB_CMDLINE_LINUX=\"$GRUB_CMDLINE_LINUX\"\n");
         assert!(!root.join("etc/skel/.config/nfua/welcome/done").exists());
         assert!(written.contains(&"/etc/fstab".to_string()) && written.contains(&"/etc/localtime".to_string()));
@@ -1398,12 +1759,36 @@ mod tests {
         write_config_tree(root, &inp).unwrap();
         assert_eq!(rd("etc/default/grub"), g);
         assert!(!root.join("etc/crypttab").exists());
+        // Btrfs: protected from the first start (F8).
+        let rj: serde_json::Value = serde_json::from_str(&rd("etc/nfua-restore/restore.json")).unwrap();
+        assert_eq!((&rj["enabled"], &rj["keep_identity"]), (&serde_json::json!(true), &serde_json::json!(true)));
+        assert_eq!(std::fs::metadata(root.join("etc/nfua-restore/restore.json")).unwrap().permissions().mode() & 0o777, 0o644);
+        assert!(written.contains(&"/etc/nfua-restore/restore.json".to_string()));
+    }
+
+    #[test]
+    fn config_tree_ext4_writes_no_restore_json() {
+        let t = TempDir::new("tree-ext4");
+        let root = t.path();
+        std::fs::create_dir_all(root.join("etc/default")).unwrap();
+        std::fs::write(root.join("etc/default/grub"), "GRUB_DEFAULT=0\n").unwrap();
+        let p = plan(TargetMode::EraseDisk { disk: "/dev/sda".into() });
+        let inp = ConfigInputs {
+            plan: &p,
+            fstab: FstabSpec { root_uuid: "RU".into(), root_fstype: "ext4".into(), btrfs_subvols: false, boot_uuid: None, efi_uuid: None, home: None },
+            greeter: pick_greeter(root),
+            luks_uuid: None,
+            dual_boot: false,
+        };
+        let written = write_config_tree(root, &inp).unwrap();
+        assert!(!root.join("etc/nfua-restore").exists());
+        assert!(!written.iter().any(|w| w.contains("nfua-restore")));
     }
 
     #[test]
     fn crypttab_and_luks_config_tree() {
         let ct = crypttab(CRYPT_MAPPER_NAME, "abcd-1234");
-        assert!(ct.contains("cryptroot\tUUID=abcd-1234\tnone\tluks,discard\n"), "{ct}");
+        assert!(ct.contains("cryptroot\tUUID=abcd-1234\tnone\tluks,discard,initramfs\n"), "{ct}");
         assert!(grub_cryptodisk_dropin().contains("GRUB_ENABLE_CRYPTODISK=y"));
         assert_eq!(update_initramfs_keymap("# KEYMAP=n\nMODULES=most\n"), "KEYMAP=y\nMODULES=most\n");
         assert_eq!(update_initramfs_keymap("MODULES=most\n"), "MODULES=most\nKEYMAP=y\n");
@@ -1440,7 +1825,7 @@ mod tests {
         assert!(!written.contains(&"/etc/default/grub.d/60-nfua-luks.cfg".to_string()));
         assert!(!root.join("etc/default/grub.d/60-nfua-luks.cfg").exists(), "separate /boot must not keep GRUB_ENABLE_CRYPTODISK");
         let rd = |rel: &str| std::fs::read_to_string(root.join(rel)).unwrap();
-        assert!(rd("etc/crypttab").contains("cryptroot\tUUID=OUTER-LUKS-UUID\tnone\tluks,discard"));
+        assert!(rd("etc/crypttab").contains("cryptroot\tUUID=OUTER-LUKS-UUID\tnone\tluks,discard,initramfs"));
         assert!(rd("etc/fstab").contains("UUID=INNER-FS-UUID"));
         assert!(rd("etc/fstab").contains("UUID=BOOT-UUID-4444\t/boot\text4\tdefaults\t0\t2\n"));
         assert!(rd("etc/initramfs-tools/initramfs.conf").contains("KEYMAP=y\n"));
@@ -1578,5 +1963,202 @@ mod tests {
         write_atomic_secure(&real, b"psk=1234", 0o600).unwrap();
         assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::read(&real).unwrap(), b"psk=1234");
+    }
+
+    #[test]
+    fn write_config_tree_handles_ubuntu2604_locale_symlink() {
+        let t = TempDir::new("ubuntu2604-locale");
+        let root = t.path();
+        std::fs::create_dir_all(root.join("etc/default")).unwrap();
+        std::fs::write(root.join("etc/locale.conf"), "LANG=C.UTF-8\n").unwrap();
+        std::os::unix::fs::symlink("../locale.conf", root.join("etc/default/locale")).unwrap();
+
+        let p = plan(TargetMode::EraseDisk { disk: "/dev/sda".into() });
+        let inp = ConfigInputs {
+            plan: &p,
+            fstab: FstabSpec {
+                root_uuid: "R".into(),
+                root_fstype: "ext4".into(),
+                btrfs_subvols: false,
+                boot_uuid: None,
+                efi_uuid: Some("E".into()),
+                home: None,
+            },
+            greeter: GREETER.into(),
+            luks_uuid: None,
+            dual_boot: false,
+        };
+        let written = write_config_tree(root, &inp).expect("canonical ../locale.conf symlink must succeed");
+        assert!(written.contains(&"/etc/locale.conf".to_string()));
+        assert!(written.contains(&"/etc/default/locale".to_string()));
+        assert_eq!(std::fs::read_to_string(root.join("etc/locale.conf")).unwrap(), "LANG=uk_UA.UTF-8\n");
+        assert_eq!(std::fs::read_to_string(root.join("etc/default/locale")).unwrap(), "LANG=uk_UA.UTF-8\n");
+        assert_eq!(std::fs::read_link(root.join("etc/default/locale")).unwrap(), PathBuf::from("../locale.conf"));
+
+        // An unexpected symlink target must still be refused.
+        let t2 = TempDir::new("bad-locale-symlink");
+        let root2 = t2.path();
+        std::fs::create_dir_all(root2.join("etc/default")).unwrap();
+        std::fs::write(root2.join("etc/shadow"), "keep").unwrap();
+        std::os::unix::fs::symlink("../shadow", root2.join("etc/default/locale")).unwrap();
+        let err = write_config_tree(root2, &inp).unwrap_err();
+        assert!(err.contains("symlink"), "unexpected symlink must be refused: {err}");
+        assert_eq!(std::fs::read_to_string(root2.join("etc/shadow")).unwrap(), "keep");
+
+        // An absolute /etc/locale.conf symlink must be normalized to relative ../locale.conf.
+        let t3 = TempDir::new("abs-locale-symlink");
+        let root3 = t3.path();
+        std::fs::create_dir_all(root3.join("etc/default")).unwrap();
+        std::os::unix::fs::symlink("/etc/locale.conf", root3.join("etc/default/locale")).unwrap();
+        let written3 = write_config_tree(root3, &inp).unwrap();
+        assert!(written3.contains(&"/etc/default/locale".to_string()));
+        assert_eq!(std::fs::read_link(root3.join("etc/default/locale")).unwrap(), PathBuf::from("../locale.conf"));
+        assert_eq!(std::fs::read_to_string(root3.join("etc/default/locale")).unwrap(), "LANG=uk_UA.UTF-8\n");
+    }
+
+    #[test]
+    fn skel_locale_zero_lock_0755_dirs_and_parent_symlink_refusal() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = TempDir::new("skel-locale-secure");
+        let root = t.path();
+        let p = plan(TargetMode::EraseDisk { disk: "/dev/sda".into() });
+        let inp = ConfigInputs {
+            plan: &p,
+            fstab: FstabSpec {
+                root_uuid: "R".into(),
+                root_fstype: "ext4".into(),
+                btrfs_subvols: false,
+                boot_uuid: None,
+                efi_uuid: Some("E".into()),
+                home: None,
+            },
+            greeter: GREETER.into(),
+            luks_uuid: None,
+            dual_boot: false,
+        };
+        write_config_tree(root, &inp).unwrap();
+        let skel_file = root.join("etc/skel/.config/nfua/locale.json");
+        assert_eq!(std::fs::metadata(&skel_file).unwrap().permissions().mode() & 0o777, 0o644);
+        assert_eq!(std::fs::metadata(root.join("etc/skel/.config")).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(std::fs::metadata(root.join("etc/skel/.config/nfua")).unwrap().permissions().mode() & 0o777, 0o755);
+        // Zero .lock files left behind in /etc/skel
+        let nfua_entries: Vec<String> = std::fs::read_dir(root.join("etc/skel/.config/nfua"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(nfua_entries, vec!["locale.json"]);
+
+        // Symlinked parent directory under /etc/skel must be refused by O_NOFOLLOW (no chroot escape)
+        let t2 = TempDir::new("skel-escape");
+        let root2 = t2.path();
+        let outside = TempDir::new("skel-outside");
+        std::fs::create_dir_all(root2.join("etc/skel")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root2.join("etc/skel/.config")).unwrap();
+        let err = write_config_tree(root2, &inp).unwrap_err();
+        assert!(err.contains("symlink") || err.contains("parent"), "{err}");
+        assert!(!outside.path().join("nfua/locale.json").exists());
+    }
+
+    #[test]
+    fn grub_d_skips_symlinks_and_untouched_no_trailing_newline() {
+        let t = TempDir::new("grub-d-safety");
+        let root = t.path();
+        let outside = TempDir::new("grub-d-outside");
+        let outside_cfg = outside.path().join("host.cfg");
+        std::fs::write(&outside_cfg, "GRUB_CMDLINE_LINUX=\"mitigations=off\"\n").unwrap();
+        std::fs::create_dir_all(root.join("etc/default/grub.d")).unwrap();
+        std::os::unix::fs::symlink(&outside_cfg, root.join("etc/default/grub.d/99-link.cfg")).unwrap();
+        std::fs::write(root.join("etc/default/grub.d/10-untouched.cfg"), "GRUB_RECORDFAIL_TIMEOUT=5").unwrap();
+        std::fs::write(root.join("etc/default/grub.d/20-mit.cfg"), "GRUB_CMDLINE_LINUX=\"mitigations=off\"").unwrap();
+
+        let p = plan(TargetMode::EraseDisk { disk: "/dev/sda".into() });
+        let inp = ConfigInputs {
+            plan: &p,
+            fstab: FstabSpec {
+                root_uuid: "R".into(),
+                root_fstype: "ext4".into(),
+                btrfs_subvols: false,
+                boot_uuid: None,
+                efi_uuid: Some("E".into()),
+                home: None,
+            },
+            greeter: GREETER.into(),
+            luks_uuid: None,
+            dual_boot: false,
+        };
+        let written = write_config_tree(root, &inp).unwrap();
+        // Symlink was skipped and outside target untouched
+        assert_eq!(std::fs::read_to_string(&outside_cfg).unwrap(), "GRUB_CMDLINE_LINUX=\"mitigations=off\"\n");
+        assert!(!written.iter().any(|w| w.ends_with("99-link.cfg")));
+        // Untouched file without trailing newline was NOT rewritten
+        assert_eq!(std::fs::read_to_string(root.join("etc/default/grub.d/10-untouched.cfg")).unwrap(), "GRUB_RECORDFAIL_TIMEOUT=5");
+        assert!(!written.iter().any(|w| w.ends_with("10-untouched.cfg")));
+        // File with mitigations=off WAS rewritten cleanly
+        assert_eq!(std::fs::read_to_string(root.join("etc/default/grub.d/20-mit.cfg")).unwrap(), "GRUB_CMDLINE_LINUX=\"\"\n");
+        assert!(written.iter().any(|w| w.ends_with("20-mit.cfg")));
+    }
+
+    #[test]
+    fn update_locale_gen_matches_bare_utf8_locales_like_vi_vn() {
+        let src = "# en_US.UTF-8 UTF-8\n# uk_UA.UTF-8 UTF-8\n# vi_VN UTF-8\n# hi_IN UTF-8\n# sr_RS@latin UTF-8\n";
+        let out = update_locale_gen(src, &["vi_VN.UTF-8", "hi_IN.UTF-8", "sr_RS@latin"]);
+        assert!(out.contains("\nvi_VN UTF-8\n"), "{out}");
+        assert!(out.contains("\nhi_IN UTF-8\n"), "{out}");
+        assert!(out.contains("\nsr_RS@latin UTF-8\n"), "{out}");
+        assert!(!out.contains("vi_VN.UTF-8 UTF-8"), "must not append invalid .UTF-8 duplicate: {out}");
+        assert!(!out.contains("hi_IN.UTF-8 UTF-8"), "must not append invalid .UTF-8 duplicate: {out}");
+    }
+
+    #[test]
+    fn disabled_autologin_clears_inherited_nfua_dm_and_sets_accounts_service_false() {
+        let t = TempDir::new("autologin-disable");
+        let root = t.path();
+        std::fs::create_dir_all(root.join("etc/lightdm/lightdm.conf.d")).unwrap();
+        std::fs::create_dir_all(root.join("etc/nfua-dm/nfua-dm.conf.d")).unwrap();
+        std::fs::create_dir_all(root.join("var/lib/AccountsService/users")).unwrap();
+        std::fs::write(
+            root.join("etc/lightdm/lightdm.conf.d/50-live.conf"),
+            "[Seat:*]\nautologin-user=nfua\nautologin-user-timeout=0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("etc/nfua-dm/nfua-dm.conf"),
+            "[Seat:*]\nautologin-user=nfua\nautologin-session=nfua\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("var/lib/AccountsService/users/nfua"),
+            "[User]\nAutomaticLogin=true\n",
+        )
+        .unwrap();
+
+        let mut p = plan(TargetMode::EraseDisk { disk: "/dev/sda".into() });
+        p.account.autologin = false;
+        let inp = ConfigInputs {
+            plan: &p,
+            fstab: FstabSpec {
+                root_uuid: "R".into(),
+                root_fstype: "ext4".into(),
+                btrfs_subvols: false,
+                boot_uuid: None,
+                efi_uuid: Some("E".into()),
+                home: None,
+            },
+            greeter: GREETER.into(),
+            luks_uuid: None,
+            dual_boot: false,
+        };
+        write_config_tree(root, &inp).unwrap();
+
+        let ld = std::fs::read_to_string(root.join("etc/lightdm/lightdm.conf")).unwrap();
+        assert!(ld.contains("autologin-user=\n"), "{ld}");
+        let dropin = std::fs::read_to_string(root.join("etc/lightdm/lightdm.conf.d/50-live.conf")).unwrap();
+        assert!(dropin.contains("autologin-user=\n") && !dropin.contains("autologin-user=nfua"), "{dropin}");
+        let ndm = std::fs::read_to_string(root.join("etc/nfua-dm/nfua-dm.conf")).unwrap();
+        assert!(ndm.contains("autologin-user=\n") && !ndm.contains("autologin-user=nfua"), "{ndm}");
+        let acct = std::fs::read_to_string(root.join("var/lib/AccountsService/users/anna")).unwrap();
+        assert!(acct.contains("AutomaticLogin=false\n"), "{acct}");
+        assert!(!root.join("var/lib/AccountsService/users/nfua").exists());
     }
 }

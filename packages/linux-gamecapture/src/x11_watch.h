@@ -35,6 +35,7 @@ struct gc_x11_window {
     int height;
     bool is_fullscreen;
     bool is_ignored;
+    bool is_minimized; /* Iconic / _NET_WM_STATE_HIDDEN (e.g. Alt-Tabbed fullscreen game) */
     char title[256];
     char wm_class[128];
     char exe[128];
@@ -59,6 +60,11 @@ uint32_t gc_x11_watch_resolve_toplevel(gc_x11_watch_t *w, uint32_t raw_winid,
 bool gc_parse_window_spec(const char *spec, char *title, size_t title_sz,
                           char *wm_class, size_t class_sz,
                           char *exe, size_t exe_sz);
+
+/* Window-list policy for one _NET_CLIENT_LIST entry: viewable windows and
+ * minimized (Iconic / _NET_WM_STATE_HIDDEN) ones are listed; withdrawn or
+ * unmapped-but-not-iconic helpers and anything smaller than 64x64 are not. */
+bool gc_x11_window_listable(bool viewable, bool iconic, bool hidden, int width, int height);
 
 bool gc_rect_covers_monitor(const struct gc_monitor_rect *m, int x, int y, int w, int h);
 

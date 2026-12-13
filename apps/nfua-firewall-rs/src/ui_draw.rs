@@ -232,6 +232,14 @@ impl TableGeom {
     }
 }
 
+/// A logical rectangle in physical pixels with snapped edges: `x0 = round(lx*s)`,
+/// `x1 = round((lx+lw)*s)` (never truncation), so neighbours share an edge at 125/150/175 %.
+pub fn snap_rect(lx: i32, ly: i32, lw: i32, lh: i32, s: f32) -> UiRect {
+    let r = |v: i32| (v as f32 * s).round() as i32;
+    let (x0, y0) = (r(lx), r(ly));
+    UiRect::new(x0, y0, r(lx + lw) - x0, r(ly + lh) - y0)
+}
+
 pub fn surface_rect<S: PixelTarget>(surf: &S) -> UiRect {
     UiRect::new(0, 0, surf.width() as i32, surf.height() as i32)
 }
@@ -552,6 +560,15 @@ pub fn measure_wrapped_height(
     let (_ascent, _desc, lh) = text.line_metrics(logical_px, scale, role);
     let step = (lh as f32 * 1.15).round() as i32;
     (lines.len() as i32) * step
+}
+
+/// Strip legacy applet filename tags (`(firewall.cpl)` / `(wf.msc)`) from
+/// translated UI strings so visible labels stay clean across all locales.
+pub fn strip_legacy_applet_tags(s: &str) -> String {
+    s.replace(" (firewall.cpl)", "")
+        .replace("(firewall.cpl)", "")
+        .replace(" (wf.msc)", "")
+        .replace("(wf.msc)", "")
 }
 
 #[inline]

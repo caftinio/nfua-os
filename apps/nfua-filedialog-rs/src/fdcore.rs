@@ -428,13 +428,98 @@ pub fn strip_unsafe_chars(text: &str) -> String {
         .collect()
 }
 
-/// Sanitize an untrusted portal-supplied filename so it never escapes the chosen folder.
+/// Sanitize an untrusted portal-supplied filename so it never escapes the chosen folder
+/// or injects quoted multi-select lists (`"a" "b"`).
 pub fn sanitize_name(raw: &str) -> String {
-    let base = sanitize_entry_name(raw);
-    if base.starts_with('~') {
+    let base = sanitize_entry_name(raw).replace('"', "");
+    let trimmed = base.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed.starts_with('~') {
         return String::new();
     }
-    base
+    trimmed.to_string()
+}
+
+/// Sanitize and bound a portal-supplied dialog title.
+pub fn sanitize_portal_title(raw: &str, mode: DialogMode) -> String {
+    let cleaned: String = strip_unsafe_chars(raw.trim()).chars().take(120).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        mode.default_title().to_string()
+    } else {
+        i18n::tr_dyn(trimmed).into_owned()
+    }
+}
+
+/// Sanitize, bound, and reject deceptive portal-supplied accept button labels (e.g. "Cancel").
+pub fn sanitize_accept_label(raw: &str, mode: DialogMode) -> String {
+    let stripped = strip_mnemonic(raw);
+    let cleaned: String = strip_unsafe_chars(stripped.trim()).chars().take(32).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return mode.default_accept_label().to_string();
+    }
+    let lower = trimmed.to_lowercase();
+    const DECEPTIVE: &[&str] = &[
+        "cancel",
+        "close",
+        "dismiss",
+        "no",
+        "abort",
+        "deny",
+        "reject",
+        "exit",
+        "quit",
+        "decline",
+        "back",
+        "скасувати",
+        "закрити",
+        "ні",
+        "відхилити",
+        "вийти",
+        "назад",
+    ];
+    if DECEPTIVE
+        .iter()
+        .any(|d| lower == *d || lower.starts_with(&format!("{d} ")))
+    {
+        return mode.default_accept_label().to_string();
+    }
+    i18n::tr_dyn(trimmed).into_owned()
+}
+
+/// Sanitize a portal-supplied `app_id` for visible display in dialog chrome.
+pub fn sanitize_app_id(raw: &str) -> String {
+    strip_unsafe_chars(raw.trim()).chars().take(128).collect()
+}
+
+/// Return `true` when `path` (after canonicalization if possible) targets a sensitive directory
+/// that an untrusted portal caller must never pre-select as the initial folder.
+pub fn is_sensitive_start_folder(path: &Path) -> bool {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| normalize_path(path));
+    for sys in ["/etc", "/proc", "/sys", "/dev"] {
+        if resolved.starts_with(sys) {
+            return true;
+        }
+    }
+    let home = paths::home_dir();
+    let home_canon = fs::canonicalize(&home).unwrap_or(home);
+    for rel in [
+        ".ssh",
+        ".gnupg",
+        ".config/autostart",
+        ".config/nfua",
+        ".local/share/systemd",
+        ".local/share/keyrings",
+        ".aws",
+        ".kube",
+    ] {
+        let base = home_canon.join(rel);
+        let base_canon = fs::canonicalize(&base).unwrap_or(base);
+        if resolved.starts_with(&base_canon) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Sanitize a single-segment filename while preserving literal leading `~` (e.g. `~notes.txt`,
@@ -490,13 +575,18 @@ pub fn path_to_uri(path: &Path) -> String {
     out
 }
 
-/// Parse a `file://` URI into a local filesystem path.
+/// Parse a local `file://` URI into a local filesystem path.
+/// Rejects remote authorities (only `file:///` and `file://localhost/` are accepted) and NUL bytes.
 pub fn path_from_uri(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
     let path_part = if rest.starts_with('/') {
         rest
     } else {
         let idx = rest.find('/')?;
+        let authority = &rest[..idx];
+        if !authority.eq_ignore_ascii_case("localhost") {
+            return None;
+        }
         &rest[idx..]
     };
     let mut raw = Vec::with_capacity(path_part.len());
@@ -512,6 +602,9 @@ pub fn path_from_uri(uri: &str) -> Option<PathBuf> {
         }
         raw.push(bytes[i]);
         i += 1;
+    }
+    if raw.contains(&0) {
+        return None;
     }
     let s = String::from_utf8(raw).ok()?;
     Some(PathBuf::from(s))
@@ -969,28 +1062,39 @@ impl DialogRequest {
     }
 
     pub fn start_folder(&self, settings: &DialogSettings) -> PathBuf {
+        let safe_fallback = || {
+            let home = paths::home_dir();
+            let docs = home.join("Documents");
+            if docs.is_dir() {
+                docs
+            } else {
+                home
+            }
+        };
         if let Some(ref p) = self.current_folder {
             if p.is_dir() {
-                return normalize_path(p);
+                if is_sensitive_start_folder(p) {
+                    return safe_fallback();
+                }
+                return fs::canonicalize(p).unwrap_or_else(|_| normalize_path(p));
             }
         }
         if let Some(ref f) = self.current_file {
             if let Some(par) = f.parent() {
                 if par.is_dir() {
-                    return normalize_path(par);
+                    if is_sensitive_start_folder(par) {
+                        return safe_fallback();
+                    }
+                    return fs::canonicalize(par).unwrap_or_else(|_| normalize_path(par));
                 }
             }
         }
         if let Some(p) = settings.last_folder_for(&self.app_id) {
-            return normalize_path(&p);
+            if !is_sensitive_start_folder(&p) {
+                return normalize_path(&p);
+            }
         }
-        let home = paths::home_dir();
-        let docs = home.join("Documents");
-        if docs.is_dir() {
-            docs
-        } else {
-            home
-        }
+        safe_fallback()
     }
 }
 
@@ -1407,6 +1511,7 @@ mod tests {
         assert_eq!(sanitize_name("~root"), "");
         assert_eq!(sanitize_name("report\u{202e}txt.exe"), "reporttxt.exe");
         assert_eq!(sanitize_name("notes.txt\x00evil"), "notes.txt");
+        assert_eq!(sanitize_name("\"id_rsa\" \"known_hosts\""), "id_rsa known_hosts");
     }
 
     #[test]
@@ -1415,6 +1520,34 @@ mod tests {
         let u = path_to_uri(&p);
         assert!(u.starts_with("file:///tmp/My%20Folder/"));
         assert_eq!(path_from_uri(&u), Some(p));
+        assert_eq!(
+            path_from_uri("file://localhost/tmp/ok.txt"),
+            Some(PathBuf::from("/tmp/ok.txt"))
+        );
+        // Reject remote hosts and encoded NUL bytes
+        assert_eq!(path_from_uri("file://evil.example/etc/passwd"), None);
+        assert_eq!(path_from_uri("file:///tmp/bad%00.txt"), None);
+    }
+
+    #[test]
+    fn test_portal_sanitizers_and_sensitive_start_folder() {
+        let _guard = crate::test_locale_guard("en");
+        assert_eq!(sanitize_accept_label("_Cancel", DialogMode::Open), "Open");
+        assert_eq!(sanitize_accept_label("Close", DialogMode::Save), "Save");
+        assert_eq!(sanitize_accept_label("Dismiss", DialogMode::Open), "Open");
+        assert_eq!(sanitize_accept_label("No", DialogMode::Open), "Open");
+        assert_eq!(sanitize_accept_label("_Attach", DialogMode::Open), "Attach");
+
+        assert!(is_sensitive_start_folder(Path::new("/etc")));
+        assert!(is_sensitive_start_folder(Path::new("/proc/self")));
+        assert!(is_sensitive_start_folder(Path::new("/sys/class")));
+        assert!(is_sensitive_start_folder(Path::new("/dev")));
+        let home = paths::home_dir();
+        assert!(is_sensitive_start_folder(&home.join(".ssh")));
+        assert!(is_sensitive_start_folder(&home.join(".gnupg")));
+        assert!(is_sensitive_start_folder(&home.join(".config/autostart")));
+        assert!(is_sensitive_start_folder(&home.join(".local/share/systemd")));
+        assert!(!is_sensitive_start_folder(Path::new("/tmp")));
     }
 
     #[test]
@@ -1596,5 +1729,26 @@ mod tests {
         assert_eq!(st.saved_size(), (DEFAULT_W, DEFAULT_H));
         assert_eq!(st.idle_minutes(), 1440);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sensitive_start_folder_blocks_keyrings_nfua_and_cloud_creds() {
+        let home = paths::home_dir();
+        for rel in [
+            ".ssh",
+            ".gnupg",
+            ".config/nfua",
+            ".config/nfua/phonelink",
+            ".local/share/keyrings",
+            ".aws",
+            ".kube",
+        ] {
+            assert!(
+                is_sensitive_start_folder(&home.join(rel)),
+                "expected sensitive folder: {rel}"
+            );
+        }
+        assert!(is_sensitive_start_folder(Path::new("/etc/shadow")));
+        assert!(!is_sensitive_start_folder(&home.join("Documents")));
     }
 }

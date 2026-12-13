@@ -16,7 +16,13 @@ use std::sync::Arc;
 use zbus::message::Body;
 
 const ACTION: &str = "io.github.nfuaos.chargelimit.set-limit";
-const SERVICE_VERSION: &str = "1.3";
+const ACTION_CPU_UNLOCK: &str = "io.github.nfuaos.chargelimit.cpu-power-unlock";
+const ACTION_FAN_PROFILE: &str = "io.github.nfuaos.chargelimit.fan-profile";
+const ACTION_INTEL_PSR: &str = "io.github.nfuaos.chargelimit.intel-psr";
+/// Reads that run a program as root: the one power action every active local session holds
+/// without a prompt (`allow_active=yes`), so remote and inactive callers get nothing.
+const ACTIVE_READ: &str = "io.github.nfuaos.gpu.apply-power-plan";
+const SERVICE_VERSION: &str = "1.4";
 
 const METHODS: &[Method] = &[
     method("GetInfo", &[], &[("info", "s")]),
@@ -58,6 +64,7 @@ const RAPL_MSR: &str = "/sys/class/powercap/intel-rapl:0";
 const PL1: &str = "constraint_0_power_limit_uw";
 const PL1_MAX: &str = "constraint_0_max_power_uw";
 const CPU_STATE: &str = "/etc/nfua-settings/cpu-power-unlock";
+const CPU_ORIG_STATE: &str = "/etc/nfua-settings/cpu-power-original.json";
 const CPU_UNIT_NAME: &str = "nfua-settings-cpu-power.service";
 const CPU_UNIT: &str = "/etc/systemd/system/nfua-settings-cpu-power.service";
 const THERMALD: &str = "thermald.service";
@@ -67,11 +74,36 @@ const THERMALD_FILES: &[&str] = &[
     "/etc/systemd/system/thermald.service",
     "/usr/sbin/thermald",
 ];
-const WATTS_MIN: u32 = 15;
 const WATTS_MAX: u32 = 125;
-const WATTS_DEFAULT: u32 = 28;
 
 const FAN_STATE: &str = "/etc/nfua-settings/fan-profile";
+const FAN_PWM_ORIG_STATE: &str = "/etc/nfua-settings/fan-pwm-original.json";
+/// Allowlisted laptop EC hwmon drivers whose `pwm*_enable` controls chassis/CPU fan auto (2) vs full speed (0).
+/// Unknown hwmon chips (GPUs, liquid pumps, desktop Super-I/O) are never written blindly.
+const SAFE_EC_HWMON_DRIVERS: &[&str] = &[
+    "thinkpad",
+    "dell_smm",
+    "asus-ec-sensors",
+    "asus_ec_sensors",
+    "asus-nb-wmi",
+    "asus",
+    "hp-wmi",
+    "hp",
+    "acer",
+    "msi-ec",
+    "msi_ec",
+    "clevo_xsm_wmi",
+    "system76",
+    "system76_acpi",
+    "cros_ec",
+    "framework_laptop",
+    "lg-laptop",
+    "samsung",
+    "toshiba_acpi",
+    "fujitsu-laptop",
+    "ideapad",
+    "legion_laptop",
+];
 const PSR_CONF: &str = "/etc/modprobe.d/99-nfua-intel-no-psr.conf";
 const PSR_TEXT: &str = "# Managed by NFUA OS Settings: disable Intel Panel Self-Refresh to prevent display freezes.\noptions i915 enable_psr=0\n";
 const PSR_PARAM: &str = "/sys/module/i915/parameters/enable_psr";
@@ -255,7 +287,8 @@ struct Cpu {
     supported: bool,
     mmio: Option<PathBuf>,
     msr: Option<PathBuf>,
-    max_watts: u32,
+    max_uw: Option<u64>,
+    max_watts: Option<u32>,
     pl1_uw: Option<u64>,
     thermald_active: bool,
     thermald_installed: bool,
@@ -339,7 +372,7 @@ impl ChargeLimit {
             if let Some(old) = number(&start).filter(|s| kind == Kind::Standard && *s >= percent) {
                 let low = percent.saturating_sub(5);
                 put(&start, low).map_err(|e| format!("the start of charging could not be lowered: {e}"))?;
-                done.push((start, format!("{old}\n")));
+                done.push((start.clone(), format!("{old}\n")));
                 notes.push(format!("start of charging lowered from {old} to {low} %"));
             }
             let old = std::fs::read_to_string(f).ok();
@@ -347,9 +380,24 @@ impl ChargeLimit {
             done.extend(old.map(|o| (f.clone(), o)));
             wrote.map_err(|e| format!("the driver refused {percent} %: {e}"))?;
             match std::fs::read_to_string(f).ok().and_then(|t| kind.decode(&t)) {
-                Some(n) if n == percent => Ok(()),
-                n => Err(format!("the driver reports {n:?} after {percent} was written")),
+                Some(n) if n == percent => {}
+                n => return Err(format!("the driver reports {n:?} after {percent} was written")),
             }
+            // When returning to 100 %, also reset start threshold so the battery does not stay
+            // stuck refusing to charge between the old lowered start (e.g. 55 %) and 99 %.
+            if kind == Kind::Standard && percent == 100 {
+                if let Some(old_start) = number(&start).filter(|&s| s > 0) {
+                    let candidates: &[u32] = if old_start < 95 { &[0, 95, 96] } else { &[0] };
+                    for &target in candidates {
+                        if put(&start, target).is_ok() {
+                            done.push((start.clone(), format!("{old_start}\n")));
+                            notes.push(format!("start of charging reset from {old_start} to {target} %"));
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(())
         });
         match result {
             Ok(()) => Ok(notes),
@@ -447,20 +495,23 @@ impl ChargeLimit {
     fn cpu(&self) -> Cpu {
         let limit = |dir: &str| Some(self.cfg.path(dir).join(PL1)).filter(|f| f.is_file());
         let (mmio, msr) = (limit(RAPL_MMIO), limit(RAPL_MSR));
+        // Always respect the hardware-reported rated limit (`constraint_0_max_power_uw`):
+        // never invent a default or clamp a low-TDP/fanless laptop upward.
         let max_uw = [RAPL_MSR, RAPL_MMIO]
             .iter()
             .filter_map(|d| big(&self.cfg.path(d).join(PL1_MAX)))
-            .find(|n| *n > 0);
-        let max_watts = max_uw.map_or(WATTS_DEFAULT, |n| ((n + 500_000) / 1_000_000) as u32).clamp(WATTS_MIN, WATTS_MAX);
+            .find(|n| *n >= 1_000_000)
+            .map(|n| n.min(u64::from(WATTS_MAX) * 1_000_000));
+        let max_watts = max_uw.map(|n| (n / 1_000_000) as u32);
         let pl1_uw = mmio.as_deref().or(msr.as_deref()).and_then(big);
-        let supported = self.is_laptop() && (mmio.is_some() || msr.is_some());
+        let supported = self.is_laptop() && (mmio.is_some() || msr.is_some()) && max_uw.is_some();
         let thermald_installed = THERMALD_FILES.iter().any(|f| exists(&self.cfg.path(f)));
         let thermald_active = supported && self.thermald_active();
         let state = text(&self.cfg.path(CPU_STATE)).unwrap_or_default();
         let saved = state.lines().any(|l| l.trim() == "enabled=1");
-        let at_max = mmio.as_deref().and_then(big).is_some_and(|n| n >= u64::from(max_watts) * 1_000_000);
+        let at_max = max_uw.is_some_and(|cap| mmio.as_deref().and_then(big).is_some_and(|n| n >= cap));
         let unlocked = supported && (saved || (!thermald_active && at_max));
-        Cpu { supported, mmio, msr, max_watts, pl1_uw, thermald_active, thermald_installed, unlocked }
+        Cpu { supported, mmio, msr, max_uw, max_watts, pl1_uw, thermald_active, thermald_installed, unlocked }
     }
 
     fn fan(&self) -> Option<Fan> {
@@ -480,18 +531,30 @@ impl ChargeLimit {
                 table(&[("balanced", "Balanced", "0"), ("performance", "Performance / Overboost", "1"), ("silent", "Silent", "2")]);
             return Some(Fan { kind: FanKind::ThermalPolicy, files: vec![policy], choices });
         }
-        if let Some(f) = in_device(&self.cfg.path(IDEAPAD_DIR), "VPC", "fan_mode") {
-            let choices = table(&[("auto", "Auto", "0"), ("performance", "Performance", "1"), ("silent", "Silent", "2")]);
-            return Some(Fan { kind: FanKind::VpcMode, files: vec![f], choices });
-        }
+        // Prefer standard ACPI platform_profile (`low-power` / `quiet`, `balanced`, `performance`)
+        // over legacy `ideapad_acpi/*/fan_mode` when both are exposed.
         let profile = self.cfg.path("/sys/firmware/acpi/platform_profile");
         let listed = text(&self.cfg.path("/sys/firmware/acpi/platform_profile_choices")).unwrap_or_default();
         if profile.is_file() && !listed.is_empty() {
             let choices = listed.split_whitespace().map(|c| (c.to_string(), nice(c), c.to_string())).collect();
             return Some(Fan { kind: FanKind::Platform, files: vec![profile], choices });
         }
+        // Per Linux `Documentation/ABI/testing/sysfs-platform-ideapad-laptop`:
+        // 0 = Super Silent, 1 = Standard, 2 = Dust Cleaning (NEVER use for Silent!), 4 = Efficient Thermal Dissipation.
+        if let Some(f) = in_device(&self.cfg.path(IDEAPAD_DIR), "VPC", "fan_mode") {
+            let choices = table(&[
+                ("auto", "Standard", "1"),
+                ("silent", "Super Silent", "0"),
+                ("performance", "Efficient Cooling", "4"),
+            ]);
+            return Some(Fan { kind: FanKind::VpcMode, files: vec![f], choices });
+        }
         let pwm: Vec<PathBuf> = safety::list(&self.cfg.path("/sys/class/hwmon"))
             .into_iter()
+            .filter(|d| {
+                text(&d.join("name"))
+                    .is_some_and(|drv| SAFE_EC_HWMON_DRIVERS.iter().any(|allowed| drv.eq_ignore_ascii_case(allowed)))
+            })
             .flat_map(|d| safety::list(&d))
             .filter(|f| {
                 f.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("pwm") && n.ends_with("_enable"))
@@ -591,7 +654,7 @@ impl ChargeLimit {
             "cpu_power": {
                 "supported": cpu.supported, "unlocked": cpu.unlocked,
                 "pl1_watts": if cpu.supported { watts(cpu.pl1_uw) } else { None },
-                "max_watts": cpu.supported.then_some(cpu.max_watts),
+                "max_watts": if cpu.supported { cpu.max_watts } else { None },
                 "mmio_present": cpu.mmio.is_some(), "thermald_active": cpu.thermald_active,
                 "thermald_installed": cpu.thermald_installed,
             },
@@ -606,19 +669,29 @@ impl ChargeLimit {
 
     // ----- laptop changes ---------------------------------------------------------------------
 
-    fn check_cpu(&self) -> Result<Cpu> {
+    fn check_cpu(&self, enabled: bool) -> Result<Cpu> {
         let cpu = self.cpu();
-        if cpu.supported { Ok(cpu) } else { Err(not_supported("this computer has no laptop CPU power limit")) }
+        if cpu.supported {
+            return Ok(cpu);
+        }
+        if !enabled && (exists(&self.cfg.path(CPU_STATE)) || exists(&self.cfg.path(CPU_UNIT))) {
+            return Ok(cpu);
+        }
+        if self.is_laptop() && (cpu.mmio.is_some() || cpu.msr.is_some()) && cpu.max_uw.is_none() {
+            Err(not_supported("this laptop's rated CPU power limit (constraint_0_max_power_uw) could not be read"))
+        } else {
+            Err(not_supported("this computer has no laptop CPU power limit"))
+        }
     }
 
-    fn cpu_unit_text(watts: u32) -> String {
-        let uw = u64::from(watts) * 1_000_000;
+    fn cpu_unit_text(watts: u32, uw: u64) -> String {
         // `$$` is a plain `$` once systemd has read the line.
         format!(
             "[Unit]\n\
              Description=NFUA OS Settings: keep the laptop CPU power limit at its rated {watts} W\n\
              After=thermald.service\n\
-             ConditionPathExists={CPU_STATE}\n\n\
+             ConditionPathExists={CPU_STATE}\n\
+             ConditionACPower=true\n\n\
              [Service]\n\
              Type=oneshot\n\
              ExecStart=/bin/sh -c 'systemctl stop thermald 2>/dev/null || true; \
@@ -635,29 +708,65 @@ impl ChargeLimit {
     }
 
     fn set_cpu(&self, enabled: bool) -> Result<Value> {
-        let cpu = self.check_cpu()?;
+        let cpu = self.check_cpu(enabled)?;
         let mut notes = Vec::new();
         if enabled {
-            let target = (u64::from(cpu.max_watts) * 1_000_000).clamp(15_000_000, 125_000_000);
-            if let Err(e) = self.systemctl(&["stop", THERMALD]) {
-                notes.push(format!("thermald was not stopped ({e})"));
+            let target = cpu.max_uw.ok_or_else(|| {
+                not_supported("this laptop's rated CPU power limit (constraint_0_max_power_uw) could not be read")
+            })?;
+            // Snapshot original RAPL MMIO/MSR PL1 and thermald state once before unlocking so disabling restores exact values.
+            let orig_mmio = cpu.mmio.as_deref().and_then(big);
+            let orig_msr = cpu.msr.as_deref().and_then(big);
+            let orig_path = self.cfg.path(CPU_ORIG_STATE);
+            if !exists(&orig_path) {
+                let snap = json!({
+                    "mmio_uw": orig_mmio,
+                    "msr_uw": orig_msr,
+                    "thermald_active": cpu.thermald_active,
+                });
+                store::ensure_dir(&self.cfg.path("/etc/nfua-settings"), 0o755)
+                    .and_then(|()| store::write_atomic(&orig_path, snap.to_string().as_bytes(), 0o644))
+                    .map_err(|e| HelperError::failed(format!("original CPU power state could not be saved: {e}")))?;
             }
+            let stopped_thermald = match self.systemctl(&["stop", THERMALD]) {
+                Ok(()) => true,
+                Err(e) => {
+                    notes.push(format!("thermald was not stopped ({e})"));
+                    false
+                }
+            };
+            let rollback_unlock = |wrote_mmio: bool| {
+                if wrote_mmio {
+                    if let (Some(f), Some(uw)) = (&cpu.mmio, orig_mmio) {
+                        let _ = store::write_attr(f, &format!("{uw}\n"));
+                    }
+                }
+                if stopped_thermald && cpu.thermald_active {
+                    let _ = self.systemctl(&["start", THERMALD]);
+                }
+            };
+            let mut wrote_mmio = false;
             if let Some(f) = &cpu.mmio {
-                store::write_attr(f, &format!("{target}\n"))
-                    .map_err(|e| HelperError::failed(format!("the MMIO power limit refused {target} uW: {e}")))?;
+                if let Err(e) = store::write_attr(f, &format!("{target}\n")) {
+                    rollback_unlock(false);
+                    return Err(HelperError::failed(format!("the MMIO power limit refused {target} uW: {e}")));
+                }
+                wrote_mmio = true;
             }
             if let Some(f) = &cpu.msr {
                 // Never lower a limit that is already higher.
-                if big(f).is_some_and(|n| n < target) {
-                    store::write_attr(f, &format!("{target}\n"))
-                        .map_err(|e| HelperError::failed(format!("the MSR power limit refused {target} uW: {e}")))?;
+                if orig_msr.is_some_and(|n| n < target) {
+                    if let Err(e) = store::write_attr(f, &format!("{target}\n")) {
+                        rollback_unlock(wrote_mmio);
+                        return Err(HelperError::failed(format!("the MSR power limit refused {target} uW: {e}")));
+                    }
                 }
             }
             let watts = (target / 1_000_000) as u32;
             let kept = store::ensure_dir(&self.cfg.path("/etc/nfua-settings"), 0o755)
                 .and_then(|()| store::write_atomic(&self.cfg.path(CPU_STATE), format!("enabled=1\nwatts={watts}\n").as_bytes(), 0o644))
                 .and_then(|()| store::ensure_dir(&self.cfg.path("/etc/systemd/system"), 0o755))
-                .and_then(|()| store::write_atomic(&self.cfg.path(CPU_UNIT), Self::cpu_unit_text(watts).as_bytes(), 0o644));
+                .and_then(|()| store::write_atomic(&self.cfg.path(CPU_UNIT), Self::cpu_unit_text(watts, target).as_bytes(), 0o644));
             match kept {
                 Ok(()) => {
                     if let Err(e) = self.systemctl(&["daemon-reload"]).and_then(|()| self.systemctl(&["enable", CPU_UNIT_NAME])) {
@@ -681,13 +790,53 @@ impl ChargeLimit {
             if let Err(e) = self.systemctl(&["daemon-reload"]) {
                 notes.push(format!("systemd was not reloaded: {e}"));
             }
-            if let Err(e) = self.systemctl(&["start", THERMALD]) {
-                notes.push(format!("thermald was not started ({e})"));
+            // Restore the exact original RAPL MMIO/MSR PL1 values captured prior to unlock.
+            // Retain the snapshot file if any restoration step fails so a retry still has the original values.
+            let orig_path = self.cfg.path(CPU_ORIG_STATE);
+            let mut should_start_thermald = true;
+            let mut restore_ok = true;
+            let has_orig = exists(&orig_path);
+            if let Ok(raw) = std::fs::read_to_string(&orig_path) {
+                match serde_json::from_str::<Value>(&raw) {
+                    Ok(v) => {
+                        if let (Some(f), Some(uw)) = (&cpu.mmio, v["mmio_uw"].as_u64()) {
+                            if let Err(e) = store::write_attr(f, &format!("{uw}\n")) {
+                                restore_ok = false;
+                                notes.push(format!("MMIO power limit was not restored to {uw} uW ({e})"));
+                            }
+                        }
+                        if let (Some(f), Some(uw)) = (&cpu.msr, v["msr_uw"].as_u64()) {
+                            if let Err(e) = store::write_attr(f, &format!("{uw}\n")) {
+                                restore_ok = false;
+                                notes.push(format!("MSR power limit was not restored to {uw} uW ({e})"));
+                            }
+                        }
+                        if let Some(was_active) = v["thermald_active"].as_bool() {
+                            should_start_thermald = was_active;
+                        }
+                    }
+                    Err(e) => {
+                        restore_ok = false;
+                        notes.push(format!("saved CPU power state could not be parsed ({e})"));
+                    }
+                }
+            } else if has_orig {
+                restore_ok = false;
+                notes.push("saved CPU power state could not be read".into());
+            }
+            if should_start_thermald {
+                if let Err(e) = self.systemctl(&["start", THERMALD]) {
+                    restore_ok = false;
+                    notes.push(format!("thermald was not started ({e})"));
+                }
+            }
+            if has_orig && restore_ok {
+                let _ = std::fs::remove_file(&orig_path);
             }
         }
         let now = self.cpu();
         let mut message = if enabled {
-            format!("CPU power limit raised to the rated {} W; thermald paused.", now.max_watts)
+            format!("CPU power limit raised to the rated {} W; thermald paused.", now.max_watts.unwrap_or(0))
         } else {
             "Manufacturer CPU power limit restored; thermald started again.".to_string()
         };
@@ -713,16 +862,62 @@ impl ChargeLimit {
 
     fn set_fan(&self, mode: &str) -> Result<Value> {
         let (fan, value) = self.check_fan(mode)?;
+        let pwm_orig_path = self.cfg.path(FAN_PWM_ORIG_STATE);
+        let saved_pwm: Option<serde_json::Map<String, Value>> = if fan.kind == FanKind::Pwm {
+            std::fs::read_to_string(&pwm_orig_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|v| v.as_object().cloned())
+        } else {
+            None
+        };
+        // Snapshot prior PWM values before first override so returning to "auto" restores exact kernel defaults.
+        if fan.kind == FanKind::Pwm && mode != "auto" && !exists(&pwm_orig_path) {
+            let mut snap = serde_json::Map::new();
+            for (sys_name, f) in self.names(&fan.files).into_iter().zip(&fan.files) {
+                if let Some(cur) = text(f) {
+                    snap.insert(sys_name, json!(cur));
+                }
+            }
+            if !snap.is_empty() {
+                let _ = store::ensure_dir(&self.cfg.path("/etc/nfua-settings"), 0o755)
+                    .and_then(|()| store::write_atomic(&pwm_orig_path, Value::Object(snap).to_string().as_bytes(), 0o644));
+            }
+        }
         let mut done = Vec::<(PathBuf, String)>::new();
-        for f in &fan.files {
+        for (sys_name, f) in self.names(&fan.files).into_iter().zip(&fan.files) {
             let old = std::fs::read_to_string(f).ok();
-            if let Err(e) = store::write_attr(f, &format!("{value}\n")) {
+            let target_val = if fan.kind == FanKind::Pwm && mode == "auto" {
+                saved_pwm
+                    .as_ref()
+                    .and_then(|m| m.get(&sys_name))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&value)
+                    .to_string()
+            } else {
+                value.clone()
+            };
+            if let Err(e) = store::write_attr(f, &format!("{target_val}\n")) {
                 for (g, o) in done.iter().rev() {
                     let _ = store::write_attr(g, o);
                 }
                 return Err(HelperError::failed(format!("the fan driver refused {mode}: {e}")));
             }
             done.extend(old.map(|o| (f.clone(), o)));
+            if fan.kind == FanKind::Pwm {
+                let readback = text(f);
+                if readback.as_deref() != Some(target_val.as_str()) {
+                    for (g, o) in done.iter().rev() {
+                        let _ = store::write_attr(g, o);
+                    }
+                    return Err(HelperError::failed(format!(
+                        "the fan driver reported {readback:?} after writing {target_val}"
+                    )));
+                }
+            }
+        }
+        if fan.kind == FanKind::Pwm && mode == "auto" && exists(&pwm_orig_path) {
+            let _ = std::fs::remove_file(&pwm_orig_path);
         }
         let kept = store::ensure_dir(&self.cfg.path("/etc/nfua-settings"), 0o755).and_then(|()| {
             store::write_atomic(&self.cfg.path(FAN_STATE), format!("backend={}\nmode={mode}\n", fan.backend()).as_bytes(), 0o644)
@@ -801,31 +996,41 @@ impl Service for ChargeLimit {
     fn prepare(self: Arc<Self>, method: &str, body: &Body) -> Result<Prepared> {
         let text = |v: Result<Value>| v.map(|v| Reply::Text(v.to_string()));
         Ok(match method {
-            "GetInfo" => Prepared::new(Access::Open, json!({}), move |_| Ok(Reply::Text(self.charge_json().to_string()))),
-            "GetLaptopInfo" => Prepared::new(Access::Open, json!({}), move |_| Ok(Reply::Text(self.laptop_json().to_string()))),
+            "GetInfo" => Prepared::new(Access::Probe(None), json!({}), move |_| Ok(Reply::Text(self.charge_json().to_string()))),
+            // Runs `systemctl is-active thermald` as root: only for an active local session.
+            "GetLaptopInfo" => {
+                Prepared::new(Access::Probe(Some(ACTIVE_READ)), json!({}), move |_| Ok(Reply::Text(self.laptop_json().to_string())))
+            }
+            // Only the arguments are checked before polkit; what this computer has is looked at
+            // once the caller is authorized (`set*` checks it again), so a refused caller learns
+            // nothing about the hardware.
             "SetChargeLimit" => {
                 let (percent,): (u32,) = args(body)?;
-                self.check(percent)?;
+                if !(1..=100).contains(&percent) {
+                    return Err(HelperError::invalid(format!("{percent} % is not a charge limit")));
+                }
                 Prepared::new(Access::Change(ACTION), json!({"percent": percent}), move |_| text(self.set(percent)))
             }
             "SetCpuPowerUnlock" => {
                 let (enabled,): (bool,) = args(body)?;
-                self.check_cpu()?;
-                Prepared::new(Access::Change(ACTION), json!({"cpu_power_unlock": enabled}), move |_| text(self.set_cpu(enabled)))
+                Prepared::new(Access::Change(ACTION_CPU_UNLOCK), json!({"cpu_power_unlock": enabled}), move |_| text(self.set_cpu(enabled)))
             }
             "SetFanProfile" => {
                 let (mode,): (String,) = args(body)?;
-                self.check_fan(&mode)?;
-                Prepared::new(Access::Change(ACTION), json!({"fan_profile": mode}), move |_| text(self.set_fan(&mode)))
+                if mode.is_empty() || mode.len() > 32 || !mode.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+                    return Err(HelperError::invalid(format!("unknown fan profile {:?}", super::brief(&mode))));
+                }
+                Prepared::new(Access::Change(ACTION_FAN_PROFILE), json!({"fan_profile": mode}), move |_| text(self.set_fan(&mode)))
             }
             "SetIntelPsrFix" => {
                 let (disabled,): (bool,) = args(body)?;
-                self.check_psr()?;
-                Prepared::new(Access::Change(ACTION), json!({"intel_psr_disabled": disabled}), move |_| text(self.set_psr(disabled)))
+                Prepared::new(Access::Change(ACTION_INTEL_PSR), json!({"intel_psr_disabled": disabled}), move |_| text(self.set_psr(disabled)))
             }
             "SetLaptopExtra" => {
                 let (key, enabled): (String, bool) = args(body)?;
-                self.check_extra(&key)?;
+                if !EXTRA_KEYS.contains(&key.as_str()) {
+                    return Err(HelperError::invalid(format!("unknown laptop switch {:?}", super::brief(&key))));
+                }
                 Prepared::new(Access::Change(ACTION), json!({"extra": key, "enabled": enabled}), move |_| {
                     text(self.set_extra(&key, enabled))
                 })
@@ -921,6 +1126,12 @@ mod tests {
         assert_eq!((&i["kind"], &i["current"], &i["stored"]), (&json!("standard"), &json!(80), &json!(80)));
         b.json("SetChargeLimit", &(90u32,));
         assert_eq!(run.lines().len(), 2, "an administrator's later choice stays");
+        // Lower to 60 % (start drops to 55 %), then return to 100 %: start threshold must reset!
+        b.json("SetChargeLimit", &(60u32,));
+        assert_eq!((r.read(&format!("{BAT}/{END}")), r.read(&format!("{BAT}/{START}"))), ("60\n".into(), "55\n".into()));
+        b.json("SetChargeLimit", &(100u32,));
+        assert_eq!(r.read(&format!("{BAT}/{END}")), "100\n");
+        assert_eq!(r.read(&format!("{BAT}/{START}")), "0\n", "start threshold resets so 56..99% can charge");
     }
 
     #[test]
@@ -945,10 +1156,13 @@ mod tests {
     fn wrong_values_never_reach_the_prompt() {
         let (r, run) = battery("cl-bad");
         let b = bench(&r, &run);
-        for n in [0u32, 19, 101, u32::MAX] {
+        for n in [0u32, 101, u32::MAX] {
             assert_eq!(b.error("SetChargeLimit", &(n,)), "Invalid", "{n}");
         }
         assert!(b.auth.asked.lock().unwrap().is_empty());
+        // What the battery driver takes is looked at only after polkit.
+        assert_eq!(b.error("SetChargeLimit", &(19u32,)), "Invalid");
+        assert_eq!(b.auth.asked.lock().unwrap().len(), 1);
         let r = temp_root("cl-none");
         assert_eq!(bench(&r, &run).error("SetChargeLimit", &(80u32,)), "Invalid");
         assert_eq!(bench(&r, &run).json("GetInfo", &())["kind"], Value::Null);
@@ -1082,6 +1296,7 @@ mod tests {
         assert_eq!(r.read(CPU_STATE), "enabled=1\nwatts=28\n");
         let unit = r.read(CPU_UNIT);
         assert!(unit.contains("echo 28000000") && unit.contains("systemctl stop thermald"), "{unit}");
+        assert!(unit.contains("ConditionACPower=true"), "boot unit must not stop thermald on battery: {unit}");
         assert!(unit.contains("$$(cat"), "systemd must not expand the shell's own variables");
         let lines: Vec<String> = run.lines().into_iter().filter(|l| !l.contains("is-active")).collect();
         assert!(lines.contains(&"Systemctl stop thermald.service".to_string()), "{lines:?}");
@@ -1090,10 +1305,17 @@ mod tests {
         run.calls.lock().unwrap().clear();
         let v = b.json("SetCpuPowerUnlock", &(false,));
         assert_eq!(v["ok"], json!(true));
-        assert!(!r.path(CPU_STATE).exists() && !r.path(CPU_UNIT).exists());
+        assert!(!r.path(CPU_STATE).exists() && !r.path(CPU_UNIT).exists() && !r.path(CPU_ORIG_STATE).exists());
+        assert_eq!(r.read(MMIO_PL1), "15000000\n", "original MMIO PL1 restored on disable");
+        assert_eq!(r.read(MSR_PL1), "64000000\n", "original MSR PL1 restored on disable");
         assert_eq!(
             run.lines().into_iter().filter(|l| !l.contains("is-active")).collect::<Vec<_>>(),
             [format!("Systemctl disable {CPU_UNIT_NAME}"), "Systemctl daemon-reload".into(), "Systemctl start thermald.service".into()]
+        );
+        // Polkit action ID is distinct from battery charge-limit.
+        assert_eq!(
+            b.auth.asked.lock().unwrap().last().map(|a| a.0.as_str()),
+            Some(ACTION_CPU_UNLOCK)
         );
     }
 
@@ -1104,11 +1326,26 @@ mod tests {
         let run = thermald(false);
         bench(&r, &run).json("SetCpuPowerUnlock", &(true,));
         assert_eq!(r.read(MSR_PL1), "28000000\n");
-        // The rated power is kept inside 15 to 125 W.
+        // Upper safety cap at 125 W still holds.
         r.write(MSR_MAX, "400000000\n");
         assert_eq!(bench(&r, &run).json("GetLaptopInfo", &())["cpu_power"]["max_watts"], json!(125));
-        r.write(MSR_MAX, "5000000\n");
-        assert_eq!(bench(&r, &run).json("GetLaptopInfo", &())["cpu_power"]["max_watts"], json!(15));
+        // A fanless 6 W laptop must NEVER be clamped upward to 15 W.
+        r.write(MMIO_PL1, "4000000\n");
+        r.write(MSR_PL1, "4000000\n");
+        r.write(MSR_MAX, "6000000\n");
+        assert_eq!(bench(&r, &run).json("GetLaptopInfo", &())["cpu_power"]["max_watts"], json!(6));
+        bench(&r, &run).json("SetCpuPowerUnlock", &(true,));
+        assert_eq!(r.read(MMIO_PL1), "6000000\n");
+        assert_eq!(r.read(MSR_PL1), "6000000\n");
+        // Unreadable or zero rated max_power_uw must return NotSupported (never default to 28 W).
+        std::fs::remove_file(r.path(CPU_STATE)).unwrap();
+        std::fs::remove_file(r.path(CPU_UNIT)).unwrap();
+        r.write(MSR_MAX, "0\n");
+        assert_eq!(bench(&r, &run).json("GetLaptopInfo", &())["cpu_power"]["supported"], json!(false));
+        assert_eq!(bench(&r, &run).json("GetLaptopInfo", &())["cpu_power"]["max_watts"], Value::Null);
+        assert_eq!(bench(&r, &run).error("SetCpuPowerUnlock", &(true,)), "NotSupported");
+        std::fs::remove_file(r.path(MSR_MAX)).unwrap();
+        assert_eq!(bench(&r, &run).error("SetCpuPowerUnlock", &(true,)), "NotSupported");
     }
 
     #[test]
@@ -1202,14 +1439,34 @@ mod tests {
         bench(&r, &run).json("SetFanProfile", &("silent",));
         assert_eq!(r.read("/sys/devices/platform/asus-nb-wmi/throttle_thermal_policy"), "2\n");
         let r = temp_root("lt-pwm");
+        r.write("/sys/class/hwmon/hwmon3/name", "dell_smm\n");
         r.write("/sys/class/hwmon/hwmon3/pwm1_enable", "2\n");
-        r.write("/sys/class/hwmon/hwmon3/pwm2_enable", "2\n");
+        r.write("/sys/class/hwmon/hwmon3/pwm2_enable", "3\n");
         r.write("/sys/class/hwmon/hwmon3/pwm1", "128\n");
+        // Unknown / non-EC hwmon devices (GPU, Super-I/O) must NEVER be written.
+        r.write("/sys/class/hwmon/hwmon4/name", "amdgpu\n");
+        r.write("/sys/class/hwmon/hwmon4/pwm1_enable", "2\n");
         let b = bench(&r, &run);
         assert_eq!(b.json("GetLaptopInfo", &())["fan"]["current"], json!("auto"));
         b.json("SetFanProfile", &("max",));
+        assert_eq!(
+            b.auth.asked.lock().unwrap().last().map(|a| a.0.as_str()),
+            Some(ACTION_FAN_PROFILE)
+        );
         assert_eq!((r.read("/sys/class/hwmon/hwmon3/pwm1_enable"), r.read("/sys/class/hwmon/hwmon3/pwm2_enable")), ("0\n".into(), "0\n".into()));
+        assert_eq!(r.read("/sys/class/hwmon/hwmon4/pwm1_enable"), "2\n", "non-EC hwmon untouched");
         assert_eq!(r.read("/sys/class/hwmon/hwmon3/pwm1"), "128\n");
+        // Returning to auto restores each PWM channel's original value (including 3).
+        b.json("SetFanProfile", &("auto",));
+        assert_eq!((r.read("/sys/class/hwmon/hwmon3/pwm1_enable"), r.read("/sys/class/hwmon/hwmon3/pwm2_enable")), ("2\n".into(), "3\n".into()));
+        assert!(!r.path(FAN_PWM_ORIG_STATE).exists());
+
+        // Without any allowlisted EC hwmon driver, hwmon PWM fan control is not offered.
+        let r_gpu_only = temp_root("lt-pwm-gpu-only");
+        r_gpu_only.write("/sys/class/hwmon/hwmon0/name", "nct6775\n");
+        r_gpu_only.write("/sys/class/hwmon/hwmon0/pwm1_enable", "2\n");
+        assert_eq!(bench(&r_gpu_only, &run).error("SetFanProfile", &("max",)), "NotSupported");
+        assert_eq!(r_gpu_only.read("/sys/class/hwmon/hwmon0/pwm1_enable"), "2\n");
     }
 
     #[test]
@@ -1237,8 +1494,20 @@ mod tests {
         assert_eq!(r.read(&format!("{vpc}/conservation_mode")), "0\n");
         b.json("SetLaptopExtra", &("usb_charge", true));
         assert_eq!(r.read(&format!("{vpc}/usb_charging")), "1\n");
+        // IdeaPad fan_mode ABI: 0 = Super Silent, 1 = Standard, 4 = Efficient Cooling (NEVER 2 = Dust Cleaning!).
         b.json("SetFanProfile", &("silent",));
-        assert_eq!(r.read(&format!("{vpc}/fan_mode")), "2\n");
+        assert_eq!(r.read(&format!("{vpc}/fan_mode")), "0\n");
+        b.json("SetFanProfile", &("auto",));
+        assert_eq!(r.read(&format!("{vpc}/fan_mode")), "1\n");
+        b.json("SetFanProfile", &("performance",));
+        assert_eq!(r.read(&format!("{vpc}/fan_mode")), "4\n");
+        // When ACPI platform_profile is also exposed, prefer it over legacy ideapad fan_mode.
+        r.write("/sys/firmware/acpi/platform_profile", "balanced\n");
+        r.write("/sys/firmware/acpi/platform_profile_choices", "low-power balanced performance\n");
+        assert_eq!(b.json("GetLaptopInfo", &())["fan"]["backend"], json!("acpi-platform"));
+        b.json("SetFanProfile", &("low-power",));
+        assert_eq!(r.read("/sys/firmware/acpi/platform_profile"), "low-power\n");
+        assert_eq!(r.read(&format!("{vpc}/fan_mode")), "4\n", "legacy fan_mode untouched when platform_profile active");
     }
 
     #[test]
@@ -1278,8 +1547,54 @@ mod tests {
         assert_eq!(b.error("SetIntelPsrFix", &(true,)), "NotSupported");
         assert_eq!(b.error("SetLaptopExtra", &("fn_lock", true)), "NotSupported");
         assert_eq!(r.read(MSR_PL1), "125000000\n");
-        assert!(b.auth.asked.lock().unwrap().is_empty(), "nothing reached the prompt");
+        // Polkit comes first (GetLaptopInfo without a prompt, then the four changes); the hardware
+        // is looked at only for an authorized caller.
+        assert_eq!(b.auth.asked.lock().unwrap().len(), 5);
         assert!(run.lines().iter().all(|l| !l.contains("stop")));
+        // Unknown switches and malformed fan names are refused before the prompt.
+        assert_eq!(b.error("SetLaptopExtra", &("../x", true)), "Invalid");
+        assert_eq!(b.error("SetFanProfile", &("a b",)), "Invalid");
+        assert_eq!(b.auth.asked.lock().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn a_refused_caller_learns_nothing_about_the_hardware() {
+        // A desktop without any battery control: a refused caller gets the refusal, not
+        // "this computer has no battery charge limit".
+        let r = temp_root("cl-probe");
+        r.write("/sys/class/dmi/id/chassis_type", "3\n");
+        for (answer, gate, kind) in refusals() {
+            let run = thermald(true);
+            let b = Bench::with(&r.config(), Arc::new(ChargeLimit::new(r.config(), run.clone())), answer, gate);
+            assert_eq!(b.error("SetChargeLimit", &(80u32,)), kind);
+            assert_eq!(b.error("SetCpuPowerUnlock", &(true,)), kind);
+            assert_eq!(b.error("SetFanProfile", &("silent",)), kind);
+            assert_eq!(b.error("SetIntelPsrFix", &(true,)), kind);
+            assert_eq!(b.error("SetLaptopExtra", &("fn_lock", true)), kind);
+            assert!(run.lines().is_empty(), "nothing ran for a refused caller");
+        }
+    }
+
+    #[test]
+    fn laptop_info_needs_an_active_session_and_is_rate_limited() {
+        let r = vendor_laptop("lt-probe");
+        let run = thermald(true);
+        let denied = Bench::with(&r.config(), Arc::new(ChargeLimit::new(r.config(), run.clone())), Ok(crate::polkit::Verdict::Denied), Arc::new(crate::testing::OpenGate));
+        assert_eq!(denied.error("GetLaptopInfo", &()), "NotAuthorized");
+        assert!(run.lines().is_empty(), "systemctl never ran for a refused caller");
+        let b = bench(&r, &run);
+        let mut busy = 0;
+        for _ in 0..40 {
+            match b.call("GetLaptopInfo", &()) {
+                Ok(_) => {}
+                Err(e) => {
+                    assert!(e.name().ends_with(".Busy"), "{e:?}");
+                    busy += 1;
+                }
+            }
+        }
+        assert!(busy >= 10, "a flood is cut short ({busy} refused)");
+        assert_eq!(b.auth.asked.lock().unwrap()[0], (ACTIVE_READ.to_string(), false), "no prompt for a read");
     }
 
     #[test]

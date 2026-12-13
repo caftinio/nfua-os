@@ -4588,9 +4588,7 @@ pub fn run_gui(quick_mode: bool) -> i32 {
                         clip.handle_selection_request(&conn, &req);
                     }
                 }
-                Event::Unknown(ref raw)
-                    if xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) =>
-                {
+                ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
                     keys = PhysicalKeys::from_connection(&conn);
                     text_keys = CoreKeymap::from_connection(&conn);
                     l3_mask = xkb::level3_mask(&conn, &text_keys);
@@ -4788,12 +4786,20 @@ pub fn run_gui(quick_mode: bool) -> i32 {
             }
         }
 
+        if should_quit || SIG_STOP.load(Ordering::Relaxed) {
+            break;
+        }
+
         if app.dirty {
             app.dirty = false;
             app.render(&mut text, &mut cache, &mut surf);
             let _ = surf.present(&conn, win, gc, depth);
         } else if need_present {
             let _ = surf.present(&conn, win, gc, depth);
+        }
+
+        if should_quit || SIG_STOP.load(Ordering::Relaxed) {
+            break;
         }
 
         // 4. Wait efficiently via poll(2) (zero busy spin, zero idle wakeups)

@@ -105,6 +105,12 @@ pub fn atomic_write_text(path: &Path, text: &str) -> io::Result<()> {
     atomic_write_text_with(path, text, 0o644, true, false)
 }
 
+/// Atomically write UTF-8 text to `path` with strict `0600` permissions and
+/// without following symlinks at the target path.
+pub fn atomic_write_private(path: &Path, text: &str) -> io::Result<()> {
+    atomic_write_text_with(path, text, 0o600, false, true)
+}
+
 fn atomic_write_text_with(
     path: &Path,
     text: &str,
@@ -552,6 +558,39 @@ mod tests {
         fs::write(&nested_cfg, "{ broken").unwrap();
         let store2 = ConfigStore::new(nested_cfg.clone(), defaults);
         assert_eq!(store2.data.get("k"), Some(&json!("default")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_atomic_write_private_enforces_0600_and_refuses_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_dir("private");
+        let path = dir.join("nested").join("secret.json");
+        atomic_write_private(&path, "{\"token\":\"a\"}\n").unwrap();
+        let mode = fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let dir_mode = fs::symlink_metadata(dir.join("nested"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+
+        // Even if permissions were loosened on disk, atomic_write_private restores 0600.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        atomic_write_private(&path, "{\"token\":\"b\"}\n").unwrap();
+        let mode2 = fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode2, 0o600);
+
+        // Symlink target is refused and the pointed-to file stays untouched.
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, "keep").unwrap();
+        let link = dir.join("link.json");
+        symlink(&victim, &link).unwrap();
+        assert!(atomic_write_private(&link, "overwrite").is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -3,6 +3,8 @@
 //! Provides drop-in modal dialogs shared by NFUA OS Rust apps:
 //! - [`draw_nfua_logo_3x3`] — canonical strict 90° sharp-corner 3×3 NFUA emblem (`rx=0` always)
 //! - [`show_unsaved_changes_dialog`] — classic `Save` / `Don't Save` / `Cancel` guard
+//!   ([`show_unsaved_changes_dialog_hosted`] keeps the app serving its selections, sockets
+//!   and other windows through a [`ModalHost`] while the dialog is open)
 //! - [`show_confirm_dialog`] — standard or red danger confirmation modal
 //! - [`show_about_dialog`] — 1:1 with `nfua_common/qt/about.py` (logo, version badge, summary,
 //!   feature bullets, divider, monospace keycap shortcuts, scrollable when tall, `OK` button)
@@ -11,7 +13,7 @@
 //! Each dialog also exports a deterministic `render_*_into` function for offline pixel tests
 //! and `--shot` captures.
 
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::Once;
 use std::time::{Duration, Instant};
@@ -668,14 +670,20 @@ impl<'a> ModalWindow<'a> {
 
     /// Swallow the trailing `ButtonRelease` of a click that closed the modal, so it is not
     /// delivered to (and does not activate) the control under the pointer in the parent.
-    fn drain_held_buttons(&mut self) {
+    /// Events for other windows read meanwhile go to `forward`.
+    fn drain_held_buttons(&mut self, forward: &mut dyn FnMut(Event)) {
         if self.held_buttons == 0 {
             return;
         }
         let deadline = Instant::now() + Duration::from_millis(300);
         while self.held_buttons != 0 && Instant::now() < deadline {
             match self.conn.poll_for_event() {
-                Ok(Some(ev)) => self.held_buttons = update_held_buttons(self.held_buttons, &ev, self.win),
+                Ok(Some(ev)) => {
+                    self.held_buttons = update_held_buttons(self.held_buttons, &ev, self.win);
+                    if event_window(&ev) != Some(self.win) {
+                        forward(ev);
+                    }
+                }
                 Ok(None) => poll_x11(self.conn, 10),
                 Err(_) => break,
             }
@@ -708,7 +716,7 @@ impl<'a> ModalWindow<'a> {
 
 impl Drop for ModalWindow<'_> {
     fn drop(&mut self) {
-        self.drain_held_buttons();
+        self.drain_held_buttons(&mut |_| {});
         let _ = self.conn.unmap_window(self.win);
         self.surf.release(self.conn);
         let _ = self.conn.free_gc(self.gc);
@@ -727,6 +735,89 @@ fn poll_x11(conn: &RustConnection, timeout_ms: i32) {
     unsafe {
         libc::poll(&mut pfd, 1, timeout_ms);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Hosted modals: the app keeps serving its clipboard, sockets and other windows
+// ---------------------------------------------------------------------------
+
+/// Lets the app that opened a modal keep the rest of its work going while the dialog runs
+/// its own event loop: X events the dialog does not use, and the app's own file descriptors.
+///
+/// The plain `show_*` functions use a host that drops foreign events and waits on nothing
+/// but the X connection, which is the classic modal behaviour.
+pub trait ModalHost {
+    /// An X event the dialog did not use: a `SelectionRequest` for a selection the app
+    /// owns, events for the app's other windows, input sent to the parent, and so on.
+    /// Selection requests should be answered right away; the rest may be queued.
+    fn foreign_event(&mut self, _ev: Event) {}
+
+    /// Extra file descriptors to wait on next to the X connection. Asked again on every
+    /// tick, so a socket server's changing client list is fine.
+    fn wait_fds(&mut self, _fds: &mut Vec<RawFd>) {}
+
+    /// Called after every wait (an extra descriptor became readable or the tick ran out).
+    fn service(&mut self) {}
+
+    /// `true` closes the dialog as Cancel at its next tick (the app is quitting).
+    fn wants_close(&self) -> bool {
+        false
+    }
+}
+
+/// The classic modal: foreign events are dropped, only the X connection is watched.
+struct NoHost;
+
+impl ModalHost for NoHost {}
+
+/// The window an event is addressed to, when it has one.
+fn event_window(ev: &Event) -> Option<Window> {
+    Some(match ev {
+        Event::Expose(e) => e.window,
+        Event::GraphicsExposure(e) => e.drawable,
+        Event::NoExposure(e) => e.drawable,
+        Event::KeyPress(e) => e.event,
+        Event::KeyRelease(e) => e.event,
+        Event::ButtonPress(e) => e.event,
+        Event::ButtonRelease(e) => e.event,
+        Event::MotionNotify(e) => e.event,
+        Event::EnterNotify(e) => e.event,
+        Event::LeaveNotify(e) => e.event,
+        Event::FocusIn(e) => e.event,
+        Event::FocusOut(e) => e.event,
+        Event::MapNotify(e) => e.window,
+        Event::UnmapNotify(e) => e.window,
+        Event::ConfigureNotify(e) => e.window,
+        Event::DestroyNotify(e) => e.window,
+        Event::ReparentNotify(e) => e.window,
+        Event::VisibilityNotify(e) => e.window,
+        Event::PropertyNotify(e) => e.window,
+        Event::ClientMessage(e) => e.window,
+        Event::ShmCompletion(e) => e.drawable,
+        _ => return None,
+    })
+}
+
+/// Wait up to `timeout_ms` for the X connection or any of the host's descriptors, then let
+/// the host service whatever became ready.
+fn poll_x11_hosted(conn: &RustConnection, timeout_ms: i32, host: &mut dyn ModalHost, fds: &mut Vec<RawFd>) {
+    fds.clear();
+    host.wait_fds(fds);
+    let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(fds.len() + 1);
+    pfds.push(libc::pollfd {
+        fd: conn.stream().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    pfds.extend(fds.iter().filter(|&&fd| fd >= 0).map(|&fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    }));
+    unsafe {
+        libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
+    }
+    host.service();
 }
 
 // ===========================================================================
@@ -851,6 +942,34 @@ pub fn show_unsaved_changes_dialog(
     doc_name: &str,
     on_parent_expose: &mut dyn FnMut(),
 ) -> UnsavedChoice {
+    show_unsaved_changes_dialog_hosted(
+        conn,
+        screen_num,
+        parent,
+        text,
+        scale,
+        light,
+        doc_name,
+        on_parent_expose,
+        &mut NoHost,
+    )
+}
+
+/// [`show_unsaved_changes_dialog`] for apps that must stay responsive while it is open:
+/// every X event the dialog does not use goes to `host` (in arrival order), and the
+/// host's descriptors are waited on and serviced on every tick.
+#[allow(clippy::too_many_arguments)]
+pub fn show_unsaved_changes_dialog_hosted(
+    conn: &RustConnection,
+    screen_num: usize,
+    parent: Window,
+    text: &mut TextEngine,
+    scale: f32,
+    light: bool,
+    doc_name: &str,
+    on_parent_expose: &mut dyn FnMut(),
+    host: &mut dyn ModalHost,
+) -> UnsavedChoice {
     let eff_scale = scale.max(0.5);
     let s = |v: i32| ((v as f32) * eff_scale).round() as i32;
     let w_save = (text.measure_width(crate::i18n::tr("Save"), UI_LPX, eff_scale, FontRole::UiRegular) + s(28))
@@ -882,8 +1001,9 @@ pub fn show_unsaved_changes_dialog(
 
     let mut choice = UnsavedChoice::Cancel;
     let mut open = true;
+    let mut host_fds: Vec<RawFd> = Vec::new();
     while open {
-        if dialog_abort_requested() {
+        if dialog_abort_requested() || host.wants_close() {
             break;
         }
         let mut dirty = false;
@@ -988,7 +1108,11 @@ pub fn show_unsaved_changes_dialog(
                         _ => {}
                     }
                 }
-                _ => {}
+                other => {
+                    if event_window(&other) != Some(mw.win) {
+                        host.foreign_event(other);
+                    }
+                }
             }
         }
         if !open {
@@ -998,9 +1122,10 @@ pub fn show_unsaved_changes_dialog(
             btn_rects = render_unsaved_inner(&mut mw.surf, text, eff_scale, light, doc_name, focused, hovered, click.shown(hovered));
             mw.present();
         }
-        poll_x11(conn, 16);
+        poll_x11_hosted(conn, 16, host, &mut host_fds);
     }
 
+    mw.drain_held_buttons(&mut |ev| host.foreign_event(ev));
     drop(mw);
     on_parent_expose();
     shm_surface::trim_heap();
@@ -2286,6 +2411,41 @@ pub fn show_shortcuts_dialog(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_event_window_routes_foreign_events_and_selection_requests() {
+        use x11rb::protocol::xproto::{ExposeEvent, SelectionRequestEvent};
+        let expose = Event::Expose(ExposeEvent {
+            response_type: 12,
+            sequence: 0,
+            window: 0x42,
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            count: 0,
+        });
+        assert_eq!(event_window(&expose), Some(0x42));
+        // Selection requests carry no "our window" and must always reach the host.
+        let sel = Event::SelectionRequest(SelectionRequestEvent {
+            response_type: 30,
+            sequence: 0,
+            time: 0,
+            owner: 0x42,
+            requestor: 0x77,
+            selection: 1,
+            target: 2,
+            property: 3,
+        });
+        assert_eq!(event_window(&sel), None);
+        // The default host drops everything and never asks the dialog to close.
+        let mut h = NoHost;
+        h.foreign_event(sel);
+        let mut fds = Vec::new();
+        h.wait_fds(&mut fds);
+        assert!(fds.is_empty());
+        assert!(!h.wants_close());
+    }
 
     #[test]
     fn test_focus_restore_target_prefers_parent_then_previous() {

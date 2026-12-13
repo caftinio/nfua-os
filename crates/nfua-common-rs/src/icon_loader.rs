@@ -461,7 +461,7 @@ fn icon_aliases(name: &str) -> &'static [&'static str] {
         "nfua-terminal" => &["nfua-terminal", "utilities-terminal", "terminal"],
         "nfua-sticky" => &["nfua-sticky", "nfua-notepad", "accessories-text-editor"],
         "nfua-macros" => &["nfua-macros", "nfua-keybinder", "input-keyboard"],
-        "nfua-snip" => &["nfua-snip", "applets-screenshooter", "accessories-screenshot"],
+        "nfua-snip" | "snip" => &["nfua-snip", "snip", "applets-screenshooter", "accessories-screenshot"],
         "nfua-lockscreen" => &["nfua-lockscreen", "system-lock-screen", "nfua-accounts"],
         "nfua-greeter" => &["nfua-greeter", "nfua-accounts", "system-users"],
         "nfua-hwsetup" => &["nfua-hwsetup", "nfua-devmgr", "preferences-system"],
@@ -987,7 +987,19 @@ fn resolve_icon_path_with_themes(
     None
 }
 
+fn is_pseudo_fs_icon_path(path: &Path) -> bool {
+    path.starts_with("/proc") || path.starts_with("/sys") || path.starts_with("/dev")
+}
+
 fn read_icon_file_bounded(path: &Path) -> Option<Vec<u8>> {
+    if is_pseudo_fs_icon_path(path) {
+        return None;
+    }
+    if let Ok(canon) = fs::canonicalize(path) {
+        if is_pseudo_fs_icon_path(&canon) {
+            return None;
+        }
+    }
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
@@ -2068,6 +2080,13 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
         // Must not block on FIFO and must return None.
         assert!(read_icon_file_bounded(&fifo).is_none());
+        // Must reject /proc, /sys, /dev and symlinks pointing into them.
+        assert!(read_icon_file_bounded(Path::new("/proc/self/stat")).is_none());
+        assert!(read_icon_file_bounded(Path::new("/sys/kernel/hostname")).is_none());
+        assert!(read_icon_file_bounded(Path::new("/dev/null")).is_none());
+        let sym = dir.join("proc_sym.png");
+        let _ = std::os::unix::fs::symlink("/proc/self/stat", &sym);
+        assert!(read_icon_file_bounded(&sym).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }

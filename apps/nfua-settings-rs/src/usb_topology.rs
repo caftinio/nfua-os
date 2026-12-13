@@ -56,28 +56,7 @@ pub fn speed_label(mbps: f64) -> String {
     }
 }
 
-/// Parse a sysfs `bInterval` (two hex digits, e.g. `0a`) or a plain decimal.
-pub fn parse_b_interval(raw: &str) -> Option<u8> {
-    let t = raw.trim();
-    if t.is_empty() {
-        return None;
-    }
-    u8::from_str_radix(t, 16).ok().or_else(|| t.parse().ok())
-}
-
-/// Highest report rate an interrupt endpoint can reach.
-///
-/// * Low / Full-Speed (≤ 12 Mbps): the period is `bInterval` frames of 1 ms → `1000 / bInterval`.
-/// * High-Speed and faster (≥ 480 Mbps): the period is `2^(bInterval-1)` micro-frames of 125 µs
-///   → `8000 / 2^(bInterval-1)` (`1` = 8000 Hz, `2` = 4000 Hz, `4` = 1000 Hz).
-pub fn poll_hz(speed_mbps: f64, b_interval: u8) -> u32 {
-    if speed_mbps >= 480.0 {
-        let exp = u32::from(b_interval.clamp(1, 16)) - 1;
-        (8000u32 >> exp.min(13)).max(1)
-    } else {
-        1000 / u32::from(b_interval.max(1))
-    }
-}
+pub use nfua_common_rs::input_timing::{parse_b_interval, poll_hz};
 
 /// `8000 Hz`, `1000 Hz`, `500 Hz`.
 pub fn hz_label(hz: u32) -> String {

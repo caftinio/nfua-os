@@ -51,7 +51,7 @@ Language and keyboard layouts come from the installer (Settings > Keyboard layou
         --taskbar-alignment left|center  --corner-radius 0|4|8|12
         --ui-style classic|modern  --start-menu classic|modern
         --folder-icons classic|esports
-        --live-wallpaper off|aurora-silk|starfield|polyhedra|twilight-comets|midnight-rain|sakura-night
+        --live-wallpaper off|hue-shift|aurora-silk|polyhedra|midnight-rain|sakura-night|twilight-comets|cozy-embers|synthwave-grid|bioluminescent|digital-rain|constellation|solar-system
         --extras ID[,ID...]  --apps ID[,ID...]  --browser ID [--default-browser] [--pin-browser]
         --os-update [PKG,...]   upgrade the NFUA OS packages (administrator password)
     nfua-welcome --finish [CHOICE] --yes   do it without the window (refused from an automation session)
@@ -998,12 +998,22 @@ mod tests {
         assert_eq!(draw_cfg["wallpaper"]["mode"], json!("picture"));
         assert!(studio::merge_live_wallpaper_file(&desk_path, "kepler-ish").is_err());
 
-        // CLI parser & validation for --ui-style and --live-wallpaper
+        // CLI parser & validation for --ui-style and --live-wallpaper (all 12 shipped scenes; starfield retired)
+        assert!(!studio::is_valid_live_wallpaper("starfield"));
+        for scene in [
+            "off", "hue-shift", "aurora-silk", "polyhedra", "midnight-rain", "sakura-night",
+            "twilight-comets", "cozy-embers", "synthwave-grid", "bioluminescent",
+            "digital-rain", "constellation", "solar-system",
+        ] {
+            assert!(studio::is_valid_live_wallpaper(scene), "missing live scene {scene}");
+        }
+        assert_eq!(studio::LIVE_WALLPAPERS.len(), 13);
+
         let cli_args: Vec<String> = [
             "--ui-style",
             "modern",
             "--live-wallpaper",
-            "starfield",
+            "cozy-embers",
         ]
         .iter()
         .map(|s| (*s).to_string())
@@ -1011,7 +1021,7 @@ mod tests {
         let parsed = finish::normal(&choice_from(&cli_args).unwrap()).unwrap();
         let lk = parsed.look.unwrap();
         assert_eq!(lk.ui_style.as_deref(), Some("modern"));
-        assert_eq!(lk.live_wallpaper.as_deref(), Some("starfield"));
+        assert_eq!(lk.live_wallpaper.as_deref(), Some("cozy-embers"));
 
         // Restore env
         let restore = |k: &str, v: Option<std::ffi::OsString>| match v {
@@ -1400,7 +1410,7 @@ mod tests {
         assert!(studio::apply_theme_preset(warm).is_err());
         env::remove_var("NFUA_WELCOME_READONLY");
 
-        // Also stays refused if the outer session is an automation session (e.g. CLAUDE* / AGY*)
+        // Also stays refused if the outer session is an automation session (agent-session env)
         if safety::gate().is_some() {
             assert!(studio::apply_theme_preset(warm).is_err());
         } else {

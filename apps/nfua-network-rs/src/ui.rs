@@ -511,6 +511,9 @@ pub fn run_gui(
             }
             if want_refresh {
                 st.update_snapshot(model::snapshot(&mut nm_client));
+                if st.snap.running {
+                    st.kill_switch = actions::kill_switch_state(&mut nm_client);
+                }
                 dirty = true;
             }
             if let Some(v) = want_show {
@@ -524,6 +527,9 @@ pub fn run_gui(
                     theme_pin: req.theme_pin.clone(),
                 };
                 st.view = resolve_initial_view(&r, &st.snap, &st.start_page);
+                if matches!(&st.view, ViewMode::Main { page } if page == "vpn") && st.snap.running {
+                    st.kill_switch = actions::kill_switch_state(&mut nm_client);
+                }
                 if let Some(vpn_file) = r.import_vpn {
                     pending_import_vpn = Some(vpn_file);
                 }
@@ -567,10 +573,7 @@ pub fn run_gui(
                 Event::MappingNotify(_) => {
                     key_text = crate::keytext::KeyText::load(&conn);
                 }
-                Event::Unknown(ref raw)
-                    if xkb_event
-                        .is_some_and(|code| nfua_common_rs::xkb::is_xkb_keymap_change(raw, code)) =>
-                {
+                ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
                     key_text = crate::keytext::KeyText::load(&conn);
                 }
                 Event::SelectionRequest(req_ev) => {
@@ -799,6 +802,10 @@ pub fn run_gui(
             }
         }
 
+        if !running {
+            break;
+        }
+
         if dirty {
             let new_title = render::tr_window_title(&st);
             if new_title != last_title {
@@ -808,6 +815,10 @@ pub fn run_gui(
             render::render(&mut surf, &mut text, &mut icons_cache, &mut st, &pal, scale);
             let _ = surf.present(&conn, win.window, win.gc, win.depth);
             dirty = false;
+        }
+
+        if !running {
+            break;
         }
 
         // 5. Wait cleanly with poll(2) on X11 fd + IPC listener/client fds + inotify + the
@@ -981,6 +992,8 @@ fn handle_action(
                 if let Some(d) = st.snap.devices.iter().find(|d| d.kind == "wifi") {
                     let _ = nm_client.request_scan(&d.path);
                 }
+            } else if page == "vpn" && st.snap.running {
+                st.kill_switch = actions::kill_switch_state(nm_client);
             }
             st.view = ViewMode::Main { page };
             st.scroll_y = 0;
@@ -1033,6 +1046,33 @@ fn handle_action(
         HitAction::OpenReset => {
             st.reset_word.clear();
             st.push_view(ViewMode::ResetDialog);
+        }
+        HitAction::UsbTetherConnect(iface) => {
+            match actions::usb_tether_connect(&iface) {
+                Ok(()) => {
+                    st.toast_msg = format!("Connecting to {iface}…");
+                    st.update_snapshot(model::snapshot(nm_client));
+                }
+                Err(e) => st.toast_msg = e.message,
+            }
+        }
+        HitAction::UsbTetherDisconnect(iface) => {
+            match actions::usb_tether_disconnect(&iface) {
+                Ok(()) => {
+                    st.toast_msg = format!("Disconnected {iface}.");
+                    st.update_snapshot(model::snapshot(nm_client));
+                }
+                Err(e) => st.toast_msg = e.message,
+            }
+        }
+        HitAction::UsbTrustIPhone => {
+            match actions::usb_trust_iphone() {
+                Ok(msg) => {
+                    st.toast_msg = msg;
+                    st.update_snapshot(model::snapshot(nm_client));
+                }
+                Err(e) => st.toast_msg = e.message,
+            }
         }
         HitAction::EthSelect(iface) => {
             st.eth_detail_iface = Some(iface);
@@ -1466,7 +1506,12 @@ fn handle_action(
                 actions::connect(nm_client, &pp, K::NO_PATH).map(|_| ())
             };
             match res {
-                Ok(()) => st.update_snapshot(model::snapshot(nm_client)),
+                Ok(()) => {
+                    st.update_snapshot(model::snapshot(nm_client));
+                    if st.snap.running {
+                        st.kill_switch = actions::kill_switch_state(nm_client);
+                    }
+                }
                 Err(e) => st.vpn_status_msg = e.message,
             }
         }
@@ -1498,12 +1543,20 @@ fn handle_action(
             let cur = model::find_profile(&st.snap, &pp)
                 .map(|p| p.dns_leak)
                 .unwrap_or(false);
-            match actions::set_vpn_dns_leak(nm_client, &pp, !cur) {
-                Ok(()) => {
-                    st.vpn_status_msg = format!(
-                        "DNS leak protection {}.",
-                        if !cur { "enabled" } else { "disabled" }
-                    );
+            match actions::set_vpn_dns_leak(nm_client, &st.snap, &pp, !cur) {
+                Ok(outcome) => {
+                    let state_word = if !cur { "enabled" } else { "disabled" };
+                    st.vpn_status_msg = match outcome {
+                        actions::VpnDnsApplyOutcome::Reapplied => {
+                            format!("DNS leak protection {state_word} and applied live.")
+                        }
+                        actions::VpnDnsApplyOutcome::NeedsReconnect => {
+                            format!("DNS leak protection {state_word}. Reconnect VPN to apply.")
+                        }
+                        actions::VpnDnsApplyOutcome::SavedInactive => {
+                            format!("DNS leak protection {state_word}.")
+                        }
+                    };
                     st.update_snapshot(model::snapshot(nm_client));
                 }
                 Err(e) => st.vpn_status_msg = e.message,
@@ -1512,14 +1565,40 @@ fn handle_action(
         HitAction::VpnToggleAllowLan(pp) => {
             let cur = model::find_profile(&st.snap, &pp)
                 .map(|p| p.allow_lan)
-                .unwrap_or(true);
-            match actions::set_vpn_allow_lan(nm_client, &pp, !cur) {
+                .unwrap_or(false);
+            let want_allow_lan = !cur;
+            match actions::set_vpn_allow_lan(nm_client, &pp, want_allow_lan) {
                 Ok(()) => {
-                    st.vpn_status_msg = format!(
-                        "Local network access {}.",
-                        if !cur { "allowed" } else { "blocked" }
-                    );
                     st.update_snapshot(model::snapshot(nm_client));
+                    if st.kill_switch.active {
+                        let sel_prof = model::find_profile(&st.snap, &pp).cloned();
+                        match actions::set_vpn_kill_switch(
+                            nm_client,
+                            true,
+                            sel_prof.as_ref(),
+                            want_allow_lan,
+                        ) {
+                            Ok(ks) => {
+                                st.kill_switch = ks;
+                                st.vpn_status_msg = format!(
+                                    "Local network access {} and Kill Switch rules updated.",
+                                    if want_allow_lan { "allowed" } else { "blocked" }
+                                );
+                            }
+                            Err(e) => {
+                                st.kill_switch = actions::kill_switch_state(nm_client);
+                                st.vpn_status_msg = format!(
+                                    "Local network setting saved, but Kill Switch update failed: {}",
+                                    e.message
+                                );
+                            }
+                        }
+                    } else {
+                        st.vpn_status_msg = format!(
+                            "Local network access {}.",
+                            if want_allow_lan { "allowed" } else { "blocked" }
+                        );
+                    }
                 }
                 Err(e) => st.vpn_status_msg = e.message,
             }
@@ -1551,7 +1630,7 @@ fn handle_action(
                     .as_deref()
                     .and_then(|u| st.snap.profiles.iter().find(|p| p.uuid == u))
                     .cloned();
-                let allow_lan = sel_prof.as_ref().map(|p| p.allow_lan).unwrap_or(true);
+                let allow_lan = sel_prof.as_ref().map(|p| p.allow_lan).unwrap_or(false);
                 match actions::set_vpn_kill_switch(nm_client, want, sel_prof.as_ref(), allow_lan) {
                     Ok(ks) => {
                         st.kill_switch = ks;
@@ -2572,6 +2651,9 @@ fn open_menubar(
                     }
                     "refresh" => {
                         st.update_snapshot(model::snapshot(nm_client));
+                        if st.snap.running {
+                            st.kill_switch = actions::kill_switch_state(nm_client);
+                        }
                     }
                     "shortcuts" => {
                         let mut rep = || {
@@ -2656,6 +2738,9 @@ fn handle_key(
 ) -> bool {
     if sym == XK_F5 || g0 == XK_F5 {
         st.update_snapshot(model::snapshot(nm_client));
+        if st.snap.running {
+            st.kill_switch = actions::kill_switch_state(nm_client);
+        }
         return false;
     }
     if (sym == XK_F2 || g0 == XK_F2) && st.view == ViewMode::Adapters && st.gate.is_none() {

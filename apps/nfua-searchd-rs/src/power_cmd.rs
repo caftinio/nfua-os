@@ -11,7 +11,7 @@
 //!    - `lang <query>` fuzzy-matches all 111 `nfua_common_rs::i18n::LOCALES` (zero Russian!)
 //!    - `wallpaper <query>` fuzzy-matches live procedural scenes & 4K artwork presets
 //!
-//! All live mutations honor strict `CLAUDE*` / test / automation read-only guards so tests
+//! All live mutations honor strict agent-session / test / automation read-only guards so tests
 //! and automation sessions never mutate real `~/.config` or reload active user daemons.
 
 use std::env;
@@ -1466,7 +1466,7 @@ fn path_inside_temp(path: &Path) -> bool {
     path.starts_with("/tmp") || path.starts_with(&tmp)
 }
 
-/// True when mutations to non-temporary config paths must be refused (`CLAUDE*`, test harness,
+/// True when mutations to non-temporary config paths must be refused (agent session, test harness,
 /// hidden display, or dry-run mode).
 pub fn is_mutation_blocked(target_path: &Path) -> bool {
     let in_tmp = path_inside_temp(target_path);
@@ -1610,7 +1610,10 @@ pub fn execute_power_command(
                     message: err,
                 };
             }
-            let region_path = root.join("region.json");
+            let region_path = root.join("shell").join("region.json");
+            if let Some(parent) = region_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
             let mut region_patch = Map::new();
             region_patch.insert("display_language".into(), json!(meta.posix_locale));
             let _ = config::merge_write(&region_path, &region_patch, &[], true);
@@ -1891,7 +1894,7 @@ mod tests {
             assert_eq!(hits[0].swatch_colors.len(), 4);
         }
 
-        // Non-tmp config root is strictly guarded in tests/CLAUDE* sessions!
+        // Non-tmp config root is strictly guarded in tests/agent sessions!
         let real_like = PathBuf::from("/home/someone/.config/nfua");
         assert!(is_mutation_blocked(&real_like));
         let guarded = execute_power_command("theme", "warm-cream", Some(&real_like), false);
@@ -1910,6 +1913,15 @@ mod tests {
         assert_eq!(
             i18n::load_locale_from(&tmp.join("locale.json")).as_deref(),
             Some("uk")
+        );
+        let region_json = config::read(&tmp.join("shell/region.json"));
+        assert_eq!(
+            region_json.get("display_language").and_then(Value::as_str),
+            Some("uk_UA.UTF-8")
+        );
+        assert!(
+            !tmp.join("region.json").exists(),
+            "lang must write to shell/region.json, not root region.json"
         );
 
         let w_rep = execute_power_command("wallpaper", "borealis", Some(&tmp), false);

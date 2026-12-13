@@ -130,19 +130,10 @@ pub fn pick_folder_external(title: &str, start_dir: &str) -> Result<Option<Strin
 }
 
 fn format_gap_spin(val: f64) -> String {
-    let loc = i18n::current_locale();
     if val <= 0.0 {
         return i18n::tr("one group per day").to_string();
     }
-    let en = format!("{val:.1} hours");
-    if loc == "en" {
-        return en;
-    }
-    let tr = i18n::tr_dyn(&en);
-    if loc == "uk" && tr == en {
-        return format!("{val:.1} години");
-    }
-    tr.into_owned()
+    plan::tr_tpl("{0} hours", "{0} години").replace("{0}", &format!("{val:.1}"))
 }
 
 fn parse_gap_spin(raw: &str) -> Result<f64, String> {
@@ -158,6 +149,16 @@ fn parse_gap_spin(raw: &str) -> Result<f64, String> {
         return Ok(0.0);
     }
     let mut stripped = t.as_str();
+    let loc_hours_suf = plan::tr_tpl("{0} hours", "{0} години")
+        .split("{0}")
+        .nth(1)
+        .map(|s| s.trim().to_lowercase())
+        .unwrap_or_default();
+    if !loc_hours_suf.is_empty() {
+        if let Some(rest) = stripped.strip_suffix(loc_hours_suf.as_str()) {
+            stripped = rest;
+        }
+    }
     for suf in [
         "hours", "hour", "h", "години", "година", "годин", "год.", "год", "г",
     ] {
@@ -168,18 +169,18 @@ fn parse_gap_spin(raw: &str) -> Result<f64, String> {
     }
     let norm = stripped.trim().replace(',', ".");
     let v: f64 = norm.parse().map_err(|_| {
-        if i18n::current_locale() == "uk" {
-            "Інтервал: потрібне число від 0 до 720".to_string()
-        } else {
-            "gap_hours: needs a number 0..720".to_string()
-        }
+        plan::tr_tpl(
+            "gap_hours: needs a number 0..720",
+            "Інтервал: потрібне число від 0 до 720",
+        )
+        .to_string()
     })?;
     if !v.is_finite() || !(0.0..=720.0).contains(&v) {
-        return Err(if i18n::current_locale() == "uk" {
-            "Інтервал: має бути від 0 до 720".to_string()
-        } else {
-            "gap_hours: must be 0..720".to_string()
-        });
+        return Err(plan::tr_tpl(
+            "gap_hours: must be 0..720",
+            "Інтервал: має бути від 0 до 720",
+        )
+        .to_string());
     }
     Ok(v)
 }
@@ -189,10 +190,12 @@ fn tr_opt_err(e: String) -> String {
     if tr != e {
         return tr.into_owned();
     }
-    if i18n::current_locale() == "uk" {
-        if let Some(ex) = e.strip_prefix("needs a folder pattern, e.g. ") {
-            return format!("потрібен шаблон теки, напр. {ex}");
-        }
+    if let Some(ex) = e.strip_prefix("needs a folder pattern, e.g. ") {
+        return plan::tr_tpl(
+            "needs a folder pattern, e.g. {0}",
+            "потрібен шаблон теки, напр. {0}",
+        )
+        .replace("{0}", ex);
     }
     e
 }
@@ -622,11 +625,7 @@ pub fn show_options_dialog(
     let compute_example = |p: &str| -> String {
         match settings::validate_pattern(p) {
             Ok(valid) => {
-                let pfx = if i18n::current_locale() == "uk" {
-                    "Приклад:"
-                } else {
-                    "Example:"
-                };
+                let pfx = plan::tr_tpl("Example:", "Приклад:");
                 let sample = plan::folder_name(&valid, now_ts, i18n::tr("Holiday"));
                 format!("{pfx} {sample}")
             }
@@ -800,11 +799,11 @@ pub fn show_options_dialog(
                             Ok(None) => {}
                             Err(e) => {
                                 let msg = i18n::tr_dyn(&e);
-                                err_text = if i18n::current_locale() == "uk" {
-                                    format!("Не вдалося відкрити вибір теки: {msg}")
-                                } else {
-                                    format!("The folder picker could not open: {msg}")
-                                };
+                                err_text = plan::tr_tpl(
+                                    "The folder picker could not open: {0}",
+                                    "Не вдалося відкрити вибір теки: {0}",
+                                )
+                                .replace("{0}", &msg);
                             }
                         }
                         dirty = true;
@@ -822,11 +821,11 @@ pub fn show_options_dialog(
                             Ok(None) => {}
                             Err(e) => {
                                 let msg = i18n::tr_dyn(&e);
-                                err_text = if i18n::current_locale() == "uk" {
-                                    format!("Не вдалося відкрити вибір теки: {msg}")
-                                } else {
-                                    format!("The folder picker could not open: {msg}")
-                                };
+                                err_text = plan::tr_tpl(
+                                    "The folder picker could not open: {0}",
+                                    "Не вдалося відкрити вибір теки: {0}",
+                                )
+                                .replace("{0}", &msg);
                             }
                         }
                         dirty = true;

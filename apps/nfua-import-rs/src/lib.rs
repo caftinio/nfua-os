@@ -513,7 +513,7 @@ Volume(4): Canon EOS R6
 
         // Clear any agent markers for this fenced engine test
         let extra_agent: Vec<(String, String)> = std::env::vars()
-            .filter(|(k, _)| k.starts_with("CLAUDE") || k.starts_with("ANTIGRAVITY_") || k.starts_with("AGY_"))
+            .filter(|(k, _)| nfua_common_rs::agent_gate::is_agent_env_key(k.as_bytes()) || k == nfua_common_rs::agent_gate::READONLY_VAR)
             .collect();
         for (k, _) in &extra_agent {
             std::env::remove_var(k);
@@ -610,7 +610,7 @@ Volume(4): Canon EOS R6
         let keys = ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "NFUA_IMPORT_TEST", "NFUA_IMPORT_FENCE", "NFUA_AUTOMATION"];
         let saved: Vec<(&str, Option<String>)> = keys.iter().map(|&k| (k, std::env::var(k).ok())).collect();
         let agent: Vec<(String, String)> = std::env::vars()
-            .filter(|(k, _)| k.starts_with("CLAUDE") || k.starts_with("ANTIGRAVITY_") || k.starts_with("AGY_"))
+            .filter(|(k, _)| nfua_common_rs::agent_gate::is_agent_env_key(k.as_bytes()) || k == nfua_common_rs::agent_gate::READONLY_VAR)
             .collect();
         for (k, _) in &agent {
             std::env::remove_var(k);
@@ -696,7 +696,7 @@ Volume(4): Canon EOS R6
             keys.iter().map(|&k| (k, std::env::var(k).ok())).collect();
         let agent: Vec<(String, String)> = std::env::vars()
             .filter(|(k, _)| {
-                k.starts_with("CLAUDE") || k.starts_with("ANTIGRAVITY_") || k.starts_with("AGY_")
+                nfua_common_rs::agent_gate::is_agent_env_key(k.as_bytes()) || k == nfua_common_rs::agent_gate::READONLY_VAR
             })
             .collect();
         for (k, _) in &agent {

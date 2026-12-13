@@ -117,8 +117,8 @@ pub fn tint_for(id: &str) -> Tint {
         "ts:display" => Tint::Indigo,
         "pick" | "power" => Tint::Crimson,
         "troubleshoot" => Tint::Amber,
-        "confirm:end" => Tint::Amber,
-        "confirm:force" | "confirm:game" => Tint::Crimson,
+        "confirm:end" | "confirm:signout" => Tint::Amber,
+        "confirm:force" | "confirm:game" | "confirm:shutdown" | "confirm:restart" => Tint::Crimson,
         _ if id.starts_with("ts:") => Tint::Amber,
         _ if id.starts_with("end:") => Tint::Amber,
         _ if id.starts_with("force:") || id.starts_with("game:") => Tint::Crimson,
@@ -1146,19 +1146,22 @@ fn paint_tile(cv: &mut CanvasView<'_>, text: &mut Option<TextEngine>, m: &Model,
     let t = tint(c, tint_for(&it.id));
     let (hover, focus, off) = paint_face(cv, m, c, it, t);
     let (x, y, w, _h) = it.rect;
-    if let Some(k) = key_label(m, it) {
+    // A disabled tile (e.g. Switch user without a display manager) is drawn greyed, no key badge.
+    let dim = c.disabled.over(c.tile);
+    let (icon_rgb, text_rgb) = if it.enabled { (t, c.text) } else { (dim, dim) };
+    if let Some(k) = key_label(m, it).filter(|_| it.enabled) {
         let kh = m.px(20);
         let kw = badge_width(text, m, kh, &k);
         paint_badge(cv, text, m, c, x + w - m.px(8) - kw, y + m.px(8) + off, kh, &k, (hover || focus).then_some(t));
     }
     let ib = m.px(36);
-    paint_icon(cv, &it.id, x + (w - ib) / 2, y + m.px(20) + off, ib, t);
+    paint_icon(cv, &it.id, x + (w - ib) / 2, y + m.px(20) + off, ib, icon_rgb);
     let size = 14.0;
     let lines = wrap2(text, &it.label, size, m.s, w - m.px(12));
     let lh = m.px(17);
     let mut ly = if lines.len() > 1 { y + m.px(64) } else { y + m.px(72) };
     for ln in &lines {
-        draw_text_rect_fit(cv, text, (x + m.px(4), ly + off, w - m.px(8), lh), Align::Center, ln, c.text, size, true, m.s);
+        draw_text_rect_fit(cv, text, (x + m.px(4), ly + off, w - m.px(8), lh), Align::Center, ln, text_rgb, size, true, m.s);
         ly += lh + m.px(1);
     }
 }

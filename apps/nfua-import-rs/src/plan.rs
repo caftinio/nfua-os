@@ -326,6 +326,7 @@ pub fn fmt_num_f64(v: f64) -> String {
     }
 }
 
+#[allow(dead_code)]
 pub fn plural(n: usize, one: &str, many: Option<&str>) -> String {
     if n == 1 {
         format!("{} {one}", fmt_num_u64(n as u64))
@@ -462,6 +463,16 @@ pub fn plural_uk(n: usize, one: &'static str, few: &'static str, many: &'static 
     format!("{} {}", fmt_num_u64(n as u64), uk_plural(n, one, few, many))
 }
 
+#[inline]
+pub(crate) fn tr_tpl(en: &'static str, uk_fallback: &'static str) -> &'static str {
+    let translated = i18n::tr(en);
+    if translated == en && i18n::current_locale() == "uk" {
+        uk_fallback
+    } else {
+        translated
+    }
+}
+
 pub fn fmt_size_ui(bytes: u64) -> String {
     let loc = i18n::current_locale();
     if loc == "en" {
@@ -474,13 +485,18 @@ pub fn fmt_size_ui(bytes: u64) -> String {
                 uk_plural(bytes as usize, "байт", "байти", "байтів")
             );
         }
-        return fmt_size(bytes);
+        return if bytes == 1 {
+            tr_tpl("1 byte", "1 байт").to_string()
+        } else {
+            tr_tpl("{0} bytes", "{0} байтів").replace("{0}", &bytes.to_string())
+        };
     }
-    let units = if loc == "uk" {
-        ["КБ", "МБ", "ГБ", "ТБ"]
-    } else {
-        ["KB", i18n::tr("MB"), "GB", "TB"]
-    };
+    let units = [
+        tr_tpl("KB", "КБ"),
+        tr_tpl("MB", "МБ"),
+        tr_tpl("GB", "ГБ"),
+        tr_tpl("TB", "ТБ"),
+    ];
     let mut val = bytes as f64 / 1024.0;
     let mut idx = 0usize;
     while val >= 1024.0 && idx + 1 < units.len() {
@@ -612,7 +628,27 @@ pub fn gap_text_ui(v: f64) -> String {
         }
         return format!("нова група через {} години", fmt_num_f64(v));
     }
-    i18n::tr_dyn(&gap_text(v)).into_owned()
+    if v < 1.0 {
+        let mins = (v * 60.0).round() as usize;
+        return if mins == 1 {
+            tr_tpl("new group after 1 minute", "нова група через 1 хвилину").to_string()
+        } else {
+            tr_tpl("new group after {0} minutes", "нова група через {0} хвилин")
+                .replace("{0}", &fmt_num_u64(mins as u64))
+        };
+    }
+    if v >= 48.0 && (v % 24.0).abs() < 1e-9 {
+        let days = (v / 24.0).round() as usize;
+        return tr_tpl("new group after {0} days", "нова група через {0} днів")
+            .replace("{0}", &fmt_num_u64(days as u64));
+    }
+    if (v - v.trunc()).abs() < 1e-9 && v >= 0.0 {
+        let h = v.round() as usize;
+        return tr_tpl("new group after {0} hours", "нова група через {0} годин")
+            .replace("{0}", &fmt_num_u64(h as u64));
+    }
+    tr_tpl("new group after {0} hours", "нова група через {0} години")
+        .replace("{0}", &fmt_num_f64(v))
 }
 
 pub fn gap_step_for(hours: f64) -> usize {

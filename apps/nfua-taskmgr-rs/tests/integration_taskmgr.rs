@@ -32,6 +32,9 @@ impl XvfbGuard {
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("home/.config/nfua/shell")).unwrap();
         fs::create_dir_all(tmp.join("rt")).unwrap();
+        // A runtime dir must be private, or the app falls back to the shared one and every
+        // test instance meets the same single-instance lock.
+        fs::set_permissions(tmp.join("rt"), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         fs::write(
             tmp.join("home/.config/nfua/shell/theme.json"),
             r##"{"shell":"dark","apps":"dark","accent":"#0078d7"}"##,
@@ -1017,6 +1020,8 @@ fn test_column_resizing_all_tabs_drag_autofit_cursor_menu_and_state_json() {
         .join("bench/out/taskmgr_cols");
     fs::create_dir_all(&proof_dir).unwrap();
     let proof_png = proof_dir.join("shot_resized_cols.png");
+    // The app never overwrites a shot; drop the proof from the previous run first.
+    let _ = fs::remove_file(&proof_png);
     assert_eq!(ask(&sock, &format!("SHOT {}", proof_png.display())), "OK");
     assert_eq!(ask(&sock, "PING"), "PONG");
     assert!(

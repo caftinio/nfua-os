@@ -26,74 +26,80 @@ pub const NFUA_LOGO_YELLOW: (u8, u8, u8) = (0xff, 0xd7, 0x00);
 // ---------------------------------------------------------------------------
 
 /// Detect display scale factor following the exact NFUA OS priority order:
-/// 1. `NFUA_SCALE_FACTOR` -> `NFUA_SCALE`
-/// 2. `QT_SCREEN_SCALE_FACTORS` (`"2"` or `"HDMI-0=2;DP-0=1"`) -> `QT_SCALE_FACTOR`
-/// 3. `GDK_SCALE` * `GDK_DPI_SCALE` (when explicit non-1.0 or `GDK_DPI_SCALE` is set; a bare
-///    `GDK_SCALE=1` never masks XSETTINGS fractional `/Xft/DPI` like 125%/150%/175%!)
-/// 4. XSETTINGS `/Gdk/WindowScalingFactor` * (normalized `/Xft/DPI` / `96.0`)
-///    where `/Xft/DPI > 1000.0` is divided by `1024.0`.
-/// 5. X11 root `RESOURCE_MANAGER` `Xft.dpi` (when explicitly non-96 DPI, e.g. `120` = 1.25x,
-///    `144` = 1.5x, `168` = 1.75x, `192` = 2.0x).
-/// 6. `~/.config/nfua/shell/scale.json` (`scale` number, e.g. `1.25`, `1.5`, `1.75`, `2.0`)
+/// 1. Environment: `GPUI_X11_SCALE_FACTOR` -> `NFUA_SCALE_FACTOR` -> `NFUA_SCALE`
+/// 2. `~/.config/nfua/shell/scale.json` (`{"scale": 2.0}`, honours `XDG_CONFIG_HOME`)
+/// 3. XSETTINGS `/Gdk/WindowScalingFactor` * (normalized `/Xft/DPI` / `96.0`), where
+///    `/Xft/DPI > 1000.0` is divided by `1024.0`
+/// 4. X11 root `RESOURCE_MANAGER` `Xft.dpi` (e.g. `120` = 1.25x, `144` = 1.5x, `192` = 2.0x)
+/// 5. `GDK_SCALE` * `GDK_DPI_SCALE`, then `QT_SCREEN_SCALE_FACTORS` / `QT_SCALE_FACTOR`
+/// 6. `1.0`
+///
+/// A plain 96 DPI (1.0x) from XSETTINGS or `RESOURCE_MANAGER` is the X server default and is
+/// often stale on a 200% desktop, so it counts as "not set": it never masks `scale.json` (which
+/// is read first anyway) and never masks a real value from a lower-priority source.
 ///
 /// Never trusts bogus RandR EDID physical mm.
 pub fn detect_scale_strict(conn: Option<&RustConnection>, screen_num: usize) -> f32 {
-    if let Ok(v) = env::var("NFUA_SCALE_FACTOR") {
-        if let Some(s) = parse_positive_scale(&v) {
+    let env_get = |k: &str| env::var(k).ok();
+    resolve_scale(
+        &env_get,
+        read_shell_scale_json,
+        || conn.and_then(|c| read_xsettings_scale(c, screen_num)),
+        || conn.and_then(|c| read_resource_manager_scale(c, screen_num)),
+    )
+}
+
+/// Pure scale resolver behind [`detect_scale_strict`]. Every source is consulted lazily and
+/// only when every higher-priority source is unset, so a set environment variable never costs
+/// an X round trip or a file read.
+fn resolve_scale(
+    env_get: &dyn Fn(&str) -> Option<String>,
+    scale_json: impl FnOnce() -> Option<f32>,
+    xsettings: impl FnOnce() -> Option<(f32, f32)>,
+    resource_manager: impl FnOnce() -> Option<f32>,
+) -> f32 {
+    for key in ["GPUI_X11_SCALE_FACTOR", "NFUA_SCALE_FACTOR", "NFUA_SCALE"] {
+        if let Some(s) = env_get(key).as_deref().and_then(parse_positive_scale) {
             return s;
         }
     }
-    if let Ok(v) = env::var("NFUA_SCALE") {
-        if let Some(s) = parse_positive_scale(&v) {
+    if let Some(s) = scale_json() {
+        return s;
+    }
+    if let Some((win_scale, xft_dpi)) = xsettings() {
+        let combined = win_scale * (normalize_xft_dpi(xft_dpi) / 96.0);
+        if combined.is_finite() && combined > 0.25 && !is_default_scale(combined) {
+            return combined.clamp(0.5, 4.0);
+        }
+    }
+    if let Some(s) = resource_manager() {
+        if !is_default_scale(s) {
             return s;
         }
     }
-    if let Ok(v) = env::var("QT_SCREEN_SCALE_FACTORS") {
-        if let Some(s) = parse_qt_screen_factors(&v) {
-            return s;
-        }
-    }
-    if let Ok(v) = env::var("QT_SCALE_FACTOR") {
-        if let Some(s) = parse_positive_scale(&v) {
-            return s;
-        }
-    }
-    let gdk_scale = env::var("GDK_SCALE")
-        .ok()
-        .and_then(|v| parse_positive_scale(&v));
-    let gdk_dpi = env::var("GDK_DPI_SCALE")
-        .ok()
-        .and_then(|v| parse_positive_scale(&v));
-    if let Some(gs) = gdk_scale {
-        let combined = (gs * gdk_dpi.unwrap_or(1.0)).clamp(0.5, 4.0);
-        // Only short-circuit when GDK explicitly requests a non-1.0 scale or sets GDK_DPI_SCALE;
-        // a bare GDK_SCALE=1 (common on Xfce) must still allow fractional XSETTINGS /Xft/DPI!
-        if gdk_dpi.is_some() || (combined - 1.0).abs() > 0.01 {
+    let gdk_scale = env_get("GDK_SCALE").as_deref().and_then(parse_positive_scale);
+    let gdk_dpi = env_get("GDK_DPI_SCALE").as_deref().and_then(parse_positive_scale);
+    if gdk_scale.is_some() || gdk_dpi.is_some() {
+        let combined = (gdk_scale.unwrap_or(1.0) * gdk_dpi.unwrap_or(1.0)).clamp(0.5, 4.0);
+        if !is_default_scale(combined) {
             return combined;
         }
-    } else if let Some(gd) = gdk_dpi {
-        if (gd - 1.0).abs() > 0.01 {
-            return gd.clamp(0.5, 4.0);
-        }
     }
-
-    if let Some(c) = conn {
-        if let Some((win_scale, xft_dpi)) = read_xsettings_scale(c, screen_num) {
-            let norm_dpi = normalize_xft_dpi(xft_dpi);
-            let combined = win_scale * (norm_dpi / 96.0);
-            if combined.is_finite() && combined > 0.25 {
-                return combined.clamp(0.5, 4.0);
-            }
-        }
-        if let Some(s) = read_resource_manager_scale(c, screen_num) {
-            return s;
-        }
+    if let Some(s) = env_get("QT_SCREEN_SCALE_FACTORS")
+        .as_deref()
+        .and_then(parse_qt_screen_factors)
+    {
+        return s;
     }
-
-    if let Some(s) = read_shell_scale_json() {
+    if let Some(s) = env_get("QT_SCALE_FACTOR").as_deref().and_then(parse_positive_scale) {
         return s;
     }
     1.0
+}
+
+/// True for the X server default (96 DPI, 1.0x), which carries no real scale information.
+fn is_default_scale(s: f32) -> bool {
+    (s - 1.0).abs() <= 1.0 / 96.0
 }
 
 /// Parse `Xft.dpi` from an X11 `RESOURCE_MANAGER` string, returning a scale factor when
@@ -138,18 +144,11 @@ fn read_resource_manager_scale(conn: &RustConnection, screen_num: usize) -> Opti
 
 /// Read configured scale from `~/.config/nfua/shell/scale.json` (`{"scale": 1.25}`).
 fn read_shell_scale_json() -> Option<f32> {
-    let p = crate::paths::shell_file("scale.json");
-    let map = crate::config::read(&p);
-    let raw = map.get("scale")?;
-    let val = raw
-        .as_f64()
-        .map(|f| f as f32)
-        .or_else(|| raw.as_str().and_then(parse_positive_scale))?;
-    if val.is_finite() && (0.5..=4.0).contains(&val) {
-        Some(val)
-    } else {
-        None
-    }
+    read_scale_json_at(&crate::paths::shell_file("scale.json"))
+}
+
+fn read_scale_json_at(p: &std::path::Path) -> Option<f32> {
+    crate::monitor_scale::shell_scale_of(&crate::config::read(p)).map(|s| s as f32)
 }
 
 /// Normalize XSETTINGS `/Xft/DPI` (1024ths of a DPI, e.g. `98304` -> `96.0`).
@@ -1478,6 +1477,110 @@ mod tests {
         assert_eq!(parse_resource_manager_xft_scale("! Xft.dpi: 144\n"), None);
     }
 
+    fn env_of(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+    }
+
+    const XSETTINGS_96: Option<(f32, f32)> = Some((1.0, 98304.0));
+
+    #[test]
+    fn stale_xsettings_96_never_masks_scale_json() {
+        let env = env_of(&[]);
+        let s = resolve_scale(&env, || Some(2.0), || XSETTINGS_96, || None);
+        assert_eq!(s, 2.0);
+    }
+
+    #[test]
+    fn stale_resource_manager_96_never_masks_scale_json() {
+        let env = env_of(&[]);
+        // RESOURCE_MANAGER parsing already reports 96 DPI as None; a raw 1.0 is ignored too.
+        let s = resolve_scale(&env, || Some(2.0), || XSETTINGS_96, || Some(1.0));
+        assert_eq!(s, 2.0);
+        assert_eq!(parse_resource_manager_xft_scale("Xft.dpi: 96\n"), None);
+    }
+
+    #[test]
+    fn scale_json_beats_a_real_xft_value_and_toolkit_env() {
+        let env = env_of(&[("GDK_SCALE", "3"), ("QT_SCALE_FACTOR", "3")]);
+        let s = resolve_scale(&env, || Some(1.75), || Some((1.0, 192.0 * 1024.0)), || Some(1.5));
+        assert_eq!(s, 1.75);
+    }
+
+    #[test]
+    fn env_order_is_gpui_then_nfua_factor_then_nfua_scale() {
+        let all = env_of(&[
+            ("GPUI_X11_SCALE_FACTOR", "1.5"),
+            ("NFUA_SCALE_FACTOR", "2"),
+            ("NFUA_SCALE", "1.25"),
+        ]);
+        let json_unused = || -> Option<f32> { panic!("scale.json must not be read when env is set") };
+        assert_eq!(resolve_scale(&all, json_unused, || None, || None), 1.5);
+        let two = env_of(&[("NFUA_SCALE_FACTOR", "2"), ("NFUA_SCALE", "1.25")]);
+        assert_eq!(resolve_scale(&two, || Some(1.0), || None, || None), 2.0);
+        let one = env_of(&[("NFUA_SCALE", "1.25")]);
+        assert_eq!(resolve_scale(&one, || Some(2.0), || None, || None), 1.25);
+        // Garbage env values fall through to the next source.
+        let bad = env_of(&[("GPUI_X11_SCALE_FACTOR", "abc"), ("NFUA_SCALE_FACTOR", "0")]);
+        assert_eq!(resolve_scale(&bad, || Some(1.75), || None, || None), 1.75);
+    }
+
+    #[test]
+    fn without_scale_json_xft_then_resource_manager_then_toolkits() {
+        let none = env_of(&[]);
+        // XSETTINGS 120 DPI (in 1024ths) -> 1.25x.
+        assert_eq!(resolve_scale(&none, || None, || Some((1.0, 122880.0)), || None), 1.25);
+        // Window scaling factor 2 with plain 96 DPI is a real 2x, not a stale default.
+        assert_eq!(resolve_scale(&none, || None, || Some((2.0, 98304.0)), || None), 2.0);
+        // Stale XSETTINGS 96 falls through to RESOURCE_MANAGER 144 DPI.
+        assert_eq!(resolve_scale(&none, || None, || XSETTINGS_96, || Some(1.5)), 1.5);
+        // Everything X says is default -> GDK, then QT.
+        let gdk = env_of(&[("GDK_SCALE", "2"), ("QT_SCALE_FACTOR", "1.5")]);
+        assert_eq!(resolve_scale(&gdk, || None, || XSETTINGS_96, || None), 2.0);
+        let gdk_one = env_of(&[("GDK_SCALE", "1"), ("QT_SCREEN_SCALE_FACTORS", "HDMI-0=1.75")]);
+        assert_eq!(resolve_scale(&gdk_one, || None, || XSETTINGS_96, || None), 1.75);
+        let qt = env_of(&[("QT_SCALE_FACTOR", "1.5")]);
+        assert_eq!(resolve_scale(&qt, || None, || None, || None), 1.5);
+        assert_eq!(resolve_scale(&none, || None, || XSETTINGS_96, || None), 1.0);
+    }
+
+    #[test]
+    fn scale_json_is_read_from_xdg_config_home() {
+        let _g = crate::theme::lock_theme_env_for_test();
+        let dir = std::env::temp_dir().join(format!("nfua-scale-json-{}", std::process::id()));
+        let shell = dir.join("nfua").join("shell");
+        std::fs::create_dir_all(&shell).unwrap();
+        std::fs::write(shell.join("scale.json"), br#"{"scale": 2.0}"#).unwrap();
+        let prev = std::env::var_os("XDG_CONFIG_HOME");
+        // Test-only env mutation, serialised by the crate's shared env lock.
+        std::env::set_var("XDG_CONFIG_HOME", &dir);
+        let got = read_shell_scale_json();
+        match prev {
+            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got, Some(2.0));
+    }
+
+    #[test]
+    fn scale_json_rejects_out_of_range_and_accepts_strings() {
+        let dir = std::env::temp_dir().join(format!("nfua-scale-json-range-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("scale.json");
+        std::fs::write(&p, br#"{"scale": 9}"#).unwrap();
+        assert_eq!(read_scale_json_at(&p), None);
+        // Absurd values are ignored, never clamped to 400 %: with nothing else set that is 100 %.
+        std::fs::write(&p, br#"{"scale": 99.0}"#).unwrap();
+        assert_eq!(read_scale_json_at(&p), None);
+        let none = |_: &str| -> Option<String> { None };
+        assert_eq!(resolve_scale(&none, || read_scale_json_at(&p), || None, || None), 1.0);
+        std::fs::write(&p, br#"{"scale": "1.5"}"#).unwrap();
+        assert_eq!(read_scale_json_at(&p), Some(1.5));
+        std::fs::write(&p, b"not json").unwrap();
+        assert_eq!(read_scale_json_at(&p), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_draw_nfua_logo_3x3_never_overflows_and_uses_sharp_corners() {
         let sentinel = (11, 22, 33);
@@ -1538,7 +1641,7 @@ mod tests {
 
         let mut xvfb = None;
         let mut disp = String::new();
-        for d in 150..195 {
+        for d in 160..195 {
             if !Path::new(&format!("/tmp/.X{d}-lock")).exists()
                 && !Path::new(&format!("/tmp/.X11-unix/X{d}")).exists()
             {

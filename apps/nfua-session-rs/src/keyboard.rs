@@ -45,7 +45,9 @@ pub const ALT_SHIFT_RELEASE: &str = "alt_shift_release";
 pub const MAX_LAYOUTS: usize = 4;
 const USE_CORE_KEYBOARD: xkb::DeviceSpec = 0x100;
 /// Longest wait for `setxkbmap`.
-const SETXKBMAP_WAIT: Duration = Duration::from_secs(5);
+pub const SETXKBMAP_WAIT: Duration = Duration::from_secs(5);
+/// Longest run of `nfua-keybinder --apply-remaps` (`setxkbmap -print` and `xkbcomp`).
+pub const REMAPS_WAIT: Duration = Duration::from_secs(20);
 
 fn default_switch() -> String {
     CTRL_SHIFT_RELEASE.into()
@@ -332,6 +334,37 @@ fn run_bounded(mut cmd: Command, wait: Duration) -> io::Result<ExitStatus> {
     }
 }
 
+/// Start `setxkbmap` without waiting for it (the session loop reaps it). Returns its pid.
+pub fn spawn_setxkbmap(args: &[String]) -> io::Result<i32> {
+    Command::new("setxkbmap")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .map(|c| c.id() as i32)
+}
+
+/// The key remaps of the keyboard settings app (`nfua-keybinder`):
+/// `$XDG_CONFIG_HOME/nfua/keybinder/remaps.json`.
+///
+/// Kept in step with `store::remaps_file` of `nfua-keybinder-rs` by hand: that crate depends on
+/// this one, so the path cannot be shared the other way round.
+pub fn keybinder_remaps_file() -> std::path::PathBuf {
+    nfua_common_rs::paths::xdg_base(nfua_common_rs::paths::XdgKind::Config)
+        .join(nfua_common_rs::paths::ROOT)
+        .join("keybinder/remaps.json")
+}
+
+/// The remaps file names at least one remap (`{"remaps": {"CAPS": "Menu", ...}}`). `setxkbmap`
+/// drops them from the keymap, so they are loaded again after it.
+pub fn has_keybinder_remaps(file: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(file) else { return false };
+    serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| v.get("remaps").and_then(|r| r.as_object()).map(|m| !m.is_empty()))
+        .unwrap_or(false)
+}
+
 /// Set the layouts with `setxkbmap`. `Ok(false)` when the file leaves XKB alone.
 pub fn apply(cfg: &KeyboardConfig, live: &LiveNames) -> Result<bool, String> {
     let Some(args) = setxkbmap_args(cfg, live) else { return Ok(false) };
@@ -426,7 +459,7 @@ impl ReleaseSwitch {
         self.held.iter().any(|&(_, h, _)| h == k)
     }
 
-    fn trigger_held(&self) -> bool {
+    pub fn trigger_held(&self) -> bool {
         self.held.iter().any(|&(_, k, _)| self.is_trigger(k))
     }
 
@@ -438,9 +471,9 @@ impl ReleaseSwitch {
         self.holds(first) && self.holds(KeyKind::Shift)
     }
 
-    /// Worth asking the server which keys are down: another key is held, or one for long.
+    /// Worth asking the server which keys are down: any held key has been down longer than [`STALE_MS`].
     pub fn has_stale(&self, now: u32) -> bool {
-        self.held.iter().any(|&(_, k, t)| !self.is_trigger(k) || now.wrapping_sub(t) > STALE_MS)
+        self.held.iter().any(|&(_, _, t)| now.wrapping_sub(t) > STALE_MS)
     }
 
     pub fn is_held(&self, code: u32) -> bool {
@@ -449,11 +482,19 @@ impl ReleaseSwitch {
 
     /// Forget keys that are no longer down although their release never arrived. Other keys go at once;
     /// Ctrl, Shift and Alt only after [`STALE_MS`], as their release may simply still be queued behind
-    /// the press handled now.
+    /// the press handled now. Keys confirmed still down refresh their timestamp to `now` so holding
+    /// WASD > `STALE_MS` does not trigger a `QueryKeymap` round trip on every modifier tap.
     pub fn forget_stale(&mut self, now: u32, is_down: impl Fn(u32) -> bool) {
         let pair = self.pair;
         let trigger = |k| Self::new(pair).is_trigger(k);
-        self.held.retain(|&(c, k, t)| is_down(c) || (trigger(k) && now.wrapping_sub(t) <= STALE_MS));
+        self.held.retain_mut(|(c, k, t)| {
+            if is_down(*c) {
+                *t = now;
+                true
+            } else {
+                trigger(*k) && now.wrapping_sub(*t) <= STALE_MS
+            }
+        });
         if !self.trigger_held() {
             (self.armed, self.dirty) = (false, false);
         }
@@ -549,6 +590,11 @@ pub struct LayoutSwitcher {
 impl LayoutSwitcher {
     pub fn active(&self) -> bool {
         self.machine.is_some()
+    }
+
+    /// True while a trigger key of the active release switcher is currently held.
+    pub fn trigger_held(&self) -> bool {
+        self.machine.as_ref().is_some_and(ReleaseSwitch::trigger_held)
     }
 
     /// Turn the switcher on for `pair`, or off.
@@ -1025,7 +1071,8 @@ mod tests {
         assert!(!m.has_stale(1100) && m.has_stale(1101));
         m.press(KEY_T, KeyKind::Other, 200);
         assert!(m.dirty());
-        assert!(m.has_stale(300), "another key is held");
+        assert!(!m.has_stale(300), "a recently pressed non-trigger key (e.g. WASD) must not force a round trip");
+        assert!(m.has_stale(1201), "stale once held longer than STALE_MS");
         m.forget_stale(300, |_| false);
         assert!(m.is_held(CTRL_L) && !m.is_held(KEY_T), "a young Ctrl stays: its release may be queued");
         assert!(m.dirty(), "still the same shortcut");
@@ -1042,6 +1089,20 @@ mod tests {
         let mut w = ctrl_shift();
         w.press(CTRL_L, KeyKind::Ctrl, u32::MAX - 10);
         assert!(!w.has_stale(20), "30 ms across the wrap");
+    }
+
+    #[test]
+    fn forget_stale_refreshes_confirmed_held_keys_to_avoid_query_keymap_storms() {
+        let mut m = ctrl_shift();
+        m.press(KEY_T, KeyKind::Other, 0);
+        assert!(m.has_stale(1200));
+        // Verified still down at t=1200: timestamp refreshes to 1200.
+        m.forget_stale(1200, |c| c == KEY_T);
+        assert!(m.is_held(KEY_T));
+        m.press(SHIFT_L, KeyKind::Shift, 1200);
+        assert!(!m.has_stale(1500), "confirmed held key must stay fresh for STALE_MS");
+        assert!(!m.has_stale(2200));
+        assert!(m.has_stale(2201));
     }
 
     #[test]
@@ -1112,5 +1173,25 @@ mod tests {
         assert_eq!(numlock_lock_args(ModMask::M2, Some(true)), (ModMask::M2, ModMask::M2));
         assert_eq!(numlock_lock_args(ModMask::M2, Some(false)), (ModMask::M2, ModMask::default()));
         assert_eq!(numlock_lock_args(ModMask::M2, None), (ModMask::default(), ModMask::default()));
+    }
+
+    #[test]
+    fn keybinder_remaps_are_found_only_when_there_are_some() {
+        let dir = std::env::temp_dir().join(format!("nfua-session-remaps-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("remaps.json");
+        assert!(!has_keybinder_remaps(&f), "no file");
+        for (text, want) in [
+            (r#"{"remaps": {"CAPS": "Menu"}}"#, true),
+            (r#"{"remaps": {}}"#, false),
+            (r#"{"other": 1}"#, false),
+            ("{", false),
+            ("[]", false),
+        ] {
+            fs::write(&f, text).unwrap();
+            assert_eq!(has_keybinder_remaps(&f), want, "{text}");
+        }
+        assert!(keybinder_remaps_file().ends_with("nfua/keybinder/remaps.json"));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

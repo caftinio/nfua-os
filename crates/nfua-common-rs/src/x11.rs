@@ -5,7 +5,6 @@
 //! returns or panics.
 
 use crate::{config, paths};
-use serde_json::Value;
 use std::env;
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::ConnectionExt as RandrExt;
@@ -354,14 +353,7 @@ pub fn app_scale(app: &str) -> f64 {
         }
     }
     // Shell scale.json fallback
-    let scale_path = paths::shell_file("scale.json");
-    let map = config::read(&scale_path);
-    if let Some(v) = map.get("scale").and_then(Value::as_f64) {
-        if v.is_finite() && v > 0.0 {
-            return v.clamp(1.0, 4.0);
-        }
-    }
-    1.0
+    crate::monitor_scale::shell_scale_of(&config::read(&paths::shell_file("scale.json"))).unwrap_or(1.0)
 }
 
 /// X11 ClientMessage atom sent to root so `nfua-wm` switches the cursor to the animated

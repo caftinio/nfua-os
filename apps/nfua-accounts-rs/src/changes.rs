@@ -1,4 +1,4 @@
-//! Change execution, strict read-only CLAUDE*/harness gate, D-Bus interactive polkit calls,
+//! Change execution, strict read-only agent-session/harness gate, D-Bus interactive polkit calls,
 //! yescrypt password hashing (AccountsService `SetPassword` ONLY — never `passwd`), change log,
 //! and undo journal (1:1 parity with `nfua-accounts/changes.py`).
 
@@ -7,6 +7,7 @@ use crate::autologin as AL;
 use crate::hashing;
 use crate::names;
 use crate::rules::{self, Verdict};
+use nfua_common_rs::agent_gate;
 use nfua_common_rs::paths::{self, XdgKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -14,7 +15,9 @@ use std::collections::HashSet;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
+#[cfg(test)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -57,12 +60,9 @@ pub fn changes_log_path() -> PathBuf {
     config_dir().join("changes.log")
 }
 
+/// Agent-session or vendor-credential key, case-insensitive (hashed prefixes, see `agent_gate`).
 fn is_automation_key(key: &str) -> bool {
-    let up = key.to_ascii_uppercase();
-    up.starts_with("CLAUDE")
-        || up == "ANTHROPIC_CLAUDE_CODE"
-        || up == "ANTIGRAVITY_AGENT"
-        || up == "CODEX_SANDBOX"
+    agent_gate::is_secret_env_key(key.to_ascii_uppercase().as_bytes())
 }
 
 fn has_automation_env_in_bytes(raw: &[u8]) -> bool {
@@ -71,6 +71,10 @@ fn has_automation_env_in_bytes(raw: &[u8]) -> bool {
             continue;
         }
         let key_bytes = entry.split(|&b| b == b'=').next().unwrap_or(entry);
+        let value = entry.get(key_bytes.len() + 1..).unwrap_or(b"");
+        if agent_gate::is_agent_env_pair(key_bytes, value) {
+            return true;
+        }
         if let Ok(key) = std::str::from_utf8(key_bytes) {
             if is_automation_key(key) {
                 return true;
@@ -116,7 +120,9 @@ fn is_user_systemd(base: &Path) -> bool {
 fn automation_in_tree_in(start_pid: Option<i32>, proc_root: &Path) -> bool {
     if start_pid.is_none() {
         for (k, v) in env::vars() {
-            if !v.is_empty() && is_automation_key(&k) {
+            if (!v.is_empty() && is_automation_key(&k))
+                || agent_gate::is_agent_env_pair(k.as_bytes(), v.as_bytes())
+            {
                 return true;
             }
         }
@@ -172,7 +178,7 @@ fn automation_in_tree_in(start_pid: Option<i32>, proc_root: &Path) -> bool {
     false
 }
 
-/// True when this process or any ancestor in `/proc` carries a `CLAUDE*`/automation variable,
+/// True when this process or any ancestor in `/proc` carries an agent-session variable,
 /// or when the parent chain cannot be verified (fail closed).
 pub fn automation_in_tree() -> bool {
     automation_in_tree_in(None, Path::new("/proc"))
@@ -1048,12 +1054,8 @@ impl Changes {
                     let keep = pic_dir.join(format!("face-{}.png", timestamp_compact()));
                     let _ = fs::copy(&face, &keep);
                 }
-                let tmp = paths::home_dir().join(".face.nfua-accounts.tmp");
-                if fs::copy(png_path, &tmp).is_ok() {
-                    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644));
-                    if fs::rename(&tmp, &face).is_ok() {
-                        target = face.to_string_lossy().into_owned();
-                    }
+                if atomic_copy_face(Path::new(png_path), &face).is_ok() {
+                    target = face.to_string_lossy().into_owned();
                 }
             }
         }
@@ -1247,9 +1249,19 @@ impl Changes {
                 .collect()
         };
         let after_str = login.unwrap_or("");
-        self.run_calls(
+        let turning_off = after_str.is_empty();
+        let target_home = if turning_off {
+            if !before.is_empty() {
+                st.user(&before).map(|u| PathBuf::from(&u.home))
+            } else {
+                st.me().map(|u| PathBuf::from(&u.home))
+            }
+        } else {
+            None
+        };
+        let mut res = self.run_calls(
             "autologin",
-            Some(if after_str.is_empty() { "-" } else { after_str }),
+            Some(if turning_off { "-" } else { after_str }),
             calls,
             Some((
                 UndoAction {
@@ -1264,7 +1276,43 @@ impl Changes {
                 json!(after_str),
             )),
             None,
-        )
+        )?;
+        if turning_off && !self.plan {
+            let check_disk = !st.stand_in
+                || env::var("NFUA_ACCOUNTS_LIGHTDM_DIR")
+                    .ok()
+                    .is_some_and(|s| !s.is_empty());
+            if check_disk {
+                let after_eff = AL::effective();
+                if !after_eff.user.is_empty() {
+                    let src = after_eff
+                        .from
+                        .as_deref()
+                        .unwrap_or("/etc/lightdm/lightdm.conf");
+                    return Err(ChangeError::Failed {
+                        kind: "autologin_still_set".into(),
+                        text: format!(
+                            "Automatic sign-in is still set for {} in {src}. AccountsService did \
+                             not clear it; remove the autologin-user entry there manually.",
+                            after_eff.user
+                        ),
+                    });
+                }
+            }
+            if target_home
+                .as_deref()
+                .is_some_and(AL::has_plaintext_login_keyring)
+            {
+                let warn = "Warning: your login keyring (~/.local/share/keyrings/login.keyring) \
+                            is still stored unencrypted (plaintext). Set a keyring password in \
+                            Passwords and Keys to re-encrypt saved passwords.";
+                res.note = Some(match res.note {
+                    Some(prev) => format!("{prev}\n{warn}"),
+                    None => warn.into(),
+                });
+            }
+        }
+        Ok(res)
     }
 
     pub fn set_members(
@@ -1504,6 +1552,58 @@ fn backup_picture(u: &A::User) -> Option<String> {
     Some(dst.to_string_lossy().into_owned())
 }
 
+/// Atomically copy `src` to `dst` via an unpredictable `O_CREAT | O_EXCL | O_NOFOLLOW`
+/// temp file in `dst`'s parent directory, never reusing a fixed `.tmp` filename.
+fn atomic_copy_face(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = dst
+        .parent()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent dir"))?;
+    let bytes = fs::read(src)?;
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+
+    for attempt in 0u64..16 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nonce = nanos.wrapping_mul(6364136223846793005).wrapping_add(seq ^ attempt);
+        let tmp = parent.join(format!(".face.nfua-{pid}-{nonce:016x}.tmp"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&tmp)
+        {
+            Ok(mut f) => {
+                let res = f.write_all(&bytes).and_then(|()| f.sync_all());
+                drop(f);
+                if let Err(e) = res {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                if let Err(e) = fs::rename(&tmp, dst) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate unique temp file for .face",
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1512,6 +1612,12 @@ mod tests {
     fn test_automation_key_detection() {
         assert!(has_automation_env_in_bytes(b"PATH=/usr/bin\0CLAUDECODE=1\0HOME=/tmp"));
         assert!(has_automation_env_in_bytes(b"CLAUDE_SESSION=abc"));
+        assert!(has_automation_env_in_bytes(b"claudecode=1"));
+        assert!(has_automation_env_in_bytes(b"ANTHROPIC_CLAUDE_CODE=1"));
+        assert!(has_automation_env_in_bytes(b"ANTIGRAVITY_AGENT=1"));
+        assert!(has_automation_env_in_bytes(b"CODEX_SANDBOX=seccomp"));
+        assert!(has_automation_env_in_bytes(b"NFUA_AGENT_READONLY=1"));
+        assert!(!has_automation_env_in_bytes(b"NFUA_AGENT_READONLY=0"));
         assert!(!has_automation_env_in_bytes(b"PATH=/usr/bin\0DISPLAY=:120\0"));
     }
 
@@ -1566,5 +1672,24 @@ mod tests {
         let mut bus = Bus::new(Some("unix:path=/tmp/nonexistent-standin-accounts".into()));
         let why = gate(&mut bus);
         assert!(why.is_some());
+    }
+
+    #[test]
+    fn test_atomic_copy_face_uses_unique_o_excl_temp_and_ignores_stale_fixed_tmp() {
+        let tmp = std::env::temp_dir().join(format!("nfua-acct-face-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let src = tmp.join("src.png");
+        let dst = tmp.join(".face");
+        fs::write(&src, b"PNGDATA").unwrap();
+        // Plant a symlink at the old predictable `.face.nfua-accounts.tmp` name: must be untouched!
+        let decoy = tmp.join("decoy");
+        fs::write(&decoy, b"UNTOUCHED").unwrap();
+        std::os::unix::fs::symlink(&decoy, tmp.join(".face.nfua-accounts.tmp")).unwrap();
+
+        atomic_copy_face(&src, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"PNGDATA");
+        assert_eq!(fs::read(&decoy).unwrap(), b"UNTOUCHED");
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

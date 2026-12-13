@@ -60,9 +60,11 @@ pub struct PickerItem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmojiHit {
     Tab(usize),
+    SearchBox,
     Tone,
     Cat(usize),
     Cell(usize),
+    Scrollbar,
 }
 
 /// Apply Fitzpatrick skin tone modifier (1..=5) to a tone-supporting base emoji.
@@ -86,8 +88,11 @@ pub struct EmojiPickerState {
     pub tab: usize,
     pub cat: [usize; 3],
     pub filter: String,
+    pub filter_edit: crate::render::FilterEditState,
+    pub filter_focus: bool,
     pub sel: usize,
     pub scroll: i32, // logical px
+    pub sb_drag: Option<(nfua_common_rs::scrollbar::VScrollbar, i32)>,
     pub hover: Option<EmojiHit>,
     pub items: Vec<PickerItem>,
 }
@@ -102,8 +107,11 @@ impl EmojiPickerState {
             tab: 0,
             cat: [1, 1, 1],
             filter: String::new(),
+            filter_edit: crate::render::FilterEditState::default(),
+            filter_focus: false,
             sel: 0,
             scroll: 0,
+            sb_drag: None,
             hover: None,
             items: Vec::new(),
         };
@@ -170,8 +178,11 @@ impl EmojiPickerState {
 
     pub fn reset_on_open(&mut self) {
         self.filter.clear();
+        self.filter_edit.reset();
+        self.filter_focus = false;
         self.sel = 0;
         self.scroll = 0;
+        self.sb_drag = None;
         self.hover = None;
         self.tab = 0;
         self.cat[0] = if self.recent.is_empty() { 1 } else { 0 };
@@ -368,6 +379,8 @@ impl EmojiPickerState {
         }
         self.cat[self.tab] = c.min(max_c - 1);
         self.filter.clear();
+        self.filter_edit.reset();
+        self.filter_focus = false;
         self.sel = 0;
         self.scroll = 0;
         self.rebuild();
@@ -443,6 +456,21 @@ impl EmojiPickerState {
         }
     }
 
+    pub fn scrollbar(&self) -> Option<nfua_common_rs::scrollbar::VScrollbar> {
+        let vr = Self::view_rect();
+        nfua_common_rs::scrollbar::VScrollbar::compute(
+            EMOJI_W - 5,
+            vr.y,
+            3,
+            EMOJI_VIEW_H,
+            EMOJI_VIEW_H,
+            self.content_h(),
+            self.scroll,
+            24,
+            12,
+        )
+    }
+
     pub fn hit_test(&self, px_phys: i32, py_phys: i32, scale: f32) -> Option<EmojiHit> {
         let lx = (px_phys as f32 / scale).round() as i32;
         let ly = (py_phys as f32 / scale).round() as i32;
@@ -456,6 +484,9 @@ impl EmojiPickerState {
         }
         if self.tab == 0 && Self::tone_rect().contains(lx, ly) {
             return Some(EmojiHit::Tone);
+        }
+        if self.search_rect().contains(lx, ly) {
+            return Some(EmojiHit::SearchBox);
         }
         let cats = self.cat_headers();
         if self.filter.is_empty()
@@ -471,6 +502,9 @@ impl EmojiPickerState {
         }
         let v = Self::view_rect();
         if v.contains(lx, ly) {
+            if self.scrollbar().is_some_and(|sb| sb.hit_track(lx, ly)) {
+                return Some(EmojiHit::Scrollbar);
+            }
             let idx = if self.tab == 1 {
                 ((ly - v.y + self.scroll) / EMOJI_KAO_H) as usize
             } else {
@@ -492,8 +526,14 @@ impl EmojiPickerState {
     }
 }
 
-fn rect_phys(r: Rect, scale: f32) -> Rect {
-    Rect::new(sc(r.x, scale), sc(r.y, scale), sc(r.w, scale), sc(r.h, scale))
+/// Logical rect to device pixels by its edges: `x0 = round(x·s)`, `x1 = round((x+w)·s)`, so
+/// neighbours share an edge at every fractional scale (no seams, no overlaps).
+pub(crate) fn rect_phys(r: Rect, scale: f32) -> Rect {
+    let x0 = sc(r.x, scale);
+    let y0 = sc(r.y, scale);
+    let x1 = ((r.x + r.w) as f32 * scale).round() as i32;
+    let y1 = ((r.y + r.h) as f32 * scale).round() as i32;
+    Rect::new(x0, y0, x1 - x0, y1 - y0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -629,14 +669,11 @@ pub fn render_emoji_picker(
                 draw_centered_text(surf, eng, cr_p, &txt, sz, scale, FontRole::UiRegular, text_col);
             }
         }
-        // Thin scrollbar when scrollable
-        let max_s = st.max_scroll();
-        if max_s > 0 {
-            let content = st.content_h().max(1);
-            let th = ((EMOJI_VIEW_H * EMOJI_VIEW_H) / content).clamp(24, EMOJI_VIEW_H);
-            let ty = vr_l.y + ((EMOJI_VIEW_H - th) * st.scroll) / max_s;
-            let sb = rect_phys(Rect::new(EMOJI_W - 5, ty, 3, th), scale);
-            surf.fill_rect(sb.x, sb.y, sb.w, sb.h, dim_col);
+        // Interactive thin scrollbar when scrollable
+        if let Some(sb_geom) = st.scrollbar() {
+            let sb = rect_phys(Rect::new(sb_geom.track_x, sb_geom.thumb_y, sb_geom.track_w, sb_geom.thumb_h), scale);
+            let col = if st.sb_drag.is_some() || st.hover == Some(EmojiHit::Scrollbar) { accent } else { dim_col };
+            surf.fill_rect(sb.x, sb.y, sb.w, sb.h, col);
         }
     }
 
@@ -683,11 +720,38 @@ pub fn render_emoji_picker(
         surf.fill_rect(sr.x, sr.y, sr.w, sr.h, card_bg);
         surf.stroke_rect(sr.x, sr.y, sr.w, sr.h, b1, frame_col);
     }
-    let text_area = Rect::new(sr.x + sc(10, scale), sr.y, (sr.w - sc(24, scale)).max(8), sr.h);
+    let text_area = Rect::new(sr.x + sc(10, scale), sr.y, (sr.w - sc(20, scale)).max(8), sr.h);
     if st.filter.is_empty() {
         draw_left_text(surf, eng, text_area, i18n::tr("Search"), 13.5, scale, FontRole::UiRegular, dim_col);
-    } else {
-        draw_left_text(surf, eng, text_area, &st.filter, 13.5, scale, FontRole::UiRegular, text_col);
+        if st.filter_focus {
+            let caret_h = sc(16, scale).min(sr.h - sc(6, scale)).max(8);
+            surf.fill_rect(
+                text_area.x,
+                sr.y + (sr.h - caret_h) / 2,
+                sc(1, scale).max(1),
+                caret_h,
+                accent,
+            );
+        }
+    } else if let Some(text_eng) = eng.as_mut() {
+        let on_accent = if modern { tok.accent_ink } else { (255, 255, 255) };
+        crate::render::draw_filter_text_with_sel(
+            surf,
+            text_eng,
+            text_area.x,
+            sr.y,
+            sr.h,
+            text_area.x + text_area.w,
+            &st.filter,
+            st.filter_edit.cursor,
+            st.filter_edit.sel_range(&st.filter),
+            13.5,
+            scale,
+            text_col,
+            accent,
+            on_accent,
+            accent,
+        );
     }
 
     // Skin tone swatch button (Emoji tab only)
@@ -772,6 +836,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_rect_phys_snaps_edges_at_every_scale() {
+        for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+            // A row of cells: each starts exactly where the previous one ended.
+            let mut prev_right = None;
+            for i in 0..12 {
+                let r = rect_phys(Rect::new(EMOJI_PAD + i * EMOJI_CELL, 7, EMOJI_CELL, 13), scale);
+                if let Some(pr) = prev_right {
+                    assert_eq!(r.x, pr, "seam at {scale} cell {i}");
+                }
+                prev_right = Some(r.x + r.w);
+                assert_eq!(r.y, (7.0 * scale).round() as i32);
+                assert_eq!(r.y + r.h, (20.0 * scale).round() as i32);
+            }
+        }
+    }
+
+    #[test]
     fn test_emoji_search_categories_tone_and_recents_persistence() {
         let tmp = std::env::temp_dir().join(format!("nfua-clip-emoji-ut-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
@@ -816,6 +897,32 @@ mod tests {
         assert_eq!(st2.recent, vec!["→".to_string(), "🔥".to_string()]);
         assert_eq!(st2.tone, 1);
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_emoji_scrollbar_hit_thumb_drag_and_track_jump() {
+        let tmp = std::env::temp_dir().join(format!("nfua-clip-emoji-sb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let mut st = EmojiPickerState::open(tmp.clone());
+        // Kaomoji tab has 40+ items so it always overflows the viewport
+        st.set_tab(1);
+        let sb = st.scrollbar().expect("scrollable kaomoji list");
+        assert!(sb.max_scroll > 0);
+        // Hit test in physical pixels at 1.5x hits Scrollbar
+        let scale = 1.5f32;
+        assert_eq!(
+            st.hit_test(((sb.track_x + 1) as f32 * scale).round() as i32, ((sb.thumb_y + 4) as f32 * scale).round() as i32, scale),
+            Some(EmojiHit::Scrollbar)
+        );
+        // Thumb drag and clamping
+        let (grab, jumped) = sb.on_press(sb.track_x + 1, sb.thumb_y + 4).expect("thumb press");
+        assert_eq!(jumped, None);
+        assert_eq!(sb.drag_scroll(sb.track_y + sb.track_h + 100, grab), sb.max_scroll);
+        assert_eq!(sb.drag_scroll(sb.track_y - 100, grab), 0);
+        // Track click jump
+        let (_, jumped2) = sb.on_press(sb.hit_x + 1, sb.track_y + sb.track_h - 4).expect("track press");
+        assert!(jumped2.unwrap() > sb.max_scroll / 2);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

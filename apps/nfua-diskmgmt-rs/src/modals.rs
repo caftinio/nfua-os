@@ -1084,6 +1084,9 @@ pub fn show_confirm_tier_b(
     };
 
     let (mut last_secs, mut last_can) = compute_state(&typed);
+    let mut pressed_btn: Option<u8> = None;
+    let mut lkeys = LabelKeys::from_connection(conn);
+    let clip = nfua_common_rs::clipboard::ClipboardManager::new(conn).ok();
     render(&mut surf, text, &typed, last_secs, last_can, hover_btn);
     let _ = conn.map_window(zwin.window);
     let _ = conn.set_input_focus(InputFocus::PARENT, zwin.window, x11rb::CURRENT_TIME);
@@ -1104,6 +1107,9 @@ pub fn show_confirm_tier_b(
                     render(&mut surf, text, &typed, last_secs, last_can, hover_btn);
                 }
                 Event::Expose(e) if e.window == parent => on_host_expose(),
+                Event::MappingNotify(_) => {
+                    lkeys = LabelKeys::from_connection(conn);
+                }
                 Event::ClientMessage(cm) if cm.window == zwin.window => {
                     if cm.data.as_data32()[0] == zwin.wm_delete_window {
                         destroy_modal(conn, &zwin, &mut surf, on_host_expose);
@@ -1123,13 +1129,33 @@ pub fn show_confirm_tier_b(
                         render(&mut surf, text, &typed, last_secs, last_can, hover_btn);
                     }
                 }
+                Event::ButtonPress(b) if b.event == zwin.window && b.detail == 1 => {
+                    let (bx, by) = (b.event_x as i32, b.event_y as i32);
+                    let (_, can) = compute_state(&typed);
+                    pressed_btn = if ok_r.contains(bx, by) && can {
+                        Some(1)
+                    } else if cancel_r.contains(bx, by) {
+                        Some(2)
+                    } else {
+                        None
+                    };
+                }
                 Event::ButtonRelease(b) if b.event == zwin.window && b.detail == 1 => {
+                    let was = pressed_btn.take();
+                    let (bx, by) = (b.event_x as i32, b.event_y as i32);
+                    let now = if ok_r.contains(bx, by) {
+                        Some(1)
+                    } else if cancel_r.contains(bx, by) {
+                        Some(2)
+                    } else {
+                        None
+                    };
                     let (s, c) = compute_state(&typed);
-                    if ok_r.contains(b.event_x as i32, b.event_y as i32) && c {
+                    if was == Some(1) && now == Some(1) && c {
                         destroy_modal(conn, &zwin, &mut surf, on_host_expose);
                         return true;
                     }
-                    if cancel_r.contains(b.event_x as i32, b.event_y as i32) {
+                    if was == Some(2) && now == Some(2) {
                         destroy_modal(conn, &zwin, &mut surf, on_host_expose);
                         return false;
                     }
@@ -1137,8 +1163,10 @@ pub fn show_confirm_tier_b(
                     last_can = c;
                 }
                 Event::KeyPress(k) if k.event == zwin.window => {
+                    let ctrl = k.state.contains(KeyButMask::CONTROL);
                     let shift = k.state.contains(KeyButMask::SHIFT);
                     let ks = pkeys.shifted_keysym(k.detail, shift);
+                    let g0 = pkeys.group0_keysym(k.detail);
                     if ks == XK_ESCAPE {
                         destroy_modal(conn, &zwin, &mut surf, on_host_expose);
                         return false;
@@ -1147,10 +1175,26 @@ pub fn show_confirm_tier_b(
                     if ks == XK_RETURN || ks == XK_KP_ENTER {
                         continue;
                     }
-                    if ks == XK_BACKSPACE {
+                    if ctrl && (g0 == b'v' as u32 || g0 == b'V' as u32) {
+                        if let Some(pasted) = clip
+                            .as_ref()
+                            .and_then(|c| c.read_text(conn, zwin.window, false, Duration::from_millis(200)))
+                        {
+                            for ch in pasted.chars() {
+                                if ch.is_control() {
+                                    continue;
+                                }
+                                if typed.chars().count() < 128 {
+                                    typed.push(ch);
+                                }
+                            }
+                        }
+                    } else if ctrl && (g0 == b'u' as u32 || g0 == b'U' as u32 || g0 == b'a' as u32 || g0 == b'A' as u32) {
+                        typed.clear();
+                    } else if ks == XK_BACKSPACE {
                         typed.pop();
-                    } else if let Some(ch) = keysym_to_ascii_char(ks) {
-                        if typed.len() < 128 {
+                    } else if let Some(ch) = lkeys.text_char(k.detail, u16::from(k.state), ks) {
+                        if typed.chars().count() < 128 {
                             typed.push(ch);
                         }
                     }
@@ -1230,6 +1274,7 @@ pub fn show_confirm_tier_c(
     let no_r = Rect::new(w as i32 - pad - btn_w, btn_y, btn_w, btn_h);
     let yes_r = Rect::new(no_r.x - px(8, scale) - btn_w, btn_y, btn_w, btn_h);
     let mut hover: Option<u8> = None;
+    let mut pressed_btn: Option<u8> = None;
 
     let render = |surf: &mut ShmSurface, text: &mut TextEngine, hover: Option<u8>| {
         surf.clear(pal.dialog_strip);
@@ -1299,12 +1344,31 @@ pub fn show_confirm_tier_c(
                         render(&mut surf, text, hover);
                     }
                 }
+                Event::ButtonPress(b) if b.event == zwin.window && b.detail == 1 => {
+                    let (bx, by) = (b.event_x as i32, b.event_y as i32);
+                    pressed_btn = if yes_r.contains(bx, by) {
+                        Some(1)
+                    } else if no_r.contains(bx, by) {
+                        Some(2)
+                    } else {
+                        None
+                    };
+                }
                 Event::ButtonRelease(b) if b.event == zwin.window && b.detail == 1 => {
-                    if yes_r.contains(b.event_x as i32, b.event_y as i32) {
+                    let was = pressed_btn.take();
+                    let (bx, by) = (b.event_x as i32, b.event_y as i32);
+                    let now = if yes_r.contains(bx, by) {
+                        Some(1)
+                    } else if no_r.contains(bx, by) {
+                        Some(2)
+                    } else {
+                        None
+                    };
+                    if was == Some(1) && now == Some(1) {
                         destroy_modal(conn, &zwin, &mut surf, on_host_expose);
                         return true;
                     }
-                    if no_r.contains(b.event_x as i32, b.event_y as i32) {
+                    if was == Some(2) && now == Some(2) {
                         destroy_modal(conn, &zwin, &mut surf, on_host_expose);
                         return false;
                     }
@@ -1376,6 +1440,7 @@ pub fn show_format_dialog(
     let mut label = v.label.clone();
     let mut quick = true;
     let mut hover: Option<u8> = None;
+    let mut pressed_btn: Option<u8> = None;
 
     let cap_lbl = i18n::tr("Capacity:");
     let vlbl_lbl = i18n::tr("Volume label:");
@@ -1511,28 +1576,61 @@ pub fn show_format_dialog(
                         render(&mut surf, text, &label, fs_idx, quick, hover);
                     }
                 }
-                Event::ButtonRelease(b) if b.event == zwin.window && b.detail == 1 => {
+                Event::ButtonPress(b) if b.event == zwin.window && b.detail == 1 => {
                     let x = b.event_x as i32;
                     let y = b.event_y as i32;
-                    if ok_r.contains(x, y) {
-                        let res = FormatParams {
-                            label,
-                            fs: choices[fs_idx].to_string(),
-                            quick,
-                        };
-                        destroy_modal(conn, &zwin, &mut surf, on_host_expose);
-                        return Some(res);
-                    }
-                    if cancel_r.contains(x, y) {
-                        destroy_modal(conn, &zwin, &mut surf, on_host_expose);
-                        return None;
-                    }
-                    if fs_r.contains(x, y) {
-                        fs_idx = (fs_idx + 1) % choices.len();
-                        render(&mut surf, text, &label, fs_idx, quick, hover);
+                    pressed_btn = if ok_r.contains(x, y) {
+                        Some(1)
+                    } else if cancel_r.contains(x, y) {
+                        Some(2)
+                    } else if fs_r.contains(x, y) {
+                        Some(3)
                     } else if quick_r.contains(x, y) {
-                        quick = !quick;
-                        render(&mut surf, text, &label, fs_idx, quick, hover);
+                        Some(4)
+                    } else {
+                        None
+                    };
+                }
+                Event::ButtonRelease(b) if b.event == zwin.window && b.detail == 1 => {
+                    let was = pressed_btn.take();
+                    let x = b.event_x as i32;
+                    let y = b.event_y as i32;
+                    let now = if ok_r.contains(x, y) {
+                        Some(1)
+                    } else if cancel_r.contains(x, y) {
+                        Some(2)
+                    } else if fs_r.contains(x, y) {
+                        Some(3)
+                    } else if quick_r.contains(x, y) {
+                        Some(4)
+                    } else {
+                        None
+                    };
+                    if was.is_some() && was == now {
+                        match now {
+                            Some(1) => {
+                                let res = FormatParams {
+                                    label,
+                                    fs: choices[fs_idx].to_string(),
+                                    quick,
+                                };
+                                destroy_modal(conn, &zwin, &mut surf, on_host_expose);
+                                return Some(res);
+                            }
+                            Some(2) => {
+                                destroy_modal(conn, &zwin, &mut surf, on_host_expose);
+                                return None;
+                            }
+                            Some(3) => {
+                                fs_idx = (fs_idx + 1) % choices.len();
+                                render(&mut surf, text, &label, fs_idx, quick, hover);
+                            }
+                            Some(4) => {
+                                quick = !quick;
+                                render(&mut surf, text, &label, fs_idx, quick, hover);
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 Event::KeyPress(k) if k.event == zwin.window => {

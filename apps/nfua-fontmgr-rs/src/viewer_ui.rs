@@ -18,6 +18,7 @@ use nfua_common_rs::shm_surface::{
     ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_RETURN, XK_UP,
 };
 use nfua_common_rs::text::{FontRole, TextEngine};
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::window_geom::{self, ZeroFlickerWindow};
 use nfua_common_rs::xcursor::CursorKind;
 use serde_json::{json, Value};
@@ -28,6 +29,16 @@ use x11rb::protocol::xproto::{ConnectionExt, Window};
 use x11rb::rust_connection::RustConnection;
 
 pub const SIZES: &[u32] = &[12, 18, 24, 36, 48, 60, 72];
+
+#[inline]
+fn tr_tpl(en: &'static str, uk_fallback: &'static str) -> &'static str {
+    let translated = i18n::tr(en);
+    if translated == en && i18n::current_locale() == "uk" {
+        uk_fallback
+    } else {
+        translated
+    }
+}
 pub const PANGRAM: &str = "The quick brown fox jumps over the lazy dog. 1234567890";
 pub const ALPHABET: &[&str] = &[
     "abcdefghijklmnopqrstuvwxyz",
@@ -88,6 +99,8 @@ pub struct ViewerLayout {
 pub struct FontViewerWin {
     pub win: ZeroFlickerWindow,
     pub surf: ShmSurface,
+    pub scale: f32,
+    pub win_scale: WindowScale,
     pub width: u32,
     pub height: u32,
     pub path: PathBuf,
@@ -146,6 +159,7 @@ impl FontViewerWin {
             conn, screen_num, x, y, w, h, min_w, min_h, None, event_mask,
         )?;
         window_geom::set_wm_class(conn, win.window, "nfua-fontmgr", "nfua-fontmgr");
+        let win_scale = WindowScale::attach(conn, win.root, win.window, scale);
 
         let faces = fontdb::scan_file(&path);
         let face_idx = faces
@@ -157,6 +171,8 @@ impl FontViewerWin {
         let mut viewer = Self {
             win,
             surf,
+            scale,
+            win_scale,
             width: w,
             height: h,
             path,
@@ -237,30 +253,28 @@ impl FontViewerWin {
         self.can_hide = self_installed;
         self.can_delete = user_owned;
 
-        let is_uk = i18n::current_locale() == "uk";
         if self_installed {
             if user_owned {
-                self.where_text = if is_uk {
-                    format!("Установлено у ваших шрифтах: {path_str}")
-                } else {
-                    format!("Installed in your fonts: {path_str}")
-                };
+                self.where_text = tr_tpl(
+                    "Installed in your fonts: {0}",
+                    "Установлено у ваших шрифтах: {0}",
+                )
+                .replace("{0}", &path_str);
             } else {
                 let owners = fontdb::owners(std::slice::from_ref(&path_str));
                 let pk = owners.get(&path_str).and_then(|v| v.as_deref());
-                let pk_part = pk
-                    .map(|p| {
-                        if is_uk {
-                            format!(" (пакунок {p})")
-                        } else {
-                            format!(" (package {p})")
-                        }
-                    })
-                    .unwrap_or_default();
-                self.where_text = if is_uk {
-                    format!("Установлений системний шрифт{pk_part}: {path_str}")
-                } else {
-                    format!("Installed system font{pk_part}: {path_str}")
+                self.where_text = match pk {
+                    Some(p) => tr_tpl(
+                        "Installed system font (package {0}): {1}",
+                        "Установлений системний шрифт (пакунок {0}): {1}",
+                    )
+                    .replace("{0}", p)
+                    .replace("{1}", &path_str),
+                    None => tr_tpl(
+                        "Installed system font: {0}",
+                        "Установлений системний шрифт: {0}",
+                    )
+                    .replace("{0}", &path_str),
                 };
             }
             self.install_enabled = false;
@@ -275,21 +289,17 @@ impl FontViewerWin {
             } else {
                 i18n::tr("system font")
             };
-            self.where_text = if is_uk {
-                format!("Шрифт із такою назвою вже встановлено ({where_word}). Файл: {real_str}")
-            } else {
-                format!(
-                    "A font of this name is installed already ({where_word}). File: {real_str}"
-                )
-            };
+            self.where_text = tr_tpl(
+                "A font of this name is installed already ({0}). File: {1}",
+                "Шрифт із такою назвою вже встановлено ({0}). Файл: {1}",
+            )
+            .replace("{0}", where_word)
+            .replace("{1}", &real_str);
             self.install_enabled = true;
             self.state_label = "Same name installed".into();
         } else {
-            self.where_text = if is_uk {
-                format!("Не встановлено. Файл: {real_str}")
-            } else {
-                format!("Not installed. File: {real_str}")
-            };
+            self.where_text = tr_tpl("Not installed. File: {0}", "Не встановлено. Файл: {0}")
+                .replace("{0}", &real_str);
             self.install_enabled = true;
             self.state_label = "Not installed".into();
         }
@@ -1230,21 +1240,14 @@ impl FontViewerWin {
             let _ = surf_ref.present(conn, win_id, win_gc, win_depth);
         };
 
-        let is_uk = i18n::current_locale() == "uk";
         if let Some(pl) = plans.first_mut() {
             match pl.conflict {
                 Some(Conflict::User) => {
-                    let body = if is_uk {
-                        format!(
-                            "Шрифт «{}» уже встановлено. Замінити його?\n\nВашу копію з власної теки шрифтів буде переміщено до Кошика.",
-                            pl.name
-                        )
-                    } else {
-                        format!(
-                            "The font \u{201c}{}\u{201d} is already installed. Do you want to replace it?\n\nYour copy in your own font folder is moved to the Recycle Bin.",
-                            pl.name
-                        )
-                    };
+                    let body = tr_tpl(
+                        "The font \u{201c}{0}\u{201d} is already installed. Do you want to replace it?\n\nYour copy in your own font folder is moved to the Recycle Bin.",
+                        "Шрифт «{0}» уже встановлено. Замінити його?\n\nВашу копію з власної теки шрифтів буде переміщено до Кошика.",
+                    )
+                    .replace("{0}", &pl.name);
                     let ok = dialogs::show_confirm_dialog(
                         conn,
                         screen_num,
@@ -1281,26 +1284,19 @@ impl FontViewerWin {
                         .collect();
                     pnames.sort();
                     pnames.dedup();
-                    let body = if is_uk {
-                        let where_s = if pnames.is_empty() {
-                            "як системний шрифт".to_string()
-                        } else {
-                            format!("як системний шрифт із пакунка «{}»", pnames.join(", "))
-                        };
-                        format!(
-                            "Шрифт «{}» уже встановлено {where_s}. Установити також власну копію?\n\nСистемні шрифти не замінюються; програми можуть використовувати будь-яку копію.",
-                            pl.name
+                    let body = if pnames.is_empty() {
+                        tr_tpl(
+                            "The font \u{201c}{0}\u{201d} is already installed as a system font. Do you want to install your own copy as well?\n\nSystem fonts are not replaced; programs may use either copy.",
+                            "Шрифт «{0}» уже встановлено як системний шрифт. Установити також власну копію?\n\nСистемні шрифти не замінюються; програми можуть використовувати будь-яку копію.",
                         )
+                        .replace("{0}", &pl.name)
                     } else {
-                        let where_s = if pnames.is_empty() {
-                            "a system font".to_string()
-                        } else {
-                            format!("a system font from the package \u{201c}{}\u{201d}", pnames.join(", "))
-                        };
-                        format!(
-                            "The font \u{201c}{}\u{201d} is already installed as {where_s}. Do you want to install your own copy as well?\n\nSystem fonts are not replaced; programs may use either copy.",
-                            pl.name
+                        tr_tpl(
+                            "The font \u{201c}{0}\u{201d} is already installed as a system font from the package \u{201c}{1}\u{201d}. Do you want to install your own copy as well?\n\nSystem fonts are not replaced; programs may use either copy.",
+                            "Шрифт «{0}» уже встановлено як системний шрифт із пакунка «{1}». Установити також власну копію?\n\nСистемні шрифти не замінюються; програми можуть використовувати будь-яку копію.",
                         )
+                        .replace("{0}", &pl.name)
+                        .replace("{1}", &pnames.join(", "))
                     };
                     let ok = dialogs::show_confirm_dialog(
                         conn,
@@ -1361,11 +1357,11 @@ impl FontViewerWin {
                     "Installed".into()
                 };
                 if let Some(ref dest) = pl.dest {
-                    self.where_text = if is_uk {
-                        format!("Установлено у ваших шрифтах: {}", dest.display())
-                    } else {
-                        format!("Installed in your fonts: {}", dest.display())
-                    };
+                    self.where_text = tr_tpl(
+                        "Installed in your fonts: {0}",
+                        "Установлено у ваших шрифтах: {0}",
+                    )
+                    .replace("{0}", &dest.display().to_string());
                 }
                 self.lines_dirty = true;
                 return true;
@@ -1425,17 +1421,11 @@ impl FontViewerWin {
                 .iter()
                 .any(|sf| sf.eq_ignore_ascii_case(&face.family))
             {
-                let body = if i18n::current_locale() == "uk" {
-                    format!(
-                        "{} використовується власними вікнами оболонки. Якщо його приховати, запущені з цього моменту програми використовуватимуть інший шрифт. Усе одно приховати?",
-                        face.family
-                    )
-                } else {
-                    format!(
-                        "{} is used by the shell's own windows. Hidden, programs started from now on show another font in its place. Hide it anyway?",
-                        face.family
-                    )
-                };
+                let body = tr_tpl(
+                    "{0} is used by the shell's own windows. Hidden, programs started from now on show another font in its place. Hide it anyway?",
+                    "{0} використовується власними вікнами оболонки. Якщо його приховати, запущені з цього моменту програми використовуватимуть інший шрифт. Усе одно приховати?",
+                )
+                .replace("{0}", &face.family);
                 let ok = dialogs::show_confirm_dialog(
                     conn,
                     screen_num,
@@ -1508,11 +1498,8 @@ impl FontViewerWin {
                 .current_face()
                 .map(Face::name)
                 .unwrap_or_else(|| i18n::tr("This font").to_string());
-            let heading = if i18n::current_locale() == "uk" {
-                format!("{name} не можна видалити.")
-            } else {
-                format!("{name} cannot be deleted.")
-            };
+            let heading = tr_tpl("{0} cannot be deleted.", "{0} не можна видалити.")
+                .replace("{0}", &name);
             dialogs::show_confirm_dialog(
                 conn,
                 screen_num,
@@ -1537,11 +1524,11 @@ impl FontViewerWin {
             .current_face()
             .map(Face::name)
             .unwrap_or_else(|| path_str.clone());
-        let heading = if i18n::current_locale() == "uk" {
-            format!("Ви справді хочете перемістити «{name}» до Кошика?")
-        } else {
-            format!("Are you sure you want to move \u{201c}{name}\u{201d} to the Recycle Bin?")
-        };
+        let heading = tr_tpl(
+            "Are you sure you want to move \u{201c}{0}\u{201d} to the Recycle Bin?",
+            "Ви справді хочете перемістити «{0}» до Кошика?",
+        )
+        .replace("{0}", &name);
         let body = if self.faces.len() > 1 {
             let others: Vec<String> = self
                 .faces
@@ -1551,17 +1538,11 @@ impl FontViewerWin {
                 .take(8)
                 .map(|(_, f)| f.name())
                 .collect();
-            if i18n::current_locale() == "uk" {
-                format!(
-                    "Видалення цього файлу колекції шрифтів також призведе до вилучення інших накреслень у ньому: {}.",
-                    others.join(", ")
-                )
-            } else {
-                format!(
-                    "Deleting this font collection file will also remove other faces inside it: {}.",
-                    others.join(", ")
-                )
-            }
+            tr_tpl(
+                "Deleting this font collection file will also remove other faces inside it: {0}.",
+                "Видалення цього файлу колекції шрифтів також призведе до вилучення інших накреслень у ньому: {0}.",
+            )
+            .replace("{0}", &others.join(", "))
         } else {
             String::new()
         };

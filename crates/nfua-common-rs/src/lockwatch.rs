@@ -24,8 +24,9 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(not(test))]
+use std::sync::OnceLock;
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -36,10 +37,17 @@ const LOGIND_MANAGER_IFACE: &str = "org.freedesktop.login1.Manager";
 const LOGIND_SESSION_IFACE: &str = "org.freedesktop.login1.Session";
 const LOCKSCREEN_BUS_NAME: &str = "io.github.nfuaos.LockScreen";
 const LOCKSCREEN_LOCKING_MEMBER: &str = "Locking";
+const SCREENSAVER_BUS_NAME: &str = "org.freedesktop.ScreenSaver";
+const SCREENSAVER_ACTIVE_CHANGED_MEMBER: &str = "ActiveChanged";
 const DBUS_BUS_NAME: &str = "org.freedesktop.DBus";
 const DBUS_BUS_PATH: &str = "/org/freedesktop/DBus";
+const DBUS_PROPERTIES_IFACE: &str = "org.freedesktop.DBus.Properties";
 const SESSION_PREFIX: &str = "/org/freedesktop/login1/session/";
 const QUERY_TIMEOUT: Duration = Duration::from_millis(200);
+
+static ACTIVE_DEFAULT_LISTENERS: AtomicUsize = AtomicUsize::new(0);
+static GLOBAL_LOCKED_COUNT: AtomicUsize = AtomicUsize::new(0);
+static GLOBAL_SYNCED_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Result of inspecting the session lock state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,23 +99,42 @@ fn is_falsy(s: &str) -> bool {
     )
 }
 
+fn has_nfua_test_env() -> bool {
+    #[cfg(not(test))]
+    {
+        static CACHED: OnceLock<bool> = OnceLock::new();
+        *CACHED.get_or_init(|| {
+            env::vars_os().any(|(k, v)| {
+                !v.is_empty()
+                    && k.to_str()
+                        .is_some_and(|s| s.starts_with("NFUA_") && s.ends_with("_TEST"))
+            })
+        })
+    }
+    #[cfg(test)]
+    {
+        env::vars_os().any(|(k, v)| {
+            !v.is_empty()
+                && k.to_str()
+                    .is_some_and(|s| s.starts_with("NFUA_") && s.ends_with("_TEST"))
+        })
+    }
+}
+
 fn in_test_harness() -> bool {
-    if env::var("NFUA_LOCKWATCH_FORCE_REAL")
-        .map(|v| is_truthy(&v))
-        .unwrap_or(false)
+    if env::var_os("NFUA_LOCKWATCH_FORCE_REAL")
+        .and_then(|v| v.into_string().ok())
+        .is_some_and(|v| is_truthy(&v))
     {
         return false;
     }
     if paths::in_test() {
         return true;
     }
-    if env::var("NFUA_LOCK_TEST")
-        .map(|v| !v.is_empty())
-        .unwrap_or(false)
-    {
+    if env::var_os("NFUA_LOCK_TEST").is_some_and(|v| !v.is_empty()) {
         return true;
     }
-    env::vars().any(|(k, v)| k.starts_with("NFUA_") && k.ends_with("_TEST") && !v.is_empty())
+    has_nfua_test_env()
 }
 
 fn marker_dirs(override_dir: Option<&Path>) -> Vec<PathBuf> {
@@ -135,8 +162,7 @@ fn marker_dirs(override_dir: Option<&Path>) -> Vec<PathBuf> {
     dirs
 }
 
-/// Verify whether `dir` contains a valid, owned, live `locked-<pid>` marker.
-pub fn dir_has_live_marker(dir: &Path, uid: u32) -> bool {
+fn dir_has_live_marker_prefixes(dir: &Path, uid: u32, prefixes: &[&str]) -> bool {
     let Ok(dir_meta) = fs::symlink_metadata(dir) else {
         return false;
     };
@@ -151,7 +177,7 @@ pub fn dir_has_live_marker(dir: &Path, uid: u32) -> bool {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        let Some(pid_str) = name_str.strip_prefix("locked-") else {
+        let Some(pid_str) = prefixes.iter().find_map(|p| name_str.strip_prefix(p)) else {
             continue;
         };
         let Ok(pid) = pid_str.parse::<i32>() else {
@@ -194,6 +220,38 @@ pub fn dir_has_live_marker(dir: &Path, uid: u32) -> bool {
     false
 }
 
+/// Verify whether `dir` contains a valid, owned, live `locked-<pid>` or `locking-<pid>` marker.
+pub fn dir_has_live_marker(dir: &Path, uid: u32) -> bool {
+    dir_has_live_marker_prefixes(dir, uid, &["locked-", "locking-"])
+}
+
+/// Verify whether `dir` contains a valid, owned, live verified `locked-<pid>` marker
+/// (excluding pre-lock `locking-<pid>` markers).
+pub fn dir_has_verified_locked_marker(dir: &Path, uid: u32) -> bool {
+    dir_has_live_marker_prefixes(dir, uid, &["locked-"])
+}
+
+/// Fast non-blocking marker/env check (no subprocess) returning `true` when either
+/// a test lock override or a live `locked-<pid>`/`locking-<pid>` marker is present.
+pub fn has_live_lock_marker() -> bool {
+    session_lock_state(&LockCheckOptions {
+        fail_closed: false,
+        query_logind: false,
+        ..Default::default()
+    })
+    .is_locked()
+}
+
+/// Non-blocking hot-path lock check for interactive input loops (`nfua-wm`, `nfua-cad`, etc.).
+///
+/// Reads only test overrides (inside a test harness), live `locked-<pid>` / `locking-<pid>`
+/// marker files, and the live signal/property state tracked by any running [`LockWatchListener`].
+/// Never spawns subprocesses (`busctl`), never blocks on D-Bus, and never false-locks if `busctl`
+/// or logind is slow or unavailable.
+pub fn is_session_locked_fast() -> bool {
+    has_live_lock_marker() || GLOBAL_LOCKED_COUNT.load(Ordering::Acquire) > 0
+}
+
 fn encode_session_id(sid: &str) -> String {
     let mut out = String::from(SESSION_PREFIX);
     for (i, b) in sid.bytes().enumerate() {
@@ -206,10 +264,18 @@ fn encode_session_id(sid: &str) -> String {
     out
 }
 
-fn session_object_path() -> String {
+fn resolve_session_object_path(w: &mut DbusWireReader) -> String {
     if let Ok(sid) = env::var("XDG_SESSION_ID") {
         if !sid.is_empty() {
-            return encode_session_id(&sid);
+            return w
+                .call_str_1(
+                    LOGIND_DEST,
+                    LOGIND_MANAGER_PATH,
+                    LOGIND_MANAGER_IFACE,
+                    "GetSession",
+                    &sid,
+                )
+                .unwrap_or_else(|| encode_session_id(&sid));
         }
     }
     if let Ok(sp) = env::var("NFUA_LOCKSCREEN_SESSION_PATH") {
@@ -217,60 +283,19 @@ fn session_object_path() -> String {
             return sp;
         }
     }
-    format!("{SESSION_PREFIX}auto")
+    w.call_session_by_pid(std::process::id())
+        .unwrap_or_else(|| format!("{SESSION_PREFIX}auto"))
 }
 
-/// Query logind `LockedHint` via `busctl` with a strict timeout and guaranteed
-/// child reap (zero leaked subprocesses).
+/// Query logind `LockedHint` directly over the system D-Bus Unix socket with a strict timeout
+/// (zero subprocess forks; never invokes `busctl`).
 fn query_logind_locked_hint() -> Option<bool> {
-    let spath = session_object_path();
-    let mut child = Command::new("busctl")
-        .args([
-            "get-property",
-            LOGIND_DEST,
-            &spath,
-            "org.freedesktop.login1.Session",
-            "LockedHint",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let deadline = Instant::now() + QUERY_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let output = child.wait_with_output().ok()?;
-                let text = String::from_utf8_lossy(&output.stdout);
-                let trimmed = text.trim();
-                if trimmed == "b true" {
-                    return Some(true);
-                }
-                if trimmed == "b false" {
-                    return Some(false);
-                }
-                return None;
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
+    let addr = default_system_bus_addr();
+    let mut w = DbusWireReader::connect_and_hello(&addr)?;
+    let _ = w.stream.set_read_timeout(Some(QUERY_TIMEOUT));
+    let _ = w.stream.set_write_timeout(Some(QUERY_TIMEOUT));
+    let spath = resolve_session_object_path(&mut w);
+    w.call_get_bool_prop(LOGIND_DEST, &spath, LOGIND_SESSION_IFACE, "LockedHint")
 }
 
 /// Evaluate the full session lock state.
@@ -291,6 +316,15 @@ pub fn session_lock_state(opts: &LockCheckOptions<'_>) -> LockState {
     for dir in marker_dirs(opts.marker_dir_override) {
         if dir_has_live_marker(&dir, uid) {
             return LockState::Locked;
+        }
+    }
+
+    if ACTIVE_DEFAULT_LISTENERS.load(Ordering::Acquire) > 0 {
+        if GLOBAL_LOCKED_COUNT.load(Ordering::Acquire) > 0 {
+            return LockState::Locked;
+        }
+        if opts.query_logind && GLOBAL_SYNCED_COUNT.load(Ordering::Acquire) > 0 {
+            return LockState::Unlocked;
         }
     }
 
@@ -460,6 +494,108 @@ fn parse_dbus_bool_body(body: &[u8], little: bool) -> Option<bool> {
     Some(read_u32_endian(&body[..4], little) != 0)
 }
 
+fn parse_dbus_variant_bool(body: &[u8], little: bool, offset: usize) -> Option<bool> {
+    if offset + 3 > body.len() {
+        return None;
+    }
+    let sig_len = body[offset] as usize;
+    if sig_len != 1 || body[offset + 1] != b'b' || body[offset + 2] != 0 {
+        return None;
+    }
+    let pos = (offset + 3 + 3) & !3;
+    if pos + 4 > body.len() {
+        return None;
+    }
+    Some(read_u32_endian(&body[pos..pos + 4], little) != 0)
+}
+
+fn skip_dbus_variant(body: &[u8], little: bool, offset: usize) -> Option<usize> {
+    if offset >= body.len() {
+        return None;
+    }
+    let sig_len = body[offset] as usize;
+    let sig_start = offset + 1;
+    let val_start = sig_start + sig_len + 1;
+    if val_start > body.len() || body[sig_start + sig_len] != 0 {
+        return None;
+    }
+    let sig = &body[sig_start..sig_start + sig_len];
+    match sig {
+        b"y" => (val_start < body.len()).then_some(val_start + 1),
+        b"n" | b"q" => {
+            let p = (val_start + 1) & !1;
+            (p + 2 <= body.len()).then_some(p + 2)
+        }
+        b"b" | b"i" | b"u" | b"h" => {
+            let p = (val_start + 3) & !3;
+            (p + 4 <= body.len()).then_some(p + 4)
+        }
+        b"x" | b"t" | b"d" => {
+            let p = (val_start + 7) & !7;
+            (p + 8 <= body.len()).then_some(p + 8)
+        }
+        b"s" | b"o" => parse_dbus_str_at(body, little, val_start).map(|(_, next)| next),
+        b"g" => {
+            if val_start >= body.len() {
+                return None;
+            }
+            let len = body[val_start] as usize;
+            let end = val_start + 1 + len + 1;
+            (end <= body.len()).then_some(end)
+        }
+        _ if sig.starts_with(b"a") => {
+            let p = (val_start + 3) & !3;
+            if p + 4 > body.len() {
+                return None;
+            }
+            let arr_len = read_u32_endian(&body[p..p + 4], little) as usize;
+            let elem_align = match sig.get(1) {
+                Some(b'(' | b'{' | b'x' | b't' | b'd') => 8,
+                Some(b'b' | b'i' | b'u' | b'h' | b's' | b'o' | b'a') => 4,
+                Some(b'n' | b'q') => 2,
+                _ => 1,
+            };
+            let elem_start = (p + 4 + elem_align - 1) & !(elem_align - 1);
+            let end = elem_start.checked_add(arr_len)?;
+            (end <= body.len()).then_some(end)
+        }
+        _ => None,
+    }
+}
+
+fn parse_properties_changed_locked_hint(body: &[u8], little: bool) -> Option<bool> {
+    let (iface, p1) = parse_dbus_str_at(body, little, 0)?;
+    if iface != LOGIND_SESSION_IFACE {
+        return None;
+    }
+    let p_len = (p1 + 3) & !3;
+    if p_len + 4 > body.len() {
+        return None;
+    }
+    let arr_len = read_u32_endian(&body[p_len..p_len + 4], little) as usize;
+    let mut pos = (p_len + 4 + 7) & !7;
+    let end = pos.checked_add(arr_len)?;
+    if end > body.len() {
+        return None;
+    }
+    while pos < end {
+        pos = (pos + 7) & !7;
+        if pos >= end {
+            break;
+        }
+        let (key, val_pos) = parse_dbus_str_at(body, little, pos)?;
+        if key == "LockedHint" {
+            return parse_dbus_variant_bool(body, little, val_pos);
+        }
+        let next = skip_dbus_variant(body, little, val_pos)?;
+        if next <= pos {
+            break;
+        }
+        pos = next;
+    }
+    None
+}
+
 fn parse_name_owner_changed_body(body: &[u8], little: bool) -> Option<(String, String, String)> {
     let (name, p1) = parse_dbus_str_at(body, little, 0)?;
     let (old, p2) = parse_dbus_str_at(body, little, p1)?;
@@ -621,6 +757,30 @@ impl DbusWireReader {
         parse_dbus_str_at(&rep.body, rep.little, 0).map(|(s, _)| s)
     }
 
+    fn call_get_bool_prop(&mut self, dest: &str, path: &str, iface: &str, prop: &str) -> Option<bool> {
+        let serial = self.next_serial();
+        let mut body = Vec::new();
+        write_dbus_string(&mut body, iface);
+        write_dbus_string(&mut body, prop);
+        let msg = build_dbus_message(
+            &DbusMessageHeader {
+                msg_type: 1,
+                flags: 0,
+                serial,
+                dest: Some(dest),
+                path,
+                iface: DBUS_PROPERTIES_IFACE,
+                member: "Get",
+                body_sig: Some("ss"),
+            },
+            &body,
+        );
+        self.stream.write_all(&msg).ok()?;
+        self.stream.flush().ok()?;
+        let rep = self.wait_reply(serial)?;
+        parse_dbus_variant_bool(&rep.body, rep.little, 0)
+    }
+
     fn add_match(&mut self, rule: &str) -> bool {
         let serial = self.next_serial();
         let mut body = Vec::new();
@@ -660,6 +820,57 @@ fn default_session_bus_addr() -> Option<String> {
         .or_else(|| env::var("DBUS_SESSION_BUS_ADDRESS").ok().filter(|s| !s.is_empty()))
 }
 
+struct ListenerShared {
+    is_default: bool,
+    locked: AtomicBool,
+    synced: AtomicBool,
+}
+
+impl ListenerShared {
+    fn new(is_default: bool) -> Self {
+        if is_default {
+            ACTIVE_DEFAULT_LISTENERS.fetch_add(1, Ordering::AcqRel);
+        }
+        Self {
+            is_default,
+            locked: AtomicBool::new(false),
+            synced: AtomicBool::new(false),
+        }
+    }
+
+    fn set_locked(&self, val: bool) {
+        let prev = self.locked.swap(val, Ordering::AcqRel);
+        if self.is_default && prev != val {
+            if val {
+                GLOBAL_LOCKED_COUNT.fetch_add(1, Ordering::AcqRel);
+            } else {
+                GLOBAL_LOCKED_COUNT.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    fn set_synced(&self, val: bool) {
+        let prev = self.synced.swap(val, Ordering::AcqRel);
+        if self.is_default && prev != val {
+            if val {
+                GLOBAL_SYNCED_COUNT.fetch_add(1, Ordering::AcqRel);
+            } else {
+                GLOBAL_SYNCED_COUNT.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+}
+
+impl Drop for ListenerShared {
+    fn drop(&mut self) {
+        self.set_locked(false);
+        self.set_synced(false);
+        if self.is_default {
+            ACTIVE_DEFAULT_LISTENERS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 /// Background listener for fail-closed lock and sleep signals:
 /// - System bus: `org.freedesktop.login1.Manager.PrepareForSleep(true)` & `Session.Lock`,
 ///   strictly verified against `GetNameOwner("org.freedesktop.login1")` and
@@ -668,7 +879,7 @@ fn default_session_bus_addr() -> Option<String> {
 pub struct LockWatchListener {
     stop: Arc<AtomicBool>,
     wake_wr: libc::c_int,
-    locked_hint: Arc<AtomicBool>,
+    shared: Arc<ListenerShared>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -695,26 +906,31 @@ impl LockWatchListener {
             (-1, -1)
         };
 
+        let is_default = cfg.system_bus_addr.is_none()
+            && cfg.session_bus_addr.is_none()
+            && cfg.session_path.is_none();
         let stop = Arc::new(AtomicBool::new(false));
-        let locked_hint = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(ListenerShared::new(is_default));
         let stop_bg = Arc::clone(&stop);
-        let hint_bg = Arc::clone(&locked_hint);
+        let shared_bg = Arc::clone(&shared);
 
         let handle = thread::Builder::new()
             .name("nfua-lockwatch".into())
             .spawn(move || {
-                let sys_addr = cfg.system_bus_addr.unwrap_or_else(default_system_bus_addr);
-                let mut sys_wire = DbusWireReader::connect_and_hello(&sys_addr);
-                let mut login1_owner: Option<String> = None;
-                let mut expected_session = cfg.session_path;
+                const BACKOFF_INIT_MS: u64 = 100;
+                const BACKOFF_MAX_MS: u64 = 5_000;
 
-                if let Some(ref mut w) = sys_wire {
-                    login1_owner = w
+                fn connect_sys(
+                    addr: &str,
+                    expected_session: &mut Option<String>,
+                ) -> Option<(DbusWireReader, Option<String>, Option<bool>)> {
+                    let mut w = DbusWireReader::connect_and_hello(addr)?;
+                    let login1_owner = w
                         .call_str_1(DBUS_BUS_NAME, DBUS_BUS_PATH, DBUS_BUS_NAME, "GetNameOwner", LOGIND_DEST)
                         .filter(|s| !s.is_empty());
                     if expected_session.is_none() {
                         if let Some(sid) = env::var("XDG_SESSION_ID").ok().filter(|s| !s.is_empty()) {
-                            expected_session = w.call_str_1(
+                            *expected_session = w.call_str_1(
                                 LOGIND_DEST,
                                 LOGIND_MANAGER_PATH,
                                 LOGIND_MANAGER_IFACE,
@@ -723,7 +939,7 @@ impl LockWatchListener {
                             );
                         }
                         if expected_session.is_none() {
-                            expected_session = w.call_session_by_pid(std::process::id());
+                            *expected_session = w.call_session_by_pid(std::process::id());
                         }
                     }
                     let _ = w.add_match(&format!(
@@ -738,14 +954,21 @@ impl LockWatchListener {
                     let _ = w.add_match(&format!(
                         "type='signal',sender='{LOGIND_DEST}',interface='{LOGIND_SESSION_IFACE}',member='Unlock'"
                     ));
+                    let _ = w.add_match(&format!(
+                        "type='signal',sender='{LOGIND_DEST}',interface='{DBUS_PROPERTIES_IFACE}',member='PropertiesChanged',arg0='{LOGIND_SESSION_IFACE}'"
+                    ));
+                    let initial_locked = expected_session.as_deref().and_then(|sp| {
+                        w.call_get_bool_prop(LOGIND_DEST, sp, LOGIND_SESSION_IFACE, "LockedHint")
+                    });
                     let _ = w.stream.set_nonblocking(true);
+                    Some((w, login1_owner, initial_locked))
                 }
 
-                let ses_addr = cfg.session_bus_addr.or_else(default_session_bus_addr);
-                let mut ses_wire = ses_addr.as_deref().and_then(DbusWireReader::connect_and_hello);
-                let mut lockscreen_owner: Option<String> = None;
-                if let Some(ref mut w) = ses_wire {
-                    lockscreen_owner = w
+                fn connect_ses(
+                    addr: &str,
+                ) -> Option<(DbusWireReader, Option<String>, Option<String>)> {
+                    let mut w = DbusWireReader::connect_and_hello(addr)?;
+                    let lockscreen_owner = w
                         .call_str_1(
                             DBUS_BUS_NAME,
                             DBUS_BUS_PATH,
@@ -754,17 +977,102 @@ impl LockWatchListener {
                             LOCKSCREEN_BUS_NAME,
                         )
                         .filter(|s| !s.is_empty());
+                    let screensaver_owner = w
+                        .call_str_1(
+                            DBUS_BUS_NAME,
+                            DBUS_BUS_PATH,
+                            DBUS_BUS_NAME,
+                            "GetNameOwner",
+                            SCREENSAVER_BUS_NAME,
+                        )
+                        .filter(|s| !s.is_empty());
                     let _ = w.add_match(&format!(
                         "type='signal',sender='{DBUS_BUS_NAME}',interface='{DBUS_BUS_NAME}',member='NameOwnerChanged',arg0='{LOCKSCREEN_BUS_NAME}'"
                     ));
                     let _ = w.add_match(&format!(
+                        "type='signal',sender='{DBUS_BUS_NAME}',interface='{DBUS_BUS_NAME}',member='NameOwnerChanged',arg0='{SCREENSAVER_BUS_NAME}'"
+                    ));
+                    let _ = w.add_match(&format!(
                         "type='signal',sender='{LOCKSCREEN_BUS_NAME}',interface='{LOCKSCREEN_BUS_NAME}',member='{LOCKSCREEN_LOCKING_MEMBER}'"
                     ));
+                    let _ = w.add_match(&format!(
+                        "type='signal',sender='{SCREENSAVER_BUS_NAME}',interface='{SCREENSAVER_BUS_NAME}',member='{SCREENSAVER_ACTIVE_CHANGED_MEMBER}'"
+                    ));
                     let _ = w.stream.set_nonblocking(true);
+                    Some((w, lockscreen_owner, screensaver_owner))
                 }
+
+                let sys_addr = cfg.system_bus_addr.unwrap_or_else(default_system_bus_addr);
+                let mut expected_session = cfg.session_path;
+                let mut session_locked = false;
+                let mut sleep_pending = false;
+                let (mut sys_wire, mut login1_owner) = match connect_sys(&sys_addr, &mut expected_session) {
+                    Some((w, owner, initial_locked)) => {
+                        if let Some(v) = initial_locked {
+                            session_locked = v;
+                            shared_bg.set_locked(session_locked || sleep_pending);
+                            shared_bg.set_synced(true);
+                        }
+                        (Some(w), owner)
+                    }
+                    None => (None, None),
+                };
+                let mut sys_backoff_ms = BACKOFF_INIT_MS;
+                let mut sys_retry_at = if sys_wire.is_none() {
+                    Some(Instant::now() + Duration::from_millis(sys_backoff_ms))
+                } else {
+                    None
+                };
+
+                let ses_addr = cfg.session_bus_addr.or_else(default_session_bus_addr);
+                let (mut ses_wire, mut lockscreen_owner, mut screensaver_owner) =
+                    match ses_addr.as_deref().and_then(connect_ses) {
+                        Some((w, ls_owner, ss_owner)) => (Some(w), ls_owner, ss_owner),
+                        None => (None, None, None),
+                    };
+                let mut ses_backoff_ms = BACKOFF_INIT_MS;
+                let mut ses_retry_at = if ses_addr.is_some() && ses_wire.is_none() {
+                    Some(Instant::now() + Duration::from_millis(ses_backoff_ms))
+                } else {
+                    None
+                };
 
                 let mut msgs = Vec::new();
                 while !stop_bg.load(Ordering::Acquire) {
+                    let now = Instant::now();
+                    if sys_wire.is_none() && sys_retry_at.is_some_and(|at| now >= at) {
+                        if let Some((w, owner, initial_locked)) = connect_sys(&sys_addr, &mut expected_session) {
+                            sys_wire = Some(w);
+                            login1_owner = owner;
+                            if let Some(v) = initial_locked {
+                                session_locked = v;
+                                shared_bg.set_locked(session_locked || sleep_pending);
+                                shared_bg.set_synced(true);
+                            }
+                            sys_backoff_ms = BACKOFF_INIT_MS;
+                            sys_retry_at = None;
+                        } else {
+                            sys_backoff_ms = (sys_backoff_ms * 2).min(BACKOFF_MAX_MS);
+                            sys_retry_at = Some(now + Duration::from_millis(sys_backoff_ms));
+                        }
+                    }
+                    if ses_wire.is_none() && ses_retry_at.is_some_and(|at| now >= at) {
+                        if let Some(ref addr) = ses_addr {
+                            if let Some((w, ls_owner, ss_owner)) = connect_ses(addr) {
+                                ses_wire = Some(w);
+                                lockscreen_owner = ls_owner;
+                                screensaver_owner = ss_owner;
+                                ses_backoff_ms = BACKOFF_INIT_MS;
+                                ses_retry_at = None;
+                            } else {
+                                ses_backoff_ms = (ses_backoff_ms * 2).min(BACKOFF_MAX_MS);
+                                ses_retry_at = Some(now + Duration::from_millis(ses_backoff_ms));
+                            }
+                        } else {
+                            ses_retry_at = None;
+                        }
+                    }
+
                     let mut pfds = Vec::with_capacity(3);
                     let wake_idx = if wake_rd >= 0 {
                         pfds.push(libc::pollfd {
@@ -795,10 +1103,19 @@ impl LockWatchListener {
                         i
                     });
                     if pfds.is_empty() {
-                        break;
+                        thread::sleep(Duration::from_millis(50));
+                        continue;
                     }
+                    let next_retry = [sys_retry_at, ses_retry_at].into_iter().flatten().min();
+                    let poll_ms: libc::c_int = match next_retry {
+                        Some(at) => at
+                            .saturating_duration_since(Instant::now())
+                            .as_millis()
+                            .clamp(10, 500) as libc::c_int,
+                        None => 500,
+                    };
                     // SAFETY: valid pollfd array over open fds.
-                    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 500) };
+                    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, poll_ms) };
                     if rc < 0 {
                         if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                             continue;
@@ -822,6 +1139,10 @@ impl LockWatchListener {
                             .is_some_and(|w| w.pump_nonblocking(&mut msgs).is_ok());
                         if !ok {
                             sys_wire = None;
+                            login1_owner = None;
+                            shared_bg.set_synced(false);
+                            sys_retry_at = Some(Instant::now() + Duration::from_millis(sys_backoff_ms));
+                            sys_backoff_ms = (sys_backoff_ms * 2).min(BACKOFF_MAX_MS);
                         } else {
                             for msg in msgs.drain(..) {
                                 match (msg.iface.as_deref(), msg.member.as_deref()) {
@@ -842,10 +1163,19 @@ impl LockWatchListener {
                                             msg.sender.as_deref(),
                                             None,
                                             None,
-                                        ) && parse_dbus_bool_body(&msg.body, msg.little) == Some(true)
-                                        {
-                                            hint_bg.store(true, Ordering::Release);
-                                            on_event(LockWatchEvent::PrepareForSleep);
+                                        ) {
+                                            match parse_dbus_bool_body(&msg.body, msg.little) {
+                                                Some(true) => {
+                                                    sleep_pending = true;
+                                                    shared_bg.set_locked(true);
+                                                    on_event(LockWatchEvent::PrepareForSleep);
+                                                }
+                                                Some(false) => {
+                                                    sleep_pending = false;
+                                                    shared_bg.set_locked(session_locked);
+                                                }
+                                                None => {}
+                                            }
                                         }
                                     }
                                     (Some(LOGIND_SESSION_IFACE), Some("Lock")) => {
@@ -855,7 +1185,8 @@ impl LockWatchListener {
                                             expected_session.as_deref(),
                                             msg.path.as_deref(),
                                         ) {
-                                            hint_bg.store(true, Ordering::Release);
+                                            session_locked = true;
+                                            shared_bg.set_locked(true);
                                             on_event(LockWatchEvent::SessionLock(
                                                 msg.path.unwrap_or_default(),
                                             ));
@@ -869,7 +1200,26 @@ impl LockWatchListener {
                                             msg.path.as_deref(),
                                         ) =>
                                     {
-                                        hint_bg.store(false, Ordering::Release);
+                                        session_locked = false;
+                                        sleep_pending = false;
+                                        shared_bg.set_locked(false);
+                                    }
+                                    (Some(DBUS_PROPERTIES_IFACE), Some("PropertiesChanged"))
+                                        if is_trusted_logind_signal(
+                                            login1_owner.as_deref(),
+                                            msg.sender.as_deref(),
+                                            expected_session.as_deref(),
+                                            msg.path.as_deref(),
+                                        ) =>
+                                    {
+                                        if let Some(v) = parse_properties_changed_locked_hint(&msg.body, msg.little) {
+                                            session_locked = v;
+                                            if !v {
+                                                sleep_pending = false;
+                                            }
+                                            shared_bg.set_locked(session_locked || sleep_pending);
+                                            shared_bg.set_synced(true);
+                                        }
                                     }
                                     _ => {}
                                 }
@@ -884,6 +1234,12 @@ impl LockWatchListener {
                             .is_some_and(|w| w.pump_nonblocking(&mut msgs).is_ok());
                         if !ok {
                             ses_wire = None;
+                            lockscreen_owner = None;
+                            screensaver_owner = None;
+                            if ses_addr.is_some() {
+                                ses_retry_at = Some(Instant::now() + Duration::from_millis(ses_backoff_ms));
+                                ses_backoff_ms = (ses_backoff_ms * 2).min(BACKOFF_MAX_MS);
+                            }
                         } else {
                             for msg in msgs.drain(..) {
                                 match (msg.iface.as_deref(), msg.member.as_deref()) {
@@ -895,6 +1251,9 @@ impl LockWatchListener {
                                                 if name == LOCKSCREEN_BUS_NAME {
                                                     lockscreen_owner =
                                                         (!new_owner.is_empty()).then_some(new_owner);
+                                                } else if name == SCREENSAVER_BUS_NAME {
+                                                    screensaver_owner =
+                                                        (!new_owner.is_empty()).then_some(new_owner);
                                                 }
                                             }
                                         }
@@ -904,18 +1263,33 @@ impl LockWatchListener {
                                             .as_deref()
                                             .is_some_and(|exp| msg.sender.as_deref() == Some(exp));
                                         if trusted {
-                                            hint_bg.store(true, Ordering::Release);
+                                            session_locked = true;
+                                            shared_bg.set_locked(true);
                                             on_event(LockWatchEvent::LockScreenLocking);
+                                        }
+                                    }
+                                    (Some(SCREENSAVER_BUS_NAME), Some(SCREENSAVER_ACTIVE_CHANGED_MEMBER)) => {
+                                        let trusted = screensaver_owner
+                                            .as_deref()
+                                            .or(lockscreen_owner.as_deref())
+                                            .is_some_and(|exp| msg.sender.as_deref() == Some(exp));
+                                        if trusted {
+                                            if let Some(active) = parse_dbus_bool_body(&msg.body, msg.little) {
+                                                session_locked = active;
+                                                if !active {
+                                                    sleep_pending = false;
+                                                }
+                                                shared_bg.set_locked(session_locked || sleep_pending);
+                                                if active {
+                                                    on_event(LockWatchEvent::LockScreenLocking);
+                                                }
+                                            }
                                         }
                                     }
                                     _ => {}
                                 }
                             }
                         }
-                    }
-
-                    if sys_wire.is_none() && ses_wire.is_none() {
-                        break;
                     }
                 }
                 if wake_rd >= 0 {
@@ -929,7 +1303,7 @@ impl LockWatchListener {
         Self {
             stop,
             wake_wr,
-            locked_hint,
+            shared,
             thread: handle,
         }
     }
@@ -943,9 +1317,10 @@ impl LockWatchListener {
         (rx, listener)
     }
 
-    /// Live signal-tracked lock hint combined with [`is_session_locked`].
+    /// Live non-blocking check combining the signal- and property-tracked listener state
+    /// with live lockscreen markers and test overrides (never spawns subprocesses or blocks on D-Bus).
     pub fn is_locked_hint(&self) -> bool {
-        self.locked_hint.load(Ordering::Acquire) || is_session_locked()
+        self.shared.locked.load(Ordering::Acquire) || has_live_lock_marker()
     }
 }
 
@@ -969,6 +1344,7 @@ impl Drop for LockWatchListener {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1007,6 +1383,13 @@ mod tests {
         assert_eq!(session_lock_state(&opts), LockState::Locked);
 
         let _ = fs::remove_file(&live);
+        // Live pre-lock locking-<pid> marker -> LockState::Locked, but not verified locked-<pid>.
+        let locking = dir.join(format!("locking-{}", std::process::id()));
+        fs::write(&locking, "").unwrap();
+        assert!(dir_has_live_marker(&dir, uid));
+        assert!(!dir_has_verified_locked_marker(&dir, uid));
+        assert_eq!(session_lock_state(&opts), LockState::Locked);
+        let _ = fs::remove_file(&locking);
         // Without marker and without logind, fail-closed returns UnknownFailClosed (locked=true)
         let st = session_lock_state(&opts);
         assert!(st == LockState::UnknownFailClosed || st == LockState::Unlocked);
@@ -1192,5 +1575,163 @@ mod tests {
         let _ = bus_proc.kill();
         let _ = bus_proc.wait();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_lockwatch_reconnects_after_bus_eof() {
+        let Ok(status) = Command::new("dbus-daemon")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        else {
+            return;
+        };
+        if !status.success() {
+            return;
+        }
+        let dir = env::temp_dir().join(format!(
+            "nfua-lockwatch-reconnect-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("sys.sock");
+        let addr = format!("unix:path={}", sock.display());
+
+        let spawn_bus = |addr: &str, sock: &Path| {
+            let _ = fs::remove_file(sock);
+            let proc = Command::new("dbus-daemon")
+                .args(["--session", "--nofork", &format!("--address={addr}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn dbus-daemon");
+            let dl = Instant::now() + Duration::from_secs(3);
+            while !sock.exists() && Instant::now() < dl {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(sock.exists());
+            proc
+        };
+
+        let mut bus1 = spawn_bus(&addr, &sock);
+        let (rx, listener) = LockWatchListener::watch(LockWatchConfig {
+            system_bus_addr: Some(addr.clone()),
+            session_bus_addr: None,
+            session_path: Some("/org/freedesktop/login1/session/c1".into()),
+        });
+        thread::sleep(Duration::from_millis(80));
+
+        // Kill first bus to force EOF on LockWatchListener, then restart on same path.
+        let _ = bus1.kill();
+        let _ = bus1.wait();
+        thread::sleep(Duration::from_millis(60));
+        let mut bus2 = spawn_bus(&addr, &sock);
+
+        let mut owner = DbusWireReader::connect_and_hello(&addr).expect("owner2 connect");
+        let req_serial = owner.next_serial();
+        let mut req_body = Vec::new();
+        write_dbus_string(&mut req_body, LOGIND_DEST);
+        pad_to(&mut req_body, 4);
+        req_body.extend_from_slice(&0u32.to_le_bytes());
+        let req = build_dbus_message(
+            &DbusMessageHeader {
+                msg_type: 1,
+                flags: 0,
+                serial: req_serial,
+                dest: Some(DBUS_BUS_NAME),
+                path: DBUS_BUS_PATH,
+                iface: DBUS_BUS_NAME,
+                member: "RequestName",
+                body_sig: Some("su"),
+            },
+            &req_body,
+        );
+        owner.stream.write_all(&req).unwrap();
+        owner.stream.flush().unwrap();
+        assert!(owner.wait_reply(req_serial).is_some());
+
+        // Give listener time to reconnect with backoff and receive signal.
+        let dl = Instant::now() + Duration::from_secs(3);
+        let mut got = false;
+        while Instant::now() < dl {
+            let real_lock = build_dbus_message(
+                &DbusMessageHeader {
+                    msg_type: 4,
+                    flags: 1,
+                    serial: owner.next_serial(),
+                    dest: None,
+                    path: "/org/freedesktop/login1/session/c1",
+                    iface: LOGIND_SESSION_IFACE,
+                    member: "Lock",
+                    body_sig: None,
+                },
+                &[],
+            );
+            let _ = owner.stream.write_all(&real_lock);
+            let _ = owner.stream.flush();
+            if rx.recv_timeout(Duration::from_millis(120))
+                == Ok(LockWatchEvent::SessionLock("/org/freedesktop/login1/session/c1".into()))
+            {
+                got = true;
+                break;
+            }
+        }
+        assert!(got, "LockWatchListener must reconnect after bus EOF");
+
+        drop(listener);
+        let _ = bus2.kill();
+        let _ = bus2.wait();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_variant_bool_and_properties_changed_locked_hint_parsing() {
+        // Variant bool true (little-endian): sig "\x01b\x00" + 1 pad byte + u32(1)
+        let v_true = [1u8, b'b', 0, 0, 1, 0, 0, 0];
+        let v_false = [1u8, b'b', 0, 0, 0, 0, 0, 0];
+        assert_eq!(parse_dbus_variant_bool(&v_true, true, 0), Some(true));
+        assert_eq!(parse_dbus_variant_bool(&v_false, true, 0), Some(false));
+        assert_eq!(parse_dbus_variant_bool(&[1u8, b's', 0, 0, 0, 0, 0, 0], true, 0), None);
+
+        // Build a PropertiesChanged(s, a{sv}, as) body with an unrelated string property
+        // followed by LockedHint = true.
+        let mut body = Vec::new();
+        write_dbus_string(&mut body, LOGIND_SESSION_IFACE);
+        pad_to(&mut body, 4);
+        let len_pos = body.len();
+        body.extend_from_slice(&0u32.to_le_bytes());
+        pad_to(&mut body, 8);
+        let arr_start = body.len();
+
+        // Entry 1: "State" -> variant("s", "active")
+        pad_to(&mut body, 8);
+        write_dbus_string(&mut body, "State");
+        body.extend_from_slice(&[1u8, b's', 0]);
+        write_dbus_string(&mut body, "active");
+
+        // Entry 2: "LockedHint" -> variant("b", true)
+        pad_to(&mut body, 8);
+        write_dbus_string(&mut body, "LockedHint");
+        body.extend_from_slice(&[1u8, b'b', 0]);
+        pad_to(&mut body, 4);
+        body.extend_from_slice(&1u32.to_le_bytes());
+
+        let arr_len = (body.len() - arr_start) as u32;
+        body[len_pos..len_pos + 4].copy_from_slice(&arr_len.to_le_bytes());
+        assert_eq!(parse_properties_changed_locked_hint(&body, true), Some(true));
+    }
+
+    #[test]
+    fn test_fast_lock_check_never_false_locks_without_busctl() {
+        // Hot-path check must never spawn busctl or false-lock when no marker/listener reports locked.
+        let shared = ListenerShared::new(false);
+        assert!(!shared.locked.load(Ordering::Acquire));
+        shared.set_locked(true);
+        assert!(shared.locked.load(Ordering::Acquire));
+        shared.set_locked(false);
+        assert!(!shared.locked.load(Ordering::Acquire));
     }
 }

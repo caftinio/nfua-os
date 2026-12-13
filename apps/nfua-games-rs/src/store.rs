@@ -17,7 +17,8 @@ pub const APP: &str = "nfua-games";
 pub const SHORT: &str = "games";
 pub const DISPLAY_NAME: &str = "Game Library";
 pub const VERSION: &str = "0.1.0";
-pub const FPS_MAX: i32 = 1000;
+/// Highest per-game FPS cap: the shared display sanity bound (any real panel, 1000 Hz+ included).
+pub const FPS_MAX: i32 = nfua_common_rs::display_hz::MAX_SANE_HZ as i32;
 /// `fps_cap` value meaning "the screen's refresh rate minus 3" (stored as `"auto"`).
 pub const FPS_AUTO: i32 = -1;
 pub const RECENT_DAYS: f64 = 3.0;

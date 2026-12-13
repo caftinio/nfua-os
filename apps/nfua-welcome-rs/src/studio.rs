@@ -61,19 +61,64 @@ pub const LIVE_WALLPAPERS: &[LiveWallpaperSpec] = &[
         subtitle: "Static 4K wallpaper",
     },
     LiveWallpaperSpec {
+        id: "hue-shift",
+        title: "Hue-Shift",
+        subtitle: "Ambient color cycling on your wallpaper",
+    },
+    LiveWallpaperSpec {
         id: "aurora-silk",
         title: "Aurora Silk",
         subtitle: "Ambient flowing neon waves",
     },
     LiveWallpaperSpec {
-        id: "starfield",
-        title: "Starfield",
-        subtitle: "Deep-space drifting stars",
-    },
-    LiveWallpaperSpec {
         id: "polyhedra",
         title: "Polyhedra",
         subtitle: "Morphing Kepler star solids",
+    },
+    LiveWallpaperSpec {
+        id: "midnight-rain",
+        title: "Midnight Rain",
+        subtitle: "Neon bokeh rain over midnight street",
+    },
+    LiveWallpaperSpec {
+        id: "sakura-night",
+        title: "Sakura Night",
+        subtitle: "Cherry blossom petals under full moon",
+    },
+    LiveWallpaperSpec {
+        id: "twilight-comets",
+        title: "Twilight Comets",
+        subtitle: "Glowing comet over starry dusk sky",
+    },
+    LiveWallpaperSpec {
+        id: "cozy-embers",
+        title: "Cozy Embers",
+        subtitle: "Warm hearth glow and swirling sparks",
+    },
+    LiveWallpaperSpec {
+        id: "synthwave-grid",
+        title: "Synthwave Grid",
+        subtitle: "Retro sunset horizon and neon grid",
+    },
+    LiveWallpaperSpec {
+        id: "bioluminescent",
+        title: "Bioluminescent",
+        subtitle: "Deep ocean caustics and glowing plankton",
+    },
+    LiveWallpaperSpec {
+        id: "digital-rain",
+        title: "Digital Rain",
+        subtitle: "Crisp 4K cascading cipher glyphs",
+    },
+    LiveWallpaperSpec {
+        id: "constellation",
+        title: "Constellation",
+        subtitle: "Cursor-reactive neon star web",
+    },
+    LiveWallpaperSpec {
+        id: "solar-system",
+        title: "Solar System",
+        subtitle: "Orbiting planets around an animated Sun",
     },
 ];
 
@@ -292,10 +337,6 @@ pub fn write_ui_style(style: UiStyle) -> Result<(), Refused> {
 pub fn is_valid_live_wallpaper(id: &str) -> bool {
     let low = id.trim().to_ascii_lowercase();
     LIVE_WALLPAPERS.iter().any(|lw| lw.id == low)
-        || matches!(
-            low.as_str(),
-            "twilight-comets" | "midnight-rain" | "sakura-night"
-        )
 }
 
 pub fn read_live_wallpaper_from(path: &Path) -> String {
@@ -347,7 +388,7 @@ pub fn merge_live_wallpaper_file(path: &Path, live_id: &str) -> Result<(), Refus
     let low = live_id.trim().to_ascii_lowercase();
     if !is_valid_live_wallpaper(&low) {
         return Err(Refused(
-            "live_wallpaper must be one of: off, aurora-silk, starfield, polyhedra, twilight-comets, midnight-rain, sakura-night".to_string(),
+            "live_wallpaper must be one of: off, hue-shift, aurora-silk, polyhedra, midnight-rain, sakura-night, twilight-comets, cozy-embers, synthwave-grid, bioluminescent, digital-rain, constellation, solar-system".to_string(),
         ));
     }
     safety::check_write(path)?;
@@ -363,7 +404,7 @@ pub fn write_live_wallpaper(live_id: &str) -> Result<(), Refused> {
     merge_live_wallpaper_file(&desktop_config_path(), live_id)
 }
 
-/// All curated NFUA OS 5.0 built-in theme presets (`themes_gallery::all_themes()`).
+/// All curated built-in theme presets (`themes_gallery::all_themes()`).
 pub fn curated_themes() -> &'static [ThemePreset] {
     themes_gallery::all_themes()
 }
@@ -814,7 +855,7 @@ pub fn normal(choice: &LookChoice) -> Result<LookChoice, String> {
     if let Some(ref lw) = c.live_wallpaper {
         let low = lw.trim().to_ascii_lowercase();
         if !is_valid_live_wallpaper(&low) {
-            return Err("live_wallpaper must be one of: off, aurora-silk, starfield, polyhedra, twilight-comets, midnight-rain, sakura-night".to_string());
+            return Err("live_wallpaper must be one of: off, hue-shift, aurora-silk, polyhedra, midnight-rain, sakura-night, twilight-comets, cozy-embers, synthwave-grid, bioluminescent, digital-rain, constellation, solar-system".to_string());
         }
         c.live_wallpaper = Some(low);
     }

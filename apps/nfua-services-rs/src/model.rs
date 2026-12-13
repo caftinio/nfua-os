@@ -1861,7 +1861,7 @@ pub fn export_services_to_file(services: &[&Service], path: &Path) -> Result<(),
 /// Read the last `max_lines` compact journal entries for `unit` via `journalctl`.
 ///
 /// Returns `(is_dry_run, lines)`: skipped completely inside test harnesses, stand-in managers,
-/// or automation (`CLAUDE*` / `ANTIGRAVITY*`) sessions so tests and dry-runs stay isolated.
+/// or automation (agent-session env, see `agent_gate`) sessions so tests and dry-runs stay isolated.
 pub fn read_journal_tail(
     scope: Scope,
     unit: &str,

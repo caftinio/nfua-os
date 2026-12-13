@@ -24,8 +24,8 @@ use nfua_common_rs::modern_ui::{
 };
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::{
-    self, PhysicalKeys, ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_RETURN, XK_SPACE, XK_TAB,
-    XK_UP,
+    self, PhysicalKeys, ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_LEFT, XK_RETURN,
+    XK_RIGHT, XK_SPACE, XK_TAB, XK_UP,
 };
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::theme::{self, ThemeMode, ThemeTarget};
@@ -43,7 +43,7 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConnectionExt, EventMask};
+use x11rb::protocol::xproto::{ConnectionExt, EventMask, KeyButMask};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
@@ -364,12 +364,35 @@ enum WorkerMsg {
     Tab5(u64, ShellScan),
     RamProgress(usize, usize),
     RamDone(QuickRamTestResult),
+    VramDone(gpu_display::QuickVramTestResult),
     ActionDone(String, ActionResult),
     /// The stress supervisor took a sample (or finished).
     StressTick,
     /// Full PC Checkup progress.
     Checkup(crate::checkup::Event),
     CheckupDone(Box<crate::checkup::Report>),
+}
+
+/// Main-tab fix/action buttons that arm on `ButtonPress` and fire strictly on matching
+/// `ButtonRelease` (dragging off cancels).
+fn is_main_mouseup_hit(h: HitId) -> bool {
+    matches!(
+        h,
+        HitId::CloseProc
+            | HitId::IgnoreProc
+            | HitId::RestartAudio
+            | HitId::FlushDns
+            | HitId::RepairPackages
+            | HitId::BootMemtest
+            | HitId::RestartShellSvc
+            | HitId::RunVramTest
+            | HitId::StartRamTest
+            | HitId::ToggleWatchdog
+    )
+}
+
+thread_local! {
+    static RENDER_PRESSED_HIT: std::cell::Cell<Option<HitId>> = const { std::cell::Cell::new(None) };
 }
 
 // ---------------------------------------------------------------------------
@@ -595,7 +618,7 @@ fn build_diagnostics(data: &FullReportData) -> Vec<DiagnosticItem> {
     items.push(DiagnosticItem {
         tab_idx: 1,
         category: "Display",
-        title: "Live Display Link, DSC & Cable Telemetry",
+        title: "Display Link & Cable Health",
         severity: d_sev,
         detail: d_det,
         action: None,
@@ -701,11 +724,11 @@ fn build_diagnostics(data: &FullReportData) -> Vec<DiagnosticItem> {
         action: Some((HitId::FlushDns, "Flush DNS", BtnKind::Secondary)),
     });
 
-    // 8: Storage, TRIM, NTFS & Packages
+    // 8: Storage, Drives & Packages
     let (st_sev, st_det, st_act) = match &data.storage_mem {
         None => (
             CheckSeverity::Info,
-            "Checking filesystem capacity, TRIM timer, NTFS mounts, and dpkg/apt…".to_string(),
+            "Checking disk space, SSD TRIM, mounted drives, and system packages…".to_string(),
             Some((HitId::ScanStorageSmart, "Check SMART", BtnKind::Secondary)),
         ),
         Some(sm) => {
@@ -756,17 +779,18 @@ fn build_diagnostics(data: &FullReportData) -> Vec<DiagnosticItem> {
     items.push(DiagnosticItem {
         tab_idx: 3,
         category: "Storage",
-        title: "Storage, TRIM, NTFS & Packages",
+        title: "Storage, Drives & Packages",
         severity: st_sev,
         detail: st_det,
         action: st_act,
     });
 
-    // 9: 3-Tier RAM Diagnostics
+    // 9: System Memory Health & Live Test
     let (r_sev, r_det) = match &data.storage_mem {
         None => (
             CheckSeverity::Info,
-            "Checking EDAC hardware ECC counters, MCE logs, OOM kills, and DMI…".to_string(),
+            "Checking hardware memory error logs, out-of-memory events, and installed DIMMs…"
+                .to_string(),
         ),
         Some(sm) => {
             if !sm.ram.ok {
@@ -782,7 +806,7 @@ fn build_diagnostics(data: &FullReportData) -> Vec<DiagnosticItem> {
                 (
                     CheckSeverity::Pass,
                     format!(
-                        "{} MB total ({avail} free) · EDAC UE=0 · OOM=0 · MCE=0.",
+                        "{} MB total ({avail} free) · 0 hardware memory errors · 0 out-of-memory kills.",
                         sm.ram.total_mb
                     ),
                 )
@@ -792,17 +816,17 @@ fn build_diagnostics(data: &FullReportData) -> Vec<DiagnosticItem> {
     items.push(DiagnosticItem {
         tab_idx: 3,
         category: "Memory",
-        title: "3-Tier RAM Diagnostics (EDAC, MCE & Live Test)",
+        title: "System Memory Health & Live Test",
         severity: r_sev,
         detail: r_det,
         action: Some((HitId::StartRamTest, "Quick RAM Test", BtnKind::Secondary)),
     });
 
-    // 10: Shell Integrity & Failed Units
+    // 10: Shell Integrity & Background Services
     let (sh_sev, sh_det, sh_act) = match &data.shell {
         None => (
             CheckSeverity::Info,
-            "Running nfua-shell --doctor and checking failed systemd units…".to_string(),
+            "Checking NFUA shell health and background services…".to_string(),
             Some((HitId::RunDoctor, "Run Doctor", BtnKind::Secondary)),
         ),
         Some(sh) => {
@@ -1481,6 +1505,8 @@ struct AppState {
     vram_text: String,
     vram_res: Option<gpu_display::QuickVramTestResult>,
     vram_test_text: String,
+    vram_running: bool,
+    action_inflight: bool,
     disp_rows: Vec<[String; 5]>,
     audio_text: String,
     bt_text: String,
@@ -1505,6 +1531,7 @@ struct AppState {
     page_sb: Option<VScrollbar>,
     sb_drag: Option<i32>,
     hover_hit: Option<HitId>,
+    pressed_hit: Option<HitId>,
     hits: Vec<HitZone>,
     combo_rect: Rect,
     closing: bool,
@@ -1537,6 +1564,8 @@ impl AppState {
             vram_text: String::new(),
             vram_res: None,
             vram_test_text: crate::i18n::tr("On-demand pattern check has not been run yet.").into(),
+            vram_running: false,
+            action_inflight: false,
             disp_rows: Vec::new(),
             audio_text: String::new(),
             bt_text: String::new(),
@@ -1561,6 +1590,7 @@ impl AppState {
             page_sb: None,
             sb_drag: None,
             hover_hit: None,
+            pressed_hit: None,
             hits: Vec::new(),
             combo_rect: Rect::default(),
             closing: false,
@@ -2021,6 +2051,7 @@ fn draw_pill_button(
 ) {
     if y + h >= clip_y0 && y <= clip_y1 {
         let is_hover = enabled && hover == Some(id);
+        let is_pressed = enabled && RENDER_PRESSED_HIT.with(|c| c.get()) == Some(id);
         let r = ModernTokens::radius_px(pal.tok.r_pill, w, h, scale);
         let bw = px_i(1, scale);
         let (bg, border, fg, role) = match kind {
@@ -2033,7 +2064,9 @@ fn draw_pill_button(
                         FontRole::UiBold,
                     )
                 } else {
-                    let bg = if is_hover {
+                    let bg = if is_pressed {
+                        mix_rgb(pal.tok.accent, (0, 0, 0), 0.22)
+                    } else if is_hover {
                         pal.accent_hover
                     } else {
                         pal.tok.accent
@@ -2050,12 +2083,16 @@ fn draw_pill_button(
                         FontRole::UiRegular,
                     )
                 } else {
-                    let bg = if is_hover {
+                    let bg = if is_pressed {
+                        mix_rgb(pal.tok.card2, pal.tok.accent, 0.24)
+                    } else if is_hover {
                         pal.tok.hover
                     } else {
                         pal.tok.card2
                     };
-                    let bc = if is_hover {
+                    let bc = if is_pressed {
+                        pal.tok.accent
+                    } else if is_hover {
                         pal.tok.border_strong
                     } else {
                         pal.tok.border
@@ -2072,7 +2109,13 @@ fn draw_pill_button(
                         FontRole::UiBold,
                     )
                 } else {
-                    let bg = if is_hover {
+                    let bg = if is_pressed {
+                        mix_rgb(
+                            pal.tok.card,
+                            pal.tok.danger,
+                            if pal.tok.is_light { 0.28 } else { 0.44 },
+                        )
+                    } else if is_hover {
                         mix_rgb(
                             pal.tok.card,
                             pal.tok.danger,
@@ -3377,6 +3420,7 @@ fn draw_esports_hero_card(
             } else {
                 px_i(3, scale)
                     + measure_wrapped_height(text, &chk_advice, tile_inner_w, 10.5, scale, FontRole::UiRegular)
+                    + px_i(6, scale)
             };
             tile_heights.push(tile_pad_y * 2 + th + px_i(3, scale) + mh + ah);
         }
@@ -3689,7 +3733,7 @@ fn draw_eac_card(
         let title_h = measure_wrapped_height(text, gtitle, body_w, 12.0, scale, FontRole::UiBold);
         let mut body = crate::i18n::eac_gate_detail_tr(g).into_owned();
         if open.get(idx) == Some(&true) && !g.fix.is_empty() {
-            body.push_str(crate::i18n::eac_fix_prefix());
+            body.push_str(&crate::i18n::eac_fix_prefix());
             body.push_str(crate::i18n::tr(g.fix));
         }
         let body_h = measure_wrapped_height(text, &body, body_w, 11.5, scale, FontRole::UiRegular);
@@ -3924,6 +3968,7 @@ fn render_frame(
     let win_w = surf.width() as i32;
     let win_h = surf.height() as i32;
     state.hits.clear();
+    RENDER_PRESSED_HIT.with(|c| c.set(state.pressed_hit));
 
     let diag_items = build_diagnostics(&state.data);
     let summary = summarize_health(&diag_items, state.scans_inflight, state.data.has_any());
@@ -4270,7 +4315,6 @@ fn render_frame(
                     scale,
                     FontRole::UiRegular,
                 );
-                let min_unit = if crate::i18n::is_uk() { "хв" } else { "m" };
                 let proc_rows: Vec<[String; 4]> = state
                     .proc_items
                     .iter()
@@ -4283,7 +4327,7 @@ fn render_frame(
                         [
                             it.name.clone(),
                             it.pid.to_string(),
-                            format!("{}{min_unit} / {:.1}%", it.idle_min, it.cpu_pct),
+                            crate::i18n::format_idle_cpu(it.idle_min, it.cpu_pct),
                             reasons.join("; "),
                         ]
                     })
@@ -4536,9 +4580,13 @@ fn render_frame(
                     crate::i18n::tr("2-Tier GPU VRAM Health & Memory Test");
                 let btns2 = [CardBtn {
                     id: HitId::RunVramTest,
-                    label: crate::i18n::tr("Run Quick VRAM Pattern Test"),
+                    label: crate::i18n::tr(if state.vram_running {
+                        "Running VRAM Test…"
+                    } else {
+                        "Run Quick VRAM Pattern Test"
+                    }),
                     kind: BtnKind::Primary,
-                    enabled: true,
+                    enabled: !state.vram_running,
                 }];
                 let hdr2_h = measure_card_header_h(
                     text,
@@ -4615,10 +4663,9 @@ fn render_frame(
                 );
                 y += c2_h + gap;
 
-                // Card 3: Live Display Link, DSC & Cable Health Telemetry
+                // Card 3: Display Link & Cable Health
                 let sev4 = diag_items[4].severity;
-                let disp_card_title =
-                    crate::i18n::tr("Live Display Link, DSC & Cable Health Telemetry");
+                let disp_card_title = crate::i18n::tr("Display Link & Cable Health");
                 let hdr3_h = measure_card_header_h(
                     text,
                     disp_card_title,
@@ -4693,7 +4740,7 @@ fn render_frame(
                     id: HitId::RestartAudio,
                     label: crate::i18n::tr("Restart Audio Stack"),
                     kind: BtnKind::Secondary,
-                    enabled: state.gate_reason.is_none(),
+                    enabled: state.gate_reason.is_none() && !state.action_inflight,
                 }];
                 let hdr1_h = measure_card_header_h(
                     text,
@@ -4819,7 +4866,7 @@ fn render_frame(
                         id: HitId::FlushDns,
                         label: crate::i18n::tr("Flush DNS Cache"),
                         kind: BtnKind::Secondary,
-                        enabled: state.gate_reason.is_none(),
+                        enabled: state.gate_reason.is_none() && !state.action_inflight,
                     },
                 ];
                 let hdr3_h = measure_card_header_h(
@@ -4946,9 +4993,9 @@ fn render_frame(
                 );
                 y += c1_h + gap;
 
-                // Card 2: 3-Tier RAM Diagnostics
+                // Card 2: System Memory Health & Live Test
                 let sev9 = diag_items[9].severity;
-                let ram_title = crate::i18n::tr("3-Tier RAM Diagnostics");
+                let ram_title = crate::i18n::tr("System Memory Health & Live Test");
                 let hdr2_h = measure_card_header_h(
                     text,
                     ram_title,
@@ -5132,10 +5179,10 @@ fn render_frame(
                 ) + gap;
             }
             _ => {
-                // Card 1: Shell Health (`nfua-shell --doctor`) & Failed Units
+                // Card 1: Shell Health & Background Services
                 let sev10 = diag_items[10].severity;
                 let shell_card_title =
-                    crate::i18n::tr("Shell Health (nfua-shell --doctor) & Failed Units");
+                    crate::i18n::tr("Shell Health & Background Services");
                 let btns1 = [
                     CardBtn {
                         id: HitId::RunDoctor,
@@ -5147,7 +5194,7 @@ fn render_frame(
                         id: HitId::RestartShellSvc,
                         label: crate::i18n::tr("Restart Failed Shell Service"),
                         kind: BtnKind::Secondary,
-                        enabled: state.gate_reason.is_none(),
+                        enabled: state.gate_reason.is_none() && !state.action_inflight,
                     },
                 ];
                 let hdr1_h = measure_card_header_h(
@@ -6084,7 +6131,13 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
                     state.ram_test_text = crate::i18n::format_ram_test_result_ui(&res);
                     state.ram_res = Some(res);
                 }
+                WorkerMsg::VramDone(res) => {
+                    state.vram_running = false;
+                    state.vram_test_text = crate::i18n::format_vram_test_result_ui(&res);
+                    state.vram_res = Some(res);
+                }
                 WorkerMsg::ActionDone(kind, res) => {
+                    state.action_inflight = false;
                     let light = state.effective_light();
                     render_frame(&mut surf, &mut text, &mut icons, &mut state, scale);
                     let _ = surf.present(&conn, win.window, win.gc, win.depth);
@@ -6107,8 +6160,10 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
                         &msg_tr,
                         &mut repaint,
                     );
-                    if kind == "restart_audio" || kind == "flush_dns" {
+                    if kind == "restart_audio" {
                         launch_tab3(&mut state, &tx, wake_wr, false);
+                    } else if kind == "flush_dns" {
+                        launch_tab3(&mut state, &tx, wake_wr, true);
                     } else if kind == "restart_shell" {
                         launch_tab5(&mut state, &tx, wake_wr);
                     }
@@ -6378,6 +6433,29 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
                         }
                         dirty = true;
                     }
+                    // Main-tab fix/action buttons: fire strictly on matching release (drag-off cancels).
+                    if let Some(pressed) = state.pressed_hit.take() {
+                        let over = hit_test(&state.hits, br.event_x as i32, br.event_y as i32);
+                        if over == Some(pressed) {
+                            handle_click(
+                                pressed,
+                                br.event_y as i32,
+                                &conn,
+                                screen_num,
+                                win.window,
+                                win.gc,
+                                win.depth,
+                                &surf,
+                                &mut text,
+                                &mut state,
+                                scale,
+                                &tx,
+                                wake_wr,
+                                clipboard.as_mut(),
+                            );
+                        }
+                        dirty = true;
+                    }
                 }
                 Event::ButtonPress(bp) => {
                     if let Some(dir) = WheelCoalescer::dir_from_button(bp.detail) {
@@ -6416,7 +6494,11 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
                         } else if let Some(hid) = hit.filter(|h| checkup_ui::is_mouseup_hit(*h)) {
                             state.checkup.pressed = Some(hid);
                             dirty = true;
+                        } else if let Some(hid) = hit.filter(|h| is_main_mouseup_hit(*h)) {
+                            state.pressed_hit = Some(hid);
+                            dirty = true;
                         } else if let Some(hid) = hit {
+                            state.pressed_hit = None;
                             handle_click(
                                 hid,
                                 py,
@@ -6433,6 +6515,8 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
                                 wake_wr,
                                 clipboard.as_mut(),
                             );
+                            dirty = true;
+                        } else if state.pressed_hit.take().is_some() {
                             dirty = true;
                         }
                     }
@@ -6461,18 +6545,18 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
                                 let _ = surf.present(&conn, win.window, win.gc, win.depth);
                             };
                             let bullets = [
-                                crate::i18n::tr("Processes, GPU & Gaming latency audit ($NFUA_SYSROOT safe)"),
-                                crate::i18n::tr("2-tier GPU VRAM health & Live Display Link / DSC telemetry"),
+                                crate::i18n::tr("Processes, GPU & Gaming latency audit"),
+                                crate::i18n::tr("GPU VRAM health & Display Link cable telemetry"),
                                 crate::i18n::tr("Audio, Bluetooth & 4-step Network troubleshooter"),
-                                crate::i18n::tr("3-tier RAM diagnostics, storage & privacy-scrubbed Support Export"),
+                                crate::i18n::tr("System memory diagnostics, storage & privacy-scrubbed Support Export"),
                                 crate::i18n::tr("Stress & Stability Lab: CPU, RAM, GPU and combined power burn with thermal cutoffs"),
                             ];
                             let shortcuts = [
-                                (crate::i18n::tr("1 – 6"), crate::i18n::tr("Switch diagnostic tab")),
+                                (crate::i18n::tr("1 – 7"), crate::i18n::tr("Switch diagnostic tab")),
+                                (crate::i18n::tr("← / → / Ctrl+Tab"), crate::i18n::tr("Switch diagnostic tab")),
+                                (crate::i18n::tr("↑ / ↓ / PgUp / PgDn"), crate::i18n::tr("Scroll page")),
                                 (crate::i18n::tr("Esc"), crate::i18n::tr("Stop a running stress test")),
                                 (crate::i18n::tr("F5"), crate::i18n::tr("Run All Checks")),
-                                (crate::i18n::tr("PgUp / PgDn"), crate::i18n::tr("Scroll page")),
-                                (crate::i18n::tr("Esc"), crate::i18n::tr("Clear filter / close menu")),
                                 ("F1", crate::i18n::tr("About System Check")),
                             ];
                             dialogs::show_about_dialog(
@@ -6501,6 +6585,24 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
                             }
                         }
                         XK_UP => {
+                            let step = px_i(48, scale);
+                            let max_sc = (state.content_h - state.viewport_h).max(0);
+                            let next = (state.current_scroll() - step).clamp(0, max_sc);
+                            if next != state.current_scroll() {
+                                state.set_current_scroll(next);
+                                dirty = true;
+                            }
+                        }
+                        XK_DOWN => {
+                            let step = px_i(48, scale);
+                            let max_sc = (state.content_h - state.viewport_h).max(0);
+                            let next = (state.current_scroll() + step).clamp(0, max_sc);
+                            if next != state.current_scroll() {
+                                state.set_current_scroll(next);
+                                dirty = true;
+                            }
+                        }
+                        XK_LEFT => {
                             if state.active_tab > 0 {
                                 state.set_tab(state.active_tab - 1);
                                 state.filter_mode = FilterMode::All;
@@ -6508,7 +6610,7 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
                                 dirty = true;
                             }
                         }
-                        XK_DOWN => {
+                        XK_RIGHT => {
                             if state.active_tab + 1 < TABS.len() {
                                 state.set_tab(state.active_tab + 1);
                                 state.filter_mode = FilterMode::All;
@@ -6517,7 +6619,13 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
                             }
                         }
                         XK_TAB => {
-                            state.set_tab((state.active_tab + 1) % TABS.len());
+                            let shift = kp.state.contains(KeyButMask::SHIFT);
+                            let next_tab = if shift {
+                                (state.active_tab + TABS.len() - 1) % TABS.len()
+                            } else {
+                                (state.active_tab + 1) % TABS.len()
+                            };
+                            state.set_tab(next_tab);
                             state.filter_mode = FilterMode::All;
                             state.watchdog_combo_open = false;
                             dirty = true;
@@ -6540,11 +6648,14 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
                                 dirty = true;
                             }
                         }
-                        0x0031..=0x0036 => {
-                            state.set_tab((sym - 0x0031) as usize);
-                            state.filter_mode = FilterMode::All;
-                            state.watchdog_combo_open = false;
-                            dirty = true;
+                        0x0031..=0x0037 => {
+                            let idx = (sym - 0x0031) as usize;
+                            if idx < TABS.len() {
+                                state.set_tab(idx);
+                                state.filter_mode = FilterMode::All;
+                                state.watchdog_combo_open = false;
+                                dirty = true;
+                            }
                         }
                         _ => {}
                     }
@@ -6830,11 +6941,24 @@ fn handle_click(
             launch_tab2(state, tx, wake_wr);
         }
         HitId::RunVramTest => {
-            let res = gpu_display::run_quick_vram_test(8);
-            state.vram_test_text = crate::i18n::format_vram_test_result_ui(&res);
-            state.vram_res = Some(res);
+            if state.vram_running {
+                return;
+            }
+            state.vram_running = true;
+            state.vram_res = None;
+            state.vram_test_text =
+                crate::i18n::tr("Running quick VRAM pattern test…").into();
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let res = gpu_display::run_quick_vram_test(8);
+                let _ = tx.send(WorkerMsg::VramDone(res));
+                wake_pipe(wake_wr);
+            });
         }
         HitId::RestartAudio => {
+            if state.action_inflight {
+                return;
+            }
             if let Some(why) = safety::gate(false) {
                 let why_tr = crate::i18n::safety_tr(&why);
                 show_info_modal(
@@ -6870,6 +6994,7 @@ fn handle_click(
                 &mut repaint,
             );
             if ok {
+                state.action_inflight = true;
                 let tx = tx.clone();
                 std::thread::spawn(move || {
                     let res = audio_net::restart_audio_stack();
@@ -6882,6 +7007,9 @@ fn handle_click(
             launch_tab3(state, tx, wake_wr, true);
         }
         HitId::FlushDns => {
+            if state.action_inflight {
+                return;
+            }
             if let Some(why) = safety::gate(false) {
                 let why_tr = crate::i18n::safety_tr(&why);
                 show_info_modal(
@@ -6897,12 +7025,34 @@ fn handle_click(
                 );
                 return;
             }
-            let tx = tx.clone();
-            std::thread::spawn(move || {
-                let res = audio_net::flush_dns();
-                let _ = tx.send(WorkerMsg::ActionDone("flush_dns".into(), res));
-                wake_pipe(wake_wr);
-            });
+            let ok = dialogs::show_confirm_dialog(
+                conn,
+                screen_num,
+                win_id,
+                text,
+                scale,
+                light,
+                &ConfirmOpts {
+                    title: crate::i18n::tr(DISPLAY_NAME),
+                    heading: crate::i18n::tr("Flush DNS Cache"),
+                    body: crate::i18n::tr(
+                        "Clear the local DNS resolver cache now? Active lookups will re-resolve fresh addresses.",
+                    ),
+                    confirm_label: crate::i18n::tr("Flush DNS"),
+                    cancel_label: crate::i18n::tr("Cancel"),
+                    danger: false,
+                },
+                &mut repaint,
+            );
+            if ok {
+                state.action_inflight = true;
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let res = audio_net::flush_dns();
+                    let _ = tx.send(WorkerMsg::ActionDone("flush_dns".into(), res));
+                    wake_pipe(wake_wr);
+                });
+            }
         }
         HitId::ScanStorageSmart => {
             launch_tab4(state, tx, wake_wr, true);
@@ -6970,6 +7120,9 @@ fn handle_click(
             launch_tab5(state, tx, wake_wr);
         }
         HitId::RestartShellSvc => {
+            if state.action_inflight {
+                return;
+            }
             if let Some(why) = safety::gate(false) {
                 let why_tr = crate::i18n::safety_tr(&why);
                 show_info_modal(
@@ -7027,6 +7180,7 @@ fn handle_click(
                 &mut repaint,
             );
             if ok {
+                state.action_inflight = true;
                 let tx = tx.clone();
                 std::thread::spawn(move || {
                     let res = shell_report::restart_shell_service(&target);
@@ -7555,5 +7709,31 @@ mod tests {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn main_tab_fix_buttons_fire_on_mouseup_and_cards_avoid_raw_jargon() {
+        for h in [
+            HitId::CloseProc,
+            HitId::IgnoreProc,
+            HitId::RestartAudio,
+            HitId::FlushDns,
+            HitId::RepairPackages,
+            HitId::BootMemtest,
+            HitId::RestartShellSvc,
+            HitId::RunVramTest,
+            HitId::StartRamTest,
+            HitId::ToggleWatchdog,
+        ] {
+            assert!(is_main_mouseup_hit(h), "{h:?} must use mouseup");
+        }
+        assert!(!is_main_mouseup_hit(HitId::Tab(0)));
+        assert!(!is_main_mouseup_hit(HitId::ProcRow(0)));
+
+        let diags = build_diagnostics(&FullReportData::default());
+        for d in &diags {
+            assert!(!d.title.contains("EDAC") && !d.title.contains("MCE") && !d.title.contains("DSC"), "jargon in title: {}", d.title);
+            assert!(!d.detail.contains("$NFUA_SYSROOT") && !d.detail.contains("EDAC") && !d.detail.contains("dpkg/apt"), "jargon in detail: {}", d.detail);
+        }
     }
 }

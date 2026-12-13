@@ -14,6 +14,7 @@
 //! - Fail-closed `LockWatch` guard with < 0.05 ms hot-path check + zero idle CPU wakeups.
 
 mod grab;
+mod keydrain;
 mod layout;
 mod rawkeys;
 mod render;
@@ -32,6 +33,7 @@ use crate::layout::{
     TaskViewLayout, TilePalette, TvDragTarget, ALT_TAB_DARK, SNAP_AREAS, TASKVIEW_DARK,
     TASKVIEW_LIGHT,
 };
+use crate::keydrain::KeyDrain;
 use crate::rawkeys::RawKeys;
 use crate::render::{render_alttab_panel, render_taskview, TvDragVisual, TvFocus, TvHover};
 use crate::windows::{WinInfo, WindowTracker, ALL_DESKTOPS};
@@ -43,6 +45,7 @@ use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::lockwatch::{self, LockCheckOptions, LockState};
+use nfua_common_rs::monitor_scale::{self, ScaleMap};
 use nfua_common_rs::paths;
 use nfua_common_rs::shm_surface::{
     create_popup_window, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DELETE, XK_DOWN, XK_END,
@@ -755,6 +758,7 @@ fn present_alttab(
         s.sel,
         s.hover,
         s.hover_close,
+        s.pressed,
         sc,
         fpx,
     );
@@ -871,7 +875,7 @@ fn start_alttab<'a>(
     pgc: u32,
     depth: u8,
     cfg: &Cfg,
-    sc: f32,
+    sc_slot: &mut f32,
     reverse: bool,
     sticky: bool,
     immediate: bool,
@@ -900,6 +904,12 @@ fn start_alttab<'a>(
     } else {
         trk.workarea_rect(c)
     };
+    if cfg.scale_override <= 0.0 {
+        let map = ScaleMap::read(c, root);
+        let anchor = (wa.0 + wa.2 / 2, wa.1 + wa.3 / 2);
+        *sc_slot = monitor_scale::resolve_surface_scale_with(map.as_ref(), anchor, *sc_slot);
+    }
+    let sc = *sc_slot;
     let sizes: Vec<(i32, i32)> = wins.iter().map(|w| (w.w, w.h)).collect();
     let mon_w_l = ((wa.2 as f32) / sc).floor() as i32;
     let mon_h_l = ((wa.3 as f32) / sc).floor() as i32;
@@ -997,7 +1007,7 @@ fn start_taskview<'a>(
     pgc: u32,
     depth: u8,
     cfg: &Cfg,
-    sc: f32,
+    sc_slot: &mut f32,
     write_state: bool,
     metrics: &mut Metrics,
 ) -> bool {
@@ -1007,6 +1017,12 @@ fn start_taskview<'a>(
     let t0 = Instant::now();
     let prev_focus = current_input_focus(c);
     let area = trk.workarea_rect(c);
+    if cfg.scale_override <= 0.0 {
+        let map = ScaleMap::read(c, root);
+        let anchor = (area.0 + area.2 / 2, area.1 + area.3 / 2);
+        *sc_slot = monitor_scale::resolve_surface_scale_with(map.as_ref(), anchor, *sc_slot);
+    }
+    let sc = *sc_slot;
     let desk_count = trk.desktop_count(c) as usize;
     let cur_desk = (trk.current_desktop(c) as usize).min(desk_count.saturating_sub(1));
     let desk_labels = trk.desktop_labels(c);
@@ -1101,8 +1117,9 @@ fn should_restore_focus(prev: Window, now: Window, pwin: Window, root: Window) -
 }
 
 #[allow(clippy::too_many_arguments)]
-fn close_session(
-    sess_opt: &mut Option<ActiveSession<'_>>,
+fn close_session<'a>(
+    sess_opt: &mut Option<ActiveSession<'a>>,
+    drain: &mut KeyDrain<'a>,
     surf: &mut ShmSurface,
     trk: &mut WindowTracker,
     cursors: &mut CursorManager,
@@ -1116,7 +1133,7 @@ fn close_session(
     let mut write_tv_state = false;
     let mut keep_minimized = std::collections::HashSet::new();
     let mut prev_focus: Window = 0;
-    if let Some(mut s) = sess_opt.take() {
+    if let Some(s) = sess_opt.take() {
         was_tv = s.is_taskview();
         write_tv_state = s.write_tv_state;
         if s.is_shown() {
@@ -1138,8 +1155,10 @@ fn close_session(
                 }
             }
         }
-        s.grab.release();
         prev_focus = s.prev_focus;
+        // Keys whose press the session took and that are still down keep the keyboard with us
+        // until they come up: their repeats and releases must not reach the next window.
+        drain.session_closed(c, root, s.grab);
     }
     // Hand the input focus back before unmapping: the popup took it with revert-to PointerRoot,
     // so without this a cancelled Task View / sticky Alt+Tab left no window focused.
@@ -1252,7 +1271,9 @@ fn run_daemon(mode: RunMode) -> i32 {
         if c.scale_override > 0.0 {
             c.scale_override.clamp(1.0, 4.0)
         } else {
-            detect_scale_strict(Some(&conn), screen_num)
+            let fallback = detect_scale_strict(Some(&conn), screen_num);
+            let anchor = monitor_scale::query_pointer_root(&conn, screen_num).unwrap_or((0, 0));
+            monitor_scale::resolve_surface_scale(&conn, screen_num, anchor, fallback)
         }
     };
     let mut scale = detect_scale(&cfg);
@@ -1341,6 +1362,7 @@ fn run_daemon(mode: RunMode) -> i32 {
     .ok();
 
     let mut session: Option<ActiveSession<'_>> = None;
+    let mut drain = KeyDrain::new();
     let mut metrics = Metrics { raw_input: !is_oneshot && RawKeys::watch(&conn, root), ..Metrics::default() };
     let mut snapshot_due: Option<Instant> = None;
     let mut last_snap_placed: Option<(Window, Instant)> = None;
@@ -1367,7 +1389,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                 popup_gc,
                 depth,
                 &cfg,
-                scale,
+                &mut scale,
                 false,
                 &mut metrics,
             ),
@@ -1383,7 +1405,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                 popup_gc,
                 depth,
                 &cfg,
-                scale,
+                &mut scale,
                 false,
                 true,
                 true,
@@ -1400,6 +1422,8 @@ fn run_daemon(mode: RunMode) -> i32 {
         }
     }
 
+    let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(8);
+
     while !quit && !STOP_FLAG.load(Ordering::SeqCst) {
         // Compute tightest poll timeout: -1 when fully idle (0 wakeups!)
         let now = Instant::now();
@@ -1414,6 +1438,9 @@ fn run_daemon(mode: RunMode) -> i32 {
         if first_oneshot_tick {
             first_oneshot_tick = false;
             push_deadline(now);
+        }
+        if let Some(d) = drain.deadline() {
+            push_deadline(d);
         }
 
         if let Some(ref s) = session {
@@ -1466,18 +1493,17 @@ fn run_daemon(mode: RunMode) -> i32 {
             timeout_ms = 0;
         }
 
-        let mut pfds = vec![
-            libc::pollfd {
-                fd: sig_r.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: x_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
+        pfds.clear();
+        pfds.push(libc::pollfd {
+            fd: sig_r.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        pfds.push(libc::pollfd {
+            fd: x_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
         if let Some(ref srv) = server {
             pfds.push(libc::pollfd {
                 fd: srv.listener_fd(),
@@ -1526,6 +1552,7 @@ fn run_daemon(mode: RunMode) -> i32 {
         if session.is_some() && lock_mon.is_locked() {
             close_session(
                 &mut session,
+                &mut drain,
                 &mut surface,
                 &mut tracker,
                 &mut cursors,
@@ -1764,6 +1791,7 @@ fn run_daemon(mode: RunMode) -> i32 {
             });
             close_session(
                 &mut session,
+                &mut drain,
                 &mut surface,
                 &mut tracker,
                 &mut cursors,
@@ -1882,11 +1910,13 @@ fn run_daemon(mode: RunMode) -> i32 {
                             // hold the keyboard.
                             if session.is_none()
                                 && (!tracker.active_is_fullscreen(&conn, popup_win)
-                                    || lockwatch::is_session_locked())
+                                    || lock_mon.is_locked())
                             {
                                 continue;
                             }
                             metrics.raw_presses += 1;
+                        } else {
+                            drain.held.press(kp.detail);
                         }
                         let code = kp.detail;
                         let st: u16 = kp.state.into();
@@ -1910,7 +1940,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                                     popup_gc,
                                     depth,
                                     &cfg,
-                                    scale,
+                                    &mut scale,
                                     true,
                                     &mut metrics,
                                 );
@@ -1928,7 +1958,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                                     popup_gc,
                                     depth,
                                     &cfg,
-                                    scale,
+                                    &mut scale,
                                     shift,
                                     is_sticky,
                                     false,
@@ -1961,7 +1991,9 @@ fn run_daemon(mode: RunMode) -> i32 {
                                                 action_activate = Some((w, snap_dest));
                                             }
                                             action_close = true;
-                                        } else if sym == XK_DELETE || sym == XK_KP_DELETE {
+                                        } else if (sym == XK_DELETE || sym == XK_KP_DELETE)
+                                            && at.shown
+                                        {
                                             if let Some(w) = at.wins.get(at.sel).cloned() {
                                                 tracker.close_window(&conn, &w, kp.time);
                                                 tracker.forget_window(&conn, w.xid);
@@ -2301,6 +2333,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                             if action_close {
                                 close_session(
                                     &mut session,
+                                    &mut drain,
                                     &mut surface,
                                     &mut tracker,
                                     &mut cursors,
@@ -2334,6 +2367,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                         }
                     }
                     Event::KeyRelease(kr) => {
+                        drain.held.release(kr.detail);
                         let non_sticky_alttab = session.as_ref().is_some_and(|s| match &s.kind {
                             SessionKind::AltTab(at) => !at.sticky,
                             _ => false,
@@ -2353,6 +2387,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                             });
                             close_session(
                                 &mut session,
+                                &mut drain,
                                 &mut surface,
                                 &mut tracker,
                                 &mut cursors,
@@ -2444,6 +2479,24 @@ fn run_daemon(mode: RunMode) -> i32 {
                                         scale,
                                     );
                                     at.pressed = Some((bp.detail, hit, hc));
+                                    if hit.is_some() {
+                                        at.hover = hit;
+                                        at.hover_close = hc;
+                                        present_alttab(
+                                            at,
+                                            &mut surface,
+                                            &mut text_engine,
+                                            &mut tracker,
+                                            &conn,
+                                            popup_win,
+                                            popup_gc,
+                                            depth,
+                                            scale,
+                                            cfg.font_px,
+                                            false,
+                                            false,
+                                        );
+                                    }
                                 }
                                 SessionKind::TaskView(tv) => {
                                     let ex = bp.event_x as i32;
@@ -2529,7 +2582,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                                     let pressed = at.pressed.take();
                                     if hit.is_none()
                                         && pressed.is_some_and(|p| p.1.is_none())
-                                        && (at.snap.is_some() || is_oneshot)
+                                        && (at.snap.is_some() || at.sticky || is_oneshot)
                                     {
                                         do_close = true;
                                     } else if pressed == Some((br.detail, hit, hc)) {
@@ -2620,6 +2673,21 @@ fn run_daemon(mode: RunMode) -> i32 {
                                                 do_close = true;
                                             }
                                         }
+                                    } else if pressed.is_some_and(|p| p.1.is_some()) {
+                                        present_alttab(
+                                            at,
+                                            &mut surface,
+                                            &mut text_engine,
+                                            &mut tracker,
+                                            &conn,
+                                            popup_win,
+                                            popup_gc,
+                                            depth,
+                                            scale,
+                                            cfg.font_px,
+                                            false,
+                                            false,
+                                        );
                                     }
                                 }
                                 SessionKind::TaskView(tv) => {
@@ -3072,6 +3140,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                         if do_close {
                             close_session(
                                 &mut session,
+                                &mut drain,
                                 &mut surface,
                                 &mut tracker,
                                 &mut cursors,
@@ -3120,6 +3189,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                         {
                             close_session(
                                 &mut session,
+                                &mut drain,
                                 &mut surface,
                                 &mut tracker,
                                 &mut cursors,
@@ -3146,9 +3216,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                         }
                     }
                     Event::MappingNotify(m) => keymap_changed |= m.request != Mapping::POINTER,
-                    Event::Unknown(ref raw)
-                        if xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) =>
-                    {
+                    ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
                         keymap_changed = true;
                     }
                     Event::PropertyNotify(pn) => {
@@ -3178,6 +3246,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                                 }) {
                                     close_session(
                                         &mut session,
+                                        &mut drain,
                                         &mut surface,
                                         &mut tracker,
                                         &mut cursors,
@@ -3210,6 +3279,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                                             if fresh.is_empty() {
                                                 close_session(
                                                     &mut session,
+                                                    &mut drain,
                                                     &mut surface,
                                                     &mut tracker,
                                                     &mut cursors,
@@ -3391,6 +3461,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                                 if at.wins.is_empty() {
                                     close_session(
                                         &mut session,
+                                        &mut drain,
                                         &mut surface,
                                         &mut tracker,
                                         &mut cursors,
@@ -3411,6 +3482,17 @@ fn run_daemon(mode: RunMode) -> i32 {
                     break;
                 }
             }
+        }
+
+        // Keys the switcher consumed keep the keyboard grabbed until they are up; a session that
+        // opened meanwhile owns that same grab now.
+        // A screen locker needs the keyboard at once: never hold it for keys then.
+        if session.is_some() {
+            drain.hand_over();
+        } else if drain.is_active() && lock_mon.is_locked() {
+            drain.end();
+        } else {
+            drain.tick(&conn, Instant::now());
         }
 
         if keymap_changed {
@@ -3583,6 +3665,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                     let _ = i18n::reload_active_locale();
                     close_session(
                         &mut session,
+                        &mut drain,
                         &mut surface,
                         &mut tracker,
                         &mut cursors,
@@ -3609,6 +3692,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                     if session.is_some() {
                         close_session(
                             &mut session,
+                            &mut drain,
                             &mut surface,
                             &mut tracker,
                             &mut cursors,
@@ -3630,7 +3714,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                         popup_gc,
                         depth,
                         &cfg,
-                        scale,
+                        &mut scale,
                         rev,
                         sticky,
                         true,
@@ -3644,6 +3728,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                     if session.is_some() {
                         close_session(
                             &mut session,
+                            &mut drain,
                             &mut surface,
                             &mut tracker,
                             &mut cursors,
@@ -3665,7 +3750,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                         popup_gc,
                         depth,
                         &cfg,
-                        scale,
+                        &mut scale,
                         false,
                         true,
                         true,
@@ -3727,7 +3812,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                             popup_gc,
                             depth,
                             &cfg,
-                            scale,
+                            &mut scale,
                             rev,
                             true,
                             true,
@@ -3745,6 +3830,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                     });
                     close_session(
                         &mut session,
+                        &mut drain,
                         &mut surface,
                         &mut tracker,
                         &mut cursors,
@@ -3761,6 +3847,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                 "close" | "hide" | "cancel" => {
                     close_session(
                         &mut session,
+                        &mut drain,
                         &mut surface,
                         &mut tracker,
                         &mut cursors,
@@ -3776,6 +3863,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                     if session.as_ref().is_some_and(ActiveSession::is_taskview) {
                         close_session(
                             &mut session,
+                            &mut drain,
                             &mut surface,
                             &mut tracker,
                             &mut cursors,
@@ -3789,6 +3877,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                         if session.is_some() {
                             close_session(
                                 &mut session,
+                                &mut drain,
                                 &mut surface,
                                 &mut tracker,
                                 &mut cursors,
@@ -3810,7 +3899,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                             popup_gc,
                             depth,
                             &cfg,
-                            scale,
+                            &mut scale,
                             true,
                             &mut metrics,
                         );
@@ -3825,6 +3914,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                             if session.as_ref().is_some_and(ActiveSession::is_taskview) {
                                 close_session(
                                     &mut session,
+                                    &mut drain,
                                     &mut surface,
                                     &mut tracker,
                                     &mut cursors,
@@ -3842,6 +3932,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                             if session.as_ref().is_some_and(ActiveSession::is_taskview) {
                                 close_session(
                                     &mut session,
+                                    &mut drain,
                                     &mut surface,
                                     &mut tracker,
                                     &mut cursors,
@@ -3864,6 +3955,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                                 if session.as_ref().is_some_and(ActiveSession::is_taskview) {
                                     close_session(
                                         &mut session,
+                                        &mut drain,
                                         &mut surface,
                                         &mut tracker,
                                         &mut cursors,
@@ -3939,7 +4031,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                                         popup_gc,
                                         depth,
                                         &cfg,
-                                        scale,
+                                        &mut scale,
                                         false,
                                         true,
                                         true,
@@ -4028,7 +4120,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                                     popup_gc,
                                     depth,
                                     &cfg,
-                                    scale,
+                                    &mut scale,
                                     false,
                                     true,
                                     true,
@@ -4156,6 +4248,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                     let mut st = json!({
                         "open": session.as_ref().is_some_and(|s| !s.is_taskview()),
                         "shown": session.as_ref().is_some_and(|s| !s.is_taskview() && s.is_shown()),
+                        "key_drain": drain.is_active(),
                         "active": tracker.active,
                         "mru": tracker.mru,
                         "shm_allocated": surface.is_allocated(),
@@ -4312,6 +4405,7 @@ fn run_daemon(mode: RunMode) -> i32 {
     // Clean teardown: drop active session (releases RAII grab!), release SHM & Xcursors, ungrab passive keys
     close_session(
         &mut session,
+        &mut drain,
         &mut surface,
         &mut tracker,
         &mut cursors,
@@ -4513,7 +4607,8 @@ fn cmd_start(sp: &Path) -> i32 {
         println!("{APP}: already running");
         return 0;
     }
-    if env::vars().any(|(k, _)| k.starts_with("CLAUDE"))
+    if (nfua_common_rs::agent_gate::current_env_is_agent()
+        || !nfua_common_rs::agent_gate::agent_env_keys().is_empty())
         && env::var("NFUA_ALTTAB_SOCK")
             .map(|v| v.is_empty())
             .unwrap_or(true)
@@ -4541,7 +4636,8 @@ fn cmd_start(sp: &Path) -> i32 {
 }
 
 fn cmd_restart(sp: &Path) -> i32 {
-    if env::vars().any(|(k, _)| k.starts_with("CLAUDE"))
+    if (nfua_common_rs::agent_gate::current_env_is_agent()
+        || !nfua_common_rs::agent_gate::agent_env_keys().is_empty())
         && env::var("NFUA_ALTTAB_SOCK")
             .map(|v| v.is_empty())
             .unwrap_or(true)

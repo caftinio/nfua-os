@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use nfua_common_rs::i18n;
 use nfua_common_rs::inotify::FileWatcher;
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::scrollbar::{HScrollbar, VScrollbar};
 use nfua_common_rs::shm_surface::{
     self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME,
@@ -34,7 +35,8 @@ use serde_json::json;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     AtomEnum, BackPixmap, ClientMessageEvent, ConfigureWindowAux, ConnectionExt, CreateGCAux,
-    CreateWindowAux, EventMask, Gravity, KeyButMask, Mapping, PropMode, Window, WindowClass,
+    CreateWindowAux, EventMask, Gravity, KeyButMask, Mapping, NotifyMode, PropMode, Window,
+    WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -86,6 +88,12 @@ type MenuKey = (Option<usize>, i32, i32);
 
 fn menu_key(m: &OpenMenu) -> MenuKey {
     (m.menu_index, m.anchor_x, m.anchor_y)
+}
+
+/// Mouse wheel buttons (4=up, 5=down, 6=left, 7=right) never start or end a drag/stroke.
+#[inline]
+fn is_wheel_button(detail: u8) -> bool {
+    matches!(detail, 4..=7)
 }
 
 /// Dropdown items run on mouse-up: when the release lands on the item the press armed, or on
@@ -323,28 +331,42 @@ impl AppState {
         let w = rgba_im.width().max(1);
         let h = rgba_im.height().max(1);
         let rgba = rgba_im.into_raw();
-        self.commit_pending(text_eng);
-        self.set_tool(ToolKind::Select, text_eng);
-        let before = self.canvas.snapshot();
-        if w > self.canvas.w || h > self.canvas.h {
-            self.canvas.resize_canvas(w.max(self.canvas.w), h.max(self.canvas.h), self.cfg.color2);
-        }
-        let rect = IRect::new(0, 0, w as i32, h as i32);
-        self.select.rect = Some(rect);
-        self.select.floating = Some(FloatingPiece {
-            x: 0,
-            y: 0,
-            w,
-            h,
-            rgba,
-            before_snapshot: before,
-            label: "Paste from file".into(),
-            is_pasted: true,
-        });
+        self.paste_rgba(w, h, rgba, "Paste from file", false, text_eng);
         self.status_note = format!(
             "Pasted {} ({w} × {h} px). Drag to place, C crops pasted image, Enter stamps.",
             p.file_name().and_then(|s| s.to_str()).unwrap_or("file")
         );
+    }
+
+    fn apply_scale_change(&mut self, new_scale: f32, win_w: i32, win_h: i32) {
+        let old_scale = self.scale.max(0.5);
+        self.scale = new_scale;
+        self.layers_scroll =
+            ((self.layers_scroll as f32) * (new_scale / old_scale)).round().max(0.0) as i32;
+        self.hover_action = None;
+        self.open_menu = None;
+        self.menu_hover_idx = None;
+        self.menu_armed = None;
+        self.menu_press = None;
+        self.modal_armed = None;
+        self.sb_drag = None;
+        self.zoom_slider_drag = false;
+        self.opacity_slider_drag = false;
+        self.pan_drag = None;
+        self.canvas_resize_drag = None;
+        self.canvas_resize_preview = None;
+        self.view.update_bounds(
+            win_w,
+            win_h,
+            self.scale,
+            self.cfg.statusbar,
+            self.layers_panel_open,
+        );
+        if self.view.fit_mode {
+            self.view.fit_or_actual(self.canvas.w, self.canvas.h, self.scale, Some(1.0));
+        } else {
+            self.view.clamp_offset(self.canvas.w, self.canvas.h, self.scale);
+        }
     }
 
     fn window_title(&self) -> String {
@@ -690,17 +712,30 @@ impl AppState {
         self.status_note = format!("{} {} ({w} × {h} {})", i18n::tr("Copied"), i18n::tr(what), i18n::tr("px"));
     }
 
-    fn paste_clipboard(&mut self, text_eng: &mut TextEngine) {
-        let Some((w, h, rgba)) = read_clipboard_image() else {
-            self.status_note = i18n::tr("The clipboard holds no picture.").into();
-            return;
-        };
-        if self.canvas.untouched && !self.canvas.modified {
+    /// Paste an RGBA image onto the currently selected `active_layer` as a movable floating piece.
+    /// Captures the undo snapshot BEFORE any canvas expansion so Undo restores both the active
+    /// layer and original canvas dimensions in one atomic step.
+    pub(crate) fn paste_rgba(
+        &mut self,
+        w: u32,
+        h: u32,
+        rgba: Vec<u8>,
+        label: &str,
+        replace_if_untouched_bg: bool,
+        text_eng: &mut TextEngine,
+    ) {
+        self.open_menu = None;
+        if replace_if_untouched_bg
+            && self.canvas.untouched
+            && !self.canvas.modified
+            && self.canvas.layers.len() == 1
+            && self.canvas.active_layer == 0
+        {
             let before = self.canvas.snapshot();
             self.canvas = Canvas::from_rgba(w, h, rgba);
             let after = self.canvas.snapshot();
             self.canvas.push_undo(crate::canvas::UndoEntry::FullStack {
-                name: "Paste".into(),
+                name: label.into(),
                 before,
                 after,
             });
@@ -710,11 +745,15 @@ impl AppState {
             return;
         }
         self.commit_pending(text_eng);
-        if w > self.canvas.w || h > self.canvas.h {
-            self.canvas.resize_canvas(w.max(self.canvas.w), h.max(self.canvas.h), self.cfg.color2);
-        }
         self.set_tool(ToolKind::Select, text_eng);
         let before_snapshot = self.canvas.snapshot();
+        if w > self.canvas.w || h > self.canvas.h {
+            self.canvas
+                .expand_canvas_no_undo(w.max(self.canvas.w), h.max(self.canvas.h), self.cfg.color2);
+            self.view.clamp_offset(self.canvas.w, self.canvas.h, self.scale);
+        }
+        self.select.free_pts.clear();
+        self.select.lasso = None;
         self.select.floating = Some(FloatingPiece {
             x: 0,
             y: 0,
@@ -722,14 +761,24 @@ impl AppState {
             h,
             rgba,
             before_snapshot,
-            label: "Paste".into(),
+            label: label.into(),
             is_pasted: true,
         });
         self.select.rect = Some(IRect::new(0, 0, w as i32, h as i32));
         self.status_note = format!("{}: {w} × {h} {}", i18n::tr("Paste"), i18n::tr("px"));
+        self.title_dirty = true;
+    }
+
+    fn paste_clipboard(&mut self, text_eng: &mut TextEngine) {
+        let Some((w, h, rgba)) = read_clipboard_image() else {
+            self.status_note = i18n::tr("The clipboard holds no picture.").into();
+            return;
+        };
+        self.paste_rgba(w, h, rgba, "Paste", true, text_eng);
     }
 
     fn paste_as_new_layer(&mut self, text_eng: &mut TextEngine, win_w: i32, win_h: i32) {
+        self.open_menu = None;
         if let Some(fp) = self.select.floating.take() {
             self.select.rect = None;
             let idx = self.canvas.add_layer_from_rgba("Pasted Image".into(), fp.x, fp.y, fp.w, fp.h, &fp.rgba);
@@ -743,10 +792,21 @@ impl AppState {
             return;
         };
         self.commit_pending(text_eng);
+        let before = self.canvas.snapshot();
         if w > self.canvas.w || h > self.canvas.h {
-            self.canvas.resize_canvas(w.max(self.canvas.w), h.max(self.canvas.h), self.cfg.color2);
+            self.canvas
+                .expand_canvas_no_undo(w.max(self.canvas.w), h.max(self.canvas.h), self.cfg.color2);
+            self.view.clamp_offset(self.canvas.w, self.canvas.h, self.scale);
         }
-        let idx = self.canvas.add_layer_from_rgba("Pasted Image".into(), 0, 0, w, h, &rgba);
+        let idx = self.canvas.add_layer_from_rgba_with_before(
+            before,
+            "Pasted Image".into(),
+            0,
+            0,
+            w,
+            h,
+            &rgba,
+        );
         self.ensure_layers_panel_open(win_w, win_h);
         self.status_note = format!("Pasted {w} × {h} px onto new layer '{}' (#{}).", self.canvas.layers[idx].name, idx + 1);
         self.title_dirty = true;
@@ -1585,6 +1645,9 @@ impl AppState {
                     v.clamp(lo, hi)
                 };
                 if handle == "new" {
+                    if (ix - c.drag_start_img.0).abs().max((iy - c.drag_start_img.1).abs()) < 2.0 {
+                        return false;
+                    }
                     let ax = (c.drag_start_img.0.round() as i32).clamp(b.x0, b.x1);
                     let ay = (c.drag_start_img.1.round() as i32).clamp(b.y0, b.y1);
                     let bx = snap_val(ix.round() as i32, b.x0, b.x1, &mut c.snapped_x);
@@ -1646,39 +1709,41 @@ impl AppState {
         }
         if let Some(sd) = self.shape_drag.take() {
             let (a, b) = resolve_shape_endpoints(&sd);
-            match sd.tool {
-                ToolKind::Blur => {
-                    let r = IRect::new(
-                        a.0.min(b.0).floor() as i32,
-                        a.1.min(b.1).floor() as i32,
-                        a.0.max(b.0).ceil() as i32,
-                        a.1.max(b.1).ceil() as i32,
-                    );
-                    self.canvas.apply_blur(r, self.cfg.opts.blur_size);
+            if ((b.0 - a.0).abs() + (b.1 - a.1).abs()) >= 1.0 {
+                match sd.tool {
+                    ToolKind::Blur => {
+                        let r = IRect::new(
+                            a.0.min(b.0).floor() as i32,
+                            a.1.min(b.1).floor() as i32,
+                            a.0.max(b.0).ceil() as i32,
+                            a.1.max(b.1).ceil() as i32,
+                        );
+                        self.canvas.apply_blur(r, self.cfg.opts.blur_size);
+                    }
+                    ToolKind::Pixelate => {
+                        let r = IRect::new(
+                            a.0.min(b.0).floor() as i32,
+                            a.1.min(b.1).floor() as i32,
+                            a.0.max(b.0).ceil() as i32,
+                            a.1.max(b.1).ceil() as i32,
+                        );
+                        self.canvas.apply_pixelate(r, self.cfg.opts.pixelate_size);
+                    }
+                    _ => {
+                        self.canvas.commit_shape(
+                            sd.tool,
+                            a,
+                            b,
+                            self.cfg.opts.size_for(sd.tool),
+                            sd.c1,
+                            sd.c2,
+                            self.cfg.opts.shape_mode_for(sd.tool),
+                            self.cfg.opts.smooth_for(sd.tool),
+                        );
+                    }
                 }
-                ToolKind::Pixelate => {
-                    let r = IRect::new(
-                        a.0.min(b.0).floor() as i32,
-                        a.1.min(b.1).floor() as i32,
-                        a.0.max(b.0).ceil() as i32,
-                        a.1.max(b.1).ceil() as i32,
-                    );
-                    self.canvas.apply_pixelate(r, self.cfg.opts.pixelate_size);
-                }
-                _ => {
-                    self.canvas.commit_shape(
-                        sd.tool,
-                        a,
-                        b,
-                        self.cfg.opts.size_for(sd.tool),
-                        sd.c1,
-                        sd.c2,
-                        self.cfg.opts.shape_mode_for(sd.tool),
-                        self.cfg.opts.smooth_for(sd.tool),
-                    );
-                }
+                self.title_dirty = true;
             }
-            self.title_dirty = true;
             changed = true;
         }
         if let Some(ref mut te) = self.text_edit {
@@ -1724,6 +1789,25 @@ impl AppState {
             }
         }
         changed
+    }
+
+    /// Release active drags/strokes and close open dropdowns on real focus loss (`NotifyMode::NORMAL`),
+    /// ignoring transient global-hotkey grabs (`NotifyMode::GRAB` / `UNGRAB`).
+    fn handle_focus_out(&mut self, mode: NotifyMode) -> bool {
+        if mode != NotifyMode::NORMAL {
+            return false;
+        }
+        self.space_held = false;
+        let menu_cleared = self.open_menu.take().is_some();
+        let hover_cleared = self.menu_hover_idx.take().is_some();
+        let mut need = menu_cleared || hover_cleared;
+        self.menu_armed = None;
+        self.menu_press = None;
+        self.modal_armed = None;
+        if self.handle_release() {
+            need = true;
+        }
+        need
     }
 
     fn apply_shot_demo(&mut self, demo: &str, win_w: i32, win_h: i32) {
@@ -1852,7 +1936,17 @@ fn query_outer_window_geometry(conn: &RustConnection, win: Window, root: Window)
     Some((tr.dst_x as i32 - fl, tr.dst_y as i32 - ft, geom.width as u32, geom.height as u32))
 }
 
-fn set_wm_normal_hints(conn: &RustConnection, win: Window, x: i32, y: i32, w: u32, h: u32, has_pos: bool) {
+#[allow(clippy::too_many_arguments)]
+fn set_wm_normal_hints(
+    conn: &RustConnection,
+    win: Window,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    has_pos: bool,
+    scale: f32,
+) {
     // ICCCM WM_SIZE_HINTS: 18 x 32-bit fields
     // flags: USPosition=1, USSize=2, PPosition=4, PSize=8, PMinSize=16
     let flags: u32 = if has_pos { 1 | 2 | 4 | 8 | 16 } else { 2 | 8 | 16 };
@@ -1862,8 +1956,8 @@ fn set_wm_normal_hints(conn: &RustConnection, win: Window, x: i32, y: i32, w: u3
     hints[2] = y as u32;
     hints[3] = w;
     hints[4] = h;
-    hints[5] = 640; // min_width
-    hints[6] = 420; // min_height
+    hints[5] = ((320.0 * scale).round() as u32).clamp(320, w.max(320));
+    hints[6] = ((240.0 * scale).round() as u32).clamp(240, h.max(240));
     let _ = conn.change_property32(
         PropMode::REPLACE,
         win,
@@ -1986,7 +2080,15 @@ fn run_paint(opts: LaunchOpts) -> i32 {
     let root = screen.root;
     let scr_w = screen.width_in_pixels as i32;
     let scr_h = screen.height_in_pixels as i32;
-    let scale = detect_scale_strict(Some(&conn), screen_num);
+    let cfg_peek = PaintConfig::load(&config_path());
+    let pos_scale = detect_scale_strict(Some(&conn), screen_num);
+    let saved_centre = cfg_peek.geometry.map(|[gx, gy, gw, gh]| {
+        (
+            ((gx + gw / 2) as f32 * pos_scale).round() as i32,
+            ((gy + gh / 2) as f32 * pos_scale).round() as i32,
+        )
+    });
+    let mut scale = WindowScale::guess(&conn, screen_num, saved_centre);
     let mut pkeys = PhysicalKeys::from_connection(&conn);
     // XKB-aware connection: the active layout group arrives in key states, and keymap
     // changes (layout switch / setxkbmap) arrive as XKB notify events.
@@ -2007,7 +2109,6 @@ fn run_paint(opts: LaunchOpts) -> i32 {
     });
 
     // Restore saved outer window (x, y, w, h) unless --geometry override is passed
-    let cfg_peek = PaintConfig::load(&config_path());
     let (init_x, init_y, log_w, log_h, has_saved_pos) = if let Some((gw, gh)) = opts.geometry_override {
         (40, 40, gw, gh, false)
     } else if let Some([gx, gy, gw, gh]) = cfg_peek.geometry {
@@ -2067,9 +2168,10 @@ fn run_paint(opts: LaunchOpts) -> i32 {
         &aux,
     );
     let _ = conn.create_gc(gc, win, &CreateGCAux::new().graphics_exposures(0));
+    let mut win_scale = WindowScale::attach(&conn, root, win, scale);
     nfua_common_rs::window_geom::set_wm_class(&conn, win, "nfua-paint", "nfua-paint");
     nfua_common_rs::window_icon::set_window_icon(&conn, win, "nfua-paint");
-    set_wm_normal_hints(&conn, win, init_x, init_y, pw, ph, has_saved_pos);
+    set_wm_normal_hints(&conn, win, init_x, init_y, pw, ph, has_saved_pos, scale);
 
     let wm_protocols = conn.intern_atom(false, b"WM_PROTOCOLS").ok().and_then(|c| c.reply().ok()).map(|r| r.atom);
     let wm_delete = conn.intern_atom(false, b"WM_DELETE_WINDOW").ok().and_then(|c| c.reply().ok()).map(|r| r.atom);
@@ -2210,13 +2312,19 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                     }
                 },
             };
+            if let Some(ch) = win_scale.on_event(&conn, &ev) {
+                scale = ch.new;
+                app.apply_scale_change(scale, pw as i32, ph as i32);
+                set_wm_normal_hints(&conn, win, init_x, init_y, pw, ph, false, scale);
+                need = true;
+            }
             match ev {
                 Event::MappingNotify(m) if m.request != Mapping::POINTER => {
                     pkeys = PhysicalKeys::from_connection(&conn);
                     text_keys = xkb::CoreKeymap::from_connection(&conn);
                     level3 = xkb::level3_mask(&conn, &text_keys);
                 }
-                Event::Unknown(ref raw) if xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) => {
+                ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
                     pkeys = PhysicalKeys::from_connection(&conn);
                     text_keys = xkb::CoreKeymap::from_connection(&conn);
                     level3 = xkb::level3_mask(&conn, &text_keys);
@@ -2271,11 +2379,8 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                         }
                     }
                 }
-                Event::FocusOut(_) => {
-                    app.space_held = false;
-                    app.pan_drag = None;
-                    if app.canvas.active_stroke.is_some() {
-                        app.canvas.commit_stroke();
+                Event::FocusOut(fo) if fo.mode == NotifyMode::NORMAL => {
+                    if app.handle_focus_out(fo.mode) {
                         need = true;
                     }
                 }
@@ -2575,6 +2680,7 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                                 }
                             }
                             HitAction::LayerMoveUp => {
+                                app.commit_pending(&mut text);
                                 let idx = app.canvas.active_layer;
                                 if app.canvas.move_layer_up(idx) {
                                     app.status_note = i18n::tr("Moved layer up (in front).").into();
@@ -2582,6 +2688,7 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                                 }
                             }
                             HitAction::LayerMoveDown => {
+                                app.commit_pending(&mut text);
                                 let idx = app.canvas.active_layer;
                                 if app.canvas.move_layer_down(idx) {
                                     app.status_note = i18n::tr("Moved layer down (behind).").into();
@@ -2716,6 +2823,9 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                     }
                 }
                 Event::ButtonRelease(br) => {
+                    if is_wheel_button(br.detail) {
+                        continue;
+                    }
                     if br.detail == 1 {
                         if let Some(armed_ctl) = app.modal_armed.take() {
                             let (px, py) = (br.event_x as i32, br.event_y as i32);
@@ -4414,5 +4524,304 @@ mod tests {
         assert_eq!(c.undo_stack[0].name(), "p2");
         assert_eq!(c.undo_stack[1].name(), "p3");
         assert!(c.total_undo_bytes() <= 300);
+    }
+
+    #[test]
+    fn test_wheel_button_release_guard() {
+        assert!(!is_wheel_button(1));
+        assert!(!is_wheel_button(2));
+        assert!(!is_wheel_button(3));
+        for btn in 4..=7 {
+            assert!(is_wheel_button(btn), "wheel button {btn} must be ignored on ButtonRelease");
+        }
+        assert!(!is_wheel_button(8));
+    }
+
+    #[test]
+    fn test_crop_new_handle_requires_2px_drag_and_zero_drag_shapes_do_not_commit() {
+        let mut st = test_app(64, 64);
+        st.view.update_bounds(600, 500, st.scale, st.cfg.statusbar, false);
+        st.view.zoom = 1.0;
+        st.view.center(st.canvas.w, st.canvas.h, st.scale);
+
+        // 1. Crop "new" handle: sub-2px motion must NOT overwrite existing crop rect.
+        let initial_crop = IRect::new(10, 10, 50, 50);
+        st.crop = Some(CropState {
+            target: CropTarget::Canvas,
+            bounds: IRect::new(0, 0, 64, 64),
+            rect: initial_crop,
+            drag_handle: Some("new".into()),
+            drag_start_img: (20.0, 20.0),
+            drag_start_rect: initial_crop,
+            active_handle: "new".into(),
+            hist: Vec::new(),
+            fut: Vec::new(),
+            snapped_x: None,
+            snapped_y: None,
+        });
+        let (wx_small, wy_small) = st.view.img_to_win(21.0, 21.0);
+        assert!(!st.handle_canvas_motion(wx_small.round() as i32, wy_small.round() as i32, false, false, false));
+        assert_eq!(st.crop.as_ref().unwrap().rect, initial_crop);
+
+        // Dragging >= 2px updates c.rect as expected.
+        let (wx_big, wy_big) = st.view.img_to_win(36.0, 40.0);
+        assert!(st.handle_canvas_motion(wx_big.round() as i32, wy_big.round() as i32, false, false, false));
+        assert_eq!(st.crop.as_ref().unwrap().rect, IRect::new(20, 20, 36, 40));
+        st.crop = None;
+
+        // 2. Blur / Pixelate / Rect zero-drag clicks must NOT push undo or dirty canvas/title.
+        for tool in [ToolKind::Blur, ToolKind::Pixelate, ToolKind::Rect] {
+            st.canvas.undo_stack.clear();
+            st.canvas.modified = false;
+            st.title_dirty = false;
+            st.shape_drag = Some(ShapeDrag {
+                tool,
+                start: (20.0, 20.0),
+                cur: (20.2, 20.2),
+                c1: (0, 0, 0),
+                c2: (255, 255, 255),
+                shift: false,
+                alt: false,
+            });
+            assert!(st.handle_release());
+            assert!(st.canvas.undo_stack.is_empty(), "{tool:?} zero-drag must not push undo");
+            assert!(!st.canvas.modified, "{tool:?} zero-drag must not mark canvas modified");
+            assert!(!st.title_dirty, "{tool:?} zero-drag must not mark title dirty");
+        }
+
+        // Real drag DOES commit and push undo.
+        st.shape_drag = Some(ShapeDrag {
+            tool: ToolKind::Blur,
+            start: (10.0, 10.0),
+            cur: (24.0, 24.0),
+            c1: (0, 0, 0),
+            c2: (255, 255, 255),
+            shift: false,
+            alt: false,
+        });
+        assert!(st.handle_release());
+        assert_eq!(st.canvas.undo_stack.len(), 1);
+        assert!(st.canvas.modified);
+        assert!(st.title_dirty);
+    }
+
+    #[test]
+    fn test_focus_out_ignores_transient_grab_and_releases_all_drags_on_normal() {
+        let mut st = test_app(64, 64);
+        st.space_held = true;
+        st.open_menu = Some(OpenMenu {
+            anchor_x: 0,
+            anchor_y: 24,
+            menu_index: Some(0),
+            items: build_menubar_dropdown(0, &st.canvas, &st.cfg, st.active_tool, false, false),
+        });
+        st.menu_hover_idx = Some(1);
+        st.pan_drag = Some((10, 10, 0.0, 0.0));
+        st.zoom_slider_drag = true;
+        st.opacity_slider_drag = true;
+        st.select.drag_mode = Some(SelectDragMode::NewRect { sx: 1.0, sy: 1.0 });
+        st.crop = Some(CropState {
+            target: CropTarget::Canvas,
+            bounds: IRect::new(0, 0, 64, 64),
+            rect: IRect::new(0, 0, 64, 64),
+            drag_handle: Some("move".into()),
+            drag_start_img: (5.0, 5.0),
+            drag_start_rect: IRect::new(0, 0, 64, 64),
+            active_handle: "move".into(),
+            hist: Vec::new(),
+            fut: Vec::new(),
+            snapped_x: None,
+            snapped_y: None,
+        });
+        st.canvas.begin_stroke(ToolKind::Pencil, 5.0, 5.0, 1, (255, 0, 0));
+
+        // Transient global-hotkey GRAB must leave everything untouched.
+        assert!(!st.handle_focus_out(NotifyMode::GRAB));
+        assert!(st.space_held);
+        assert!(st.open_menu.is_some());
+        assert_eq!(st.menu_hover_idx, Some(1));
+        assert!(st.pan_drag.is_some());
+        assert!(st.zoom_slider_drag);
+        assert!(st.opacity_slider_drag);
+        assert!(st.select.drag_mode.is_some());
+        assert!(st.crop.as_ref().unwrap().drag_handle.is_some());
+        assert!(st.canvas.active_stroke.is_some());
+
+        // Real FocusOut (NotifyMode::NORMAL) clears menu and releases every drag/stroke cleanly.
+        assert!(st.handle_focus_out(NotifyMode::NORMAL));
+        assert!(!st.space_held);
+        assert!(st.open_menu.is_none());
+        assert!(st.menu_hover_idx.is_none());
+        assert!(st.pan_drag.is_none());
+        assert!(!st.zoom_slider_drag);
+        assert!(!st.opacity_slider_drag);
+        assert!(st.select.drag_mode.is_none());
+        assert!(st.crop.as_ref().unwrap().drag_handle.is_none());
+        assert!(st.canvas.active_stroke.is_none());
+    }
+
+    #[test]
+    fn test_scale_change_preserves_canvas_and_clears_transient_drags() {
+        use nfua_common_rs::monitor_scale::WindowScaleValue;
+        let mut st = test_app(128, 96);
+        st.active_tool = ToolKind::Brush;
+        st.canvas.begin_stroke(ToolKind::Pencil, 10.0, 12.0, 2, (200, 30, 40));
+        let before_px = st.canvas.get_rgba(10, 12);
+        st.hover_action = Some(HitAction::Tool(ToolKind::Brush));
+        st.zoom_slider_drag = true;
+        st.pan_drag = Some((1, 2, 0.0, 0.0));
+
+        let mut ws = WindowScale::detached(9, 2.0);
+        for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+            let ch = ws.apply(WindowScaleValue { pct, gen: 1, monitor: 1 }).expect("scale change");
+            assert!((ch.new - want).abs() < 1e-4);
+            let w = (1280.0 * ch.new).round() as i32;
+            let h = (820.0 * ch.new).round() as i32;
+            st.apply_scale_change(ch.new, w, h);
+            assert!((st.scale - ch.new).abs() < 1e-4);
+            assert!(st.hover_action.is_none());
+            assert!(!st.zoom_slider_drag);
+            assert!(st.pan_drag.is_none());
+            assert_eq!(st.active_tool, ToolKind::Brush);
+            assert_eq!(st.canvas.get_rgba(10, 12), before_px);
+        }
+        let src = include_str!("lib.rs");
+        let code = src.split("\n#[cfg(test)]").next().unwrap();
+        assert!(code.contains("WindowScale::attach(&conn, root, win, scale)"));
+        assert!(code.contains("win_scale.on_event(&conn, &ev)"));
+    }
+
+    #[test]
+    fn test_paste_onto_layer1_preserves_bg_thumbnail_opacity_alpha_and_undo() {
+        use nfua_common_rs::shm_surface::ShmSurface;
+        use nfua_common_rs::text::TextEngine;
+
+        let mut text = TextEngine::new(None).expect("text engine");
+        let mut st = test_app(64, 64);
+        // Paint Background solid red so it's distinct from the pasted 2nd image.
+        for px in st.canvas.layers[0].rgba.as_chunks_mut::<4>().0 {
+            *px = [220, 30, 30, 255];
+        }
+        st.canvas.untouched = false;
+        st.canvas.recomposite_all();
+
+        // Click '+' to add Layer 1 and select Layer 1.
+        let l1 = st.canvas.add_layer(None);
+        assert_eq!(l1, 1);
+        st.canvas.set_active_layer(l1);
+        assert_eq!(st.canvas.active_layer, 1);
+        assert!(st.canvas.layers[1].rgba.iter().all(|&b| b == 0));
+
+        // Build a 32x32 2nd image with opaque blue, semi-transparent green, and transparent pixels.
+        let pw = 32u32;
+        let ph = 32u32;
+        let mut img2 = vec![0u8; (pw * ph * 4) as usize];
+        for y in 0..ph {
+            for x in 0..pw {
+                let i = ((y * pw + x) * 4) as usize;
+                img2[i..i + 4].copy_from_slice(&[20, 80, 240, 255]);
+            }
+        }
+        // Pixel (1, 0): semi-transparent green; pixel (2, 0): fully transparent.
+        img2[4..8].copy_from_slice(&[0, 200, 0, 128]);
+        img2[8..12].copy_from_slice(&[0, 0, 0, 0]);
+
+        // Paste onto Layer 1!
+        st.paste_rgba(pw, ph, img2, "Paste", true, &mut text);
+        assert_eq!(st.canvas.active_layer, 1);
+        assert!(st.select.floating.is_some(), "paste must create floating piece on Layer 1");
+
+        // Thumbnail for Layer 1 MUST immediately show the pasted blue pixels even before commit!
+        let mut thumb_surf = ShmSurface::new_offscreen(64, 64);
+        ui::draw_layer_thumbnail(
+            &mut thumb_surf,
+            &st.canvas.layers[1],
+            st.select.floating.as_ref(),
+            st.canvas.w,
+            st.canvas.h,
+            0,
+            0,
+            32,
+            32,
+        );
+        // Top-left of 32x32 thumbnail maps into (0..32, 0..32) of 64x64 canvas -> BGR = (240, 80, 20).
+        let th_px = &thumb_surf.pixels()[0..4];
+        assert_eq!(th_px, &[240, 80, 20, 255], "Layer 1 thumbnail must update immediately on paste");
+
+        // Move floating piece to (16, 16) and commit onto Layer 1.
+        if let Some(ref mut fp) = st.select.floating {
+            fp.x = 16;
+            fp.y = 16;
+        }
+        st.commit_pending(&mut text);
+        assert!(st.select.floating.is_none());
+        assert_eq!(st.canvas.active_layer, 1);
+
+        // Verify Layer 1 received the 2nd image with full alpha fidelity.
+        let l1_at = |c: &Canvas, x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * c.w + x) * 4) as usize;
+            let b = &c.layers[1].rgba;
+            [b[i], b[i + 1], b[i + 2], b[i + 3]]
+        };
+        assert_eq!(l1_at(&st.canvas, 16, 16), [20, 80, 240, 255]);
+        assert_eq!(l1_at(&st.canvas, 17, 16), [0, 200, 0, 128]);
+        assert_eq!(l1_at(&st.canvas, 18, 16), [0, 0, 0, 0]);
+        assert_eq!(l1_at(&st.canvas, 0, 0), [0, 0, 0, 0]);
+
+        // Verify Background remained 100% intact red everywhere!
+        for px in st.canvas.layers[0].rgba.as_chunks::<4>().0 {
+            assert_eq!(*px, [220, 30, 30, 255]);
+        }
+
+        // Verify composited output and Layer 1 opacity slider!
+        assert_eq!(st.canvas.get_rgba(16, 16), [20, 80, 240, 255]);
+        assert_eq!(st.canvas.get_rgba(0, 0), [220, 30, 30, 255]);
+        st.canvas.set_layer_opacity(1, 128);
+        let blended = st.canvas.get_rgba(16, 16);
+        assert!(blended[0] > 90 && blended[0] < 140, "expected ~50% red bleed: {blended:?}");
+        assert!(blended[2] > 110 && blended[2] < 160, "expected ~50% blue: {blended:?}");
+
+        // Undo restores empty Layer 1 while keeping Background intact!
+        st.do_undo();
+        assert_eq!(st.canvas.layers.len(), 2);
+        assert!(st.canvas.layers[1].rgba.iter().all(|&b| b == 0), "Undo must restore empty Layer 1");
+        assert_eq!(&st.canvas.layers[0].rgba[0..4], &[220, 30, 30, 255]);
+
+        // Redo brings pasted Layer 1 back!
+        st.do_redo(&mut text);
+        assert_eq!(l1_at(&st.canvas, 16, 16), [20, 80, 240, 255]);
+    }
+
+    #[test]
+    fn test_paste_oversized_image_onto_layer1_single_step_undo() {
+        use nfua_common_rs::text::TextEngine;
+
+        let mut text = TextEngine::new(None).expect("text engine");
+        let mut st = test_app(32, 32);
+        for px in st.canvas.layers[0].rgba.as_chunks_mut::<4>().0 {
+            *px = [200, 40, 40, 255];
+        }
+        st.canvas.untouched = false;
+        st.canvas.recomposite_all();
+
+        let l1 = st.canvas.add_layer(None);
+        assert_eq!(l1, 1);
+
+        // Paste a larger 96x64 image onto Layer 1.
+        let mut big = vec![0u8; 96 * 64 * 4];
+        for px in big.as_chunks_mut::<4>().0 {
+            *px = [30, 160, 250, 255];
+        }
+        st.paste_rgba(96, 64, big, "Paste", true, &mut text);
+        assert_eq!((st.canvas.w, st.canvas.h), (96, 64));
+        st.commit_pending(&mut text);
+        assert_eq!(st.canvas.get_rgba(90, 60), [30, 160, 250, 255]);
+        assert_eq!(&st.canvas.layers[0].rgba[0..4], &[200, 40, 40, 255]);
+
+        // A SINGLE Undo must restore BOTH empty Layer 1 AND original 32x32 canvas size!
+        st.do_undo();
+        assert_eq!((st.canvas.w, st.canvas.h), (32, 32));
+        assert_eq!(st.canvas.layers.len(), 2);
+        assert!(st.canvas.layers[1].rgba.iter().all(|&b| b == 0));
     }
 }

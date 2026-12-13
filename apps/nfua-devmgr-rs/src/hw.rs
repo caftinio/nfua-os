@@ -771,14 +771,19 @@ impl Source {
     }
 
     pub fn kernel_log(&self, pattern: &str, limit: usize) -> Vec<(String, String)> {
+        let clean = sanitize_kernel_log_pattern(pattern);
+        if clean.is_empty() {
+            return Vec::new();
+        }
         let lines: Vec<String> = if self.fake {
             self.read_large("/kernel.log")
                 .unwrap_or_default()
                 .lines()
-                .filter(|l| l.contains(pattern))
+                .filter(|l| l.contains(&clean))
                 .map(String::from)
                 .collect()
         } else {
+            let escaped = escape_pcre2_literal(&clean);
             Command::new("journalctl")
                 .args([
                     "-k",
@@ -788,7 +793,7 @@ impl Source {
                     "-o",
                     "short-iso",
                     "-g",
-                    pattern,
+                    &escaped,
                 ])
                 .env("LC_ALL", "C")
                 .env("SYSTEMD_COLORS", "0")
@@ -3656,6 +3661,25 @@ pub fn details(scan: &Scan, dev: &Device) -> Vec<(String, Vec<String>)> {
     rows
 }
 
+/// Strip control characters and cap length for `journalctl -g` search patterns.
+pub fn sanitize_kernel_log_pattern(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .take(256)
+        .collect()
+}
+
+/// Escape an untrusted device string as a literal PCRE2 pattern for `journalctl -g`
+/// so malicious USB/BT HID descriptors cannot inject regex backtracking (ReDoS).
+pub fn escape_pcre2_literal(raw: &str) -> String {
+    let clean = sanitize_kernel_log_pattern(raw);
+    if clean.is_empty() {
+        return String::new();
+    }
+    let inner = clean.replace("\\E", "\\E\\\\E\\Q");
+    format!("\\Q{inner}\\E")
+}
+
 pub fn events_for_device(scan: &Scan, dev: &Device) -> Vec<(String, String)> {
     let dp = dev.devpath.as_deref().unwrap_or("");
     let b = basename(dp);
@@ -3802,4 +3826,25 @@ fn file_mtime_date(path: &Path) -> String {
         }
     }
     format!("{:02}/{:02}/{:04}", tm.tm_mon + 1, tm.tm_mday, tm.tm_year + 1900)
+}
+
+#[cfg(test)]
+mod pcre2_tests {
+    use super::*;
+
+    #[test]
+    fn escape_pcre2_literal_blocks_redos_and_breakout() {
+        assert_eq!(escape_pcre2_literal(""), "");
+        assert_eq!(escape_pcre2_literal("\n\r\t\x00"), "");
+        assert_eq!(
+            escape_pcre2_literal("input: (a+)+$"),
+            "\\Qinput: (a+)+$\\E"
+        );
+        assert_eq!(
+            escape_pcre2_literal("foo\\E(a+)+\\Qbar\nbaz"),
+            "\\Qfoo\\E\\\\E\\Q(a+)+\\Qbarbaz\\E"
+        );
+        let long = "x".repeat(400);
+        assert_eq!(sanitize_kernel_log_pattern(&long).len(), 256);
+    }
 }

@@ -39,6 +39,7 @@ use nfua_common_rs::context_menu::{
 use nfua_common_rs::i18n;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, LineServer};
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::shm_surface::{
     self, PhysicalKeys, ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_LEFT, XK_RETURN,
     XK_RIGHT, XK_SPACE, XK_TAB, XK_UP,
@@ -49,9 +50,10 @@ use nfua_common_rs::xcursor::{CursorKind, CursorManager};
 use nfua_common_rs::xdnd::{XdndEvent, XdndTarget};
 use serde_json::{json, Value};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConnectionExt, EventMask, KeyButMask, Window};
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, EventMask, KeyButMask, PropMode, Window};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 use crate::archive::{
     extract_member_to_temp, is_browsable_archive, stage_members_for_copy, ArchiveCache,
@@ -1334,6 +1336,23 @@ impl CommanderApp {
         );
     }
 
+    fn apply_scale_change(
+        &mut self,
+        new_scale: f32,
+        text: &mut CommanderFontEngine,
+        icons: &mut CommanderIcons,
+    ) {
+        self.scale = new_scale;
+        icons.clear();
+        self.hover = HitTarget::None;
+        self.active_menu = None;
+        self.drag = DragMode::None;
+        self.left.drop_hover_row = None;
+        self.right.drop_hover_row = None;
+        self.relayout(text);
+        self.dirty = true;
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_and_present(
         &mut self,
@@ -1412,11 +1431,184 @@ impl CommanderApp {
         };
         Self::spawn_detached(&args, cwd);
     }
+}
 
+fn has_desktop_trusted_xattr(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut buf = [0u8; 16];
+    let n = unsafe {
+        libc::getxattr(
+            c_path.as_ptr(),
+            c"user.nfua.desktop.trusted".as_ptr().cast(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    if n <= 0 {
+        return false;
+    }
+    let val = String::from_utf8_lossy(&buf[..n as usize]);
+    matches!(val.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+}
+
+fn is_exec_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+        .unwrap_or(false)
+}
+
+fn is_untrusted_desktop_file(path: &Path) -> bool {
+    let is_desktop = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("desktop"));
+    if !is_desktop {
+        return false;
+    }
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = resolved.to_string_lossy();
+    if ["/run/media/", "/media/", "/mnt/", "/tmp/"]
+        .iter()
+        .any(|p| s.starts_with(p))
+    {
+        return true;
+    }
+    let home = nfua_common_rs::paths::home_dir();
+    let trusted_dirs = [
+        PathBuf::from("/usr/share/applications"),
+        PathBuf::from("/usr/local/share/applications"),
+        home.join(".local/share/applications"),
+    ];
+    let in_trusted = trusted_dirs.iter().any(|d| {
+        let dc = fs::canonicalize(d).unwrap_or_else(|_| d.clone());
+        resolved.starts_with(&dc)
+    });
+    !(in_trusted || (has_desktop_trusted_xattr(&resolved) && is_exec_file(&resolved)))
+}
+
+fn is_untrusted_appimage(path: &Path) -> bool {
+    let is_appimage = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("appimage"));
+    if !is_appimage {
+        return false;
+    }
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let home = nfua_common_rs::paths::home_dir();
+    let trusted = [home.join(".local/bin"), home.join("Applications")];
+    let in_trusted = trusted.iter().any(|d| {
+        let dc = fs::canonicalize(d).unwrap_or_else(|_| d.clone());
+        resolved.starts_with(&dc)
+    });
+    !(in_trusted && is_exec_file(&resolved))
+}
+
+fn format_clipboard_uri_list(paths: &[PathBuf]) -> String {
+    nfua_common_rs::xdnd::format_uri_list(paths)
+        .trim_end_matches(&['\r', '\n'][..])
+        .to_string()
+}
+
+impl CommanderApp {
     fn open_file(&self, path: &Path) {
+        if is_untrusted_desktop_file(path) || is_untrusted_appimage(path) {
+            return;
+        }
         let dir = path.parent().unwrap_or_else(|| Path::new("/"));
         let args = vec!["xdg-open".to_string(), path.display().to_string()];
         Self::spawn_detached(&args, dir);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_file_confirmed(
+        &self,
+        path: &Path,
+        conn: &RustConnection,
+        screen_num: usize,
+        win: Window,
+        fonts: &mut RenderFonts,
+        repaint: &mut dyn FnMut(),
+    ) {
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file");
+        if is_untrusted_desktop_file(path) {
+            let heading = format!("Run untrusted launcher \"{fname}\"?");
+            let opts = nfua_common_rs::dialogs::ConfirmOpts {
+                title: i18n::tr(APP_NAME),
+                heading: &heading,
+                body: "This .desktop launcher is outside trusted application folders. Only run it if you trust its source.",
+                confirm_label: i18n::tr("Run"),
+                cancel_label: i18n::tr("Cancel"),
+                danger: true,
+            };
+            if !nfua_common_rs::dialogs::show_confirm_dialog(
+                conn,
+                screen_num,
+                win,
+                &mut fonts.ui,
+                self.scale,
+                self.light,
+                &opts,
+                repaint,
+            ) {
+                return;
+            }
+            let dir = path.parent().unwrap_or_else(|| Path::new("/"));
+            let args = vec!["xdg-open".to_string(), path.display().to_string()];
+            Self::spawn_detached(&args, dir);
+            return;
+        }
+        if is_untrusted_appimage(path) {
+            // Hand off to nfua-install if available; otherwise prompt explicitly before running.
+            let install_bin = nfua_common_rs::paths::resolve_applet_bin("nfua-install");
+            if install_bin.is_file()
+                && install_bin
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.starts_with("nfua-install"))
+            {
+                let dir = path.parent().unwrap_or_else(|| Path::new("/"));
+                let args = vec![
+                    install_bin.display().to_string(),
+                    path.display().to_string(),
+                ];
+                Self::spawn_detached(&args, dir);
+                return;
+            }
+            let heading = format!("Run AppImage \"{fname}\"?");
+            let opts = nfua_common_rs::dialogs::ConfirmOpts {
+                title: i18n::tr(APP_NAME),
+                heading: &heading,
+                body: "This AppImage is outside ~/.local/bin and ~/Applications. Only run it if you trust its source.",
+                confirm_label: i18n::tr("Run"),
+                cancel_label: i18n::tr("Cancel"),
+                danger: true,
+            };
+            if !nfua_common_rs::dialogs::show_confirm_dialog(
+                conn,
+                screen_num,
+                win,
+                &mut fonts.ui,
+                self.scale,
+                self.light,
+                &opts,
+                repaint,
+            ) {
+                return;
+            }
+            let dir = path.parent().unwrap_or_else(|| Path::new("/"));
+            let args = vec![path.display().to_string()];
+            Self::spawn_detached(&args, dir);
+            return;
+        }
+        self.open_file(path);
     }
 
     fn open_editor(&self, paths: &[PathBuf]) {
@@ -1490,11 +1682,7 @@ impl CommanderApp {
         paths: Vec<PathBuf>,
         cut: bool,
     ) {
-        let uri_list = paths
-            .iter()
-            .map(|p| format!("file://{}", p.display()))
-            .collect::<Vec<_>>()
-            .join("\r\n");
+        let uri_list = format_clipboard_uri_list(&paths);
         clip.set_uri_list(conn, win, uri_list);
         self.clipboard_paths = paths;
         self.clipboard_cut = cut;
@@ -3093,7 +3281,7 @@ impl CommanderApp {
                 repaint,
             );
         } else {
-            self.open_file(&e.path);
+            self.open_file_confirmed(&e.path, conn, screen_num, win, fonts, repaint);
         }
     }
 
@@ -4212,9 +4400,9 @@ fn pack_command(target: &str, names: Vec<String>) -> (Vec<String>, bool) {
     let (mut v, appends): (Vec<String>, bool) = if low.ends_with(".zip") {
         (vec!["zip".into(), "-r".into(), "-y".into(), target.into(), "--".into()], true)
     } else if low.ends_with(".7z") {
-        (vec!["7z".into(), "a".into(), "-y".into(), target.into(), "--".into()], true)
+        (vec!["7z".into(), "a".into(), "-y".into(), "-spd".into(), target.into(), "--".into()], true)
     } else {
-        (vec!["tar".into(), "-caf".into(), target.into(), "--".into()], false)
+        (vec!["tar".into(), "--force-local".into(), "-caf".into(), target.into(), "--".into()], false)
     };
     v.extend(names);
     (v, appends)
@@ -4279,7 +4467,17 @@ fn __nfua_orig_main() {
         }
     };
     let root = conn.setup().roots[screen_num].root;
-    let scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
+    let geom_store = WindowGeomStore::for_app(APP_ID).ok();
+    let fallback_scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
+    let place_hint = if cli_args.shot.is_some() {
+        None
+    } else {
+        geom_store
+            .as_ref()
+            .and_then(|s| s.load("main", fallback_scale))
+            .map(|g| (g.x + g.w as i32 / 2, g.y + g.h as i32 / 2))
+    };
+    let mut scale = WindowScale::guess(&conn, screen_num, place_hint);
 
     // Match twincmd.py: classic TrueType bytecode interpreter (v35) in hard-pixel mode for razor-sharp stems
     let want_hard_pixel = settings.smooth_fonts == Some(false)
@@ -4299,7 +4497,6 @@ fn __nfua_orig_main() {
     let mut icons = CommanderIcons::new();
 
     // Window geometry restore (zero drift, clamped to workarea)
-    let geom_store = WindowGeomStore::for_app(APP_ID).ok();
     let default_w = (1500.0 * scale).round() as u32;
     let default_h = (1000.0 * scale).round() as u32;
     let saved = if cli_args.shot.is_some() {
@@ -4359,6 +4556,7 @@ fn __nfua_orig_main() {
         &format!("{} - {user}@{host}", i18n::tr(APP_NAME)),
     );
     window_geom::set_wm_class(&conn, win.window, "nfua-commander", "NFUACommander");
+    let mut win_scale = WindowScale::attach(&conn, root, win.window, scale);
 
     // Override initial left/right paths from CLI args
     if let Some(p0) = cli_args.paths.first() {
@@ -4521,8 +4719,16 @@ fn __nfua_orig_main() {
             cursors.set(&conn, win.window, CursorKind::Wait);
         }
 
+        if app.quit || stop_requested() {
+            break;
+        }
+
         if app.dirty {
             app.render_and_present(&conn, win.window, win.gc, win.depth, &mut surf, &mut fonts.panel, &mut icons);
+        }
+
+        if app.quit || stop_requested() {
+            break;
         }
 
         if pending_ev.is_none() {
@@ -4592,6 +4798,23 @@ fn __nfua_orig_main() {
         // Drain all queued X11 events (coalescing MotionNotify to eliminate flicker!)
         let mut last_motion: Option<(i32, i32)> = None;
         while let Some(ev) = pending_ev.take().or_else(|| conn.poll_for_event().ok().flatten()) {
+            if let Some(ch) = win_scale.on_event(&conn, &ev) {
+                scale = ch.new;
+                app.apply_scale_change(scale, &mut fonts.panel, &mut icons);
+                let mut hints = [0u32; 18];
+                hints[0] = 1 << 4; // PMinSize
+                hints[5] = (680.0 * scale).round() as u32;
+                hints[6] = (420.0 * scale).round() as u32;
+                let _ = conn.change_property32(
+                    PropMode::REPLACE,
+                    win.window,
+                    AtomEnum::WM_NORMAL_HINTS,
+                    AtomEnum::WM_SIZE_HINTS,
+                    &hints,
+                );
+                cursors.release(&conn);
+                cursors = CursorManager::new(&conn, screen_num, scale);
+            }
             match ev {
                 Event::MotionNotify(m) if m.event == win.window => {
                     last_motion = Some((m.event_x as i32, m.event_y as i32));
@@ -5816,5 +6039,57 @@ mod tests {
             }
         }
         let _ = i18n::set_active_locale("en");
+    }
+
+    #[test]
+    fn test_clipboard_uri_percent_encoding_pack_flags_and_trust_guards() {
+        let uris = format_clipboard_uri_list(&[
+            PathBuf::from("/tmp/a\nb file.txt"),
+            PathBuf::from("/tmp/c%20d.txt"),
+        ]);
+        assert_eq!(uris, "file:///tmp/a%0Ab%20file.txt\r\nfile:///tmp/c%2520d.txt");
+        assert!(!uris.lines().any(|l| !l.starts_with("file://")));
+
+        let (tar_cmd, _) = pack_command("out.tar.gz", vec!["a.txt".into()]);
+        assert!(tar_cmd.iter().any(|a| a == "--force-local"));
+        let (z7_cmd, _) = pack_command("out.7z", vec!["a.txt".into()]);
+        assert!(z7_cmd.iter().any(|a| a == "-spd"));
+
+        assert!(is_untrusted_desktop_file(Path::new("/tmp/Invoice.desktop")));
+        assert!(is_untrusted_appimage(Path::new("/tmp/Tool.AppImage")));
+        assert!(!is_untrusted_desktop_file(Path::new("/tmp/notes.txt")));
+    }
+
+    #[test]
+    fn test_window_scale_change_preserves_panes_and_rebuilds_layout() {
+        use nfua_common_rs::monitor_scale::WindowScaleValue;
+        let Some(mut font) = CommanderFontEngine::new(None, None, TextMode::HardPixel) else {
+            return;
+        };
+        let mut icons = CommanderIcons::new();
+        let mut app = CommanderApp::new(CommanderSettings::default(), None, 2.0, 1500, 1000);
+        app.left.path = PathBuf::from("/tmp");
+        app.right.path = PathBuf::from("/etc");
+        app.hover = HitTarget::Splitter;
+        app.drag = DragMode::Splitter;
+
+        let mut ws = WindowScale::detached(15, 2.0);
+        for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+            let ch = ws.apply(WindowScaleValue { pct, gen: 1, monitor: 1 }).expect("scale change");
+            assert!((ch.new - want).abs() < 1e-4);
+            app.width = (1000.0 * ch.new).round() as i32;
+            app.height = (680.0 * ch.new).round() as i32;
+            app.apply_scale_change(ch.new, &mut font, &mut icons);
+            assert!((app.scale - ch.new).abs() < 1e-4);
+            assert_eq!(app.hover, HitTarget::None);
+            assert_eq!(app.drag, DragMode::None);
+            assert_eq!(app.left.path, PathBuf::from("/tmp"));
+            assert_eq!(app.right.path, PathBuf::from("/etc"));
+            assert!(app.layout.left.bounds.w > 0 && app.layout.right.bounds.w > 0);
+        }
+        let src = include_str!("lib.rs");
+        let code = src.split("\n#[cfg(test)]").next().unwrap();
+        assert!(code.contains("WindowScale::attach(&conn, root, win.window, scale)"));
+        assert!(code.contains("win_scale.on_event(&conn, &ev)"));
     }
 }

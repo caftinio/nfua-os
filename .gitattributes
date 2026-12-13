@@ -1,7 +1,8 @@
-# Exclude dev/test/packaging Python harnesses from GitHub language stats
-# (NFUA OS desktop & system runtime is Rust + C eBPF/X11 + Shell packaging)
+# Keep GitHub's language bar focused on the Rust OS codebase
 **/bench/** linguist-vendored
 **/tests/** linguist-vendored
 **/tools/** linguist-vendored
 **/scripts/** linguist-vendored
+docs/** linguist-documentation
 *.py linguist-vendored
+*.sh linguist-vendored

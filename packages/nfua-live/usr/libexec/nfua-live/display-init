@@ -54,17 +54,16 @@ fi
 
 # One line per connected output with modes, primary first, then in xrandr's order:
 #   NAME|MODE|RATE|CURMODE|CURRATE|X|Y|WIDTH_MM|HEIGHT_MM|PANEL(0/1)
-# MODE = the preferred resolution (`+`), else the first one listed; RATE = the highest non-DSC
-# refresh rate listed for MODE (4K HDMI <= 144 Hz, 4K DP <= 120 Hz, 1440p <= 175 Hz, 1080p <= 240 Hz,
+# MODE = the preferred resolution (`+`), else the first one listed; RATE = the highest non-DSC /
+# low-FRL-risk refresh rate listed for MODE (4K <= 120 Hz on both DP and HDMI to avoid 48 Gbps
+# HDMI 2.1 FRL6 link-training failures in live sessions, 1440p <= 175 Hz, 1080p <= 240 Hz,
 # falling back to highest listed if none is within cap; interlaced modes ignored); CURMODE / CURRATE =
 # the active mode (`*`), empty when off.
 plan="$(printf '%s\n' "$q" | LC_ALL=C awk '
     function dsc_cap(out_name, res_str,    wh, w) {
         split(res_str, wh, "x")
         w = wh[1] + 0
-        if (w >= 3200) {
-            return (out_name ~ /^(DP|DisplayPort)/) ? 120.5 : 144.5
-        }
+        if (w >= 3200) return 120.5
         if (w >= 2400) return 175.5
         return 240.5
     }

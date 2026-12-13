@@ -19,8 +19,16 @@ pub const ESP_SIZE_MIB: u64 = 512;
 pub const BOOT_SIZE_MIB: u64 = 1024;
 /// Smallest EFI System Partition accepted for reuse (the shipped installer's minimum).
 pub const MIN_ESP_BYTES: u64 = 96 * 1024 * 1024;
+/// Maximum addressable disk size for a 512-byte-sector MBR partition table (2 TiB).
+pub const MBR_MAX_BYTES: u64 = 2 * 1024 * GIB;
 /// Minimum passphrase length required for LUKS2 disk encryption.
 pub const MIN_LUKS_PASSPHRASE_LEN: usize = 8;
+
+/// True when a BIOS whole-disk install must use GPT + a 1 MiB BIOS boot partition because the
+/// target disk exceeds MBR's 2 TiB limit.
+pub const fn bios_erase_uses_gpt(uefi: bool, disk_size_bytes: u64) -> bool {
+    !uefi && disk_size_bytes > MBR_MAX_BYTES
+}
 
 /// Strength rating of a LUKS2 encryption passphrase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,12 +99,18 @@ pub fn validate_luks_passphrase(pass: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Names a new account may not take.
+/// Names a new account may not take (system users and pre-existing system groups that would
+/// collide with `useradd --user-group`).
 pub const RESERVED_USERNAMES: &[&str] = &[
     "root", "live", "nfua", "empower", "daemon", "bin", "sys", "sync", "games", "man", "lp", "mail", "news",
-    "uucp", "proxy", "www-data", "backup", "list", "irc", "gnats", "nobody", "messagebus", "lightdm", "sudo",
-    "admin", "adm", "polkitd", "syslog", "avahi", "colord", "pulse", "rtkit", "sshd", "dnsmasq", "geoclue",
-    "kernoops", "saned", "cups-pk-helper", "usbmux", "whoopsie", "speech-dispatcher", "fwupd-refresh", "tss",
+    "uucp", "proxy", "www-data", "backup", "list", "irc", "gnats", "nobody", "nogroup", "messagebus", "lightdm",
+    "nfua-dm", "_nfua-dm", "sudo", "admin", "adm", "polkitd", "syslog", "avahi", "colord", "pulse", "rtkit",
+    "sshd", "ssh", "dnsmasq", "geoclue", "kernoops", "saned", "cups-pk-helper", "usbmux", "whoopsie",
+    "speech-dispatcher", "fwupd-refresh", "tss", "autologin", "cdrom", "dip", "lpadmin", "plugdev",
+    "sambashare", "systemd-journal", "audio", "video", "wheel", "netdev", "docker", "disk", "dialout", "fax",
+    "voice", "floppy", "tape", "operator", "src", "shadow", "utmp", "sasl", "staff", "users", "tty", "kmem",
+    "input", "kvm", "render", "sgx", "bluetooth", "scanner", "crontab", "ssl-cert", "fuse", "libvirt",
+    "vboxusers", "pipewire",
 ];
 
 /// Where the system goes.
@@ -133,7 +147,8 @@ pub enum TargetMode {
 pub type InstallMode = TargetMode;
 
 /// File system of the system partition. Btrfs (the default, as the shipped installer) gets the
-/// subvolumes `@`, `@home`, `@log`, `@restore` agreed with the restore engine.
+/// subvolumes of `nfua_btrfs::layout::LAYOUT_V2` (`@`, `@home`, `@var_log`, `@var_cache`, `@snapshots`),
+/// shared with the snapshot engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum RootFs {
@@ -272,40 +287,93 @@ pub fn default_locale_code() -> String {
     nfua_common_rs::i18n::DEFAULT_LOCALE.into()
 }
 
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+/// Derive canonical BCP-47 UI `locale_code` from a POSIX `region.locale` (e.g. `uk_UA.UTF-8` -> `"uk"`),
+/// falling back to [`default_locale_code`] only when the region locale cannot be resolved.
+pub fn derive_locale_code(region_locale: &str) -> String {
+    if nfua_common_rs::i18n::is_blocked_locale_tag(region_locale) {
+        return default_locale_code();
+    }
+    nfua_common_rs::i18n::try_resolve_locale(region_locale)
+        .map(|m| m.code.to_string())
+        .unwrap_or_else(default_locale_code)
+}
+
+#[derive(Clone, PartialEq, Serialize)]
 pub struct InstallPlan {
     pub mode: TargetMode,
     pub account: AccountConfig,
     pub region: RegionConfig,
     /// Canonical BCP-47 UI language code (`"en"`, `"uk"`, `"de"`, ...), validated via
     /// `nfua_common_rs::i18n::try_resolve_locale` (never `ru*`).
-    #[serde(default = "default_locale_code")]
     pub locale_code: String,
     /// Download and install the optional CJK / complex-script IME & font pack for `locale_code`.
-    #[serde(default)]
     pub install_lang_extras: bool,
     pub uefi: bool,
     pub squashfs_path: PathBuf,
     /// File system for the system partition (and a newly formatted home partition).
-    #[serde(default)]
     pub root_fs: RootFs,
     /// When the chosen EFI partition already holds another system's `EFI/ubuntu` boot folder:
     /// continue (default; a copy of the folder is kept on the new system) or stop before
     /// anything is written to it.
-    #[serde(default = "yes")]
     pub continue_on_shared_esp: bool,
     /// Display scale, theme and shell style for the new user (wizard page 1).
-    #[serde(default)]
     pub oobe: OobeConfig,
     /// Encrypt the root system partition with LUKS2 (AES-256-XTS, Argon2id).
-    #[serde(default)]
     pub encrypt_luks2: bool,
     /// LUKS2 passphrase (required when `encrypt_luks2` is true; never logged).
-    #[serde(default)]
     pub luks_passphrase: String,
     /// Reboot after installation completes.
-    #[serde(default)]
     pub reboot: bool,
+}
+
+#[derive(Deserialize)]
+struct InstallPlanWire {
+    mode: TargetMode,
+    account: AccountConfig,
+    region: RegionConfig,
+    #[serde(default)]
+    locale_code: Option<String>,
+    #[serde(default)]
+    install_lang_extras: bool,
+    uefi: bool,
+    squashfs_path: PathBuf,
+    #[serde(default)]
+    root_fs: RootFs,
+    #[serde(default = "yes")]
+    continue_on_shared_esp: bool,
+    #[serde(default)]
+    oobe: OobeConfig,
+    #[serde(default)]
+    encrypt_luks2: bool,
+    #[serde(default)]
+    luks_passphrase: String,
+    #[serde(default)]
+    reboot: bool,
+}
+
+impl<'de> Deserialize<'de> for InstallPlan {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let w = InstallPlanWire::deserialize(deserializer)?;
+        let locale_code = match w.locale_code {
+            Some(c) => c,
+            None => derive_locale_code(&w.region.locale),
+        };
+        Ok(InstallPlan {
+            mode: w.mode,
+            account: w.account,
+            region: w.region,
+            locale_code,
+            install_lang_extras: w.install_lang_extras,
+            uefi: w.uefi,
+            squashfs_path: w.squashfs_path,
+            root_fs: w.root_fs,
+            continue_on_shared_esp: w.continue_on_shared_esp,
+            oobe: w.oobe,
+            encrypt_luks2: w.encrypt_luks2,
+            luks_passphrase: w.luks_passphrase,
+            reboot: w.reboot,
+        })
+    }
 }
 
 impl std::fmt::Debug for InstallPlan {
@@ -567,6 +635,12 @@ fn check_usable_part<'a>(
     if let Some(m) = &p.mountpoint {
         errs.push(format!("{what} {path} is in use (mounted at {m}): unmount it first"));
     }
+    if !p.active_holders.is_empty() {
+        errs.push(format!(
+            "{what} {path} is in use by active device mapping(s) ({}): close or deactivate them first",
+            p.active_holders.join(", ")
+        ));
+    }
     Some((d, p))
 }
 
@@ -689,6 +763,8 @@ pub fn validate_plan(plan: &InstallPlan, probe: &SystemProbe) -> Result<Vec<Plan
     check_oobe(&plan.oobe, &mut errs);
     if plan.squashfs_path.as_os_str().is_empty() {
         errs.push("No system image (squashfs) was found on the live medium".into());
+    } else if let Err(e) = crate::squashfs::check_plan_image(&plan.squashfs_path, probe.squashfs_path.as_deref()) {
+        errs.push(e);
     }
     if plan.uefi != probe.uefi {
         errs.push(format!(
@@ -720,9 +796,25 @@ pub fn validate_plan(plan: &InstallPlan, probe: &SystemProbe) -> Result<Vec<Plan
                 if probe.squashfs_unpacked_bytes > 0 && d.size_bytes < probe.squashfs_unpacked_bytes + unpacked_headroom {
                     errs.push(format!("{disk} is too small for the system ({})", gib(probe.squashfs_unpacked_bytes)));
                 }
+                if let Some(m) = &d.mountpoint {
+                    errs.push(format!("{disk} is in use (mounted at {m}): unmount it first"));
+                }
+                if !d.active_holders.is_empty() {
+                    errs.push(format!(
+                        "{disk} is in use by active device mapping(s) ({}): close or deactivate them first",
+                        d.active_holders.join(", ")
+                    ));
+                }
                 for p in &d.partitions {
                     if let Some(m) = &p.mountpoint {
                         errs.push(format!("{} on {disk} is in use (mounted at {m}): unmount it first", p.path));
+                    }
+                    if !p.active_holders.is_empty() {
+                        errs.push(format!(
+                            "{} on {disk} is in use by active device mapping(s) ({}): close or deactivate them first",
+                            p.path,
+                            p.active_holders.join(", ")
+                        ));
                     }
                 }
                 let lost: Vec<String> = d
@@ -742,19 +834,26 @@ pub fn validate_plan(plan: &InstallPlan, probe: &SystemProbe) -> Result<Vec<Plan
                     },
                     true,
                 ));
+                let bios_gpt = bios_erase_uses_gpt(plan.uefi, d.size_bytes);
                 steps.push(step(
                     "Partition",
-                    match (plan.uefi, plan.encrypt_luks2) {
-                        (true, true) => format!(
+                    match (plan.uefi, bios_gpt, plan.encrypt_luks2) {
+                        (true, _, true) => format!(
                             "New GPT: {ESP_SIZE_MIB} MiB EFI System Partition (FAT32) + {BOOT_SIZE_MIB} MiB ext4 /boot + encrypted {fs} system partition"
                         ),
-                        (true, false) => format!(
+                        (true, _, false) => format!(
                             "New GPT: {ESP_SIZE_MIB} MiB EFI System Partition (FAT32) + {fs} system partition"
                         ),
-                        (false, true) => format!(
+                        (false, true, true) => format!(
+                            "New GPT (> 2 TiB disk): 1 MiB BIOS boot partition + {BOOT_SIZE_MIB} MiB ext4 /boot + encrypted {fs} system partition"
+                        ),
+                        (false, true, false) => format!(
+                            "New GPT (> 2 TiB disk): 1 MiB BIOS boot partition + {fs} system partition"
+                        ),
+                        (false, false, true) => format!(
                             "New MBR: {BOOT_SIZE_MIB} MiB bootable ext4 /boot + encrypted {fs} system partition"
                         ),
-                        (false, false) => format!("New MBR: one bootable {fs} system partition"),
+                        (false, false, false) => format!("New MBR: one bootable {fs} system partition"),
                     },
                     true,
                 ));
@@ -930,19 +1029,127 @@ pub fn validate_plan(plan: &InstallPlan, probe: &SystemProbe) -> Result<Vec<Plan
         ),
         false,
     ));
-    steps.push(step(
-        "Boot loader",
-        if plan.uefi {
-            "GRUB (UEFI, Secure Boot) with other systems in its menu; firmware entry \"NFUA OS\"".into()
-        } else {
-            format!("GRUB (BIOS) on {}", boot_disk(plan).unwrap_or_default())
-        },
-        false,
-    ));
+    steps.push(step("Boot loader", boot_loader_line(plan, probe, BootSetup::detect()), false));
     if errs.is_empty() {
         Ok(steps)
     } else {
         Err(errs)
+    }
+}
+
+/// How the installer on this system sets up start-up, which decides what the summary may promise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootSetup {
+    /// `nfua-bootctl` runs: the fast start ([`boot_mode`]: systemd-boot or lean GRUB).
+    Fast,
+    /// The live system's `install-step` does the boot steps (or `nfua-bootctl` is missing): GRUB
+    /// with the full start-up image, whatever [`boot_mode`] would pick.
+    Grub,
+}
+
+impl BootSetup {
+    /// The same choice the installer makes when it runs here.
+    pub fn detect() -> Self {
+        if crate::runner::detect_step_command().is_some() || !std::path::Path::new(crate::runner::BOOTCTL).exists() {
+            BootSetup::Grub
+        } else {
+            BootSetup::Fast
+        }
+    }
+}
+
+/// The "Boot loader" line of the summary: what the installer really puts on the disk.
+pub fn boot_loader_line(plan: &InstallPlan, probe: &SystemProbe, setup: BootSetup) -> String {
+    let others = if other_os_present(plan, probe) { " with the other systems in its menu" } else { "" };
+    match (setup, boot_mode(plan, probe)) {
+        (_, BootMode::Bios) => format!("GRUB (BIOS) on {}{others}", boot_disk(plan).unwrap_or_default()),
+        (BootSetup::Fast, BootMode::SdBoot) => "systemd-boot + unified kernel image (UEFI); Secure Boot via the signed GRUB router to the Canonical kernel; firmware entry \"NFUA OS\"".into(),
+        (BootSetup::Fast, BootMode::GrubLean) => "GRUB (UEFI, Secure Boot) with other systems in its menu; firmware entry \"NFUA OS\"".into(),
+        (BootSetup::Grub, _) => format!("GRUB (UEFI, Secure Boot through the signed shim){others}; firmware entry \"NFUA OS\""),
+    }
+}
+
+/// Another operating system stays on this computer (dual boot): the shrink mode always, or a
+/// recognised system on a partition the plan keeps.
+pub fn other_os_present(plan: &InstallPlan, probe: &SystemProbe) -> bool {
+    if matches!(plan.mode, TargetMode::ShrinkAndInstallAlong { .. }) {
+        return true;
+    }
+    for d in probe.target_disks() {
+        if let TargetMode::EraseDisk { disk } = &plan.mode {
+            if d.path == *disk {
+                continue;
+            }
+        }
+        for p in &d.partitions {
+            let skip = match &plan.mode {
+                TargetMode::ReplacePartition { root_part, .. } => p.path == *root_part,
+                TargetMode::Manual { root_part, home_part, .. } => {
+                    p.path == *root_part || home_part.as_deref() == Some(p.path.as_str())
+                }
+                _ => false,
+            };
+            if skip || p.is_esp {
+                continue;
+            }
+            if let Some(hint) = &p.os_hint {
+                if !matches!(
+                    hint.as_str(),
+                    "" | "EFI system" | "Reserved (other system)" | "BIOS boot" | "Linux swap" | "exFAT data" | "FAT data"
+                ) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// How the installed system starts (see `nfua-bootctl`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BootMode {
+    /// UEFI, own EFI partition with room: shim → signed GRUB router → systemd-boot + NFUA
+    /// unified kernel image (Secure Boot off) or the Canonical kernel (Secure Boot on).
+    SdBoot,
+    /// UEFI with a small or shared EFI partition, or another system on the computer: the GRUB
+    /// menu (hidden when alone) with the same Secure Boot kernel switch and lean start-up image.
+    GrubLean,
+    /// Legacy BIOS GRUB with the lean start-up image.
+    Bios,
+}
+
+impl BootMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BootMode::SdBoot => "sdboot",
+            BootMode::GrubLean => "grub-lean",
+            BootMode::Bios => "bios",
+        }
+    }
+}
+
+/// EFI partition size that leaves room for the start-up image files of systemd-boot mode
+/// (two NFUA kernels, the all-drivers image and two Canonical kernels need about 200 MiB).
+pub const SDBOOT_MIN_ESP_BYTES: u64 = 300 * 1024 * 1024;
+
+/// The boot mode for a plan: systemd-boot only on UEFI with an EFI partition this install
+/// formats itself (fresh, at least 300 MiB) and no other system on the computer.
+pub fn boot_mode(plan: &InstallPlan, probe: &SystemProbe) -> BootMode {
+    if !plan.uefi {
+        return BootMode::Bios;
+    }
+    if other_os_present(plan, probe) {
+        return BootMode::GrubLean;
+    }
+    let fresh_esp_bytes = match &plan.mode {
+        TargetMode::EraseDisk { .. } => Some(ESP_SIZE_MIB * 1024 * 1024),
+        TargetMode::Manual { efi_part: Some(e), format_efi: true, .. } => probe.partition(e).map(|(_, p)| p.size_bytes),
+        _ => None,
+    };
+    match fresh_esp_bytes {
+        Some(b) if b >= SDBOOT_MIN_ESP_BYTES => BootMode::SdBoot,
+        _ => BootMode::GrubLean,
     }
 }
 
@@ -1156,6 +1363,19 @@ pub(crate) mod tests {
         let mut p = base.clone();
         p.squashfs_path = PathBuf::new();
         assert!(has(&errs(&p, &pr), "squashfs"));
+        // Any existing file that is not a squashfs image is refused before a disk is touched.
+        let mut p = base.clone();
+        p.squashfs_path = "/etc/passwd".into();
+        assert!(has(&errs(&p, &pr), "/etc/passwd is not a usable system image"));
+        let mut p = base.clone();
+        p.squashfs_path = "/nonexistent/other.squashfs".into();
+        assert!(has(&errs(&p, &pr), "not found"));
+        let mut p = base.clone();
+        p.squashfs_path = "/".into();
+        assert!(has(&errs(&p, &pr), "not a regular file"));
+        let mut p = base.clone();
+        p.squashfs_path = "relative.squashfs".into();
+        assert!(has(&errs(&p, &pr), "absolute"));
     }
 
     #[test]
@@ -1498,5 +1718,145 @@ pub(crate) mod tests {
         assert!(!dbg_v1.contains("V1SecretLuks!"), "{dbg_v1}");
         assert!(!dbg_v1.contains("V1UserSecret!"), "{dbg_v1}");
         assert!(dbg_v1.contains("[REDACTED]"), "{dbg_v1}");
+    }
+
+    #[test]
+    fn refuses_unmounted_active_dm_crypt_or_lvm_holders() {
+        let mut pr = live_probe();
+        pr.disks[0].partitions[0].active_holders = vec!["/dev/mapper/vg0-root".into()];
+        let e = errs(&plan(TargetMode::EraseDisk { disk: "/dev/sda".into() }), &pr);
+        assert!(has(&e, "active device mapping(s) (/dev/mapper/vg0-root)"), "{e:?}");
+
+        let mut pr2 = live_probe();
+        pr2.disks[2].partitions[3].active_holders = vec!["/dev/mapper/cryptroot".into()];
+        let e2 = errs(
+            &plan(TargetMode::ReplacePartition {
+                root_part: "/dev/nvme0n1p4".into(),
+                efi_part: Some("/dev/nvme0n1p1".into()),
+            }),
+            &pr2,
+        );
+        assert!(has(&e2, "active device mapping(s) (/dev/mapper/cryptroot)"), "{e2:?}");
+    }
+
+    #[test]
+    fn bios_erase_over_2tib_reports_gpt_with_bios_boot() {
+        let mut pr = live_probe();
+        pr.uefi = false;
+        pr.disks[0].size_bytes = 4 * 1024 * GIB;
+        let mut p = plan(TargetMode::EraseDisk { disk: "/dev/sda".into() });
+        p.uefi = false;
+        let s = validate_plan(&p, &pr).unwrap();
+        assert!(s.iter().any(|x| x.title == "Partition" && x.detail.contains("New GPT (> 2 TiB disk): 1 MiB BIOS boot")));
+    }
+
+    #[test]
+    fn erase_disk_refuses_whole_disk_mount_and_holders() {
+        let mut pr = live_probe();
+        pr.disks[0].mountpoint = Some("/mnt/rawdata".into());
+        let e = errs(&plan(TargetMode::EraseDisk { disk: "/dev/sda".into() }), &pr);
+        assert!(has(&e, "/dev/sda is in use (mounted at /mnt/rawdata)"), "{e:?}");
+
+        let mut pr2 = live_probe();
+        pr2.disks[0].active_holders = vec!["/dev/mapper/cryptraw".into()];
+        let e2 = errs(&plan(TargetMode::EraseDisk { disk: "/dev/sda".into() }), &pr2);
+        assert!(has(&e2, "/dev/sda is in use by active device mapping(s) (/dev/mapper/cryptraw)"), "{e2:?}");
+    }
+
+    #[test]
+    fn rejects_system_group_usernames_before_formatting() {
+        let pr = live_probe();
+        let base = plan(TargetMode::EraseDisk { disk: "/dev/sda".into() });
+        for grp in [
+            "autologin", "cdrom", "sudo", "adm", "audio", "video", "wheel",
+            "plugdev", "netdev", "lpadmin", "docker", "users", "sambashare",
+        ] {
+            let mut p = base.clone();
+            p.account.username = grp.into();
+            assert!(has(&errs(&p, &pr), "reserved"), "group name {grp:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn missing_locale_code_derives_from_region_locale() {
+        let j = r#"{
+          "mode": {"type": "erase_disk", "disk": "/dev/sda"},
+          "account": {"full_name": "Olena", "username": "olena", "password": "pw", "hostname": "olena-pc", "autologin": false},
+          "region": {"locale": "uk_UA.UTF-8", "timezone": "Europe/Kyiv", "kb_layout": "us", "kb_extra": "ua"},
+          "uefi": true,
+          "squashfs_path": "/cdrom/casper/filesystem.squashfs"
+        }"#;
+        let p = InstallPlan::from_json(j).unwrap();
+        assert_eq!(p.locale_code, "uk");
+        assert_eq!(crate::postinstall::target_posix_locale(&p), "uk_UA.UTF-8");
+
+        let j_de = j.replace("uk_UA.UTF-8", "de_DE.UTF-8");
+        let p_de = InstallPlan::from_json(&j_de).unwrap();
+        assert_eq!(p_de.locale_code, "de");
+        assert_eq!(crate::postinstall::target_posix_locale(&p_de), "de_DE.UTF-8");
+    }
+
+    #[test]
+    fn boot_mode_rule() {
+        let mut pr = live_probe();
+        for d in pr.disks.iter_mut() {
+            for part in d.partitions.iter_mut() {
+                part.os_hint = None;
+            }
+        }
+        let erase = plan(TargetMode::EraseDisk { disk: "/dev/sda".into() });
+        assert_eq!(boot_mode(&erase, &pr), BootMode::SdBoot, "own fresh 512 MiB ESP");
+        let mut bios = erase.clone();
+        bios.uefi = false;
+        assert_eq!(boot_mode(&bios, &pr), BootMode::Bios);
+        let shrink = plan(TargetMode::ShrinkAndInstallAlong {
+            source_part: "/dev/nvme0n1p3".into(),
+            efi_part: Some("/dev/nvme0n1p1".into()),
+            new_existing_bytes: 300 * GIB,
+            nfua_alloc_bytes: 200 * GIB,
+        });
+        assert_eq!(boot_mode(&shrink, &pr), BootMode::GrubLean, "dual boot");
+        let replace = plan(TargetMode::ReplacePartition { root_part: "/dev/sda2".into(), efi_part: Some("/dev/sda1".into()) });
+        assert_eq!(boot_mode(&replace, &pr), BootMode::GrubLean, "kept (shared) ESP");
+        // another system on a partition the plan keeps
+        let full = live_probe();
+        if other_os_present(&erase, &full) {
+            assert_eq!(boot_mode(&erase, &full), BootMode::GrubLean);
+        }
+    }
+
+    /// The summary names the boot loader the installer really puts on the disk: on the live ISO
+    /// (`install-step` does the boot steps) that is GRUB through shim, never systemd-boot.
+    #[test]
+    fn boot_loader_line_matches_what_gets_installed() {
+        let mut pr = live_probe();
+        for d in pr.disks.iter_mut() {
+            for part in d.partitions.iter_mut() {
+                part.os_hint = None;
+            }
+        }
+        let erase = plan(TargetMode::EraseDisk { disk: "/dev/sda".into() });
+        assert_eq!(boot_mode(&erase, &pr), BootMode::SdBoot);
+        let fast = boot_loader_line(&erase, &pr, BootSetup::Fast);
+        assert!(fast.starts_with("systemd-boot + unified kernel image"), "{fast}");
+        let live = boot_loader_line(&erase, &pr, BootSetup::Grub);
+        assert!(live.starts_with("GRUB (UEFI, Secure Boot through the signed shim)"), "{live}");
+        assert!(!live.contains("systemd-boot") && !live.contains("unified kernel image"), "{live}");
+        assert!(live.contains("firmware entry \"NFUA OS\""));
+        let mut bios = erase.clone();
+        bios.uefi = false;
+        for setup in [BootSetup::Fast, BootSetup::Grub] {
+            assert_eq!(boot_loader_line(&bios, &pr, setup), "GRUB (BIOS) on /dev/sda");
+        }
+        let shrink = plan(TargetMode::ShrinkAndInstallAlong {
+            source_part: "/dev/nvme0n1p3".into(),
+            efi_part: Some("/dev/nvme0n1p1".into()),
+            new_existing_bytes: 300 * GIB,
+            nfua_alloc_bytes: 200 * GIB,
+        });
+        assert!(boot_loader_line(&shrink, &pr, BootSetup::Grub).contains("with the other systems in its menu"));
+        // The summary itself uses the installer's own choice for this computer.
+        let line = validate_plan(&erase, &pr).unwrap().into_iter().find(|s| s.title == "Boot loader").unwrap();
+        assert_eq!(line.detail, boot_loader_line(&erase, &pr, BootSetup::detect()));
     }
 }

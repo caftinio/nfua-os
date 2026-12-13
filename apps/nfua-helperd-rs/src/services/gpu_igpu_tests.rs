@@ -196,7 +196,7 @@ fn the_boot_job_tunes_amd_only_and_intel_only_computers() {
         (None, "auto"),
         (Some(r#"{"mode": "max"}"#), "high"),
         (Some(r#"{"mode": "stock"}"#), "low"),
-        (Some(r#"{"mode": "snappy", "plan": "performance"}"#), "profile_standard"),
+        (Some(r#"{"mode": "snappy", "plan": "performance"}"#), "auto"),
     ] {
         let r = temp_root("gpu-boot-amd");
         amd(&r);
@@ -219,16 +219,54 @@ fn the_boot_job_tunes_amd_only_and_intel_only_computers() {
         assert_eq!(boot_apply(r.config(), no_card_tool(), &say), 0);
         assert!(r.read(&min) == "1300" || r.read(&min) == "2000");
     }
-    // A plan on an AMD-only computer is kept for the boot job.
+    // ApplyPowerPlan on an AMD-only computer is runtime-only (never overwrites CLOCK_FILE).
     let r = temp_root("gpu-boot-amd-plan");
     amd(&r);
-    bench(&r, &no_card_tool()).json("ApplyPowerPlan", &("max-performance",));
-    r.write(AMD_LEVEL_FILE, "auto\n");
-    assert_eq!(boot_apply(r.config(), no_card_tool(), &say), 0);
+    let v = bench(&r, &no_card_tool()).json("ApplyPowerPlan", &("max-performance",));
+    assert_eq!(v["saved"], json!(false));
+    assert!(!r.path(CLOCK_FILE).exists());
     assert_eq!(r.read(AMD_LEVEL_FILE), "high");
+    // Without a saved persistent CLOCK_FILE, boot_apply applies the safe snappy/balanced default ("auto").
+    r.write(AMD_LEVEL_FILE, "high\n");
+    assert_eq!(boot_apply(r.config(), no_card_tool(), &say), 0);
+    assert_eq!(r.read(AMD_LEVEL_FILE), "auto");
     // Nothing at all (a virtual machine): exit 0, nothing written.
     let r = temp_root("gpu-boot-vm");
     assert_eq!(boot_apply(r.config(), no_card_tool(), &say), 0);
     assert!(said.lock().unwrap().last().unwrap().contains("nothing to do"));
     assert!(!r.path(CLOCK_FILE).exists());
+}
+
+#[test]
+fn hybrid_laptop_igpu_still_tuned_on_custom_nvidia_override_and_failed_nvidia_step() {
+    // Custom NVIDIA clock override active on a hybrid laptop: switching to battery must STILL drop
+    // the Intel iGPU GT min floor back to RPn instead of returning early!
+    let r = temp_root("gpu-hybrid-custom");
+    laptop(&r, false);
+    dgpu(&r, "active");
+    i915(&r);
+    r.write(&format!("{I915}/gt_min_freq_mhz"), "1000\n");
+    r.write(CLOCK_FILE, r#"{"mode": "custom", "vram_floor_mhz": 810, "follow_power_plan": false}"#);
+    let run = MockRunner::new(|t, a| match (t, a) {
+        (Tool::GpuSmi, [q, ..]) if q.starts_with("--query-gpu=index") => ok("0, 00000000:01:00.0, Card\n"),
+        _ => ok(""),
+    });
+    let v = bench(&r, &run).json("ApplyPowerPlan", &("performance",));
+    assert_eq!((&v["skipped"], &v["reason"]), (&json!(true), &json!("custom_override_active")));
+    assert_eq!(r.read(&format!("{I915}/gt_min_freq_mhz")), "300", "iGPU dropped to RPn on battery");
+    assert_eq!(v["integrated"]["intel"][0]["min_freq_mhz"], json!(300));
+
+    // Failed NVIDIA -rmc on battery: Intel iGPU still gets dropped to RPn before error returns.
+    let r2 = temp_root("gpu-hybrid-nvfail");
+    laptop(&r2, false);
+    dgpu(&r2, "active");
+    i915(&r2);
+    r2.write(&format!("{I915}/gt_min_freq_mhz"), "1000\n");
+    let fail_rmc = MockRunner::new(|t, a| match (t, a) {
+        (Tool::GpuSmi, [q, ..]) if q.starts_with("--query-gpu=index") => ok("0, 00000000:01:00.0, Card\n"),
+        (Tool::GpuSmi, ["-i", _, "-rmc"]) => crate::testing::fail("GPU fell off the bus"),
+        _ => ok(""),
+    });
+    assert_eq!(bench(&r2, &fail_rmc).error("ApplyPowerPlan", &("performance",)), "Failed");
+    assert_eq!(r2.read(&format!("{I915}/gt_min_freq_mhz")), "300", "iGPU still dropped to RPn despite NVIDIA error");
 }

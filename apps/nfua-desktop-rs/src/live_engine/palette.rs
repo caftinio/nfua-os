@@ -56,9 +56,9 @@ impl LiveColor {
 }
 
 /// Hue rotation per unit of the scene clock: `live_phase` advances `0.45 · live_speed` per second,
-/// so this is ≈ 14°/s at speed 1, and 1000 phase units (the clock's wrap) are exactly 86 turns —
-/// the rotation never jumps when the clock wraps.
-const HUE_DEG_PER_PHASE: f32 = 360.0 * 86.0 / 1000.0;
+/// so this is ≈ 1.94°/s at speed 1 (~3 min slow ambient cycle), and 1000 phase units (the clock's
+/// wrap) are exactly 12 turns — the rotation never jumps when the clock wraps.
+const HUE_DEG_PER_PHASE: f32 = 360.0 * 12.0 / 1000.0;
 
 /// Hue angle (degrees, `0..360`) of the `hue_shift` theme at scene clock `phase`.
 pub fn hue_shift_deg(phase: f32) -> f32 {
@@ -182,7 +182,7 @@ mod tests {
         assert!(hue_shift_deg(0.0).abs() < 1e-3);
         assert!(hue_shift_deg(999.999) > 359.9 || hue_shift_deg(999.999) < 0.1);
         // ≈ 14°/s at speed 1 (phase advances 0.45 per second).
-        assert!((HUE_DEG_PER_PHASE * 0.45 - 14.0).abs() < 0.2);
+        assert!((HUE_DEG_PER_PHASE * 0.45 - 1.944).abs() < 0.05);
         let dom = |c: Rgb| (0..3).max_by(|&a, &b| c[a].total_cmp(&c[b])).unwrap();
         let start = prism(0.0).glow;
         assert!(start[2] > 200.0 && start[1] > 150.0 && start[0] < 60.0, "cyan first: {start:?}");

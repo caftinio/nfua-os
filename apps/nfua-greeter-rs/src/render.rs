@@ -117,6 +117,12 @@ pub enum GreeterPhrase {
     ShuttingDown,
     Restarting,
     FilterHint,
+    CantStartSignin,
+    CantSignIn,
+    CantStartSession,
+    WrongNameOrPassword,
+    AutologinFailed,
+    SigninTimedOut,
 }
 
 /// Canonical localized UI strings for `nfua-greeter-rs` across locales (strictly ZERO Russian!).
@@ -140,6 +146,18 @@ pub fn phrase_for(locale: &str, phrase: GreeterPhrase) -> &'static str {
         ("uk", GreeterPhrase::ShuttingDown) => "Вимкнення",
         ("uk", GreeterPhrase::Restarting) => "Перезапуск",
         ("uk", GreeterPhrase::FilterHint) => "Пошук мови…",
+        ("uk", GreeterPhrase::CantStartSignin) => "Не вдалося почати вхід.",
+        ("uk", GreeterPhrase::CantSignIn) => "Не вдалося увійти.",
+        ("uk", GreeterPhrase::CantStartSession) => "Не вдалося запустити сеанс.",
+        ("uk", GreeterPhrase::WrongNameOrPassword) => {
+            "Неправильне ім'я користувача або пароль. Спробуйте ще раз."
+        }
+        ("uk", GreeterPhrase::AutologinFailed) => {
+            "Не вдалося виконати автоматичний вхід. Увійдіть вручну."
+        }
+        ("uk", GreeterPhrase::SigninTimedOut) => {
+            "Вхід триває занадто довго, тому його скасовано. Спробуйте ще раз."
+        }
 
         ("de", GreeterPhrase::Password) => "Passwort",
         ("de", GreeterPhrase::UserName) => "Benutzername",
@@ -236,6 +254,67 @@ pub fn phrase_for(locale: &str, phrase: GreeterPhrase) -> &'static str {
         (_, GreeterPhrase::ShuttingDown) => "Shutting down",
         (_, GreeterPhrase::Restarting) => "Restarting",
         (_, GreeterPhrase::FilterHint) => "Type to search…",
+        (_, GreeterPhrase::CantStartSignin) => "Couldn't start signing in.",
+        (_, GreeterPhrase::CantSignIn) => "Couldn't sign in.",
+        (_, GreeterPhrase::CantStartSession) => "Couldn't start the session.",
+        (_, GreeterPhrase::WrongNameOrPassword) => {
+            "The user name or password is incorrect. Try again."
+        }
+        (_, GreeterPhrase::AutologinFailed) => {
+            "Automatic sign-in didn't work. Sign in with your password."
+        }
+        (_, GreeterPhrase::SigninTimedOut) => {
+            "Signing in took too long and was cancelled. Try again."
+        }
+    }
+}
+
+/// Notice heading when a power action fails.
+pub fn power_failed_text(locale: &str, act: PowerAction) -> &'static str {
+    let uk = i18n::resolve_locale(locale).code == "uk";
+    match (uk, act) {
+        (true, PowerAction::Suspend) => "Не вдалося перевести ПК у сон.",
+        (true, PowerAction::Shutdown) => "Не вдалося вимкнути ПК.",
+        (true, PowerAction::Restart) => "Не вдалося перезапустити ПК.",
+        (false, PowerAction::Suspend) => "Couldn't sleep.",
+        (false, PowerAction::Shutdown) => "Couldn't shut down.",
+        (false, PowerAction::Restart) => "Couldn't restart.",
+    }
+}
+
+/// Explain that other signed-in sessions block a power action from the login screen.
+pub fn open_sessions_text(locale: &str, names: &[String], act: PowerAction) -> String {
+    if i18n::resolve_locale(locale).code == "uk" {
+        let verb = match act {
+            PowerAction::Suspend => "переведіть ПК у сон",
+            PowerAction::Shutdown => "вимкніть ПК",
+            PowerAction::Restart => "перезапустіть ПК",
+        };
+        return match names {
+            [] => format!(
+                "На цьому ПК ще відкрито сеанс.\nСпочатку вийдіть із нього або {verb} з його робочого стола."
+            ),
+            [one] => format!(
+                "{one} досі в системі на цьому ПК.\nСпочатку вийдіть із сеансу {one} або {verb} з його робочого стола."
+            ),
+            [head @ .., last] => format!(
+                "{} і {last} досі в системі на цьому ПК.\nСпочатку вийдіть із їхніх сеансів або {verb} з їхніх робочих столів.",
+                head.join(", ")
+            ),
+        };
+    }
+    let verb = act.verb();
+    match names {
+        [] => format!(
+            "A session is still open on this PC.\nSign it out first, or {verb} from its desktop."
+        ),
+        [one] => format!(
+            "{one} is still signed in to this PC.\nSign out of {one} first, or {verb} from its desktop."
+        ),
+        [head @ .., last] => format!(
+            "{} and {last} are still signed in to this PC.\nSign out of them first, or {verb} from their desktops.",
+            head.join(", ")
+        ),
     }
 }
 
@@ -258,6 +337,8 @@ pub struct GreeterModel {
     pub lang_filter: String,
     pub lang_scroll: usize,
     pub lang_highlight: usize,
+    pub lang_scrollbar: Option<nfua_common_rs::scrollbar::VScrollbar>,
+    pub lang_sb_drag: Option<(nfua_common_rs::scrollbar::VScrollbar, i32)>,
 
     pub state: ViewState,
     pub slide: f32, // 0.0 = clock curtain down, 1.0 = sign-in visible
@@ -316,6 +397,8 @@ impl GreeterModel {
             lang_filter: String::new(),
             lang_scroll: 0,
             lang_highlight: 0,
+            lang_scrollbar: None,
+            lang_sb_drag: None,
             state: ViewState::Lock,
             slide: 0.0,
             users: Vec::new(),
@@ -337,8 +420,8 @@ impl GreeterModel {
             layout_index: 0,
             layout_label: "ENG".to_string(),
             sessions: vec![SessionInfo {
-                key: "xfce".to_string(),
-                name: "Xfce Session".to_string(),
+                key: "nfua-rust".to_string(),
+                name: "NFUA OS".to_string(),
             }],
             session_index: 0,
             power_items: vec![PowerAction::Shutdown, PowerAction::Restart],
@@ -349,6 +432,50 @@ impl GreeterModel {
             pressed: None,
             fixed_time: None,
             rects: HashMap::new(),
+        }
+    }
+
+    pub fn lang_sb_press(&mut self, mx: i32, my: i32) -> bool {
+        let Some(sb) = self.lang_scrollbar else {
+            return false;
+        };
+        let Some((grab, jumped)) = sb.on_press(mx, my) else {
+            return false;
+        };
+        self.lang_sb_drag = Some((sb, grab));
+        if let Some(ns) = jumped {
+            self.lang_scroll = ns as usize;
+        }
+        true
+    }
+
+    pub fn lang_sb_drag(&mut self, my: i32) -> bool {
+        if self.open_menu != OpenMenu::Language {
+            self.lang_sb_drag = None;
+            return false;
+        }
+        let Some((sb, grab)) = self.lang_sb_drag else {
+            return false;
+        };
+        let ns = sb.drag_scroll(my, grab) as usize;
+        let changed = ns != self.lang_scroll;
+        self.lang_scroll = ns;
+        changed
+    }
+
+    pub fn lang_sb_release(&mut self) -> bool {
+        self.lang_sb_drag.take().is_some()
+    }
+
+    /// Text of the Wrong / Notice view: the notice, the PAM message, or the localized
+    /// wrong-password phrase. Hit-testing and painting both use this one string.
+    pub fn notice_text(&self) -> &str {
+        if self.state == ViewState::Notice {
+            self.notice.as_str()
+        } else if !self.message.is_empty() {
+            self.message.as_str()
+        } else {
+            phrase_for(&self.locale_code, GreeterPhrase::WrongPassword)
         }
     }
 
@@ -388,6 +515,32 @@ impl GreeterModel {
             ShowUsers::Never => false,
             ShowUsers::Auto => self.users.len() + usize::from(self.manual) > 1,
         }
+    }
+
+    /// Fingerprint of everything painted outside the input row. Typing only changes the
+    /// password dots / text, selection and caret, which all live inside [`Self::input_row_span`].
+    pub fn layout_signature(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.state.as_str().hash(&mut h);
+        self.slide.to_bits().hash(&mut h);
+        self.scale.to_bits().hash(&mut h);
+        (self.width, self.height).hash(&mut h);
+        (self.sel, self.manual, self.users.len()).hash(&mut h);
+        (&self.prompt, self.secret, &self.message, &self.notice, &self.bye_text).hash(&mut h);
+        (self.caps, self.net_up, self.layout_index, self.session_index).hash(&mut h);
+        (format!("{:?}", self.open_menu), self.high_contrast, self.large_text).hash(&mut h);
+        (&self.hover, &self.pressed, &self.locale_code).hash(&mut h);
+        (&self.lang_filter, self.lang_scroll, self.lang_highlight).hash(&mut h);
+        h.finish()
+    }
+
+    /// Physical rows `[y0, y1)` of the input field row (field, reveal eye, submit arrow and
+    /// their focus borders), or `None` when no field is on screen.
+    pub fn input_row_span(&self) -> Option<(i32, i32)> {
+        let f = self.rects.get("field")?;
+        let margin = self.px(4.0).max(2);
+        Some((f.y - margin, f.bottom() + margin))
     }
 
     pub fn show_reveal_eye(&self) -> bool {
@@ -471,6 +624,10 @@ impl GreeterModel {
     /// Recompute all interactive hit rectangles for the current layout (independent of band).
     pub fn recompute_rects(&mut self, text: &mut TextEngine) {
         self.rects.clear();
+        self.lang_scrollbar = None;
+        if self.open_menu != OpenMenu::Language {
+            self.lang_sb_drag = None;
+        }
         if self.slide <= 0.0 {
             return;
         }
@@ -488,16 +645,13 @@ impl GreeterModel {
 
         match self.state {
             ViewState::Wrong | ViewState::Notice => {
-                let msg = if self.state == ViewState::Notice {
-                    self.notice.as_str()
-                } else if !self.message.is_empty() {
-                    self.message.as_str()
-                } else {
-                    WRONG_TEXT
-                };
-                let lines = wrap_text(text, msg, 15.0, self.font_scale(), w - self.px(96.0));
-                let extra = ((lines.len().saturating_sub(1)) as f32) * self.pxf(22.0);
-                let ok_y = row + self.px(32.0) + extra.round() as i32;
+                // Measure exactly the localized text the painter draws, with its line step.
+                let msg = self.notice_text().to_string();
+                let fscale = self.font_scale();
+                let lines = wrap_text(text, &msg, 15.0, fscale, w - self.px(96.0));
+                let (_, _, mlh) = text.line_metrics(15.0, fscale, FontRole::UiRegular);
+                let step = mlh.max(self.px(22.0));
+                let ok_y = row + self.px(32.0) + (lines.len().saturating_sub(1) as i32) * step;
                 self.rects.insert(
                     "ok".to_string(),
                     RectI::new(cx - self.px(148.0), ok_y, self.px(296.0), btn),
@@ -652,6 +806,29 @@ impl GreeterModel {
                         self.rects.insert(format!("lang:{}", meta.code), ir);
                     }
                     if need_scroll {
+                        let track_x = mr.right() - self.px(10.0);
+                        let track_y = list_top + self.px(4.0);
+                        let track_w = self.px(4.0).max(3);
+                        let track_h = (vis as i32 * row_h - self.px(8.0)).max(20);
+                        let min_thumb = ((track_h as f32 * 0.12).round() as i32).max(12);
+                        let sb = nfua_common_rs::scrollbar::VScrollbar::from_counts(
+                            track_x,
+                            track_y,
+                            track_w,
+                            track_h,
+                            vis as i32,
+                            filtered.len() as i32,
+                            scroll as i32,
+                            min_thumb,
+                            self.px(14.0).max(track_w),
+                        );
+                        self.lang_scrollbar = sb;
+                        if let Some(sb) = sb {
+                            self.rects.insert(
+                                "langmenu_sb".to_string(),
+                                RectI::new(sb.hit_x, sb.track_y, sb.hit_w, sb.track_h),
+                            );
+                        }
                         let fy = mr.bottom() - ftr_h;
                         let half = mr.w / 2;
                         self.rects.insert(
@@ -688,7 +865,22 @@ impl GreeterModel {
             OpenMenu::Accessibility => {
                 if let Some(&anchor) = self.rects.get("a11y") {
                     let ih = self.px(40.0);
-                    let mw = self.px(248.0);
+                    // Wide enough for the longest label and On/Off in this language (Ukrainian
+                    // with large text needs more than the 248 px default).
+                    let fs = self.font_scale();
+                    let loc = self.locale_code.clone();
+                    let label_w = [GreeterPhrase::HighContrast, GreeterPhrase::LargeText, GreeterPhrase::SmoothText]
+                        .iter()
+                        .map(|&p| text.measure_width(phrase_for(&loc, p), 15.0, fs, FontRole::UiRegular))
+                        .max()
+                        .unwrap_or(0);
+                    let state_w = [GreeterPhrase::On, GreeterPhrase::Off]
+                        .iter()
+                        .map(|&p| text.measure_width(phrase_for(&loc, p), 13.0, fs, FontRole::UiRegular))
+                        .max()
+                        .unwrap_or(0);
+                    let need = label_w + state_w + self.px(16.0 + 16.0 + 14.0 + 2.0);
+                    let mw = self.px(248.0).max(need).min(w - self.px(24.0));
                     let pad = self.px(8.0);
                     let mh = ih * 3 + pad * 2;
                     let mx = (anchor.right() - mw).max(self.px(12.0));
@@ -799,20 +991,23 @@ impl GreeterAssets {
                 WallpaperPresetHint::SolidColor(rgb) => Some(rgb),
                 _ => None,
             });
+        // Procedural backdrop is rendered at the output's native size (capped at 4K) and blitted
+        // 1:1; a small picture stretched up shows as blocks and bands.
+        let (pic_w, pic_h) = artwork::wallpaper_target_size(screen_w, screen_h);
         let pic = if !cfg.picture.is_empty() {
             RgbImage::load_wallpaper(Path::new(&cfg.picture), screen_w, screen_h)
                 .or_else(|| {
                     conf::resolve_fallback_picture(gr_theme)
                         .and_then(|p| RgbImage::load_wallpaper(&p, screen_w, screen_h))
                 })
-                .unwrap_or_else(|| RgbImage::default_picture(384, 216))
+                .unwrap_or_else(|| RgbImage::default_picture(pic_w, pic_h))
         } else if let Some(fb) = conf::resolve_fallback_picture(gr_theme) {
             RgbImage::load_wallpaper(&fb, screen_w, screen_h)
-                .unwrap_or_else(|| RgbImage::default_picture(384, 216))
+                .unwrap_or_else(|| RgbImage::default_picture(pic_w, pic_h))
         } else if let Some(rgb) = preset_solid {
             RgbImage::solid(64, 36, rgb)
         } else {
-            RgbImage::default_picture(384, 216)
+            RgbImage::default_picture(pic_w, pic_h)
         };
         let picture_is_light = pic.is_light();
         let signin_tint = modern_ui::mix_rgb(
@@ -946,7 +1141,61 @@ impl BandPresenter {
             self.height as u16,
         )
         .map_err(|e| e.to_string())?;
-        conn.sync().map_err(|e| e.to_string())?;
+        // Each band's SHM upload already waited for the server; no extra round trip here.
+        conn.flush().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Re-render only physical rows `[y0, y1)` (an input-field edit) and present just that
+    /// strip: one ~100-row strip instead of every band of a 4K frame per keystroke.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_rows_and_present(
+        &mut self,
+        conn: &RustConnection,
+        win: Window,
+        gc: Gcontext,
+        text: &mut TextEngine,
+        model: &mut GreeterModel,
+        assets: &mut GreeterAssets,
+        rows: (i32, i32),
+    ) -> Result<(), String> {
+        model.recompute_rects(text);
+        let y0 = rows.0.clamp(0, self.height as i32);
+        let y1 = rows.1.clamp(y0, self.height as i32);
+        let mut y = y0;
+        while y < y1 {
+            let cur_h = (y1 - y).min(self.band_h as i32);
+            render_band(&mut self.surf, text, model, assets, y, cur_h);
+            self.surf.present(conn, self.band_pix, gc, self.depth)?;
+            conn.copy_area(
+                self.band_pix,
+                self.back_pix,
+                gc,
+                0,
+                0,
+                0,
+                y as i16,
+                self.width as u16,
+                cur_h as u16,
+            )
+            .map_err(|e| e.to_string())?;
+            y += cur_h;
+        }
+        if y1 > y0 {
+            conn.copy_area(
+                self.back_pix,
+                win,
+                gc,
+                0,
+                y0 as i16,
+                0,
+                y0 as i16,
+                self.width as u16,
+                (y1 - y0) as u16,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        conn.flush().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -1390,13 +1639,7 @@ fn paint_signin_band(
     if row - model.px(16.0) < band_y + bh && row + model.px(260.0) > band_y {
         match model.state {
             ViewState::Wrong | ViewState::Notice => {
-                let msg = if model.state == ViewState::Notice {
-                    model.notice.as_str()
-                } else if !model.message.is_empty() {
-                    model.message.as_str()
-                } else {
-                    phrase_for(&model.locale_code, GreeterPhrase::WrongPassword)
-                };
+                let msg = model.notice_text();
                 paint_notice_band(surf, text, model, cx, row, msg, band_y, opacity, ink);
             }
             ViewState::Welcome | ViewState::Bye => {
@@ -1614,20 +1857,22 @@ fn paint_field_band(
             );
             caret_x = field.x + pad + tw + model.px(1.0);
         } else {
-            let d = model.pxf(7.0);
-            let pitch = model.pxf(10.0);
-            let max_dots = ((avail_w as f32) / pitch).floor().max(1.0) as usize;
+            // Integer dot size and pitch so every dot lands on the same pixel phase at fractional
+            // scales (a 12.5 px pitch at 125 % made alternate dots look different).
+            let d = model.px(7.0).max(3);
+            let pitch = model.px(10.0).max(d + 1);
+            let max_dots = (avail_w / pitch).max(1) as usize;
             let n = model.dots.min(max_dots);
             let cy = field.cy();
             if selected {
-                let sw = ((n as f32) * pitch).round() as i32;
-                surf.fill_rect(field.x + pad - model.px(1.0), sel_y, sw, sel_h, sel_bg);
+                surf.fill_rect(field.x + pad - model.px(1.0), sel_y, n as i32 * pitch, sel_h, sel_bg);
             }
             for i in 0..n {
-                let dcx = field.x as f32 + pad as f32 + (i as f32) * pitch + d * 0.5;
-                artwork::draw_aa_circle(surf, dcx, cy, d * 0.5, band_y, sel_ink, opacity);
+                let left = field.x + pad + i as i32 * pitch;
+                let dcx = left as f32 + d as f32 * 0.5;
+                artwork::draw_aa_circle(surf, dcx, cy, d as f32 * 0.5, band_y, sel_ink, opacity);
             }
-            caret_x = (field.x as f32 + pad as f32 + (n as f32) * pitch + model.pxf(1.0)).round() as i32;
+            caret_x = field.x + pad + n as i32 * pitch + model.px(1.0);
         }
     } else if !model.secret && !model.text.is_empty() {
         let tw = draw_elided_field_text(
@@ -2301,18 +2546,12 @@ fn paint_language_menu_band(
     // Visual scrollbar thumb + optional Up/Down footer buttons when > vis items
     let need_scroll = filtered.len() > vis;
     if need_scroll {
-        let track_x = mr.right() - model.px(10.0);
-        let track_y = mr.y + pad + hdr_h + model.px(4.0);
-        let row_h = model.px(34.0);
-        let track_h = (vis as i32 * row_h - model.px(8.0)).max(20);
-        let track = RectI::new(track_x, track_y, model.px(4.0).max(3), track_h);
-        band_fill_box(surf, track, band_y, 2, model.theme.border, 0.85);
-        let frac = (vis as f32 / filtered.len().max(1) as f32).clamp(0.12, 1.0);
-        let th = ((track_h as f32) * frac).round().max(12.0) as i32;
-        let max_s = filtered.len().saturating_sub(vis).max(1);
-        let ty = track_y + (((track_h - th) as f32) * (model.lang_scroll as f32 / max_s as f32)).round() as i32;
-        let thumb = RectI::new(track_x, ty, track.w, th);
-        band_fill_box(surf, thumb, band_y, 2, model.theme.accent, 0.95);
+        if let Some(sb) = model.lang_scrollbar {
+            let track = RectI::new(sb.track_x, sb.track_y, sb.track_w, sb.track_h);
+            band_fill_box(surf, track, band_y, 2, model.theme.border, 0.85);
+            let thumb = RectI::new(sb.track_x, sb.thumb_y, sb.track_w, sb.thumb_h);
+            band_fill_box(surf, thumb, band_y, 2, model.theme.accent, 0.95);
+        }
 
         let (ba, bd, _) = text.line_metrics(12.0, fscale, FontRole::UiBold);
         for (btn_key, glyph) in [("langmenu_up", "▲"), ("langmenu_down", "▼")] {
@@ -2436,6 +2675,10 @@ fn paint_a11y_menu_band(
     ];
     let on_str = phrase_for(&model.locale_code, GreeterPhrase::On);
     let off_str = phrase_for(&model.locale_code, GreeterPhrase::Off);
+    // The label stops short of the widest state word, whichever is shown.
+    let state_max = text
+        .measure_width(on_str, 13.0, fscale, FontRole::UiRegular)
+        .max(text.measure_width(off_str, 13.0, fscale, FontRole::UiRegular));
     for (key, label, active) in rows {
         let Some(&ir) = model.rects.get(key) else {
             continue;
@@ -2459,7 +2702,7 @@ fn paint_a11y_menu_band(
             text,
             ir.x + model.px(16.0),
             base - band_y,
-            ir.right() - model.px(52.0),
+            ir.right() - state_max - model.px(22.0),
             label,
             15.0,
             fscale,
@@ -2670,6 +2913,12 @@ pub fn wrap_text(
     lines
 }
 
+/// Ukrainian month names in the genitive, the form used after a day number ("2 грудня").
+const UK_MONTHS_GENITIVE: [&str; 12] = [
+    "січня", "лютого", "березня", "квітня", "травня", "червня", "липня", "серпня", "вересня", "жовтня",
+    "листопада", "грудня",
+];
+
 /// Format current (or fixed) clock and date localized for `locale`.
 pub fn format_clock_date_for(
     locale: &str,
@@ -2727,8 +2976,14 @@ pub fn format_clock_date_for(
     };
 
     let day_name = i18n::tr_locale(locale, DAYS[(wday as usize).min(6)]);
-    let mon_name = i18n::tr_locale(locale, MONTHS[(mon.saturating_sub(1) as usize).min(11)]);
-    let date_str = format!("{day_name}, {mon_name} {mday}");
+    let mon_idx = (mon.saturating_sub(1) as usize).min(11);
+    // Ukrainian puts the day number first and the month in the lowercase genitive
+    // ("Середа, 2 грудня"); the nominative "Грудень 2" is ungrammatical.
+    let date_str = if i18n::resolve_locale(locale).code == "uk" {
+        format!("{day_name}, {mday} {}", UK_MONTHS_GENITIVE[mon_idx])
+    } else {
+        format!("{day_name}, {} {mday}", i18n::tr_locale(locale, MONTHS[mon_idx]))
+    };
     (time_str, ampm, date_str)
 }
 
@@ -2760,4 +3015,40 @@ pub fn parse_fixed_time(raw: &str) -> Option<(u32, u32, u32, u32, u32)> {
     let wday = ((y_adj + y_adj / 4 - y_adj / 100 + y_adj / 400 + T[(m - 1) as usize] + d as i32)
         .rem_euclid(7)) as u32;
     Some((hh, mm, wday, m, d))
+}
+
+#[cfg(test)]
+mod scrollbar_tests {
+    use super::*;
+
+    #[test]
+    fn lang_picker_scrollbar_supports_thumb_drag_and_track_jump() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut model = GreeterModel::new(1920, 1080, 1.5, GreeterConfig::default());
+        model.state = ViewState::Signin;
+        model.slide = 1.0;
+        model.open_menu = OpenMenu::Language;
+        model.recompute_rects(&mut text);
+        let sb = model.lang_scrollbar.expect("language menu scrollbar");
+        assert!(sb.max_scroll > 0);
+        assert_eq!(model.hit(sb.track_x + 1, sb.thumb_y + 2).as_deref(), Some("langmenu_sb"));
+
+        // Press on thumb: no jump, smooth drag to end and back to top (even horizontally off-track)
+        assert!(model.lang_sb_press(sb.track_x + 1, sb.thumb_y + 2));
+        assert_eq!(model.lang_scroll, 0);
+        assert!(model.lang_sb_drag(sb.track_y + sb.track_h + 40));
+        assert_eq!(model.lang_scroll, sb.max_scroll as usize);
+        assert!(model.lang_sb_drag(sb.track_y - 40));
+        assert_eq!(model.lang_scroll, 0);
+        assert!(model.lang_sb_release());
+
+        // Press on lower track jumps immediately
+        model.recompute_rects(&mut text);
+        let sb2 = model.lang_scrollbar.expect("language menu scrollbar after reset");
+        assert!(model.lang_sb_press(sb2.hit_x + 1, sb2.track_y + sb2.track_h - 2));
+        assert!(model.lang_scroll > 0);
+        assert!(model.lang_sb_release());
+    }
 }

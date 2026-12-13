@@ -60,18 +60,13 @@ extern "C" fn on_ui_sig(_: libc::c_int) {
 
 fn install_ui_signals() {
     unsafe {
-        libc::signal(
-            libc::SIGTERM,
-            on_ui_sig as *const () as usize as libc::sighandler_t,
-        );
-        libc::signal(
-            libc::SIGINT,
-            on_ui_sig as *const () as usize as libc::sighandler_t,
-        );
-        libc::signal(
-            libc::SIGHUP,
-            on_ui_sig as *const () as usize as libc::sighandler_t,
-        );
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_ui_sig as *const () as usize;
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut sa.sa_mask);
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
     }
 }
 
@@ -1706,6 +1701,10 @@ pub fn run_main_window(opts: MainLaunchOpts) -> i32 {
             }
         }
 
+        if UI_STOP.load(Ordering::SeqCst) {
+            break;
+        }
+
         let mut pfds = [
             libc::pollfd {
                 fd: xfd,
@@ -2073,6 +2072,9 @@ pub fn run_reply_window(opts: ReplyLaunchOpts) -> i32 {
                 _ => {}
             }
         }
+        if UI_STOP.load(Ordering::SeqCst) {
+            break;
+        }
         let just_painted = dirty;
         if dirty {
             hits = paint_reply(
@@ -2088,6 +2090,9 @@ pub fn run_reply_window(opts: ReplyLaunchOpts) -> i32 {
                 cur_h,
             );
             dirty = false;
+        }
+        if UI_STOP.load(Ordering::SeqCst) {
+            break;
         }
         let mut pfds = [
             libc::pollfd {

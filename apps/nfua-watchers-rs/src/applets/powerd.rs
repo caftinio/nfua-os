@@ -128,12 +128,10 @@ fn in_automation_write_gate() -> bool {
     if env::var("NFUA_ALLOW_AUTOMATION_WRITE").ok().as_deref() == Some("1") {
         return false;
     }
-    for (k, v) in env::vars() {
-        if !v.is_empty() && (k.starts_with("CLAUDE") || k == "NFUA_AUTOMATION") {
-            return true;
-        }
-    }
-    false
+    env::vars_os().any(|(k, v)| {
+        (!v.is_empty() && k == "NFUA_AUTOMATION")
+            || nfua_common_rs::agent_gate::is_agent_env_pair(k.as_encoded_bytes(), v.as_encoded_bytes())
+    })
 }
 
 fn cooling_sysroot(explicit: Option<&Path>) -> PathBuf {
@@ -1306,7 +1304,7 @@ impl DaemonState {
     }
 }
 
-/// Automation sessions (`CLAUDE*` / `NFUA_AUTOMATION` in the peer's environment) may never
+/// Automation sessions (agent-session env / `NFUA_AUTOMATION` in the peer's environment) may never
 /// put the real PC to sleep or power it off through the control socket. Inside the hidden test
 /// harness every action is a stand-in, so nothing is refused there.
 fn do_action_refused(action: &str, peer_pid: u32) -> bool {

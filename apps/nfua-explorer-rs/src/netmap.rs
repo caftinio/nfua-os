@@ -12,7 +12,7 @@
 //! - `"map_history": ["\\\\server\\share", "/path", ...]`
 //!
 //! Credentials are never logged, stored in argv, or passed via environment variables.
-//! Automated/test sessions (`CLAUDE*` / `NFUA_AUTOMATION`) never run live `gio mount`
+//! Automated/test sessions (agent-session env / `NFUA_AUTOMATION`) never run live `gio mount`
 //! against real network shares unless explicitly overridden by `NFUA_EXPLORER_NETMOUNT`
 //! or `NFUA_EXPLORER_ALLOW_LIVE_GIO`.
 
@@ -557,7 +557,7 @@ pub fn mount_target(target: &MapTarget, creds: Option<&Credentials>) -> Result<P
                     }
                     used_gio = true;
                     let out = Command::new("gio")
-                        .args(["mount", &uri])
+                        .args(["mount", "--", &uri])
                         .env("LC_ALL", "C.UTF-8")
                         .env_remove("LANGUAGE")
                         .env_remove("LC_MESSAGES")
@@ -616,7 +616,7 @@ pub fn unmount_target(target: &MapTarget) -> Result<(), String> {
         return Ok(());
     };
     let out = Command::new("gio")
-        .args(["mount", "-u", &uri])
+        .args(["mount", "-u", "--", &uri])
         .stdin(Stdio::null())
         .output()
         .map_err(|_| "The gio program is not installed.".to_string())?;

@@ -307,7 +307,7 @@ pub(crate) fn build_ffmpeg_record_argv_for_encoder(
     let (sx, sy, sw, sh) = scr;
     let (ow, oh) = cfg.out_size(sw, sh);
     let br = cfg.bitrate_now();
-    let fps = cfg.fps.clamp(15, 120);
+    let fps = cfg.fps.clamp(15, 160);
     let mut args = vec![
         "-hide_banner".to_string(),
         "-loglevel".to_string(),
@@ -548,6 +548,182 @@ fn choose_ffmpeg_encoder_and_device(codec: &str) -> (String, Option<String>) {
     ("libx264".to_string(), None)
 }
 
+const MAX_CAPTURE_LOG_BYTES: u64 = 4 * 1024 * 1024;
+const ONE_GIB: u64 = 1024 * 1024 * 1024;
+
+/// Query available free bytes on the filesystem containing `dir` (walking up to the nearest
+/// existing ancestor if `dir` has not been created yet).
+pub fn free_disk_bytes(dir: &Path) -> Option<u64> {
+    let mut probe = dir;
+    while !probe.exists() {
+        probe = probe.parent()?;
+    }
+    let c_path = std::ffi::CString::new(probe.as_os_str().as_encoded_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut st) };
+    if rc != 0 {
+        return None;
+    }
+    let frag = if st.f_frsize > 0 { st.f_frsize } else { st.f_bsize };
+    Some((st.f_bavail as u64).saturating_mul(frag as u64))
+}
+
+/// Effective minimum free space threshold: `max(min_free_gb, 1 GiB)`.
+pub fn min_free_threshold_bytes(cfg: &OverlaySettings) -> u64 {
+    let min_gb = (cfg.min_free_gb.max(0) as u64).max(1);
+    min_gb.saturating_mul(ONE_GIB)
+}
+
+/// Check that `dir` has at least `min_free_threshold_bytes(cfg)` free before writing media.
+pub fn check_free_space(dir: &Path, cfg: &OverlaySettings) -> Result<(), String> {
+    let min_bytes = min_free_threshold_bytes(cfg);
+    check_free_space_bytes(dir, min_bytes)
+}
+
+pub fn check_free_space_bytes(dir: &Path, min_bytes: u64) -> Result<(), String> {
+    let Some(free) = free_disk_bytes(dir) else {
+        return Ok(());
+    };
+    if free < min_bytes {
+        let free_mb = free / (1024 * 1024);
+        let need_gb = min_bytes.div_ceil(ONE_GIB);
+        return Err(format!(
+            "Not enough free disk space ({free_mb} MiB available; at least {need_gb} GiB required)"
+        ));
+    }
+    Ok(())
+}
+
+/// Enforce the privacy toggle `desktop_capture == false`: refuse non-fullscreen desktop capture.
+pub fn check_desktop_capture_allowed(
+    cfg: &OverlaySettings,
+    fullscreen_active: bool,
+) -> Result<(), String> {
+    if !cfg.desktop_capture && !fullscreen_active {
+        return Err(i18n::tr("Desktop capture is disabled (fullscreen games only)").to_string());
+    }
+    Ok(())
+}
+
+/// Whether the microphone track should be opened for this GSR session.
+pub fn should_enable_mic(cfg: &OverlaySettings, is_replay: bool) -> bool {
+    if !cfg.mic {
+        return false;
+    }
+    if is_replay && cfg.replay_mic == "never" {
+        return false;
+    }
+    true
+}
+
+/// Rotate `capture.log` if it has grown past 4 MiB so verbose recorder output never fills disk.
+pub fn rotate_capture_log_if_needed(log_path: &Path) {
+    if let Ok(meta) = fs::metadata(log_path) {
+        if meta.len() > MAX_CAPTURE_LOG_BYTES {
+            let prev = log_path.with_extension("log.1");
+            let _ = fs::rename(log_path, &prev);
+            let _ = File::create(log_path);
+        }
+    }
+}
+
+/// Enforce `cleanup_days` and `max_disk_gb` quotas on the clips directory, never deleting `keep_path`.
+pub fn prune_clips_dir(
+    root: &Path,
+    max_disk_gb: i64,
+    cleanup_days: i64,
+    keep_path: Option<&Path>,
+) -> usize {
+    if max_disk_gb <= 0 && cleanup_days <= 0 {
+        return 0;
+    }
+    if !root.is_dir() {
+        return 0;
+    }
+    let keep_canon = keep_path.and_then(|p| fs::canonicalize(p).ok());
+    let is_media = |p: &Path| -> bool {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "mkv" | "mp4" | "webm" | "mov" | "ts" | "png" | "jpg" | "jpeg"
+                )
+            })
+            .unwrap_or(false)
+    };
+    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(p);
+            } else if meta.is_file() && is_media(&p) {
+                let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                files.push((p, meta.len(), mtime));
+            }
+        }
+    }
+    let is_kept = |p: &Path| -> bool {
+        if let Some(k) = keep_path {
+            if p == k {
+                return true;
+            }
+        }
+        if let Some(ref kc) = keep_canon {
+            if fs::canonicalize(p).ok().as_ref() == Some(kc) {
+                return true;
+            }
+        }
+        false
+    };
+
+    let mut removed = 0usize;
+    let now = SystemTime::now();
+    if cleanup_days > 0 {
+        let cutoff = Duration::from_secs((cleanup_days as u64).saturating_mul(86_400));
+        files.retain(|(p, _, mtime)| {
+            if is_kept(p) {
+                return true;
+            }
+            if now.duration_since(*mtime).ok().is_some_and(|age| age > cutoff)
+                && fs::remove_file(p).is_ok() {
+                    removed += 1;
+                    return false;
+                }
+            true
+        });
+    }
+    if max_disk_gb > 0 {
+        let budget = (max_disk_gb as u64).saturating_mul(ONE_GIB);
+        files.sort_by_key(|(_, _, mtime)| *mtime);
+        let mut total: u64 = files.iter().map(|(_, sz, _)| *sz).sum();
+        for (p, sz, _) in &files {
+            if total <= budget {
+                break;
+            }
+            if is_kept(p) {
+                continue;
+            }
+            if fs::remove_file(p).is_ok() {
+                total = total.saturating_sub(*sz);
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
 fn set_pdeathsig_cmd(cmd: &mut Command) {
     // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGTERM)` is async-signal-safe in the forked child.
     unsafe {
@@ -718,7 +894,7 @@ impl GsrBackend {
                 cfg.desktop_source.clone()
             });
         }
-        if cfg.mic {
+        if should_enable_mic(cfg, replay_target.is_some()) {
             mic_loop = MicLoopback::start(&cfg.mic_source, cfg.mic_gain_db, mic_muted);
             if mic_loop.is_some() {
                 tracks.push(MIC_NODE.to_string());
@@ -828,6 +1004,7 @@ impl FfmpegBackend {
         let log_dir = settings::state_dir();
         let _ = fs::create_dir_all(&log_dir);
         let log_path = log_dir.join("capture.log");
+        rotate_capture_log_if_needed(&log_path);
         if let Ok(mut f) = File::create(&log_path) {
             let _ = writeln!(f, "{} {}", exe.display(), argv.join(" "));
         }
@@ -972,6 +1149,7 @@ pub struct CaptureController {
     /// Screenshot worker threads still running. They report through `events`, which has no
     /// wake-up fd, so the daemon loop must keep a finite poll timeout until they are done.
     shots_inflight: Arc<AtomicUsize>,
+    last_disk_check: Option<Instant>,
 }
 
 impl CaptureController {
@@ -993,7 +1171,33 @@ impl CaptureController {
             seq: 0,
             events: Arc::new(Mutex::new(VecDeque::new())),
             shots_inflight: Arc::new(AtomicUsize::new(0)),
+            last_disk_check: None,
         }
+    }
+
+    /// Immediately tear down active recording, instant replay buffer, and `MicLoopback`
+    /// when the session locks so no audio/video capture continues behind the lock screen.
+    pub fn stop_all_on_lock(&mut self, cfg: &OverlaySettings) -> bool {
+        let was_active =
+            self.recording || self.replay_on || self.backend.is_some() || !self.pending.is_empty();
+        if !was_active {
+            return false;
+        }
+        if self.recording {
+            let _ = self.stop_record(cfg);
+        }
+        self.recording = false;
+        self.replay_on = false;
+        self.stop_when_idle = false;
+        self.rec_start_mono = None;
+        self.rec_start_wall = 0.0;
+        self.capture_start_mono = None;
+        self.pending.clear();
+        // Dropping `self.backend` immediately terminates GSR/ffmpeg AND drops `MicLoopback` (`pw-loopback`).
+        self.backend = None;
+        self.seq += 1;
+        self.write_state(cfg);
+        true
     }
 
     pub fn is_busy(&self) -> bool {
@@ -1133,10 +1337,14 @@ impl CaptureController {
             return false;
         }
         match self.backend {
-            Some(ActiveBackend::Gsr(ref g)) => g
-                .replay
-                .as_ref()
-                .is_some_and(|r| r.differs_for_capture(&cfg.replay)),
+            Some(ActiveBackend::Gsr(ref g)) => {
+                if cfg.replay_mic == "never" && g.mic_open {
+                    return true;
+                }
+                g.replay
+                    .as_ref()
+                    .is_some_and(|r| r.differs_for_capture(&cfg.replay))
+            }
             _ => false,
         }
     }
@@ -1169,11 +1377,12 @@ impl CaptureController {
         display: &str,
         scr: (i32, i32, u32, u32),
         game: &str,
+        fullscreen_active: bool,
     ) -> Result<(bool, Value), String> {
         if self.recording {
             self.stop_record(cfg)
         } else {
-            self.start_record(cfg, display, scr, game)
+            self.start_record(cfg, display, scr, game, fullscreen_active)
         }
     }
 
@@ -1183,6 +1392,7 @@ impl CaptureController {
         display: &str,
         scr: (i32, i32, u32, u32),
         game: &str,
+        fullscreen_active: bool,
     ) -> Result<(bool, Value), String> {
         if self.recording {
             return Ok((
@@ -1194,6 +1404,9 @@ impl CaptureController {
                 }),
             ));
         }
+        check_desktop_capture_allowed(cfg, fullscreen_active)?;
+        let clips_root = settings::clips_root(cfg);
+        check_free_space(&clips_root, cfg)?;
         let game_name = if game.is_empty() { "Desktop" } else { game };
         let out_path = Self::clip_path(cfg, game_name, "recording");
         if let Some(parent) = out_path.parent() {
@@ -1304,6 +1517,12 @@ impl CaptureController {
                 self.backend = None;
                 self.capture_start_mono = None;
                 if saved.is_file() {
+                    let _ = prune_clips_dir(
+                        &settings::clips_root(cfg),
+                        cfg.max_disk_gb,
+                        cfg.cleanup_days,
+                        Some(&saved),
+                    );
                     let s = saved.to_string_lossy().into_owned();
                     settings::remember_last_clip(&s);
                     self.last_saved = Some(s);
@@ -1330,6 +1549,7 @@ impl CaptureController {
         cfg: &OverlaySettings,
         display: &str,
         scr: (i32, i32, u32, u32),
+        fullscreen_active: bool,
     ) -> Result<(bool, Value), String> {
         if self.replay_on {
             self.replay_on = false;
@@ -1345,6 +1565,8 @@ impl CaptureController {
             self.write_state(cfg);
             Ok((false, json!({"replay": false})))
         } else {
+            check_desktop_capture_allowed(cfg, fullscreen_active)?;
+            check_free_space(&cfg.replay.dir_path(), cfg)?;
             self.ensure_replay_buffer(cfg, display, (scr.2, scr.3))?;
             self.replay_on = true;
             self.last_error = None;
@@ -1371,6 +1593,7 @@ impl CaptureController {
         if !self.replay_on {
             return Err(i18n::tr("Instant Replay is off").to_string());
         }
+        check_free_space(&cfg.replay.dir_path(), cfg)?;
         if self.pending.iter().any(|p| p.kind == "replay") {
             return Err(i18n::tr("The last replay is still being saved").to_string());
         }
@@ -1564,6 +1787,17 @@ impl CaptureController {
             };
             match Self::move_clip(&src, &dst) {
                 Ok(final_path) => {
+                    let prune_root = if kind == "replay" {
+                        cfg.replay.dir_path()
+                    } else {
+                        settings::clips_root(cfg)
+                    };
+                    let _ = prune_clips_dir(
+                        &prune_root,
+                        cfg.max_disk_gb,
+                        cfg.cleanup_days,
+                        Some(&final_path),
+                    );
                     let path_str = final_path.to_string_lossy().into_owned();
                     settings::remember_last_clip(&path_str);
                     self.last_saved = Some(path_str.clone());
@@ -1598,9 +1832,45 @@ impl CaptureController {
         }
     }
 
-    /// Periodic non-blocking tick: reaps saved files, checks backend health, returns UI events.
+    /// Periodic non-blocking tick: reaps saved files, enforces disk space guards, checks backend health, returns UI events.
     pub fn tick(&mut self, cfg: &OverlaySettings) -> Vec<CaptureEvent> {
         self.drain_backend_files(cfg);
+
+        // Enforce real `statvfs` free-space guard every ~2s while recording/replaying and cap capture.log.
+        if self.recording || self.replay_on {
+            let due = self
+                .last_disk_check
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+            if due {
+                self.last_disk_check = Some(Instant::now());
+                rotate_capture_log_if_needed(&settings::state_dir().join("capture.log"));
+                let check_dir = if self.recording {
+                    settings::clips_root(cfg)
+                } else {
+                    cfg.replay.dir_path()
+                };
+                if let Err(low_msg) = check_free_space(&check_dir, cfg) {
+                    if self.recording {
+                        let _ = self.stop_record(cfg);
+                    }
+                    self.replay_on = false;
+                    if self.pending.is_empty() {
+                        self.backend = None;
+                        self.capture_start_mono = None;
+                    } else {
+                        self.stop_when_idle = true;
+                    }
+                    self.last_error = Some(low_msg.clone());
+                    if let Ok(mut q) = self.events.lock() {
+                        q.push_back(CaptureEvent::Error {
+                            title: i18n::tr("Low disk space").to_string(),
+                            message: low_msg,
+                        });
+                    }
+                    self.write_state(cfg);
+                }
+            }
+        }
 
         // A save that never arrived is an error, not a silent no-op
         let before = self.pending.len();
@@ -1882,5 +2152,72 @@ mod tests {
         assert!(ctl.is_busy(), "a queued event must still wake the loop");
         ctl.events.lock().unwrap().clear();
         assert!(!ctl.has_async_work());
+    }
+
+    #[test]
+    fn test_privacy_toggles_replay_mic_never_and_desktop_capture_false() {
+        let mut cfg = OverlaySettings::from_path(Path::new("/nonexistent/settings.json"));
+        cfg.mic = true;
+        cfg.replay_mic = "never".to_string();
+        assert!(!should_enable_mic(&cfg, true), "replay_mic=never must disable mic for replay");
+        assert!(should_enable_mic(&cfg, false), "direct recording still allows mic");
+        cfg.replay_mic = "always".to_string();
+        assert!(should_enable_mic(&cfg, true));
+        cfg.mic = false;
+        assert!(!should_enable_mic(&cfg, true));
+
+        cfg.desktop_capture = false;
+        assert!(check_desktop_capture_allowed(&cfg, false).is_err());
+        assert!(check_desktop_capture_allowed(&cfg, true).is_ok());
+        cfg.desktop_capture = true;
+        assert!(check_desktop_capture_allowed(&cfg, false).is_ok());
+
+        // Controller enforces desktop_capture=false on start_record and toggle_replay.
+        let mut ctl = CaptureController::new();
+        cfg.desktop_capture = false;
+        assert!(ctl.start_record(&cfg, ":99", (0, 0, 1920, 1080), "Desktop", false).is_err());
+        assert!(ctl.toggle_replay(&cfg, ":99", (0, 0, 1920, 1080), false).is_err());
+    }
+
+    #[test]
+    fn test_disk_space_guard_pruning_and_log_rotation() {
+        let mut cfg = OverlaySettings::from_path(Path::new("/nonexistent/settings.json"));
+        cfg.min_free_gb = 0;
+        assert_eq!(min_free_threshold_bytes(&cfg), ONE_GIB, "floor is always >= 1 GiB");
+        cfg.min_free_gb = 5;
+        assert_eq!(min_free_threshold_bytes(&cfg), 5 * ONE_GIB);
+        // Impossible free-space requirement fails cleanly via real statvfs.
+        assert!(check_free_space_bytes(Path::new("/tmp"), u64::MAX).is_err());
+        assert!(check_free_space_bytes(Path::new("/tmp"), 1).is_ok());
+
+        // Log rotation caps capture.log <= 4 MiB.
+        let tmp = env::temp_dir().join(format!("nfua-cap-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let log = tmp.join("capture.log");
+        fs::write(&log, vec![b'x'; (MAX_CAPTURE_LOG_BYTES as usize) + 128]).unwrap();
+        rotate_capture_log_if_needed(&log);
+        assert_eq!(fs::metadata(&log).unwrap().len(), 0);
+        assert!(tmp.join("capture.log.1").is_file());
+
+        // Pruning enforces cleanup_days and protects keep_path.
+        let clips = tmp.join("clips");
+        fs::create_dir_all(&clips).unwrap();
+        let kept = clips.join("keep.mkv");
+        let old = clips.join("old.mkv");
+        fs::write(&kept, b"abcd").unwrap();
+        fs::write(&old, b"efgh").unwrap();
+        // Set old.mkv mtime far in the past using utimensat (epoch + 100s).
+        let c_old = std::ffi::CString::new(old.as_os_str().as_encoded_bytes()).unwrap();
+        let ts = [
+            libc::timespec { tv_sec: 100, tv_nsec: 0 },
+            libc::timespec { tv_sec: 100, tv_nsec: 0 },
+        ];
+        unsafe { libc::utimensat(libc::AT_FDCWD, c_old.as_ptr(), ts.as_ptr(), 0) };
+        let removed = prune_clips_dir(&clips, 0, 1, Some(&kept));
+        assert_eq!(removed, 1);
+        assert!(kept.is_file());
+        assert!(!old.exists());
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

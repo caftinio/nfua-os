@@ -53,16 +53,16 @@ pub struct AutomationConfig {
     pub label: String,
 }
 
-/// Built-in automation marker prefixes that can never be removed or replaced.
-const BUILTIN_AUTOMATION_PREFIXES: &[&str] = &[
-    "CLAUDE",
-    "ANTIGRAVITY",
-    "AGY_",
-    "CODEX",
-    "ANTHROPIC_",
-    "GEMINI_CLI",
-    "NFUA_AUTOMATION",
-];
+/// Built-in plain automation marker prefixes that can never be removed or replaced. The
+/// agent-session, vendor-credential and tool-family prefixes are built in too, matched by hash
+/// (see [`is_builtin_marker`]).
+const BUILTIN_AUTOMATION_PREFIXES: &[&str] = &["NFUA_AUTOMATION"];
+
+/// Built-in hashed marker prefixes (`agent_gate`), by name alone.
+fn is_builtin_marker(key: &str) -> bool {
+    nfua_common_rs::agent_gate::is_secret_env_key(key.as_bytes())
+        || nfua_common_rs::agent_gate::is_family_env_key(key.as_bytes())
+}
 
 /// Load automation marker prefixes & label from built-in defaults, `/usr/share/nfua/automation.txt`,
 /// `<projects>/nfua-common/nfua_common/data/automation.txt`, and optional `$NFUA_AUTOMATION_FILE`
@@ -116,7 +116,7 @@ pub fn load_automation_config(projects_dir: Option<&Path>) -> AutomationConfig {
 }
 
 pub fn is_marker_key(key: &str, cfg: &AutomationConfig) -> bool {
-    if key == "NFUA_AUTOMATION" {
+    if key == "NFUA_AUTOMATION" || key == nfua_common_rs::agent_gate::READONLY_VAR || is_builtin_marker(key) {
         return true;
     }
     cfg.prefixes.iter().any(|p| key.starts_with(p.as_str()))
@@ -124,10 +124,10 @@ pub fn is_marker_key(key: &str, cfg: &AutomationConfig) -> bool {
 
 pub fn in_current_environ(cfg: &AutomationConfig) -> bool {
     env::vars().any(|(k, v)| {
-        if k == "NFUA_AUTOMATION" {
+        if k == "NFUA_AUTOMATION" || k == nfua_common_rs::agent_gate::READONLY_VAR {
             !v.is_empty() && v != "0"
         } else {
-            cfg.prefixes.iter().any(|p| k.starts_with(p.as_str()))
+            is_builtin_marker(&k) || cfg.prefixes.iter().any(|p| k.starts_with(p.as_str()))
         }
     })
 }
@@ -142,11 +142,11 @@ fn raw_environ_has_marker(raw: &[u8], cfg: &AutomationConfig) -> bool {
         };
         let key = String::from_utf8_lossy(&entry[..eq]);
         let val = &entry[eq + 1..];
-        if key == "NFUA_AUTOMATION" {
+        if key == "NFUA_AUTOMATION" || key == nfua_common_rs::agent_gate::READONLY_VAR {
             if !val.is_empty() && val != b"0" {
                 return true;
             }
-        } else if cfg.prefixes.iter().any(|p| key.starts_with(p.as_str())) {
+        } else if is_builtin_marker(&key) || cfg.prefixes.iter().any(|p| key.starts_with(p.as_str())) {
             return true;
         }
     }
@@ -504,10 +504,14 @@ mod tests {
             Some(v) => env::set_var("NFUA_AUTOMATION_FILE", v),
             None => env::remove_var("NFUA_AUTOMATION_FILE"),
         }
-        assert!(cfg.prefixes.iter().any(|p| p == "CLAUDE"));
-        assert!(cfg.prefixes.iter().any(|p| p == "ANTIGRAVITY"));
-        assert!(cfg.prefixes.iter().any(|p| p == "AGY_"));
+        // The built-in markers stay with an extending list (real prefixes, matched by hash).
+        for key in ["CLAUDECODE", "ANTIGRAVITY", "ANTIGRAVITY_AGENT", "AGY_X", "CODEX_HOME", "ANTHROPIC_API_KEY", "GEMINI_CLI"] {
+            assert!(is_marker_key(key, &cfg), "{key}");
+        }
+        assert!(is_marker_key("NFUA_AUTOMATION_FILE", &cfg));
+        assert!(!is_marker_key("PATH", &cfg));
         assert!(cfg.prefixes.iter().any(|p| p == "CUSTOM_BOT_"));
+        assert!(is_marker_key("CUSTOM_BOT_X", &cfg));
         assert!(!validate_standin_bus_addr("unix:path=/run/dbus/system_bus_socket"));
         assert!(!validate_standin_bus_addr("unix:path=/tmp/nonexistent-bus"));
         let _ = fs::remove_dir_all(&tmp);

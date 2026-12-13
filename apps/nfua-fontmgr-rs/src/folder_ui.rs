@@ -20,6 +20,7 @@ use nfua_common_rs::shm_surface::{
     ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_LEFT, XK_RETURN, XK_RIGHT, XK_UP,
 };
 use nfua_common_rs::text::{FontRole, TextEngine};
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::window_geom::{self, ZeroFlickerWindow};
 use nfua_common_rs::xcursor::CursorKind;
 use serde_json::{json, Value};
@@ -221,6 +222,8 @@ struct FolderLayout {
 pub struct FontsFolderWin {
     pub win: ZeroFlickerWindow,
     pub surf: ShmSurface,
+    pub scale: f32,
+    pub win_scale: WindowScale,
     pub width: u32,
     pub height: u32,
     pub active: bool,
@@ -287,11 +290,14 @@ impl FontsFolderWin {
         )?;
         window_geom::set_window_title(conn, win.window, i18n::tr("Fonts"));
         window_geom::set_wm_class(conn, win.window, "nfua-fontmgr", "nfua-fontmgr");
+        let win_scale = WindowScale::attach(conn, win.root, win.window, scale);
 
         let surf = ShmSurface::new(conn);
         let mut folder = Self {
             win,
             surf,
+            scale,
+            win_scale,
             width: w,
             height: h,
             active: true,
@@ -773,7 +779,9 @@ impl FontsFolderWin {
                 .cloned();
             if let Some(fam_name) = matched {
                 if parts.len() == 1
-                    || matches!(parts.get(parts.len() - 2).copied(), Some("fonts" | "шрифти"))
+                    || parts.get(parts.len() - 2).copied().is_some_and(|p| {
+                        matches!(p, "fonts" | "шрифти") || p == i18n::tr("Fonts").to_lowercase()
+                    })
                 {
                     self.navigate_to(conn, Some(fam_name));
                     return None;
@@ -781,11 +789,11 @@ impl FontsFolderWin {
             }
         }
 
-        let err_msg = if i18n::current_locale() == "uk" {
-            format!("Не вдається знайти «{raw}». Перевірте написання та повторіть спробу.")
-        } else {
-            format!("Can't find '{raw}'. Check the spelling and try again.")
-        };
+        let err_msg = tr_tpl(
+            "Can't find '{0}'. Check the spelling and try again.",
+            "Не вдається знайти «{0}». Перевірте написання та повторіть спробу.",
+        )
+        .replace("{0}", &raw);
         self.show_info_dialog(
             conn,
             screen_num,
@@ -1972,11 +1980,7 @@ impl FontsFolderWin {
                 }
             } else {
                 let kn = fontdb::kind_name(&sf.file);
-                if i18n::current_locale() == "uk" {
-                    format!("Шрифт {kn}")
-                } else {
-                    format!("{kn} font")
-                }
+                tr_tpl("{0} font", "Шрифт {0}").replace("{0}", kn)
             };
             let name_col_w = text_eng
                 .measure_width(&dname_str, 15.0, scale, FontRole::UiRegular)
@@ -2019,16 +2023,8 @@ impl FontsFolderWin {
             } else {
                 i18n::tr("System and your fonts")
             };
-            let show_hide_key = if i18n::current_locale() == "uk" {
-                "Показ/прихов.:"
-            } else {
-                "Show/hide:"
-            };
-            let designer_key = if i18n::current_locale() == "uk" {
-                "Розробник/студія:"
-            } else {
-                "Designer/foundry:"
-            };
+            let show_hide_key = tr_tpl("Show/hide:", "Показ/прихов.:");
+            let designer_key = tr_tpl("Designer/foundry:", "Розробник/студія:");
             let fields = [
                 (i18n::tr("Font style:"), cols[1].as_str()),
                 (show_hide_key, cols[2].as_str()),
@@ -3028,18 +3024,13 @@ impl FontsFolderWin {
             .collect();
         let pk = fontdb::owners(&sys_paths);
         let mut lines = Vec::new();
-        let is_uk = i18n::current_locale() == "uk";
         for x in e.faces() {
             let where_s = if x.user {
                 i18n::tr("your font").to_string()
             } else if let Some(Some(pkg)) = pk.get(&x.file) {
-                if is_uk {
-                    format!("пакунок {pkg}")
-                } else {
-                    format!("package {pkg}")
-                }
+                tr_tpl("package {0}", "пакунок {0}").replace("{0}", pkg)
             } else {
-                "system".to_string()
+                tr_tpl("system", "системний").to_string()
             };
             lines.push(format!("{}: {} ({})", x.style, x.file, where_s));
         }
@@ -3049,11 +3040,7 @@ impl FontsFolderWin {
             sf.version_text()
         };
         let heading = format!("{}\n{}", e.name(), ver);
-        let dlg_title = if is_uk {
-            format!("{} — {}", e.name(), i18n::tr("Properties"))
-        } else {
-            format!("{} Properties", e.name())
-        };
+        let dlg_title = tr_tpl("{0} Properties", "{0} — Властивості").replace("{0}", &e.name());
         self.show_info_dialog(
             conn,
             screen_num,
@@ -3087,7 +3074,6 @@ impl FontsFolderWin {
         let user_f: Vec<&Face> = all_f.iter().filter(|f| f.user).collect();
         let sys_f: Vec<&Face> = all_f.iter().filter(|f| !f.user).collect();
 
-        let is_uk = i18n::current_locale() == "uk";
         if user_f.is_empty() {
             let sys_paths: Vec<String> = sys_f.iter().map(|f| f.file.clone()).collect();
             let pk = fontdb::owners(&sys_paths);
@@ -3102,24 +3088,18 @@ impl FontsFolderWin {
             more.sort();
             more.dedup();
             if !more.is_empty() {
-                if is_uk {
-                    reason.push_str(&format!(
-                        " Інші пакунки в цьому виборі: {}.",
-                        more.join(", ")
-                    ));
-                } else {
-                    reason.push_str(&format!(
-                        " Other packages in this selection: {}.",
-                        more.join(", ")
-                    ));
-                }
+                reason.push(' ');
+                reason.push_str(
+                    &tr_tpl(
+                        "Other packages in this selection: {0}.",
+                        "Інші пакунки в цьому виборі: {0}.",
+                    )
+                    .replace("{0}", &more.join(", ")),
+                );
             }
             let head = if entries.len() == 1 {
-                if is_uk {
-                    format!("{} не можна видалити.", entries[0].name())
-                } else {
-                    format!("{} cannot be deleted.", entries[0].name())
-                }
+                tr_tpl("{0} cannot be deleted.", "{0} не можна видалити.")
+                    .replace("{0}", &entries[0].name())
             } else {
                 i18n::tr("These fonts cannot be deleted.").to_string()
             };
@@ -3143,42 +3123,34 @@ impl FontsFolderWin {
             }
         }
         let q = if entries.len() == 1 {
-            if is_uk {
-                format!(
-                    "Ви справді хочете перемістити «{}» до Кошика?",
-                    entries[0].name()
-                )
-            } else {
-                format!(
-                    "Are you sure you want to move \u{201c}{}\u{201d} to the Recycle Bin?",
-                    entries[0].name()
-                )
-            }
-        } else if is_uk {
-            format!(
-                "Ви справді хочете перемістити вибрані елементи ({}) до Кошика?",
-                entries.len()
+            tr_tpl(
+                "Are you sure you want to move \u{201c}{0}\u{201d} to the Recycle Bin?",
+                "Ви справді хочете перемістити «{0}» до Кошика?",
             )
+            .replace("{0}", &entries[0].name())
         } else {
-            format!(
-                "Are you sure you want to move these {} items to the Recycle Bin?",
-                entries.len()
+            tr_tpl(
+                "Are you sure you want to move these {0} items to the Recycle Bin?",
+                "Ви справді хочете перемістити вибрані елементи ({0}) до Кошика?",
             )
+            .replace("{0}", &entries.len().to_string())
         };
         let mut details = Vec::new();
         if !sys_f.is_empty() {
-            if is_uk {
-                details.push(format!(
-                    "Видаляються лише ваші власні копії (файлів: {}). Системні копії залишаться: вони доступні лише для читання.",
-                    files.len()
-                ));
+            let msg = if files.len() == 1 {
+                tr_tpl(
+                    "Only your own copies are deleted (1 file). The system copies stay: they are read-only here.",
+                    "Видаляються лише ваші власні копії (файлів: 1). Системні копії залишаться: вони доступні лише для читання.",
+                )
+                .to_string()
             } else {
-                details.push(format!(
-                    "Only your own copies are deleted ({} file{}). The system copies stay: they are read-only here.",
-                    files.len(),
-                    if files.len() == 1 { "" } else { "s" }
-                ));
-            }
+                tr_tpl(
+                    "Only your own copies are deleted ({0} files). The system copies stay: they are read-only here.",
+                    "Видаляються лише ваші власні копії (файлів: {0}). Системні копії залишаться: вони доступні лише для читання.",
+                )
+                .replace("{0}", &files.len().to_string())
+            };
+            details.push(msg);
         }
         let user_keys: HashSet<(String, i32)> = user_f.iter().map(|f| f.key()).collect();
         let file_reals: HashSet<PathBuf> = files
@@ -3197,23 +3169,21 @@ impl FontsFolderWin {
         if !shared.is_empty() {
             let shown = shared.iter().take(8).cloned().collect::<Vec<_>>().join(", ");
             let extra = if shared.len() > 8 {
-                if is_uk {
-                    format!(" (ще +{})", shared.len() - 8)
-                } else {
-                    format!(" (+{} more)", shared.len() - 8)
-                }
+                format!(
+                    " {}",
+                    tr_tpl("(+{0} more)", "(ще +{0})")
+                        .replace("{0}", &(shared.len() - 8).to_string())
+                )
             } else {
                 String::new()
             };
-            if is_uk {
-                details.push(format!(
-                    "Видалення цього файлу колекції шрифтів також вилучить інші накреслення в ньому: {shown}{extra}."
-                ));
-            } else {
-                details.push(format!(
-                    "Deleting this font collection file will also remove other faces inside it: {shown}{extra}."
-                ));
-            }
+            details.push(
+                tr_tpl(
+                    "Deleting this font collection file will also remove other faces inside it: {0}.",
+                    "Видалення цього файлу колекції шрифтів також вилучить інші накреслення в ньому: {0}.",
+                )
+                .replace("{0}", &format!("{shown}{extra}")),
+            );
         }
 
         let win_id = self.win.window;
@@ -3279,13 +3249,10 @@ impl FontsFolderWin {
         }
         let entries: Vec<Entry> = sel.iter().map(|&i| self.entries[i].clone()).collect();
         let names: Vec<String> = entries.iter().map(Entry::name).collect();
-        let is_uk = i18n::current_locale() == "uk";
         let names_text = if entries.len() == 1 {
             format!("\u{201c}{}\u{201d}", entries[0].name())
-        } else if is_uk {
-            format!("ці шрифти ({})", entries.len())
         } else {
-            format!("these {} fonts", entries.len())
+            tr_tpl("these {0} fonts", "ці шрифти ({0})").replace("{0}", &entries.len().to_string())
         };
         let mut files: Vec<String> = Vec::new();
         for e in &entries {
@@ -3310,13 +3277,11 @@ impl FontsFolderWin {
                 );
                 return;
             }
-            self.notice = if is_uk {
-                format!("Знову показується: запущені відтепер програми можуть використовувати {names_text}.")
-            } else {
-                format!(
-                    "Shown again: programs started from now on can use {names_text}."
-                )
-            };
+            self.notice = tr_tpl(
+                "Shown again: programs started from now on can use {0}.",
+                "Знову показується: запущені відтепер програми можуть використовувати {0}.",
+            )
+            .replace("{0}", &names_text);
         } else {
             let shell_fams = appconf::shell_families();
             let ui_hit = entries.iter().find(|e| {
@@ -3332,17 +3297,11 @@ impl FontsFolderWin {
                 let mut repaint = || {
                     let _ = surf_ref.present(conn, win_id, win_gc, win_depth);
                 };
-                let body = if is_uk {
-                    format!(
-                        "{} використовується власними вікнами оболонки. Якщо його приховати, запущені з цього моменту програми використовуватимуть інший шрифт. Усе одно приховати?",
-                        hit.name()
-                    )
-                } else {
-                    format!(
-                        "{} is used by the shell's own windows. Hidden, programs started from now on show another font in its place. Hide it anyway?",
-                        hit.name()
-                    )
-                };
+                let body = tr_tpl(
+                    "{0} is used by the shell's own windows. Hidden, programs started from now on show another font in its place. Hide it anyway?",
+                    "{0} використовується власними вікнами оболонки. Якщо його приховати, запущені з цього моменту програми використовуватимуть інший шрифт. Усе одно приховати?",
+                )
+                .replace("{0}", &hit.name());
                 let ok = dialogs::show_confirm_dialog(
                     conn,
                     screen_num,
@@ -3377,15 +3336,11 @@ impl FontsFolderWin {
                 );
                 return;
             }
-            self.notice = if is_uk {
-                format!(
-                    "Приховано: запущені відтепер програми не пропонуватимуть {names_text}. Шрифт залишається у списку блідим; виберіть його й натисніть «Показати», щоб повернути."
-                )
-            } else {
-                format!(
-                    "Hidden: programs started from now on do not offer {names_text}. It stays listed here, faded; select it and press Show to bring it back."
-                )
-            };
+            self.notice = tr_tpl(
+                "Hidden: programs started from now on do not offer {0}. It stays listed here, faded; select it and press Show to bring it back.",
+                "Приховано: запущені відтепер програми не пропонуватимуть {0}. Шрифт залишається у списку блідим; виберіть його й натисніть «Показати», щоб повернути.",
+            )
+            .replace("{0}", &names_text);
         }
         self.load(conn, Some(faces_r));
         self.select_names(&names);
@@ -3438,25 +3393,17 @@ impl FontsFolderWin {
         let mut repaint = || {
             let _ = surf_ref.present(conn, win_id, win_gc, win_depth);
         };
-        let is_uk = i18n::current_locale() == "uk";
-
         for pl in &mut plans {
             if !pl.valid() || matches!(pl.conflict, None | Some(Conflict::SelfFile)) {
                 continue;
             }
             match pl.conflict {
                 Some(Conflict::User) => {
-                    let body = if is_uk {
-                        format!(
-                            "Шрифт «{}» уже встановлено. Замінити його?\n\nВашу копію з власної теки шрифтів буде переміщено до Кошика.",
-                            pl.name
-                        )
-                    } else {
-                        format!(
-                            "The font \u{201c}{}\u{201d} is already installed. Do you want to replace it?\n\nYour copy in your own font folder is moved to the Recycle Bin.",
-                            pl.name
-                        )
-                    };
+                    let body = tr_tpl(
+                        "The font \u{201c}{0}\u{201d} is already installed. Do you want to replace it?\n\nYour copy in your own font folder is moved to the Recycle Bin.",
+                        "Шрифт «{0}» уже встановлено. Замінити його?\n\nВашу копію з власної теки шрифтів буде переміщено до Кошика.",
+                    )
+                    .replace("{0}", &pl.name);
                     let ok = dialogs::show_confirm_dialog(
                         conn,
                         screen_num,
@@ -3488,29 +3435,19 @@ impl FontsFolderWin {
                         .collect();
                     pnames.sort();
                     pnames.dedup();
-                    let body = if is_uk {
-                        let where_s = if pnames.is_empty() {
-                            "як системний шрифт".to_string()
-                        } else {
-                            format!("як системний шрифт із пакунка «{}»", pnames.join(", "))
-                        };
-                        format!(
-                            "Шрифт «{}» уже встановлено {where_s}. Установити також власну копію?\n\nСистемні шрифти не замінюються; програми можуть використовувати будь-яку копію.",
-                            pl.name
+                    let body = if pnames.is_empty() {
+                        tr_tpl(
+                            "The font \u{201c}{0}\u{201d} is already installed as a system font. Do you want to install your own copy as well?\n\nSystem fonts are not replaced; programs may use either copy.",
+                            "Шрифт «{0}» уже встановлено як системний шрифт. Установити також власну копію?\n\nСистемні шрифти не замінюються; програми можуть використовувати будь-яку копію.",
                         )
+                        .replace("{0}", &pl.name)
                     } else {
-                        let where_s = if pnames.is_empty() {
-                            "a system font".to_string()
-                        } else {
-                            format!(
-                                "a system font from the package \u{201c}{}\u{201d}",
-                                pnames.join(", ")
-                            )
-                        };
-                        format!(
-                            "The font \u{201c}{}\u{201d} is already installed as {where_s}. Do you want to install your own copy as well?\n\nSystem fonts are not replaced; programs may use either copy.",
-                            pl.name
+                        tr_tpl(
+                            "The font \u{201c}{0}\u{201d} is already installed as a system font from the package \u{201c}{1}\u{201d}. Do you want to install your own copy as well?\n\nSystem fonts are not replaced; programs may use either copy.",
+                            "Шрифт «{0}» уже встановлено як системний шрифт із пакунка «{1}». Установити також власну копію?\n\nСистемні шрифти не замінюються; програми можуть використовувати будь-яку копію.",
                         )
+                        .replace("{0}", &pl.name)
+                        .replace("{1}", &pnames.join(", "))
                     };
                     let ok = dialogs::show_confirm_dialog(
                         conn,
@@ -3582,23 +3519,24 @@ impl FontsFolderWin {
             let mut label_parts: Vec<String> =
                 done.iter().take(4).map(|pl| pl.name.clone()).collect();
             if done.len() > 4 {
-                if is_uk {
-                    label_parts.push(format!("і ще {}", done.len() - 4));
-                } else {
-                    label_parts.push(format!("and {} more", done.len() - 4));
-                }
+                label_parts.push(
+                    tr_tpl("and {0} more", "і ще {0}")
+                        .replace("{0}", &(done.len() - 4).to_string()),
+                );
             }
-            self.notice = if is_uk {
-                format!(
-                    "Установлено: {}. Запущені відтепер програми зможуть їх використовувати.",
-                    label_parts.join(", ")
+            let joined = label_parts.join(", ");
+            self.notice = if done.len() == 1 {
+                tr_tpl(
+                    "Installed: {0}. Programs started from now on can use it.",
+                    "Установлено: {0}. Запущені відтепер програми зможуть їх використовувати.",
                 )
+                .replace("{0}", &joined)
             } else {
-                format!(
-                    "Installed: {}. Programs started from now on can use {}.",
-                    label_parts.join(", "),
-                    if done.len() == 1 { "it" } else { "them" }
+                tr_tpl(
+                    "Installed: {0}. Programs started from now on can use them.",
+                    "Установлено: {0}. Запущені відтепер програми зможуть їх використовувати.",
                 )
+                .replace("{0}", &joined)
             };
         }
         if let Some(first_bad) = bad.first() {
@@ -3642,31 +3580,33 @@ impl FontsFolderWin {
     ) {
         let n = fontdb::hidden_files().len();
         let sm = nfua_common_rs::theme::font_smoothing().as_str();
-        let is_uk = i18n::current_locale() == "uk";
-        let heading = if is_uk {
-            format!(
-                "Прихованих шрифтів (файлів): {n}. Відновлення типових параметрів знову покаже всі приховані шрифти."
+        let heading = if n == 1 {
+            tr_tpl(
+                "Hidden fonts: 1 file. Restore default font settings shows every hidden font again.",
+                "Прихованих шрифтів (файлів): 1. Відновлення типових параметрів знову покаже всі приховані шрифти.",
             )
+            .to_string()
         } else {
-            format!(
-                "Hidden fonts: {n} file{}. Restore default font settings shows every hidden font again.",
-                if n == 1 { "" } else { "s" }
+            tr_tpl(
+                "Hidden fonts: {0} files. Restore default font settings shows every hidden font again.",
+                "Прихованих шрифтів (файлів): {0}. Відновлення типових параметрів знову покаже всі приховані шрифти.",
             )
+            .replace("{0}", &n.to_string())
         };
-        let body = if is_uk {
-            let sm_disp = if sm == "smooth" { "увімкнено" } else { "вимкнено" };
-            format!(
-                "Згладжування шрифтів: {sm_disp}.\nВаші шрифти встановлюються до {}; приховані шрифти перелічені в {}.",
-                fontdb::user_font_dir().display(),
-                fontdb::hidden_file().display()
-            )
+        let sm_disp = if i18n::current_locale() == "en" {
+            sm
+        } else if sm == "smooth" {
+            tr_tpl("on", "увімкнено")
         } else {
-            format!(
-                "Font smoothing: {sm}.\nYour fonts are installed to {}; hidden fonts are listed in {}.",
-                fontdb::user_font_dir().display(),
-                fontdb::hidden_file().display()
-            )
+            tr_tpl("off", "вимкнено")
         };
+        let body = tr_tpl(
+            "Font smoothing: {0}.\nYour fonts are installed to {1}; hidden fonts are listed in {2}.",
+            "Згладжування шрифтів: {0}.\nВаші шрифти встановлюються до {1}; приховані шрифти перелічені в {2}.",
+        )
+        .replace("{0}", sm_disp)
+        .replace("{1}", &fontdb::user_font_dir().display().to_string())
+        .replace("{2}", &fontdb::hidden_file().display().to_string());
         let win_id = self.win.window;
         let win_gc = self.win.gc;
         let win_depth = self.win.depth;
@@ -3713,19 +3653,15 @@ impl FontsFolderWin {
     ) {
         let title = i18n::tr("Adjust text smoothing");
         let on = nfua_common_rs::theme::font_smoothing().is_smooth();
-        let is_uk = i18n::current_locale() == "uk";
-        let target_word = if on { "off" } else { "on" };
-        let body = if is_uk {
-            let now_w = if on { "увімкнено" } else { "вимкнено" };
-            let target_w = if on { "Вимкнути" } else { "Увімкнути" };
-            format!(
-                "Згладжування країв екранних шрифтів робить текст м'якшим (відтінки сірого). Без нього малюються чіткі пікселі.\n\nЗараз згладжування {now_w}. {target_w} його?"
+        let body = if on {
+            tr_tpl(
+                "Smooth edges of screen fonts makes text look softer (grey-scale smoothing). Off draws hard pixels.\n\nFont smoothing is on now. Switch it off?",
+                "Згладжування країв екранних шрифтів робить текст м'якшим (відтінки сірого). Без нього малюються чіткі пікселі.\n\nЗараз згладжування увімкнено. Вимкнути його?",
             )
         } else {
-            format!(
-                "Smooth edges of screen fonts makes text look softer (grey-scale smoothing). Off draws hard pixels.\n\nFont smoothing is {} now. Switch it {}?",
-                if on { "on" } else { "off" },
-                target_word
+            tr_tpl(
+                "Smooth edges of screen fonts makes text look softer (grey-scale smoothing). Off draws hard pixels.\n\nFont smoothing is off now. Switch it on?",
+                "Згладжування країв екранних шрифтів робить текст м'якшим (відтінки сірого). Без нього малюються чіткі пікселі.\n\nЗараз згладжування вимкнено. Увімкнути його?",
             )
         };
         let win_id = self.win.window;
@@ -3750,7 +3686,7 @@ impl FontsFolderWin {
             &ConfirmOpts {
                 title,
                 heading: i18n::tr("Smooth edges of screen fonts"),
-                body: &body,
+                body,
                 confirm_label: confirm_lbl,
                 cancel_label: i18n::tr("Cancel"),
                 danger: false,
@@ -3765,14 +3701,15 @@ impl FontsFolderWin {
                 text_eng.reload_smoothing();
                 faces_r.set_mode(text_eng.mode());
                 faces_r.clear_caches();
-                let msg = if is_uk {
-                    let state_w = if !on { "увімкнено" } else { "вимкнено" };
-                    format!(
-                        "Згладжування шрифтів тепер {state_w}. Скасувати: перемкніть тут, у Параметрах > Шрифти або в Параметрах швидкодії."
+                let msg = if !on {
+                    tr_tpl(
+                        "Font smoothing is now on. Undo: switch it back here, in Settings > Fonts, or in Performance Options.",
+                        "Згладжування шрифтів тепер увімкнено. Скасувати: перемкніть тут, у Параметрах > Шрифти або в Параметрах швидкодії.",
                     )
                 } else {
-                    format!(
-                        "Font smoothing is now {target_word}. Undo: switch it back here, in Settings > Fonts, or in Performance Options."
+                    tr_tpl(
+                        "Font smoothing is now off. Undo: switch it back here, in Settings > Fonts, or in Performance Options.",
+                        "Згладжування шрифтів тепер вимкнено. Скасувати: перемкніть тут, у Параметрах > Шрифти або в Параметрах швидкодії.",
                     )
                 };
                 self.show_info_dialog(
@@ -3782,15 +3719,21 @@ impl FontsFolderWin {
                     pal,
                     scale,
                     title,
-                    &msg,
+                    msg,
                     i18n::tr("Apps started from now on draw text this way; open apps follow when they restart."),
                 );
             }
             Err(why) => {
-                let err_h = if is_uk {
-                    "Не вдалося змінити згладжування шрифтів; нічого не змінено.".to_string()
+                let err_h = if on {
+                    tr_tpl(
+                        "Font smoothing could not be switched off; nothing was changed.",
+                        "Не вдалося змінити згладжування шрифтів; нічого не змінено.",
+                    )
                 } else {
-                    format!("Font smoothing could not be switched {target_word}; nothing was changed.")
+                    tr_tpl(
+                        "Font smoothing could not be switched on; nothing was changed.",
+                        "Не вдалося змінити згладжування шрифтів; нічого не змінено.",
+                    )
                 };
                 self.show_info_dialog(
                     conn,
@@ -3799,7 +3742,7 @@ impl FontsFolderWin {
                     pal,
                     scale,
                     title,
-                    &err_h,
+                    err_h,
                     why.trim(),
                 );
             }
@@ -3820,17 +3763,12 @@ impl FontsFolderWin {
         if appconf::launch_external(argv) {
             return;
         }
-        let msg = if i18n::current_locale() == "uk" {
-            format!(
-                "Не вдалося запустити «{what}»: команду {} не встановлено на цьому ПК.",
-                argv.first().copied().unwrap_or("")
-            )
-        } else {
-            format!(
-                "{what} could not be started: the command {} is not installed on this PC.",
-                argv.first().copied().unwrap_or("")
-            )
-        };
+        let msg = tr_tpl(
+            "{0} could not be started: the command {1} is not installed on this PC.",
+            "Не вдалося запустити «{0}»: команду {1} не встановлено на цьому ПК.",
+        )
+        .replace("{0}", what)
+        .replace("{1}", argv.first().copied().unwrap_or(""));
         self.show_info_dialog(
             conn,
             screen_num,
@@ -4083,6 +4021,7 @@ pub fn wrap_text(
 }
 
 /// Notice shown after fonts were moved to the Recycle Bin.
+#[allow(dead_code)]
 pub fn delete_notice(names: &[String]) -> String {
     match names {
         [one] => format!("Deleted: \u{201c}{one}\u{201d} is in the Recycle Bin; restore it from there to use it again."),
@@ -4093,16 +4032,28 @@ pub fn delete_notice(names: &[String]) -> String {
     }
 }
 
-fn delete_notice_ui(names: &[String]) -> String {
-    if i18n::current_locale() != "uk" {
-        return delete_notice(names);
+#[inline]
+fn tr_tpl(en: &'static str, uk_fallback: &'static str) -> &'static str {
+    let translated = i18n::tr(en);
+    if translated == en && i18n::current_locale() == "uk" {
+        uk_fallback
+    } else {
+        translated
     }
+}
+
+fn delete_notice_ui(names: &[String]) -> String {
     match names {
-        [one] => format!("Видалено: «{one}» переміщено до Кошика; відновіть звідти, щоб користуватися знову."),
-        many => format!(
-            "Видалено: шрифтів у Кошику: {}; відновіть звідти, щоб користуватися знову.",
-            many.len()
-        ),
+        [one] => tr_tpl(
+            "Deleted: \u{201c}{0}\u{201d} is in the Recycle Bin; restore it from there to use it again.",
+            "Видалено: «{0}» переміщено до Кошика; відновіть звідти, щоб користуватися знову.",
+        )
+        .replace("{0}", one),
+        many => tr_tpl(
+            "Deleted: {0} fonts are in the Recycle Bin; restore them from there to use them again.",
+            "Видалено: шрифтів у Кошику: {0}; відновіть звідти, щоб користуватися знову.",
+        )
+        .replace("{0}", &many.len().to_string()),
     }
 }
 
@@ -4121,8 +4072,10 @@ fn uk_plural(n: usize, one: &'static str, few: &'static str, many: &'static str)
 fn format_items_count_ui(n: usize) -> String {
     if i18n::current_locale() == "uk" {
         format!("{n} {}", uk_plural(n, "елемент", "елементи", "елементів"))
+    } else if n == 1 {
+        tr_tpl("1 item", "1 елемент").to_string()
     } else {
-        format!("{n} item{}", if n == 1 { "" } else { "s" })
+        tr_tpl("{0} items", "{0} елементів").replace("{0}", &n.to_string())
     }
 }
 
@@ -4132,16 +4085,20 @@ fn format_selected_count_ui(n: usize) -> String {
             "Вибрано {n} {}",
             uk_plural(n, "елемент", "елементи", "елементів")
         )
+    } else if n == 1 {
+        tr_tpl("1 item selected", "Вибрано 1 елемент").to_string()
     } else {
-        format!("{n} items selected")
+        tr_tpl("{0} items selected", "Вибрано {0} елементів").replace("{0}", &n.to_string())
     }
 }
 
 fn format_styles_count_ui(n: usize) -> String {
     if i18n::current_locale() == "uk" {
         format!("{n} {}", uk_plural(n, "стиль", "стилі", "стилів"))
+    } else if n == 1 {
+        tr_tpl("1 style", "1 стиль").to_string()
     } else {
-        format!("{n} styles")
+        tr_tpl("{0} styles", "{0} стилів").replace("{0}", &n.to_string())
     }
 }
 
@@ -4149,22 +4106,10 @@ fn col_title_ui(en: &'static str) -> &'static str {
     match en {
         "Name" => i18n::tr("Name"),
         "Font style" => i18n::tr("Font style"),
-        "Show/hide" => {
-            if i18n::current_locale() == "uk" {
-                "Показ/прихов."
-            } else {
-                "Show/hide"
-            }
-        }
+        "Show/hide" => tr_tpl("Show/hide", "Показ/прихов."),
         "Designed for" => i18n::tr("Designed for"),
         "Category" => i18n::tr("Category"),
-        "Designer/foundry" => {
-            if i18n::current_locale() == "uk" {
-                "Розробник/студія"
-            } else {
-                "Designer/foundry"
-            }
-        }
+        "Designer/foundry" => tr_tpl("Designer/foundry", "Розробник/студія"),
         "Font embeddability" => i18n::tr("Font embeddability"),
         other => other,
     }
@@ -4221,10 +4166,11 @@ fn tr_font_category_ui(cat: &str) -> &'static str {
     match cat {
         "Symbol" => i18n::tr("Symbol"),
         "Display" => {
-            if i18n::current_locale() == "uk" {
-                "Декоративний"
-            } else {
+            let t = tr_tpl("Display font", "Декоративний");
+            if t == "Display font" {
                 "Display"
+            } else {
+                t
             }
         }
         _ => i18n::tr("Text"),
@@ -4235,12 +4181,11 @@ fn tr_scripts_ui(s: &str) -> String {
     if s.is_empty() || i18n::current_locale() == "en" {
         return s.to_string();
     }
-    let is_uk = i18n::current_locale() == "uk";
     s.split("; ")
         .map(|part| match part {
-            "Cyrillic" if is_uk => "Кирилиця",
-            "Arabic" if is_uk => "Арабська",
-            "Lao" if is_uk => "Лаоська",
+            "Cyrillic" => tr_tpl("Cyrillic", "Кирилиця"),
+            "Arabic" => tr_tpl("Arabic", "Арабська"),
+            "Lao" => tr_tpl("Lao", "Лаоська"),
             other => match i18n::tr_dyn(other) {
                 std::borrow::Cow::Borrowed(b) => b,
                 std::borrow::Cow::Owned(_) => other,

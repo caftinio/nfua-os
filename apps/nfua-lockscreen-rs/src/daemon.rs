@@ -37,10 +37,16 @@ const DBUS_NAME: &str = "io.github.nfuaos.LockScreen";
 const DBUS_PATH: &str = "/io/github/nfuaos/LockScreen";
 
 pub fn daemon_pid() -> Option<u32> {
+    if cfg!(test) {
+        return None;
+    }
     ipc::lock_pid(APP)
 }
 
 pub fn locker_pid() -> Option<u32> {
+    if cfg!(test) {
+        return None;
+    }
     ipc::lock_pid(&format!("{APP}-locker"))
 }
 
@@ -120,7 +126,7 @@ pub fn lock_marker_is_up_in(dir: &Path, lp: Option<u32>) -> bool {
             return true;
         }
     }
-    if lockwatch::dir_has_live_marker(dir, uid) {
+    if lockwatch::dir_has_verified_locked_marker(dir, uid) {
         return true;
     }
     let legacy = dir.join("locked");
@@ -162,14 +168,60 @@ struct ScreenSaverInhibitor {
     _reason: String,
 }
 
-enum ProbeSlot {
+const PROBE_RETRY_BASE_MS: u64 = 250;
+const PROBE_RETRY_MAX_MS: u64 = 2_000;
+
+enum ProbeSlot<P = XGrabProbe> {
     Uninit,
-    Available(Box<XGrabProbe>),
-    Unavailable,
+    Available(Box<P>),
+    RetryAfter { next_try: Instant, attempts: u32 },
+}
+
+impl<P> ProbeSlot<P> {
+    /// Fail-closed grab verification with bounded-backoff retry on transient probe open failures.
+    fn verify_with(
+        &mut self,
+        now: Instant,
+        open_fn: impl FnOnce() -> Option<P>,
+        held_fn: impl FnOnce(&P) -> (bool, bool),
+    ) -> bool {
+        let should_open = match *self {
+            ProbeSlot::Uninit => true,
+            ProbeSlot::RetryAfter { next_try, .. } => now >= next_try,
+            ProbeSlot::Available(_) => false,
+        };
+        if should_open {
+            let prev_attempts = match *self {
+                ProbeSlot::RetryAfter { attempts, .. } => attempts,
+                _ => 0,
+            };
+            match open_fn() {
+                Some(p) => *self = ProbeSlot::Available(Box::new(p)),
+                None => {
+                    let attempts = prev_attempts.saturating_add(1);
+                    let shift = attempts.saturating_sub(1).min(4);
+                    let backoff_ms = (PROBE_RETRY_BASE_MS << shift).min(PROBE_RETRY_MAX_MS);
+                    *self = ProbeSlot::RetryAfter {
+                        next_try: now + Duration::from_millis(backoff_ms),
+                        attempts,
+                    };
+                    return false;
+                }
+            }
+        }
+        match self {
+            ProbeSlot::Available(probe) => {
+                let (kbd, ptr) = held_fn(probe);
+                kbd && ptr
+            }
+            ProbeSlot::Uninit | ProbeSlot::RetryAfter { .. } => false,
+        }
+    }
 }
 
 struct LockCoordinator {
     started: Instant,
+    session_bus: Mutex<Option<Connection>>,
     session_path: Mutex<Option<String>>,
     logind_owner: Mutex<Option<String>>,
     sleep_fd: Mutex<Option<ZOwnedFd>>,
@@ -192,6 +244,7 @@ impl LockCoordinator {
     fn new() -> Self {
         Self {
             started: Instant::now(),
+            session_bus: Mutex::new(None),
             session_path: Mutex::new(None),
             logind_owner: Mutex::new(None),
             sleep_fd: Mutex::new(None),
@@ -281,16 +334,7 @@ impl LockCoordinator {
         let want_probe = !test_mode || settings::lock_env_var("PROBE_GRABS").as_deref() == Some("1");
         if want_probe {
             let mut slot = self.probe.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(*slot, ProbeSlot::Uninit) {
-                *slot = match XGrabProbe::open(None) {
-                    Some(p) => ProbeSlot::Available(Box::new(p)),
-                    None => ProbeSlot::Unavailable,
-                };
-            }
-            if let ProbeSlot::Available(ref probe) = *slot {
-                let (kbd, ptr) = probe.held();
-                return kbd && ptr;
-            }
+            return slot.verify_with(Instant::now(), || XGrabProbe::open(None), |p| p.held());
         }
         true
     }
@@ -335,12 +379,76 @@ impl LockCoordinator {
         unsafe { libc::kill(xpid32 as libc::pid_t, libc::SIGTERM) == 0 }
     }
 
+    fn set_session_bus(&self, bus: Option<Connection>) {
+        *self
+            .session_bus
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = bus;
+    }
+
+    fn emit_locking(&self) {
+        let bus = self
+            .session_bus
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(bus) = bus {
+            let _ = bus.emit_signal(
+                None::<&str>,
+                DBUS_PATH,
+                DBUS_NAME,
+                "Locking",
+                &(),
+            );
+            let _ = bus.emit_signal(
+                None::<&str>,
+                "/org/freedesktop/ScreenSaver",
+                "org.freedesktop.ScreenSaver",
+                "ActiveChanged",
+                &(true,),
+            );
+            let _ = bus.emit_signal(
+                None::<&str>,
+                "/ScreenSaver",
+                "org.freedesktop.ScreenSaver",
+                "ActiveChanged",
+                &(true,),
+            );
+        }
+    }
+
+    fn emit_active_changed(&self, active: bool) {
+        let bus = self
+            .session_bus
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(bus) = bus {
+            let _ = bus.emit_signal(
+                None::<&str>,
+                "/org/freedesktop/ScreenSaver",
+                "org.freedesktop.ScreenSaver",
+                "ActiveChanged",
+                &(active,),
+            );
+            let _ = bus.emit_signal(
+                None::<&str>,
+                "/ScreenSaver",
+                "org.freedesktop.ScreenSaver",
+                "ActiveChanged",
+                &(active,),
+            );
+        }
+    }
+
     fn trigger_lock(&self, reason: &str, must: bool) -> bool {
         self.lock_triggers.fetch_add(1, Ordering::Relaxed);
         *self
             .last_reason
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = reason.to_string();
+        // Announce pre-lock signals BEFORE spawning --run-locker so grab-holders drop grabs.
+        self.emit_locking();
         if must {
             locker::ask_until_locked();
         }
@@ -402,6 +510,7 @@ impl LockCoordinator {
         patch.insert("last_unlock".into(), json!(settings::now_text()));
         patch.insert("last_unlock_by".into(), json!(reason));
         self.write_state_patch(patch);
+        self.emit_active_changed(false);
     }
 
     fn take_sleep_inhibitor(&self, bus: &Connection) {
@@ -1033,10 +1142,6 @@ pub fn run_daemon() -> i32 {
 
     let coord = Arc::new(LockCoordinator::new());
 
-    if settings::has_was_locked() {
-        coord.trigger_lock("was-locked on startup", true);
-    }
-
     let session_dbus = ConnBuilder::session()
         .and_then(|b| b.name(DBUS_NAME))
         .map(|b| b.allow_name_replacements(false).replace_existing_names(false))
@@ -1068,6 +1173,11 @@ pub fn run_daemon() -> i32 {
         .ok();
     if let Some(ref bus) = session_dbus {
         let _ = bus.request_name("org.freedesktop.ScreenSaver");
+    }
+    coord.set_session_bus(session_dbus.clone());
+
+    if settings::has_was_locked() {
+        coord.trigger_lock("was-locked on startup", true);
     }
 
     let logind_bus = spawn_logind_listener(Arc::clone(&coord));
@@ -1103,6 +1213,7 @@ pub fn run_daemon() -> i32 {
     let mut idle_mins = settings::effective_idle_minutes_on_bus(&cfg_path, logind_bus.as_ref());
 
     let mut quit = false;
+    let mut prev_locked = coord.lock_verified() || locker_pid().is_some();
     while !quit && !sig_pipe.terminated() {
         let mut pfds = vec![
             libc::pollfd {
@@ -1178,9 +1289,18 @@ pub fn run_daemon() -> i32 {
             }
         }
 
-        server.poll_once(|line, _pid| {
+        server.poll_once(|line, pid| {
             if line == "PING" {
                 return None;
+            }
+            let verb = line
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            let mutating = matches!(verb.as_str(), "QUIT" | "SET" | "SETMANY" | "DO");
+            if mutating && !paths::in_test() && ipc::peer_is_automation(pid) {
+                return Some("ERR refused: automation session may not mutate lockscreen".into());
             }
             if line == "QUIT" {
                 quit = true;
@@ -1189,6 +1309,11 @@ pub fn run_daemon() -> i32 {
             if line == "LOCK" {
                 let ok = coord.trigger_lock("socket LOCK", false);
                 return Some(if ok { "OK".into() } else { "ERR lock failed".into() });
+            }
+            if line == "UNLOCKED" {
+                prev_locked = false;
+                coord.emit_active_changed(false);
+                return Some("OK".into());
             }
             if let Some(reply) = cli::serve_hook(
                 line,
@@ -1207,6 +1332,12 @@ pub fn run_daemon() -> i32 {
             }
             Some("ERR unknown command".into())
         });
+
+        let now_locked = coord.lock_verified() || locker_pid().is_some();
+        if prev_locked && !now_locked {
+            coord.emit_active_changed(false);
+        }
+        prev_locked = now_locked;
 
         if let Some(ref b) = logind_bus {
             if !coord.sleeping.load(Ordering::SeqCst)
@@ -1262,6 +1393,58 @@ mod tests {
                 let _ = c.wait();
             }
         }
+    }
+
+    /// Unit tests never reach the live session, even when `cargo test` inherited the real
+    /// `DISPLAY=:0`, `XDG_RUNTIME_DIR=/run/user/<uid>` and session bus.
+    #[test]
+    fn test_unit_fence_keeps_tests_off_the_live_session() {
+        use crate::settings::test_fence;
+        let base = test_fence::base_dir();
+        assert!(base.starts_with("/tmp"), "{base:?}");
+        for k in test_fence::SCRUBBED_ENV {
+            assert!(env::var_os(k).is_none(), "{k} must be scrubbed before main");
+        }
+        assert_eq!(env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from), Some(settings::runtime_dir()));
+        assert_eq!(env::var("GIO_USE_VFS").as_deref(), Ok("local"));
+        for p in [
+            settings::runtime_dir(),
+            settings::state_path(),
+            settings::daemon_socket_path(),
+            settings::ui_socket_path(None),
+            settings::ui_socket_path(Some(":0")),
+            settings::ui_state_path(),
+            locker::until_locked_flag(),
+            locker::marker_path(1),
+            locker::locking_marker_path(1),
+        ] {
+            assert!(p.starts_with(&base), "{p:?} escapes the test fence");
+            assert!(!p.starts_with("/run"), "{p:?} is under /run");
+        }
+
+        for d in [":0", ":0.0", ":1", ":99", "", "localhost:0", "unix:0", ":abc", "host:150"] {
+            assert!(!test_fence::is_hidden_test_display(d), "{d:?} must not count as hidden");
+        }
+        for d in [":100", ":560", ":565.0"] {
+            assert!(test_fence::is_hidden_test_display(d), "{d:?} is a hidden test display");
+        }
+        assert!(XGrabProbe::open(Some(":0")).is_none());
+        assert!(crate::idle_inhibit::X11FullscreenProbe::open(Some(":0")).is_none());
+        assert_eq!(settings::query_xkb_names(Some(":0")).0, vec!["us".to_string()]);
+
+        assert_eq!(daemon_pid(), None);
+        assert_eq!(locker_pid(), None);
+        assert_eq!(locker::run_locker(false, 0.1), 1, "the real locker never starts in tests");
+
+        let dir = base.join(format!("trigger-{:?}", thread::current().id()).replace(['(', ')'], ""));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let coord = LockCoordinator::new_isolated(dir.clone());
+        assert!(!coord.trigger_lock("unit fence", true), "no locker may be spawned");
+        assert_eq!(coord.lock_triggers.load(Ordering::Relaxed), 1);
+        assert!(coord.last_error.lock().unwrap().as_deref().unwrap_or("").contains("test mode"));
+        assert!(locker::until_locked_flag().starts_with(&base));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1323,6 +1506,8 @@ mod tests {
         let addr = format!("unix:path={}", sock.display());
         let dbus = Command::new("dbus-daemon")
             .args(["--session", &format!("--address={addr}"), "--nofork", "--nopidfile"])
+            .env("XDG_RUNTIME_DIR", &dir)
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn();
@@ -1496,5 +1681,129 @@ mod tests {
         assert_eq!(coord.lock_triggers.load(Ordering::Relaxed), 2);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_trigger_lock_emits_locking_and_active_changed_signals() {
+        let dir = PathBuf::from(format!("/tmp/nfua-ls-dbus-sig-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("bus");
+        let addr = format!("unix:path={}", sock.display());
+        let dbus = Command::new("dbus-daemon")
+            .args(["--session", &format!("--address={addr}"), "--nofork", "--nopidfile"])
+            .env("XDG_RUNTIME_DIR", &dir)
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        let Ok(child) = dbus else {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        };
+        let _dbus_guard = ProcChild(Some(child));
+        let dl = Instant::now() + Duration::from_secs(3);
+        while !sock.exists() && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(sock.exists());
+
+        let coord = Arc::new(LockCoordinator::new_isolated(dir.clone()));
+        let daemon_bus = ConnBuilder::address(addr.as_str())
+            .unwrap()
+            .name(DBUS_NAME)
+            .unwrap()
+            .build()
+            .unwrap();
+        daemon_bus.request_name("org.freedesktop.ScreenSaver").unwrap();
+        coord.set_session_bus(Some(daemon_bus.clone()));
+
+        let watcher_bus = ConnBuilder::address(addr.as_str()).unwrap().build().unwrap();
+        let iter = zbus::blocking::MessageIterator::from(&watcher_bus);
+        for rule in [
+            "type='signal',interface='io.github.nfuaos.LockScreen',member='Locking'",
+            "type='signal',interface='org.freedesktop.ScreenSaver',member='ActiveChanged'",
+        ] {
+            let _ = watcher_bus.call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "AddMatch",
+                &(rule,),
+            );
+        }
+
+        // Emit pre-lock signals directly via emit_locking and unlock via trigger_unlock.
+        coord.emit_locking();
+        coord.trigger_unlock("password");
+
+        let mut got_locking = false;
+        let mut got_active_true = false;
+        let mut got_active_false = false;
+        let dl = Instant::now() + Duration::from_secs(2);
+        for item in iter {
+            if Instant::now() >= dl {
+                break;
+            }
+            let Ok(msg) = item else { break };
+            if msg.message_type() != zbus::message::Type::Signal {
+                continue;
+            }
+            let hdr = msg.header();
+            let iface = hdr.interface().map(|i| i.as_str()).unwrap_or("");
+            let member = hdr.member().map(|m| m.as_str()).unwrap_or("");
+            if iface == DBUS_NAME && member == "Locking" {
+                got_locking = true;
+            } else if iface == "org.freedesktop.ScreenSaver" && member == "ActiveChanged" {
+                if let Ok(v) = msg.body().deserialize::<bool>() {
+                    if v {
+                        got_active_true = true;
+                    } else {
+                        got_active_false = true;
+                    }
+                }
+            }
+            if got_locking && got_active_true && got_active_false {
+                break;
+            }
+        }
+        assert!(got_locking, "expected LockScreen.Locking signal");
+        assert!(got_active_true, "expected ScreenSaver.ActiveChanged(true) signal");
+        assert!(got_active_false, "expected ScreenSaver.ActiveChanged(false) signal");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_probe_slot_fails_closed_and_recovers_after_backoff() {
+        let mut slot: ProbeSlot<(bool, bool)> = ProbeSlot::Uninit;
+        let t0 = Instant::now();
+        // Transient open failure must fail closed (false), NOT latch open.
+        assert!(!slot.verify_with(t0, || None, |p| *p));
+        // During backoff window it stays fail-closed without calling open_fn.
+        let mut called = false;
+        assert!(!slot.verify_with(
+            t0 + Duration::from_millis(50),
+            || {
+                called = true;
+                Some((true, true))
+            },
+            |p| *p,
+        ));
+        assert!(!called, "should respect retry backoff");
+        // After backoff elapses, probe recovers and enforces both keyboard & pointer grabs.
+        assert!(!slot.verify_with(
+            t0 + Duration::from_millis(300),
+            || Some((true, false)),
+            |p| *p,
+        ));
+        // Once opened with both grabs held, returns true.
+        let mut slot2: ProbeSlot<(bool, bool)> = ProbeSlot::Uninit;
+        assert!(!slot2.verify_with(t0, || None, |p| *p));
+        assert!(slot2.verify_with(
+            t0 + Duration::from_millis(300),
+            || Some((true, true)),
+            |p| *p,
+        ));
     }
 }

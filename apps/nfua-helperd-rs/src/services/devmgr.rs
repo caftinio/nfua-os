@@ -8,7 +8,7 @@
 //! When the graphics driver is switched to the other family, the two files that only work with the
 //! vendor's driver step aside, and come back when it does.
 
-use super::{alias, args, method, not_supported, Access, Info, Method, Options, Prepared, Reply, Service};
+use super::{alias, args, brief, method, not_supported, Access, Info, Method, Options, Prepared, Reply, Service};
 use crate::error::{HelperError, Kind, Result};
 use crate::polkit::{AuditLog, Caller};
 use crate::runner::{Runner, Tool};
@@ -124,6 +124,7 @@ pub fn safe_boot(cmdline: &str) -> bool {
 
 fn token() -> Result<String> {
     let mut b = [0u8; 16];
+    // SAFETY: the buffer is valid for its whole length.
     let n = unsafe { libc::getrandom(b.as_mut_ptr().cast(), b.len(), 0) };
     if n != b.len() as isize {
         return Err(HelperError::failed("no random numbers from the kernel"));
@@ -497,12 +498,21 @@ impl DevMgr {
     }
 
     fn revert(&self, pending: &mut HashMap<String, Pending>, token: &str) -> Result<()> {
-        let Some(p) = pending.remove(token) else {
+        let Some(p) = pending.get(token).cloned() else {
             return Err(HelperError::invalid("there is nothing to take back any more"));
         };
-        let on = self.switch_on(&p.dev, &p.off);
-        let _ = self.save_pending(pending);
-        on.map_err(|e| HelperError::failed(format!("the device did not come back: {e}")))
+        match self.switch_on(&p.dev, &p.off) {
+            Ok(()) => {
+                pending.remove(token);
+                let _ = self.save_pending(pending);
+                Ok(())
+            }
+            Err(e) => {
+                // Retain the pending recovery record until re-enable succeeds.
+                let _ = self.save_pending(pending);
+                Err(HelperError::failed(format!("the device did not come back: {e}")))
+            }
+        }
     }
 
     /// A token works only for the user whose change it belongs to.
@@ -743,16 +753,33 @@ impl Service for DevMgr {
     }
 
     /// Bring back devices whose countdown was cut off by the end of the helper.
+    /// Any device that fails to re-enable is retained in `pending.json` and logged to the audit log.
     fn start(&self) {
         let _hold = self.lock();
         let Ok(Some(text)) = read_optional(&self.pending_file()) else { return };
         let left: BTreeMap<String, Off> = serde_json::from_str(&text).unwrap_or_default();
+        let mut remaining: BTreeMap<String, Off> = BTreeMap::new();
         for (dev, off) in left {
             if safety::device_path(&self.cfg, &dev).is_ok_and(|d| d == dev) {
-                let _ = self.switch_on(&dev, &off);
+                if let Err(e) = self.switch_on(&dev, &off) {
+                    let _ = AuditLog::new(&self.state_dir()).write(
+                        "failed",
+                        &Caller { sender: String::new(), uid: 0, pid: std::process::id() },
+                        "StartRecovery",
+                        "",
+                        &json!({"device": dev}),
+                        &format!("device could not be re-enabled on startup: {e}"),
+                    );
+                    remaining.insert(dev, off);
+                }
             }
         }
-        let _ = std::fs::remove_file(self.pending_file());
+        if remaining.is_empty() {
+            let _ = std::fs::remove_file(self.pending_file());
+        } else if let Ok(bytes) = serde_json::to_vec(&remaining) {
+            let _ = store::ensure_dir(&self.state_dir(), 0o755)
+                .and_then(|()| store::write_atomic(&self.pending_file(), &bytes, 0o600));
+        }
     }
 
     /// Nobody will be there for the countdown: bring the devices back now.
@@ -790,23 +817,21 @@ impl Service for DevMgr {
                     _ => return Err(HelperError::invalid("revert_after must be 5 to 120 seconds")),
                 };
                 o.finish()?;
-                let dev = match safety::device_path(&self.cfg, &raw) {
-                    Ok(d) => d,
-                    // A recorded device that is gone (unplugged) can still be enabled again.
-                    Err(e) => {
-                        let d = raw.strip_prefix("/sys").unwrap_or(&raw).to_string();
-                        if !enabled || !self.load()?.disabled.contains_key(&d) {
-                            return Err(e);
-                        }
-                        d
-                    }
-                };
-                if !enabled {
-                    safety::hard_block(&self.cfg, &dev)?;
-                    self.method(&dev)?;
-                }
-                let log = json!({"device": dev, "enabled": enabled, "name": name, "revert_after": revert});
+                // Device path, bus, and hard-block validation run AFTER Polkit authorization
+                // so unauthenticated callers cannot probe protected or existing sysfs paths.
+                let log = json!({"device": brief(&raw), "enabled": enabled, "name": name, "revert_after": revert});
                 Prepared::new(Access::Change(CHANGE), log, move |caller| {
+                    let dev = match safety::device_path(&self.cfg, &raw) {
+                        Ok(d) => d,
+                        // A recorded device that is gone (unplugged) can still be enabled again.
+                        Err(e) => {
+                            let d = raw.strip_prefix("/sys").unwrap_or(&raw).to_string();
+                            if !enabled || !self.load()?.disabled.contains_key(&d) {
+                                return Err(e);
+                            }
+                            d
+                        }
+                    };
                     if enabled {
                         self.enable(&dev).map(|()| Reply::Text(String::new()))
                     } else {
@@ -835,11 +860,11 @@ impl Service for DevMgr {
                     return Err(HelperError::invalid(format!("the driver family must be {VENDOR} or {KERNEL}")));
                 }
                 let mut o = Options::new(opts);
-                let (two, card) = (o.flag("hybrid")?, o.text("devpath")?);
+                let (two, raw_card) = (o.flag("hybrid")?, o.text("devpath")?);
                 o.finish()?;
-                let card = card.map(|c| safety::device_path(&self.cfg, &c)).transpose()?;
-                let log = json!({"to": family, "hybrid": two, "device": card});
+                let log = json!({"to": family, "hybrid": two, "device": raw_card.as_deref().map(brief)});
                 Prepared::new(Access::Change(CHANGE), log, move |_| {
+                    let card = raw_card.map(|c| safety::device_path(&self.cfg, &c)).transpose()?;
                     self.driver_switch(&family, two, card.as_deref()).map(Reply::Text)
                 })
             }
@@ -883,6 +908,8 @@ mod tests {
         let rules = r.read(RULES);
         assert!(rules.contains(&format!("DEVPATH==\"{SOUND}\", ATTR{{driver_override}}=\"nfua_disabled\"")));
         assert!(rules.contains("IMPORT{cmdline}=\"nfua-devmgr.safe\""));
+        assert!(rules.contains("ENV{nfua_devmgr.safe}==\"?*\", GOTO=\"nfua_devmgr_end\""));
+        assert!(rules.contains("ENV{nfua-devmgr.safe}==\"?*\", GOTO=\"nfua_devmgr_end\""));
         // What the window reads: disabled -> path -> method.
         let v: serde_json::Value = serde_json::from_str(&r.read("/var/lib/nfua-devmgr/disabled.json")).unwrap();
         assert_eq!(v["disabled"][SOUND]["method"], "pci");
@@ -895,17 +922,30 @@ mod tests {
     }
 
     #[test]
-    fn session_critical_devices_are_refused_before_any_prompt() {
+    fn polkit_checked_before_device_validation_and_critical_devices_blocked() {
         let r = fake_pc("dm-block");
         let before = snapshot(&r.path("/"));
+        // Unauthenticated caller must get NotAuthorized rather than Blocked/Invalid oracle.
+        let denied = Bench::with(&r.config(), Arc::new(DevMgr::new(r.config(), quiet())), Ok(Verdict::Denied), Arc::new(OpenGate));
+        for dev in [GPU, DISK_PCI, "/devices/../../etc"] {
+            assert_eq!(denied.error("SetDeviceEnabled", &(dev, false, none())), "NotAuthorized", "{dev}");
+        }
+        assert_eq!(denied.auth.asked.lock().unwrap().len(), 3);
+        assert_eq!(
+            denied.error("ApplyDriverSwitch", &(KERNEL, Opts::from([("devpath", "/etc".into())]))),
+            "NotAuthorized"
+        );
+
+        // Authorized caller still hits hard_block / device_path validation cleanly.
         let (b, _) = bench(&r, quiet(), 1000);
         for dev in [GPU, DISK_PCI, "/devices/pci0000:00/0000:00:01.0"] {
             assert_eq!(b.error("SetDeviceEnabled", &(dev, false, none())), "Blocked", "{dev}");
             assert_eq!(b.error("SetEnabled", &(dev, false, none())), "Blocked", "{dev}");
         }
         assert_eq!(b.error("SetDeviceEnabled", &("/devices/../../etc", false, none())), "Invalid");
-        assert!(b.auth.asked.lock().unwrap().is_empty());
-        assert_eq!(before, snapshot(&r.path("/")));
+        assert_eq!(b.auth.asked.lock().unwrap().len(), 7);
+        let strip_log = |v: Vec<(PathBuf, Vec<u8>)>| v.into_iter().filter(|f| !f.0.ends_with("changes.log")).collect::<Vec<_>>();
+        assert_eq!(strip_log(before), strip_log(snapshot(&r.path("/"))));
     }
 
     #[test]

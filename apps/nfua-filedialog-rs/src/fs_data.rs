@@ -1416,27 +1416,93 @@ pub fn move_to_trash(src: &Path) -> std::io::Result<PathBuf> {
     let info_txt = format!("[Trash Info]\nPath={encoded_src}\nDeletionDate={stamp}\n");
     fs::write(info_dir.join(format!("{dest_name}.trashinfo")), info_txt)?;
     if fs::rename(src, &dest).is_err() {
-        if src.is_dir() {
+        let sm = fs::symlink_metadata(src)?;
+        if sm.file_type().is_symlink() {
+            let target = fs::read_link(src)?;
+            std::os::unix::fs::symlink(target, &dest)?;
+            fs::remove_file(src)?;
+        } else if sm.file_type().is_dir() {
             copy_recursive(src, &dest)?;
             fs::remove_dir_all(src)?;
         } else {
-            fs::copy(src, &dest)?;
+            copy_recursive(src, &dest)?;
             fs::remove_file(src)?;
         }
     }
     Ok(dest)
 }
 
+const MAX_COPY_DEPTH: usize = 64;
+
 pub fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    if src.is_dir() {
-        fs::create_dir_all(dst)?;
+    copy_recursive_depth(src, dst, 0)
+}
+
+fn copy_recursive_depth(src: &Path, dst: &Path, depth: usize) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    if depth > MAX_COPY_DEPTH {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "directory nesting exceeds maximum copy depth",
+        ));
+    }
+    let sm = fs::symlink_metadata(src)?;
+    let ft = sm.file_type();
+    if ft.is_symlink() {
+        // Never follow symlinks when copying untrusted trees; preserve the link itself.
+        let target = fs::read_link(src)?;
+        if dst.symlink_metadata().is_ok() {
+            return Err(Error::new(ErrorKind::AlreadyExists, "destination exists"));
+        }
+        std::os::unix::fs::symlink(target, dst)?;
+        return Ok(());
+    }
+    if ft.is_dir() {
+        if let Ok(dm) = fs::symlink_metadata(dst) {
+            if dm.file_type().is_symlink() || !dm.file_type().is_dir() {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "destination directory is a symlink or non-directory",
+                ));
+            }
+        } else {
+            fs::create_dir_all(dst)?;
+        }
         for ent in fs::read_dir(src)? {
             let ent = ent?;
-            copy_recursive(&ent.path(), &dst.join(ent.file_name()))?;
+            copy_recursive_depth(&ent.path(), &dst.join(ent.file_name()), depth + 1)?;
         }
-    } else {
-        fs::copy(src, dst)?;
+        return Ok(());
     }
+    if !ft.is_file() {
+        // Refuse FIFOs, sockets, and device nodes so copies can never hang or read devices.
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "refusing to copy non-regular special file",
+        ));
+    }
+    let mut reader = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(src)?;
+    let rmeta = reader.metadata()?;
+    if !rmeta.file_type().is_file() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "source changed to non-regular file",
+        ));
+    }
+    let mut writer = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dst)?;
+    std::io::copy(&mut reader, &mut writer)?;
+    let mode = rmeta.permissions().mode() & 0o777;
+    let _ = fs::set_permissions(dst, fs::Permissions::from_mode(mode));
     Ok(())
 }
 

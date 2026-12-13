@@ -23,11 +23,13 @@ use crate::studio::{self, LookChoice, LookState, ShowcaseWallpaperKind, Wallpape
 use crate::system_setup::{self, DisplayChoice, PowerChoice, SystemChoice, SystemState};
 
 use nfua_common_rs::cli::{self, KeyTable};
+use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::dialogs::{self, ConfirmOpts};
 use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::ipc::{self, InstanceLock, LineServer};
 use nfua_common_rs::modern_ui::{
-    draw_card, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
+    draw_card, fill_rounded_rect, fill_rounded_rect_alpha, mix_rgb, stroke_rounded_rect,
+    ModernTokens,
 };
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::{
@@ -39,6 +41,7 @@ use nfua_common_rs::themes_gallery::{self, ThemePreset, WallpaperPresetHint};
 use nfua_common_rs::wheel::WheelCoalescer;
 use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
+use nfua_common_rs::xkb;
 
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
@@ -57,9 +60,14 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 const XK_BACKSPACE: u32 = 0xff08;
-const XK_KP_ENTER: u32 = 0xff8d;
+const XK_HOME: u32 = 0xff50;
+const XK_LEFT: u32 = 0xff51;
+const XK_RIGHT: u32 = 0xff53;
 const XK_PAGE_UP: u32 = 0xff55;
 const XK_PAGE_DOWN: u32 = 0xff56;
+const XK_END: u32 = 0xff57;
+const XK_DELETE: u32 = 0xffff;
+const XK_KP_ENTER: u32 = 0xff8d;
 const XK_ISO_LEFT_TAB: u32 = 0xfe20;
 const MOD_CONTROL: u16 = 1 << 2;
 const MOD_ALT: u16 = 1 << 3;
@@ -298,6 +306,7 @@ enum HitAction {
     GpuShowGuide,
     NetRow(usize),
     NetPassInput,
+    NetTogglePassVis,
     NetConnect,
     NetRefresh,
     NetOpenSettings,
@@ -336,6 +345,7 @@ enum HitAction {
     SysTestSound,
     UpdToggle,
     DoneOpenEntry(String, String),
+    DoneOpenAllEntries(Vec<String>),
     DoneOpenTool(String),
     DoneCreateRestore,
     ShowPlan,
@@ -363,6 +373,7 @@ enum ScrollDrag {
     Body(i32),
     Modal(i32),
     LangModal(i32),
+    NetList(i32),
 }
 
 #[derive(Debug, Clone)]
@@ -381,8 +392,339 @@ struct ModalViewer {
     is_plan: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+struct LineEditState {
+    cursor: usize,
+    anchor: Option<usize>,
+    dragging: bool,
+    last_click: Option<(Instant, i32, u8)>,
+}
+
+impl LineEditState {
+    fn reset(&mut self) {
+        self.cursor = 0;
+        self.anchor = None;
+        self.dragging = false;
+        self.last_click = None;
+    }
+
+    fn byte_idx(s: &str, char_idx: usize) -> usize {
+        s.char_indices()
+            .nth(char_idx)
+            .map(|(b, _)| b)
+            .unwrap_or(s.len())
+    }
+
+    fn sel_range(&self, text: &str) -> Option<(usize, usize)> {
+        let len = text.chars().count();
+        let a = self.anchor?.min(len);
+        let c = self.cursor.min(len);
+        if a == c {
+            None
+        } else {
+            Some((a.min(c), a.max(c)))
+        }
+    }
+
+    fn selected_text(&self, text: &str) -> Option<String> {
+        let (s, e) = self.sel_range(text)?;
+        Some(text[Self::byte_idx(text, s)..Self::byte_idx(text, e)].to_string())
+    }
+
+    fn select_all(&mut self, text: &str) {
+        let len = text.chars().count();
+        self.anchor = if len > 0 { Some(0) } else { None };
+        self.cursor = len;
+    }
+
+    fn delete_selection(&mut self, text: &mut String) -> bool {
+        if let Some((s, e)) = self.sel_range(text) {
+            let bs = Self::byte_idx(text, s);
+            let be = Self::byte_idx(text, e);
+            text.replace_range(bs..be, "");
+            self.cursor = s;
+            self.anchor = None;
+            true
+        } else {
+            self.anchor = None;
+            false
+        }
+    }
+
+    fn insert_str(&mut self, text: &mut String, ins: &str) -> bool {
+        let clean: String = ins.chars().filter(|c| !c.is_control()).collect();
+        let had_sel = self.delete_selection(text);
+        if clean.is_empty() {
+            return had_sel;
+        }
+        let len = text.chars().count();
+        let pos = self.cursor.min(len);
+        let b = Self::byte_idx(text, pos);
+        text.insert_str(b, &clean);
+        self.cursor = pos + clean.chars().count();
+        self.anchor = None;
+        true
+    }
+
+    fn backspace(&mut self, text: &mut String) -> bool {
+        if self.delete_selection(text) {
+            return true;
+        }
+        let len = text.chars().count();
+        let pos = self.cursor.min(len);
+        if pos > 0 {
+            let bs = Self::byte_idx(text, pos - 1);
+            let be = Self::byte_idx(text, pos);
+            text.replace_range(bs..be, "");
+            self.cursor = pos - 1;
+            self.anchor = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn delete_forward(&mut self, text: &mut String) -> bool {
+        if self.delete_selection(text) {
+            return true;
+        }
+        let len = text.chars().count();
+        let pos = self.cursor.min(len);
+        if pos < len {
+            let bs = Self::byte_idx(text, pos);
+            let be = Self::byte_idx(text, pos + 1);
+            text.replace_range(bs..be, "");
+            self.anchor = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn move_cursor(&mut self, text: &str, next: usize, shift: bool) {
+        let len = text.chars().count();
+        let cur = self.cursor.min(len);
+        if shift {
+            if self.anchor.is_none() {
+                self.anchor = Some(cur);
+            }
+        } else {
+            self.anchor = None;
+        }
+        self.cursor = next.min(len);
+    }
+
+    fn move_left(&mut self, text: &str, shift: bool) {
+        if !shift {
+            if let Some((s, _)) = self.sel_range(text) {
+                self.cursor = s;
+                self.anchor = None;
+                return;
+            }
+        }
+        let cur = self.cursor.min(text.chars().count());
+        self.move_cursor(text, cur.saturating_sub(1), shift);
+    }
+
+    fn move_right(&mut self, text: &str, shift: bool) {
+        if !shift {
+            if let Some((_, e)) = self.sel_range(text) {
+                self.cursor = e;
+                self.anchor = None;
+                return;
+            }
+        }
+        let cur = self.cursor.min(text.chars().count());
+        self.move_cursor(text, cur + 1, shift);
+    }
+
+    fn move_home(&mut self, text: &str, shift: bool) {
+        self.move_cursor(text, 0, shift);
+    }
+
+    fn move_end(&mut self, text: &str, shift: bool) {
+        let len = text.chars().count();
+        self.move_cursor(text, len, shift);
+    }
+
+    fn word_bounds_at(text: &str, idx: usize) -> (usize, usize) {
+        let chars: Vec<char> = text.chars().collect();
+        let n = chars.len();
+        if n == 0 {
+            return (0, 0);
+        }
+        let pos = idx.min(n - 1);
+        let cls_of = |c: char| -> u8 {
+            if c.is_alphanumeric() || c == '_' {
+                0
+            } else if c.is_whitespace() {
+                1
+            } else {
+                2
+            }
+        };
+        let cls = cls_of(chars[pos]);
+        let mut start = pos;
+        while start > 0 && cls_of(chars[start - 1]) == cls {
+            start -= 1;
+        }
+        let mut end = pos + 1;
+        while end < n && cls_of(chars[end]) == cls {
+            end += 1;
+        }
+        (start, end)
+    }
+
+    fn display_text(value: &str, masked: bool) -> String {
+        if masked {
+            "\u{2022}".repeat(value.chars().count())
+        } else {
+            value.to_string()
+        }
+    }
+
+    fn scroll_x(
+        shown: &str,
+        cursor: usize,
+        max_w: i32,
+        eng: &mut TextEngine,
+        scale: f32,
+    ) -> i32 {
+        let len = shown.chars().count();
+        let cur = cursor.min(len);
+        let cw = eng.measure_width(
+            &shown[..Self::byte_idx(shown, cur)],
+            12.0,
+            scale,
+            FontRole::UiRegular,
+        );
+        let avail = (max_w - (4.0 * scale).round() as i32).max(8);
+        if cw > avail {
+            cw - avail
+        } else {
+            0
+        }
+    }
+
+    fn char_index_at_x(
+        shown: &str,
+        rel_x: i32,
+        scroll_x: i32,
+        eng: &mut TextEngine,
+        scale: f32,
+    ) -> usize {
+        let target_x = rel_x + scroll_x;
+        let len = shown.chars().count();
+        let mut best = 0usize;
+        let mut best_dist = target_x.abs();
+        for i in 1..=len {
+            let prefix = &shown[..Self::byte_idx(shown, i)];
+            let w = eng.measure_width(prefix, 12.0, scale, FontRole::UiRegular);
+            let d = (target_x - w).abs();
+            if d <= best_dist {
+                best_dist = d;
+                best = i;
+            }
+        }
+        best
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mouse_press_x(
+        &mut self,
+        value: &str,
+        masked: bool,
+        rel_x: i32,
+        max_w: i32,
+        eng: &mut TextEngine,
+        scale: f32,
+        shift: bool,
+        now: Instant,
+    ) {
+        let shown = Self::display_text(value, masked);
+        let sx = Self::scroll_x(&shown, self.cursor, max_w, eng, scale);
+        let idx = Self::char_index_at_x(&shown, rel_x, sx, eng, scale);
+        let len = value.chars().count();
+        let slop = (8.0 * scale).round().max(4.0) as i32;
+        let count = if !shift {
+            match self.last_click {
+                Some((t, prev_x, prev_count))
+                    if now.saturating_duration_since(t) <= Duration::from_millis(400)
+                        && (rel_x - prev_x).abs() <= slop =>
+                {
+                    (prev_count % 3) + 1
+                }
+                _ => 1,
+            }
+        } else {
+            1
+        };
+        self.last_click = Some((now, rel_x, count));
+
+        if shift {
+            self.move_cursor(value, idx, true);
+            self.dragging = true;
+            return;
+        }
+        match count {
+            2 if !value.is_empty() => {
+                if masked {
+                    // Masked password fields never reveal word boundaries on double-click.
+                    self.select_all(value);
+                } else {
+                    let (s, e) = Self::word_bounds_at(value, idx);
+                    self.anchor = Some(s);
+                    self.cursor = e;
+                }
+                self.dragging = false;
+            }
+            3 if !value.is_empty() => {
+                self.select_all(value);
+                self.dragging = false;
+            }
+            _ => {
+                self.cursor = idx.min(len);
+                self.anchor = Some(self.cursor);
+                self.dragging = true;
+            }
+        }
+    }
+
+    fn mouse_drag_x(
+        &mut self,
+        value: &str,
+        masked: bool,
+        rel_x: i32,
+        max_w: i32,
+        eng: &mut TextEngine,
+        scale: f32,
+    ) -> bool {
+        if !self.dragging {
+            return false;
+        }
+        let shown = Self::display_text(value, masked);
+        let sx = Self::scroll_x(&shown, self.cursor, max_w, eng, scale);
+        let idx = Self::char_index_at_x(&shown, rel_x, sx, eng, scale);
+        if idx != self.cursor {
+            self.cursor = idx;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn mouse_release(&mut self) {
+        self.dragging = false;
+        if self.anchor == Some(self.cursor) {
+            self.anchor = None;
+        }
+    }
+}
+
 struct LangModalState {
     search: String,
+    search_edit: LineEditState,
+    search_rect: Rect,
     scroll_y: i32,
     max_scroll: i32,
     scrollbar: Option<VScrollbar>,
@@ -410,6 +752,14 @@ struct WizardState {
     net_busy: bool,
     net_selected_idx: Option<usize>,
     net_pass: String,
+    net_pass_edit: LineEditState,
+    net_pass_rect: Rect,
+    net_pass_visible: bool,
+    dragging_text: Option<FocusField>,
+    net_list_scroll: i32,
+    net_list_max_scroll: i32,
+    net_list_rect: Rect,
+    net_list_scrollbar: Option<VScrollbar>,
     net_note: Option<(String, String)>, // (text, kind: "dim"|"good"|"warn")
     net_last: Option<Value>,
     net_open_last: Option<Value>,
@@ -429,6 +779,7 @@ struct WizardState {
     sys_sink: Option<String>,
     sys_combo: Option<SysCombo>,
     sys_combo_rect: Rect,
+    sys_kb_note: Option<(String, String)>,
     sys_note: Option<(String, String)>,
 
     // NFUA OS update card
@@ -465,6 +816,8 @@ struct WizardState {
     active_locale: String,
     locale_note: Option<(String, String)>,
     lang_modal: Option<LangModalState>,
+    /// True once any live theme, layout, wallpaper, or language write succeeded on disk.
+    live_changes_written: bool,
 
     // Apps & Extras
     extras_state: Option<ExtrasState>,
@@ -602,6 +955,14 @@ impl WizardState {
             net_busy: false,
             net_selected_idx: None,
             net_pass: String::new(),
+            net_pass_edit: LineEditState::default(),
+            net_pass_rect: Rect::default(),
+            net_pass_visible: false,
+            dragging_text: None,
+            net_list_scroll: 0,
+            net_list_max_scroll: 0,
+            net_list_rect: Rect::default(),
+            net_list_scrollbar: None,
             net_note: None,
             net_last: None,
             net_open_last: None,
@@ -620,6 +981,7 @@ impl WizardState {
             sys_sink: None,
             sys_combo: None,
             sys_combo_rect: Rect::default(),
+            sys_kb_note: None,
             sys_note: None,
 
             upd_check: None,
@@ -651,6 +1013,7 @@ impl WizardState {
             active_locale,
             locale_note: None,
             lang_modal: None,
+            live_changes_written: false,
 
             extras_state: None,
             starter_state: None,
@@ -1223,6 +1586,7 @@ impl WizardState {
                 self.net_note = None;
                 // The list (and its selection) starts over: drop a password typed for the old pick.
                 self.net_pass.clear();
+                self.net_pass_edit.reset();
                 if self.focus == FocusField::NetPass {
                     self.focus = FocusField::None;
                 }
@@ -1232,6 +1596,7 @@ impl WizardState {
             BgMsg::NetConnected(conn, st_opt) => {
                 self.net_busy = false;
                 self.net_pass.clear();
+                self.net_pass_edit.reset();
                 let ok = conn.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
                 let settled = matches!(
                     self.upd_check,
@@ -1525,8 +1890,59 @@ fn localized_step_title(locale: &str, idx: usize) -> String {
         IDX_NET => lang::tr(locale, MsgKey::Network).to_string(),
         IDX_SYS => lang::tr(locale, MsgKey::System).to_string(),
         IDX_LOOK => lang::tr(locale, MsgKey::Themes).to_string(),
-        IDX_EXTRAS => lang::tr(locale, MsgKey::Updates).to_string(),
+        IDX_EXTRAS => format!(
+            "{} & {}",
+            i18n::tr_locale(locale, "Apps"),
+            lang::tr(locale, MsgKey::Updates)
+        ),
         _ => STEPS.get(idx).map(|s| s.1).unwrap_or("").to_string(),
+    }
+}
+
+/// Distinct header label for skipping the entire Welcome wizard (never collides with footer "Skip this step").
+fn localized_skip_setup(locale: &str) -> String {
+    match locale {
+        "en" => "Skip setup".to_string(),
+        "uk" => "Пропустити налаштування".to_string(),
+        "de" => "Einrichtung überspringen".to_string(),
+        "fr" => "Ignorer la configuration".to_string(),
+        "es" => "Omitir configuración".to_string(),
+        "pl" => "Pomiń konfigurację".to_string(),
+        "pt" | "pt-BR" => "Pular configuração".to_string(),
+        "it" => "Salta configurazione".to_string(),
+        "nl" => "Instellen overslaan".to_string(),
+        "tr" => "Kurulumu atla".to_string(),
+        "ja" => "セットアップをスキップ".to_string(),
+        "ko" => "설정 건너뛰기".to_string(),
+        "zh-Hans" => "跳过设置".to_string(),
+        "zh-Hant" => "略過設定".to_string(),
+        _ => format!("{} \u{b7} {}", lang::tr(locale, MsgKey::Skip), lang::tr(locale, MsgKey::Close)),
+    }
+}
+
+/// Footer skip label pair `(full, compact)` — on the final step makes clear it skips apps and finishes.
+fn localized_skip_step_pair(locale: &str, is_final_step: bool) -> (String, String) {
+    if is_final_step {
+        if locale == "en" {
+            ("Skip apps & Finish".to_string(), "Skip & Finish".to_string())
+        } else {
+            let s = format!("{} & {}", lang::tr(locale, MsgKey::Skip), lang::tr(locale, MsgKey::Finish));
+            (s.clone(), s)
+        }
+    } else if locale == "en" {
+        (SKIP_STEP_LABEL.0.to_string(), SKIP_STEP_LABEL.1.to_string())
+    } else {
+        let s = lang::tr(locale, MsgKey::Skip).to_string();
+        (s.clone(), s)
+    }
+}
+
+/// Honest confirmation copy for "Skip setup" based on whether live theme/layout/language writes already happened.
+fn skip_setup_body(live_written: bool) -> &'static str {
+    if live_written {
+        "Theme, layout, or language changes you already applied live are kept. Remaining steps will be skipped. You can run Welcome again from Settings."
+    } else {
+        "Nothing is changed. You can run Welcome again from Settings."
     }
 }
 
@@ -1535,6 +1951,7 @@ fn render_wizard(st: &mut WizardState, surf: &mut ShmSurface, text: &mut TextEng
     st.hits.clear();
     st.body_scrollbar = None;
     st.modal_scrollbar = None;
+    st.net_list_scrollbar = None;
     let sw = surf.width() as i32;
     let sh = surf.height() as i32;
     let s = st.scale;
@@ -1622,11 +2039,8 @@ fn render_wizard(st: &mut WizardState, surf: &mut ShmSurface, text: &mut TextEng
     let loc_owned = st.active_locale.clone();
     let loc = loc_owned.as_str();
     let hello_str = lang::tr(loc, MsgKey::WelcomeToNfua);
-    let skip_lbl = if loc == "en" {
-        "Skip setup"
-    } else {
-        lang::tr(loc, MsgKey::Skip)
-    };
+    let skip_lbl_owned = localized_skip_setup(loc);
+    let skip_lbl = skip_lbl_owned.as_str();
     let pill_text = |num: usize, j: usize, label: PillLabel| -> (String, FontRole) {
         let is_done = (on_step && j < cur_step) || cur_step == IDX_DONE;
         let role = if (on_step && j == cur_step) || is_done { FontRole::UiBold } else { FontRole::UiRegular };
@@ -1795,12 +2209,9 @@ fn render_wizard(st: &mut WizardState, surf: &mut ShmSurface, text: &mut TextEng
         lang::tr(loc, MsgKey::Next)
     };
     let back_lbl = lang::tr(loc, MsgKey::Back);
-    let skip_step_pair = if loc == "en" {
-        SKIP_STEP_LABEL
-    } else {
-        let s_lbl = lang::tr(loc, MsgKey::Skip);
-        (s_lbl, s_lbl)
-    };
+    let is_final_step = on_step && st.step == STEPS.len() - 1;
+    let skip_step_owned = localized_skip_step_pair(loc, is_final_step);
+    let skip_step_pair = (skip_step_owned.0.as_str(), skip_step_owned.1.as_str());
     let fspec = FooterSpec {
         footer,
         on_step,
@@ -1820,12 +2231,12 @@ fn render_wizard(st: &mut WizardState, surf: &mut ShmSurface, text: &mut TextEng
         back_w: text.measure_width(back_lbl, 12.0, s, FontRole::UiRegular),
     };
     let fl = layout::footer_layout(&fspec, s);
-    let pick = |p: (&'static str, &'static str)| if fl.compact { p.1 } else { p.0 };
+    let pick = |p: (&str, &str)| if fl.compact { p.1.to_string() } else { p.0.to_string() };
 
     if let Some(pr) = fl.plan {
         let (_, _, plh) = text.line_metrics(11.5, s, FontRole::UiRegular);
         let ty = pr.y + (pr.h - plh) / 2;
-        draw_text_clipped(surf, text, pick(PLAN_LABEL), pr.x, ty, 11.5, s, FontRole::UiRegular, pal.link, None);
+        draw_text_clipped(surf, text, &pick(PLAN_LABEL), pr.x, ty, 11.5, s, FontRole::UiRegular, pal.link, None);
         if st.hovered == Some(HitAction::ShowPlan) {
             fill_rect_clipped(surf, Rect::new(pr.x, ty + plh - px(1.0), pr.w, bw_1), pal.link, None);
         }
@@ -1839,7 +2250,8 @@ fn render_wizard(st: &mut WizardState, surf: &mut ShmSurface, text: &mut TextEng
 
     // "Show on next sign-in" full-pill toggle switch (`draw_toggle_switch` via `draw_toggle_row`)
     {
-        let cb_lbl = if fl.toggle_label { pick(SIGN_IN_LABEL) } else { "" };
+        let cb_lbl_owned = if fl.toggle_label { pick(SIGN_IN_LABEL) } else { String::new() };
+        let cb_lbl = cb_lbl_owned.as_str();
         let hov = st.hovered == Some(HitAction::ShowAtStartupCheck);
         let en = !st.busy && st.gate_text.is_none();
         draw_toggle_row(surf, text, fl.toggle, cb_lbl, st.show_at_startup, en, hov, &pal, s, None);
@@ -1861,7 +2273,7 @@ fn render_wizard(st: &mut WizardState, surf: &mut ShmSurface, text: &mut TextEng
     });
     if let Some(skip_r) = fl.skip {
         let en = !st.busy;
-        draw_button(surf, text, skip_r, pick(skip_step_pair), false, en, st.hovered == Some(HitAction::SkipStep), &pal, s, None);
+        draw_button(surf, text, skip_r, &pick(skip_step_pair), false, en, st.hovered == Some(HitAction::SkipStep), &pal, s, None);
         st.hits.push(HitRegion { rect: skip_r, action: HitAction::SkipStep, cursor: CursorKind::Pointer, enabled: en });
     }
     if let Some(back_r) = fl.back {
@@ -1894,7 +2306,7 @@ fn render_wizard(st: &mut WizardState, surf: &mut ShmSurface, text: &mut TextEng
         draw_text_clipped(
             surf,
             text,
-            "NVIDIA graphics driver is not active",
+            i18n::tr_locale(loc, "NVIDIA graphics driver is not active"),
             br.x + px(12.0),
             gy,
             12.0,
@@ -1925,7 +2337,7 @@ fn render_wizard(st: &mut WizardState, surf: &mut ShmSurface, text: &mut TextEng
             surf,
             text,
             dm_r,
-            "Open Device Manager...",
+            i18n::tr_locale(loc, "Open Device Manager..."),
             false,
             g.devmgr_app,
             st.hovered == Some(HitAction::GpuOpenDevmgr),
@@ -1944,7 +2356,7 @@ fn render_wizard(st: &mut WizardState, surf: &mut ShmSurface, text: &mut TextEng
             surf,
             text,
             gd_r,
-            "Driver setup guide...",
+            i18n::tr_locale(loc, "Driver setup guide..."),
             false,
             true,
             st.hovered == Some(HitAction::GpuShowGuide),
@@ -2331,6 +2743,18 @@ fn render_wizard(st: &mut WizardState, surf: &mut ShmSurface, text: &mut TextEng
         render_lang_modal(st, surf, text, &pal);
     }
 
+    // Visual pressed highlight on whichever enabled control is currently held down under the cursor
+    if let Some(ref pressed_act) = st.pressed {
+        if st.hovered.as_ref() == Some(pressed_act) {
+            if let Some(hr) = st.hits.iter().rev().find(|h| h.enabled && &h.action == pressed_act) {
+                let r_p = ModernTokens::radius_px(pal.tok.r_input, hr.rect.w, hr.rect.h, s);
+                let shade = if st.light { (15, 23, 42) } else { (0, 0, 0) };
+                fill_rounded_rect_alpha(surf, hr.rect.x, hr.rect.y, hr.rect.w, hr.rect.h, r_p, shade, 0.20);
+                stroke_rounded_rect(surf, hr.rect.x, hr.rect.y, hr.rect.w, hr.rect.h, r_p, bw_1, pal.accent);
+            }
+        }
+    }
+
     st.painted = true;
 }
 
@@ -2407,11 +2831,13 @@ fn render_lang_modal(
         mr.w - px(44.0) - clear_w - clear_gap,
         search_h,
     );
+    lm.search_rect = search_r;
     draw_line_edit(
         surf,
         text,
         search_r,
         &lm.search,
+        Some(&lm.search_edit),
         "Search language, native name, or code (e.g. uk, Deutsch, 日本語)...",
         false,
         st.focus == FocusField::LangSearch,
@@ -2427,7 +2853,7 @@ fn render_lang_modal(
             surf,
             text,
             r,
-            "Clear",
+            i18n::tr_locale(loc, "Clear"),
             false,
             true,
             st.hovered == Some(HitAction::LangModalClearSearch),
@@ -2497,7 +2923,7 @@ fn render_lang_modal(
         draw_text_clipped(
             surf,
             text,
-            "No matching languages found.",
+            i18n::tr_locale(loc, "No matching languages found."),
             box_r.x + pad,
             box_r.y + pad,
             12.0,
@@ -2820,6 +3246,7 @@ fn draw_line_edit(
     text: &mut TextEngine,
     r: Rect,
     value: &str,
+    edit: Option<&LineEditState>,
     placeholder: &str,
     masked: bool,
     focused: bool,
@@ -2845,48 +3272,115 @@ fn draw_line_edit(
     } else {
         fill_round_rect(surf, r, rad as f32, bg, Some((bcol, bw as f32)), clip);
     }
-    let shown: String = if value.is_empty() {
-        placeholder.to_string()
-    } else if masked {
-        "\u{2022}".repeat(value.chars().count())
-    } else {
-        value.to_string()
-    };
-    let col = if !enabled {
-        pal.text_disabled
-    } else if value.is_empty() {
-        pal.text_dim
-    } else {
-        pal.text
-    };
     let (_, _, lh) = text.line_metrics(12.0, s, FontRole::UiRegular);
     let ty = r.y + (r.h - lh) / 2;
+    let tx = r.x + px(12.0);
     let max_w = (r.w - px(24.0)).max(20);
-    let elided = text.elide_right(&shown, max_w, 12.0, s, FontRole::UiRegular);
-    let tw = draw_text_clipped(
-        surf,
-        text,
-        &elided,
-        r.x + px(12.0),
-        ty,
-        12.0,
-        s,
-        FontRole::UiRegular,
-        col,
-        clip,
-    );
-    if focused && enabled {
-        let caret_x = if value.is_empty() {
-            r.x + px(12.0)
-        } else {
-            (r.x + px(12.0) + tw).min(r.right() - px(8.0))
-        };
-        fill_rect_clipped(
+    let inner_rect = Rect::new(tx, r.y + bw, max_w, (r.h - 2 * bw).max(1));
+    let text_clip = match clip {
+        Some(c) => inner_rect.intersect(c),
+        None => Some(inner_rect),
+    };
+
+    if value.is_empty() {
+        let col = if !enabled { pal.text_disabled } else { pal.text_dim };
+        let elided = text.elide_right(placeholder, max_w, 12.0, s, FontRole::UiRegular);
+        draw_text_clipped(
             surf,
-            Rect::new(caret_x, ty, px(1.5).max(1), lh),
-            pal.text,
-            clip,
+            text,
+            &elided,
+            tx,
+            ty,
+            12.0,
+            s,
+            FontRole::UiRegular,
+            col,
+            text_clip,
         );
+        if focused && enabled {
+            fill_rect_clipped(surf, Rect::new(tx, ty, px(1.5).max(1), lh), pal.text, text_clip);
+        }
+        return;
+    }
+
+    let shown = LineEditState::display_text(value, masked);
+    let len = value.chars().count();
+    let cur = edit.map(|e| e.cursor.min(len)).unwrap_or(len);
+    let sel = if focused && enabled {
+        edit.and_then(|e| e.sel_range(value))
+    } else {
+        None
+    };
+    let sx = LineEditState::scroll_x(&shown, cur, max_w, text, s);
+    let draw_x = tx - sx;
+    let fg = if !enabled { pal.text_disabled } else { pal.text };
+
+    if let Some((sel_s, sel_e)) = sel {
+        let bs = LineEditState::byte_idx(&shown, sel_s);
+        let be = LineEditState::byte_idx(&shown, sel_e);
+        let pre = &shown[..bs];
+        let mid = &shown[bs..be];
+        let post = &shown[be..];
+        let w_pre = text.measure_width(pre, 12.0, s, FontRole::UiRegular);
+        let w_mid = text.measure_width(mid, 12.0, s, FontRole::UiRegular);
+        let sel_r = Rect::new(draw_x + w_pre, ty - px(1.0), w_mid.max(1), lh + px(2.0));
+        fill_rect_clipped(surf, sel_r, pal.accent, text_clip);
+        if !pre.is_empty() {
+            draw_text_clipped(surf, text, pre, draw_x, ty, 12.0, s, FontRole::UiRegular, fg, text_clip);
+        }
+        if !mid.is_empty() {
+            draw_text_clipped(
+                surf,
+                text,
+                mid,
+                draw_x + w_pre,
+                ty,
+                12.0,
+                s,
+                FontRole::UiRegular,
+                pal.tok.accent_ink,
+                text_clip,
+            );
+        }
+        if !post.is_empty() {
+            draw_text_clipped(
+                surf,
+                text,
+                post,
+                draw_x + w_pre + w_mid,
+                ty,
+                12.0,
+                s,
+                FontRole::UiRegular,
+                fg,
+                text_clip,
+            );
+        }
+    } else {
+        draw_text_clipped(
+            surf,
+            text,
+            &shown,
+            draw_x,
+            ty,
+            12.0,
+            s,
+            FontRole::UiRegular,
+            fg,
+            text_clip,
+        );
+    }
+
+    if focused && enabled {
+        let cw = text.measure_width(
+            &shown[..LineEditState::byte_idx(&shown, cur)],
+            12.0,
+            s,
+            FontRole::UiRegular,
+        );
+        let caret_w = px(1.5).max(1);
+        let caret_x = (draw_x + cw).clamp(tx, (tx + max_w - caret_w).max(tx));
+        fill_rect_clipped(surf, Rect::new(caret_x, ty, caret_w, lh), pal.text, text_clip);
     }
 }
 
@@ -3218,7 +3712,13 @@ fn render_showcase_wallpaper_row(
     rows * (row_h + seg_gap) - seg_gap
 }
 
-/// NFUA OS 5.0 Quick Setup Showcase Card at the top of the opening Display & Power page:
+/// Title of the quick setup card. No release number: a hard-coded one goes stale with the next
+/// release (Beta 9.0 showed "NFUA OS 5.0").
+fn quick_card_title(preset: Option<&str>, themes_label: &str) -> String {
+    format!("{OS_NAME} \u{b7} {}", preset.unwrap_or(themes_label))
+}
+
+/// Quick Setup Showcase Card at the top of the opening Display & Power page:
 /// exposes the 50-language switcher, 6 flagship 1-click theme presets, and 5 live 4K wallpapers.
 #[allow(clippy::too_many_arguments)]
 fn render_quick_setup_card(
@@ -3301,14 +3801,10 @@ fn render_quick_setup_card(
     let cr = Rect::new(x, y, w, card_h);
     draw_modern_card(surf, cr, Some(pal.panel), Some((pal.panel_line, bw_1)), pal, s, cl);
 
-    // Header line: "NFUA OS 5.0 · Quick Personalize" + right link "All 10 themes ->"
+    // Header line: "NFUA OS · Themes" (or the active preset) + right link "All 10 themes ->"
     let all10_lbl = nfua_common_rs::i18n::tr_locale(loc, "All 10 themes →");
     let all10_w = text.measure_width(all10_lbl, 11.5, s, FontRole::UiBold);
-    let title_str = if let Some(ref p) = st.active_preset {
-        format!("{OS_NAME} 5.0 \u{b7} {}", p.name)
-    } else {
-        format!("{OS_NAME} 5.0 \u{b7} {lbl_themes}")
-    };
+    let title_str = quick_card_title(st.active_preset.as_ref().map(|p| p.name), lbl_themes);
     let max_title_w = (cr.w - pad * 2 - all10_w - px(16.0)).max(px(120.0));
     let title_el = text.elide_right(&title_str, max_title_w, 13.5, s, FontRole::UiBold);
     draw_text_clipped(surf, text, &title_el, cr.x + pad, cr.y + px(10.0), 13.5, s, FontRole::UiBold, pal.heading, cl);
@@ -3406,12 +3902,14 @@ fn render_page_system(
     let (_, _, lh11) = text.line_metrics(11.0, s, FontRole::UiRegular);
     let (_, _, lh105) = text.line_metrics(10.5, s, FontRole::UiBold);
     let cl = Some(clip);
+    let loc_owned = st.active_locale.clone();
+    let loc = loc_owned.as_str();
 
-    // ---- Card 0: NFUA OS 5.0 Quick Setup (50 Languages, Flagship Themes & Live 4K Wallpapers)
+    // ---- Card 0: Quick Setup (50 Languages, Flagship Themes & Live 4K Wallpapers)
     y = render_quick_setup_card(st, surf, text, pal, x, y, w, clip);
 
     let Some(sys) = st.sys_state.clone() else {
-        draw_text_clipped(surf, text, "Reading your display, power, mouse and sound settings...", x, y, 12.0, s, FontRole::UiRegular, pal.text_dim, cl);
+        draw_text_clipped(surf, text, i18n::tr_locale(loc, "Reading your display, power, mouse and sound settings..."), x, y, 12.0, s, FontRole::UiRegular, pal.text_dim, cl);
         return y + lh12 + px(10.0);
     };
     let pad = px(14.0);
@@ -3421,7 +3919,7 @@ fn render_page_system(
     // line up.
     let label_w = ["Refresh rate", "Display scale", "Wheel scroll speed", "Cursor size"]
         .iter()
-        .map(|l| text.measure_width(l, 12.0, s, FontRole::UiRegular))
+        .map(|l| text.measure_width(i18n::tr_locale(loc, l), 12.0, s, FontRole::UiRegular))
         .max()
         .unwrap_or(0)
         .max(px(112.0))
@@ -3456,7 +3954,7 @@ fn render_page_system(
         ly += lh12 + px(10.0);
 
         // Refresh rate dropdown
-        draw_text_clipped(surf, text, "Refresh rate", cr.x + pad, ly + (row_h - lh12) / 2, 12.0, s, FontRole::UiRegular, pal.text, cl);
+        draw_text_clipped(surf, text, i18n::tr_locale(loc, "Refresh rate"), cr.x + pad, ly + (row_h - lh12) / 2, 12.0, s, FontRole::UiRegular, pal.text, cl);
         let dd = Rect::new(cr.x + pad + label_w, ly, px(170.0), row_h);
         let cur_rate = st.sys_rate.or_else(|| sys.display.as_ref().map(|d| d.rate));
         let rate_lbl = cur_rate.map(system_setup::rate_label).unwrap_or_else(|| "\u{2014}".into());
@@ -3470,7 +3968,7 @@ fn render_page_system(
         ly += row_h + px(8.0);
 
         // Display scale pills
-        draw_text_clipped(surf, text, "Display scale", cr.x + pad, ly + (row_h - lh12) / 2, 12.0, s, FontRole::UiRegular, pal.text, cl);
+        draw_text_clipped(surf, text, i18n::tr_locale(loc, "Display scale"), cr.x + pad, ly + (row_h - lh12) / 2, 12.0, s, FontRole::UiRegular, pal.text, cl);
         let cur_scale = st.sys_scale_now();
         let mut sx = cr.x + pad + label_w;
         // Narrow cards share the row out evenly instead of running past the card edge.
@@ -3502,7 +4000,7 @@ fn render_page_system(
             + px(12.0);
         let cr = Rect::new(x, y, w, card_h);
         draw_modern_card(surf, cr, Some(pal.panel), Some((pal.panel_line, bw_1)), pal, s, cl);
-        draw_text_clipped(surf, text, "Screen off, sleep & lock", cr.x + pad, cr.y + px(10.0), 13.5, s, FontRole::UiBold, pal.heading, cl);
+        draw_text_clipped(surf, text, i18n::tr_locale(loc, "Screen off, sleep & lock"), cr.x + pad, cr.y + px(10.0), 13.5, s, FontRole::UiBold, pal.heading, cl);
         let det = if sys.laptop { "Detected: laptop" } else { "Detected: desktop PC" };
         let dw = text.measure_width(det, 11.0, s, FontRole::UiRegular);
         draw_text_clipped(surf, text, det, cr.right() - pad - dw, cr.y + px(10.0) + (lh13 - lh11) / 2, 11.0, s, FontRole::UiRegular, pal.text_dim, cl);
@@ -3546,16 +4044,17 @@ fn render_page_system(
 
     // ---- Card 3: Mouse & keyboard ---------------------------------------------------------
     {
-        let card_h = px(10.0) + lh13 + px(8.0) + row_h + px(8.0) + row_h + px(8.0) + px(26.0) + px(10.0);
+        let kb_note_h = if st.sys_kb_note.is_some() { px(6.0) + lh11 } else { 0 };
+        let card_h = px(10.0) + lh13 + px(8.0) + row_h + px(8.0) + row_h + px(8.0) + px(26.0) + kb_note_h + px(10.0);
         let cr = Rect::new(x, y, w, card_h);
         draw_modern_card(surf, cr, Some(pal.panel), Some((pal.panel_line, bw_1)), pal, s, cl);
-        draw_text_clipped(surf, text, "Mouse & keyboard", cr.x + pad, cr.y + px(10.0), 13.5, s, FontRole::UiBold, pal.heading, cl);
+        draw_text_clipped(surf, text, i18n::tr_locale(loc, "Mouse & keyboard"), cr.x + pad, cr.y + px(10.0), 13.5, s, FontRole::UiBold, pal.heading, cl);
         let acc = "Pointer acceleration stays flat (raw)";
         let aw = text.measure_width(acc, 11.0, s, FontRole::UiRegular);
         draw_text_clipped(surf, text, acc, cr.right() - pad - aw, cr.y + px(10.0) + (lh13 - lh11) / 2, 11.0, s, FontRole::UiRegular, pal.text_dim, cl);
         let mut ly = cr.y + px(10.0) + lh13 + px(8.0);
 
-        draw_text_clipped(surf, text, "Wheel scroll speed", cr.x + pad, ly + (row_h - lh12) / 2, 12.0, s, FontRole::UiRegular, pal.text, cl);
+        draw_text_clipped(surf, text, i18n::tr_locale(loc, "Wheel scroll speed"), cr.x + pad, ly + (row_h - lh12) / 2, 12.0, s, FontRole::UiRegular, pal.text, cl);
         let cur_lines = st.sys_scroll.unwrap_or(sys.scroll_lines);
         let mut sx = cr.x + pad + label_w;
         for (n, label) in system_setup::SCROLL_LINES {
@@ -3568,7 +4067,7 @@ fn render_page_system(
         }
         ly += row_h + px(8.0);
 
-        draw_text_clipped(surf, text, "Cursor size", cr.x + pad, ly + (row_h - lh12) / 2, 12.0, s, FontRole::UiRegular, pal.text, cl);
+        draw_text_clipped(surf, text, i18n::tr_locale(loc, "Cursor size"), cr.x + pad, ly + (row_h - lh12) / 2, 12.0, s, FontRole::UiRegular, pal.text, cl);
         let cur_cursor = st.sys_cursor_now();
         let mut sx = cr.x + pad + label_w;
         for (n, label) in system_setup::CURSOR_SIZES {
@@ -3599,6 +4098,10 @@ fn render_page_system(
             }
             push_hit(st, Rect::new(kx - px(4.0), ly, kw + px(8.0), px(26.0)), clip, HitAction::SysKeyboardLayouts, true);
         }
+        if let Some((ref msg, ref kind)) = st.sys_kb_note {
+            let col = if kind == "warn" { pal.warn } else { pal.text_dim };
+            draw_text_clipped(surf, text, msg, cr.x + pad, ly + px(26.0) + px(6.0), 11.0, s, FontRole::UiRegular, col, cl);
+        }
         y = cr.bottom() + px(10.0);
     }
 
@@ -3608,10 +4111,10 @@ fn render_page_system(
         let card_h = px(10.0) + lh13 + px(8.0) + row_h + note_h + px(12.0);
         let cr = Rect::new(x, y, w, card_h);
         draw_modern_card(surf, cr, Some(pal.panel), Some((pal.panel_line, bw_1)), pal, s, cl);
-        draw_text_clipped(surf, text, "Sound output", cr.x + pad, cr.y + px(10.0), 13.5, s, FontRole::UiBold, pal.heading, cl);
+        draw_text_clipped(surf, text, i18n::tr_locale(loc, "Sound output"), cr.x + pad, cr.y + px(10.0), 13.5, s, FontRole::UiBold, pal.heading, cl);
         let ly = cr.y + px(10.0) + lh13 + px(8.0);
         if sys.sinks.is_empty() {
-            draw_text_clipped(surf, text, "No speakers or headphones were found (you can pick them later in Sound settings).", cr.x + pad, ly + (row_h - lh12) / 2, 12.0, s, FontRole::UiRegular, pal.text_dim, cl);
+            draw_text_clipped(surf, text, i18n::tr_locale(loc, "No speakers or headphones were found (you can pick them later in Sound settings)."), cr.x + pad, ly + (row_h - lh12) / 2, 12.0, s, FontRole::UiRegular, pal.text_dim, cl);
         } else {
             let test_w = px(90.0);
             let dd_w = (cr.w - pad * 2 - test_w - px(10.0)).min(px(460.0));
@@ -3631,7 +4134,7 @@ fn render_page_system(
             push_hit(st, dd, clip, HitAction::SysCombo(SysCombo::Sink), true);
             let tb = Rect::new(dd.right() + px(10.0), ly, test_w, row_h);
             let ten = cur.is_some();
-            draw_button(surf, text, tb, "Test", false, ten, st.hovered == Some(HitAction::SysTestSound), pal, s, cl);
+            draw_button(surf, text, tb, i18n::tr_locale(loc, "Test"), false, ten, st.hovered == Some(HitAction::SysTestSound), pal, s, cl);
             push_hit(st, tb, clip, HitAction::SysTestSound, ten);
         }
         if let Some((ref msg, ref kind)) = st.sys_note {
@@ -3661,6 +4164,8 @@ fn render_page_network(
     let px = |v: f32| (v * s).round() as i32;
     let pxf = |v: f32| v * s;
     let mut y = start_y;
+    let loc_owned = st.active_locale.clone();
+    let loc = loc_owned.as_str();
 
     let (status_str, status_col) = match &st.net_state {
         None => ("Checking your internet connection...".to_string(), pal.text_dim),
@@ -3720,7 +4225,7 @@ fn render_page_network(
     draw_text_clipped(
         surf,
         text,
-        "Wi-Fi networks:",
+        i18n::tr_locale(loc, "Wi-Fi networks:"),
         x,
         y,
         14.0,
@@ -3732,6 +4237,7 @@ fn render_page_network(
     y += lh14 + px(6.0);
 
     let list_r = Rect::new(x, y, w, px(140.0));
+    st.net_list_rect = list_r;
     fill_round_rect(
         surf,
         list_r,
@@ -3746,9 +4252,19 @@ fn render_page_network(
         .map(|n| n.networks.clone())
         .unwrap_or_default();
     let row_h = px(32.0);
+    let total_net_h = (nets.len() as i32) * row_h + px(8.0);
+    st.net_list_max_scroll = (total_net_h - list_r.h).max(0);
+    st.net_list_scroll = st.net_list_scroll.clamp(0, st.net_list_max_scroll);
+    let net_sb_w = if st.net_list_max_scroll > 0 { px(8.0) } else { 0 };
     if let Some(lclip) = list_r.intersect(clip) {
+        let row_w = list_r.w - px(8.0) - net_sb_w;
         for (idx, net) in nets.iter().enumerate() {
-            let rr = Rect::new(list_r.x + px(4.0), list_r.y + px(4.0) + (idx as i32) * row_h, list_r.w - px(8.0), row_h);
+            let rr = Rect::new(
+                list_r.x + px(4.0),
+                list_r.y + px(4.0) + (idx as i32) * row_h - st.net_list_scroll,
+                row_w,
+                row_h,
+            );
             if rr.bottom() < lclip.y || rr.y > lclip.bottom() {
                 continue;
             }
@@ -3786,10 +4302,38 @@ fn render_page_network(
                 });
             }
         }
+        if st.net_list_max_scroll > 0 {
+            let track_y = list_r.y + px(4.0);
+            let track_h = (list_r.h - px(8.0)).max(px(24.0));
+            let track_w = px(4.0).max(2);
+            let sb = VScrollbar::compute(
+                list_r.right() - px(6.0),
+                track_y,
+                track_w,
+                track_h,
+                list_r.h,
+                total_net_h,
+                st.net_list_scroll,
+                px(20.0),
+                px(14.0).max(track_w),
+            );
+            st.net_list_scrollbar = sb;
+            if let Some(sb) = sb {
+                let thumb_r = Rect::new(sb.track_x, sb.thumb_y, sb.track_w, sb.thumb_h);
+                let col = if matches!(st.dragging_sb, Some(ScrollDrag::NetList(_))) {
+                    pal.accent
+                } else {
+                    pal.field_border
+                };
+                fill_round_rect(surf, thumb_r, pxf(2.0), col, None, Some(lclip));
+            }
+        } else {
+            st.net_list_scrollbar = None;
+        }
     }
     y = list_r.bottom() + px(10.0);
 
-    // Password row
+    // Password row (with Show / Hide toggle)
     let sel_net = st.net_selected_idx.and_then(|i| nets.get(i));
     let can_pass = sel_net
         .map(|n| !n.in_use && network::is_secured_security(&n.security) && !st.net_busy)
@@ -3797,11 +4341,12 @@ fn render_page_network(
     let can_connect = sel_net.map(|n| !n.in_use && !st.net_busy).unwrap_or(false);
 
     let pass_h = px(32.0);
-    let lbl_w = text.measure_width("Password:", 12.0, s, FontRole::UiRegular);
+    let pass_lbl = i18n::tr_locale(loc, "Password:");
+    let lbl_w = text.measure_width(pass_lbl, 12.0, s, FontRole::UiRegular);
     draw_text_clipped(
         surf,
         text,
-        "Password:",
+        pass_lbl,
         x,
         y + (pass_h - lh12) / 2,
         12.0,
@@ -3810,14 +4355,24 @@ fn render_page_network(
         if can_pass { pal.text } else { pal.text_disabled },
         Some(clip),
     );
-    let pass_r = Rect::new(x + lbl_w + px(10.0), y, (w - lbl_w - px(10.0)).max(px(120.0)), pass_h);
+    let vis_lbl = if st.net_pass_visible {
+        i18n::tr_locale(loc, "Hide")
+    } else {
+        i18n::tr_locale(loc, "Show")
+    };
+    let vis_w = (text.measure_width(vis_lbl, 11.5, s, FontRole::UiRegular) + px(24.0)).max(px(64.0));
+    let pass_x = x + lbl_w + px(10.0);
+    let pass_w = (w - lbl_w - px(10.0) - vis_w - px(8.0)).max(px(120.0));
+    let pass_r = Rect::new(pass_x, y, pass_w, pass_h);
+    st.net_pass_rect = pass_r;
     draw_line_edit(
         surf,
         text,
         pass_r,
         &st.net_pass,
+        Some(&st.net_pass_edit),
         "Enter Wi-Fi password",
-        true,
+        !st.net_pass_visible,
         st.focus == FocusField::NetPass,
         can_pass,
         pal,
@@ -3832,6 +4387,27 @@ fn render_page_network(
             enabled: can_pass,
         });
     }
+    let vis_r = Rect::new(pass_r.right() + px(8.0), y, vis_w, pass_h);
+    draw_button(
+        surf,
+        text,
+        vis_r,
+        vis_lbl,
+        false,
+        can_pass,
+        can_pass && st.hovered == Some(HitAction::NetTogglePassVis),
+        pal,
+        s,
+        Some(clip),
+    );
+    if let Some(hr) = vis_r.intersect(clip) {
+        st.hits.push(HitRegion {
+            rect: hr,
+            action: HitAction::NetTogglePassVis,
+            cursor: if can_pass { CursorKind::Pointer } else { CursorKind::Arrow },
+            enabled: can_pass,
+        });
+    }
     y = pass_r.bottom() + px(10.0);
 
     // Buttons row
@@ -3841,7 +4417,7 @@ fn render_page_network(
         surf,
         text,
         conn_r,
-        "Connect",
+        i18n::tr_locale(loc, "Connect"),
         true,
         can_connect,
         st.hovered == Some(HitAction::NetConnect),
@@ -3863,7 +4439,7 @@ fn render_page_network(
         surf,
         text,
         ref_r,
-        "Refresh",
+        i18n::tr_locale(loc, "Refresh"),
         false,
         !st.net_busy,
         st.hovered == Some(HitAction::NetRefresh),
@@ -3887,7 +4463,7 @@ fn render_page_network(
         surf,
         text,
         open_r,
-        "Open Network Settings...",
+        i18n::tr_locale(loc, "Open Network Settings..."),
         false,
         open_en,
         st.hovered == Some(HitAction::NetOpenSettings),
@@ -4138,7 +4714,7 @@ fn render_page_look(
                 });
             }
         }
-        y += nrows * (seg_h + seg_gap) - seg_gap + px(8.0);
+        y += nrows * (seg_h + seg_gap) - seg_gap + px(4.0);
     }
 
     if let Some((ref ntxt, ref nkind)) = st.look_note {
@@ -4149,10 +4725,10 @@ fn render_page_look(
         };
         let el = text.elide_right(ntxt, w, 11.5, s, FontRole::UiRegular);
         draw_text_clipped(surf, text, &el, x, y, 11.5, s, FontRole::UiRegular, col, Some(clip));
-        y += lh12 + px(8.0);
-    } else {
-        y += px(4.0);
     }
+    // Always reserve a constant 1-line slot so setting/clearing look_note never shifts
+    // controls below it under the cursor.
+    y += lh12 + px(4.0);
 
     // 3. Appearance (left) + Accent colour (right; below Appearance when the card is narrow)
     let tile_w = px(124.0).min((w - px(24.0)) / 4).max(px(96.0)).min((w - px(8.0)) / 2);
@@ -4315,7 +4891,7 @@ fn render_page_look(
     }
     y += folder_rows * (ft_h + px(8.0)) - px(8.0) + px(8.0);
 
-    // 5. Wallpaper & Live Wallpaper (Off / Aurora Silk / Starfield / Polyhedra)
+    // 5. Wallpaper & Live Wallpaper (Off + all 12 shipped live scenes)
     let cur_lw = st.current_live_wallpaper_id();
     let lw_h = px(28.0);
     let mut lw_specs = Vec::new();
@@ -4550,6 +5126,8 @@ fn render_page_extras(
     let (_, _, lh14) = text.line_metrics(14.0, s, FontRole::UiBold);
     let (_, _, lh12) = text.line_metrics(12.0, s, FontRole::UiRegular);
     let (_, _, lh11) = text.line_metrics(11.0, s, FontRole::UiRegular);
+    let loc_owned = st.active_locale.clone();
+    let loc = loc_owned.as_str();
 
     // NFUA OS System Update card (read-only check started once online)
     y = render_update_card(st, surf, text, pal, x, y, w, clip);
@@ -4572,7 +5150,7 @@ fn render_page_extras(
             surf,
             text,
             wbtn,
-            "Connect to Wi-Fi",
+            i18n::tr_locale(loc, "Connect to Wi-Fi"),
             false,
             true,
             st.hovered == Some(HitAction::ExOpenWifi),
@@ -4593,7 +5171,7 @@ fn render_page_extras(
             surf,
             text,
             nbtn,
-            "Network Settings...",
+            i18n::tr_locale(loc, "Network Settings..."),
             false,
             true,
             st.hovered == Some(HitAction::ExOpenNetSettings),
@@ -4622,7 +5200,7 @@ fn render_page_extras(
         draw_text_clipped(
             surf,
             text,
-            "Built-in Pure-Rust NFUA OS Tools",
+            i18n::tr_locale(loc, "Built-in Pure-Rust NFUA OS Tools"),
             inc_r.x + px(14.0),
             inc_r.y + px(9.0),
             12.5,
@@ -4662,7 +5240,7 @@ fn render_page_extras(
         draw_text_clipped(
             surf,
             text,
-            "Asking NFUA Store what is available...",
+            i18n::tr_locale(loc, "Asking NFUA Store what is available..."),
             x,
             y,
             12.0,
@@ -4693,7 +5271,7 @@ fn render_page_extras(
             let pw = draw_text_clipped(
                 surf,
                 text,
-                "Quick Starter Packs",
+                i18n::tr_locale(loc, "Quick Starter Packs"),
                 x,
                 y,
                 14.0,
@@ -4705,7 +5283,7 @@ fn render_page_extras(
             draw_text_clipped(
                 surf,
                 text,
-                "(1-click select \u{2014} adjust any app below)",
+                i18n::tr_locale(loc, "(1-click select \u{2014} adjust any app below)"),
                 x + pw + px(8.0),
                 y + (lh14 - lh11) / 2,
                 11.0,
@@ -4795,7 +5373,7 @@ fn render_page_extras(
             draw_text_clipped(
                 surf,
                 text,
-                "Web browser",
+                i18n::tr_locale(loc, "Web browser"),
                 x,
                 y,
                 14.0,
@@ -4966,7 +5544,7 @@ fn render_page_extras(
 
         // 4. Bundles & remaining single components
         if !ex_cat.bundles.is_empty() {
-            draw_text_clipped(surf, text, "Ready-made sets", x, y, 14.0, s, FontRole::UiBold, pal.heading, Some(clip));
+            draw_text_clipped(surf, text, i18n::tr_locale(loc, "Ready-made sets"), x, y, 14.0, s, FontRole::UiBold, pal.heading, Some(clip));
             y += lh14 + px(6.0);
             for b in &ex_cat.bundles {
                 let parts: Vec<String> = b
@@ -4998,7 +5576,7 @@ fn render_page_extras(
             .filter(|c| !used_comp_ids.contains(&c.id))
             .collect();
         if !rem_comps.is_empty() {
-            draw_text_clipped(surf, text, "Single components", x, y, 14.0, s, FontRole::UiBold, pal.heading, Some(clip));
+            draw_text_clipped(surf, text, i18n::tr_locale(loc, "Single components"), x, y, 14.0, s, FontRole::UiBold, pal.heading, Some(clip));
             y += lh14 + px(6.0);
             for c in rem_comps {
                 let r = Rect::new(x, y, w, px(54.0));
@@ -5010,7 +5588,7 @@ fn render_page_extras(
         draw_text_clipped(
             surf,
             text,
-            "NFUA Store opens after Finish with your picks and confirms before installing.",
+            i18n::tr_locale(loc, "NFUA Store opens after Finish with your picks and confirms before installing."),
             x,
             y + px(2.0),
             11.5,
@@ -5030,7 +5608,7 @@ fn render_page_extras(
         draw_text_clipped(
             surf,
             text,
-            "Photos and videos",
+            i18n::tr_locale(loc, "Photos and videos"),
             r.x + px(14.0),
             r.y + px(10.0),
             13.5,
@@ -5078,7 +5656,7 @@ fn render_page_extras(
             surf,
             text,
             br,
-            "Import photos & videos...",
+            i18n::tr_locale(loc, "Import photos & videos..."),
             false,
             true,
             st.hovered == Some(HitAction::ExOpenImport),
@@ -5507,6 +6085,8 @@ fn render_page_done(
     let (_, _, lh14) = text.line_metrics(14.0, s, FontRole::UiBold);
     let (_, _, lh12) = text.line_metrics(12.0, s, FontRole::UiRegular);
     let (_, _, lh11) = text.line_metrics(11.0, s, FontRole::UiRegular);
+    let loc_owned = st.active_locale.clone();
+    let loc = loc_owned.as_str();
 
     let res = st.result.clone().unwrap_or_else(|| json!({ "ok": true, "parts": {} }));
     let empty = json!({});
@@ -5570,23 +6150,40 @@ fn render_page_done(
                     draw_done_summary_row(surf, text, pal, x, w, s, clip, name, err, pal.warn, &mut y);
                 } else if p.get("ids").and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false) {
                     draw_done_summary_row(surf, text, pal, x, w, s, clip, name, "NFUA Store opened with your picks", pal.good, &mut y);
+                } else if p.get("launched_entries").and_then(|v| v.as_array()).map(|a| a.len() >= 2).unwrap_or(false) {
+                    let cnt = p.get("launched_entries").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+                    draw_done_summary_row(
+                        surf,
+                        text,
+                        pal,
+                        x,
+                        w,
+                        s,
+                        clip,
+                        name,
+                        &format!("NFUA Store opened with all {cnt} selected apps"),
+                        pal.good,
+                        &mut y,
+                    );
                 } else if let Some(le) = p.get("launched_entry").and_then(|v| v.as_str()) {
                     draw_done_summary_row(surf, text, pal, x, w, s, clip, name, &format!("NFUA Store opened on {le}"), pal.good, &mut y);
                 } else {
                     draw_done_summary_row(surf, text, pal, x, w, s, clip, name, "Selected apps are ready", pal.good, &mut y);
                 }
-                // Selected apps card
+                // Selected apps card: single clear batch CTA when 2+ starter apps are queued
                 if let Some(apps_arr) = p.get("apps").and_then(|v| v.as_array()) {
                     if !apps_arr.is_empty() {
-                        let row_h = px(34.0);
-                        let card_h = px(46.0) + (apps_arr.len() as i32) * row_h
+                        let is_batch = apps_arr.len() >= 2;
+                        let row_h = if is_batch { px(26.0) } else { px(34.0) };
+                        let batch_cta_h = if is_batch { px(42.0) } else { 0 };
+                        let card_h = px(46.0) + (apps_arr.len() as i32) * row_h + batch_cta_h
                             + if st.done_apps_note.is_some() { lh12 + px(6.0) } else { 0 };
                         let cr = Rect::new(x, y, w, card_h);
                         draw_modern_card(surf, cr, Some(pal.panel), Some((pal.panel_line, bw_1)), pal, s, Some(clip));
                         draw_text_clipped(
                             surf,
                             text,
-                            "Selected apps for NFUA Store",
+                            i18n::tr_locale(loc, "Selected apps for NFUA Store"),
                             cr.x + px(14.0),
                             cr.y + px(10.0),
                             13.5,
@@ -5596,13 +6193,25 @@ fn render_page_done(
                             Some(clip),
                         );
                         let mut ry = cr.y + px(36.0);
+                        let mut all_ids = Vec::new();
                         for app in apps_arr {
                             let aid = app.get("id").and_then(|v| v.as_str()).unwrap_or("");
                             let title = app.get("title").and_then(|v| v.as_str()).unwrap_or(aid);
+                            let source = app.get("source").and_then(|v| v.as_str()).unwrap_or("");
+                            if !aid.is_empty() {
+                                all_ids.push(aid.to_string());
+                            }
+                            let display_line = if is_batch && !source.is_empty() {
+                                format!("\u{2022} {title}  ({source})")
+                            } else if is_batch {
+                                format!("\u{2022} {title}")
+                            } else {
+                                title.to_string()
+                            };
                             draw_text_clipped(
                                 surf,
                                 text,
-                                title,
+                                &display_line,
                                 cr.x + px(14.0),
                                 ry + (row_h - lh12) / 2,
                                 12.0,
@@ -5611,14 +6220,45 @@ fn render_page_done(
                                 pal.text,
                                 Some(clip),
                             );
-                            let act = HitAction::DoneOpenEntry(aid.to_string(), title.to_string());
-                            let br = Rect::new(cr.right() - px(164.0), ry + px(3.0), px(150.0), px(28.0));
+                            if !is_batch {
+                                let act = HitAction::DoneOpenEntry(aid.to_string(), title.to_string());
+                                let br = Rect::new(cr.right() - px(164.0), ry + px(3.0), px(150.0), px(28.0));
+                                draw_button(
+                                    surf,
+                                    text,
+                                    br,
+                                    i18n::tr_locale(loc, "Open in NFUA Store..."),
+                                    true,
+                                    true,
+                                    st.hovered.as_ref() == Some(&act),
+                                    pal,
+                                    s,
+                                    Some(clip),
+                                );
+                                if let Some(hr) = br.intersect(clip) {
+                                    st.hits.push(HitRegion {
+                                        rect: hr,
+                                        action: act,
+                                        cursor: CursorKind::Pointer,
+                                        enabled: true,
+                                    });
+                                }
+                            }
+                            ry += row_h;
+                        }
+                        if is_batch && !all_ids.is_empty() {
+                            let cta_lbl = format!("Open all {} apps in NFUA Store...", all_ids.len());
+                            let cta_w = (text.measure_width(&cta_lbl, 12.0, s, FontRole::UiBold) + px(32.0))
+                                .min(cr.w - px(28.0))
+                                .max(px(210.0));
+                            let act = HitAction::DoneOpenAllEntries(all_ids);
+                            let br = Rect::new(cr.x + px(14.0), ry + px(6.0), cta_w, px(30.0));
                             draw_button(
                                 surf,
                                 text,
                                 br,
-                                "Open in NFUA Store...",
-                                false,
+                                &cta_lbl,
+                                true,
                                 true,
                                 st.hovered.as_ref() == Some(&act),
                                 pal,
@@ -5633,7 +6273,7 @@ fn render_page_done(
                                     enabled: true,
                                 });
                             }
-                            ry += row_h;
+                            ry += batch_cta_h;
                         }
                         if let Some((ref ntxt, ref nkind)) = st.done_apps_note {
                             let col = if nkind == "warn" { pal.warn } else { pal.text_dim };
@@ -5677,7 +6317,7 @@ fn render_page_done(
         draw_text_clipped(
             surf,
             text,
-            "Initial restore point",
+            i18n::tr_locale(loc, "Initial restore point"),
             r.x + px(14.0),
             r.y + px(10.0),
             13.5,
@@ -5737,7 +6377,7 @@ fn render_page_done(
     let ew = draw_text_clipped(
         surf,
         text,
-        "Explore NFUA OS",
+        i18n::tr_locale(loc, "Explore NFUA OS"),
         x,
         y,
         14.0,
@@ -5749,7 +6389,7 @@ fn render_page_done(
     draw_text_clipped(
         surf,
         text,
-        "(flagship Pure-Rust tools ready now)",
+        i18n::tr_locale(loc, "(flagship Pure-Rust tools ready now)"),
         x + ew + px(8.0),
         y + (lh14 - lh11) / 2,
         11.0,
@@ -5837,7 +6477,7 @@ fn render_page_done(
                 surf,
                 text,
                 br,
-                "Open",
+                i18n::tr_locale(loc, "Open"),
                 false,
                 true,
                 hov,
@@ -5898,6 +6538,17 @@ fn try_press_scrollbar(st: &mut WizardState, mx: i32, my: i32) -> bool {
         return false;
     }
     if st.sys_combo.is_none() {
+        if st.step == IDX_NET {
+            if let Some(sb) = st.net_list_scrollbar {
+                if let Some((grab, jumped)) = sb.on_press(mx, my) {
+                    if let Some(ns) = jumped {
+                        st.net_list_scroll = ns.clamp(0, st.net_list_max_scroll);
+                    }
+                    st.dragging_sb = Some(ScrollDrag::NetList(grab));
+                    return true;
+                }
+            }
+        }
         if let Some(sb) = st.body_scrollbar {
             if let Some((grab, jumped)) = sb.on_press(mx, my) {
                 if let Some(ns) = jumped {
@@ -5944,6 +6595,15 @@ fn apply_scrollbar_drag(st: &mut WizardState, my: i32) -> bool {
                         lm.scroll_y = ns;
                         return true;
                     }
+                }
+            }
+        }
+        ScrollDrag::NetList(grab) => {
+            if let Some(sb) = st.net_list_scrollbar {
+                let ns = sb.drag_scroll(my, grab).clamp(0, st.net_list_max_scroll);
+                if ns != st.net_list_scroll {
+                    st.net_list_scroll = ns;
+                    return true;
                 }
             }
         }
@@ -6085,12 +6745,15 @@ fn apply_layout_control(st: &mut WizardState, ctl: LayoutControl) {
         }
     };
     st.look_note = Some(match res {
-        Ok(()) => (format!("{title}: {label} \u{2014} applied live."), "good".into()),
+        Ok(()) => {
+            st.live_changes_written = true;
+            (format!("{title}: {label} \u{2014} applied live."), "good".into())
+        }
         Err(e) => (format!("{title}: {}", e.0), "warn".into()),
     });
 }
 
-/// Apply a chosen locale code from the 111-language picker (with CLAUDE* gate & fence).
+/// Apply a chosen locale code from the 111-language picker (with agent-session gate & fence).
 fn apply_pick_locale(st: &mut WizardState, code: &str) {
     let Some(meta) = lang::preview_locale(code) else {
         return;
@@ -6111,10 +6774,13 @@ fn apply_pick_locale(st: &mut WizardState, code: &str) {
         return;
     }
     st.locale_note = Some(match lang::persist_locale(meta.code) {
-        Ok(m) => (
-            format!("Language: {} ({}) \u{2014} saved.", m.native_name, m.code),
-            "good".into(),
-        ),
+        Ok(m) => {
+            st.live_changes_written = true;
+            (
+                format!("Language: {} ({}) \u{2014} saved.", m.native_name, m.code),
+                "good".into(),
+            )
+        }
         Err(e) => (format!("Language: {}", e.0), "warn".into()),
     });
 }
@@ -6190,6 +6856,7 @@ fn apply_pick_theme_preset(
     } else {
         match studio::apply_theme_preset(preset) {
             Ok(()) => {
+                st.live_changes_written = true;
                 if let Some(ref mut ls) = st.look_state {
                     ls.mode = if preset.dark_mode { "dark" } else { "light" }.to_string();
                     ls.accent = preset.accent_hex.to_string();
@@ -6264,6 +6931,7 @@ fn apply_pick_showcase_wallpaper(
     } else {
         match studio::write_showcase_wallpaper(spec.id) {
             Ok((_, resolved)) => {
+                st.live_changes_written = true;
                 if let Some(p) = resolved {
                     st.chosen_wallpaper = Some(p.clone());
                     st.backdrop_path = Some(p);
@@ -6325,6 +6993,8 @@ fn handle_action(
                 st.dragging_sb = None;
                 st.lang_modal = Some(LangModalState {
                     search: String::new(),
+                    search_edit: LineEditState::default(),
+                    search_rect: Rect::default(),
                     scroll_y: 0,
                     max_scroll: 0,
                     scrollbar: None,
@@ -6338,6 +7008,7 @@ fn handle_action(
         HitAction::LangModalClearSearch => {
             if let Some(ref mut lm) = st.lang_modal {
                 lm.search.clear();
+                lm.search_edit.reset();
                 lm.scroll_y = 0;
             }
             st.focus = FocusField::LangSearch;
@@ -6395,7 +7066,7 @@ fn handle_action(
                 &ConfirmOpts {
                     title: DISPLAY_NAME,
                     heading: "Skip the setup?",
-                    body: "Nothing is changed. You can run Welcome again from Settings.",
+                    body: skip_setup_body(st.live_changes_written),
                     confirm_label: "Yes",
                     cancel_label: "No",
                     danger: false,
@@ -6443,6 +7114,9 @@ fn handle_action(
         }
         HitAction::NetPassInput => {
             st.focus = FocusField::NetPass;
+        }
+        HitAction::NetTogglePassVis => {
+            st.net_pass_visible = !st.net_pass_visible;
         }
         HitAction::NetConnect => {
             trigger_net_connect(st, tx);
@@ -6635,9 +7309,29 @@ fn handle_action(
             });
             st.entry_last = Some(r);
         }
+        HitAction::DoneOpenAllEntries(ids) => {
+            let cnt = ids.len();
+            let r = match starter::launch_entries(&ids) {
+                Ok(v) => v,
+                Err(e) => json!({ "ok": false, "error": e.0 }),
+            };
+            let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+            st.done_apps_note = Some(if ok {
+                (format!("NFUA Store opened with all {cnt} selected apps."), "dim".into())
+            } else {
+                (
+                    r.get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("NFUA Store did not start.")
+                        .to_string(),
+                    "warn".into(),
+                )
+            });
+            st.entry_last = Some(r);
+        }
         HitAction::SysKeyboardLayouts => {
             let r = extras::open_tool("nfua-settings", None, &["keyboard-layouts"], "Settings");
-            st.sys_note = Some(if r.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+            st.sys_kb_note = Some(if r.get("ok").and_then(Value::as_bool).unwrap_or(false) {
                 ("Opened Keyboard layouts in Settings.".to_string(), "dim".to_string())
             } else {
                 let err = r.get("error").and_then(Value::as_str).unwrap_or("Settings did not start.");
@@ -6752,6 +7446,8 @@ fn note_tool_result(st: &mut WizardState, title: &str, r: Value) {
 fn select_net_row(st: &mut WizardState, idx: usize) {
     if st.net_selected_idx != Some(idx) {
         st.net_pass.clear();
+        st.net_pass_edit.reset();
+        st.net_pass_visible = false;
         if st.focus == FocusField::NetPass {
             st.focus = FocusField::None;
         }
@@ -6830,110 +7526,36 @@ fn advance_step(st: &mut WizardState, tx: &BgTx) {
     }
 }
 
-/// Legacy X11 Cyrillic keysyms 0x6c0..=0x6df (lower case; upper case is 0x6e0..=0x6ff) as the
-/// Ukrainian layout produces them. Letters the Ukrainian alphabet does not have stay unmapped.
-const CYRILLIC_LOWER: [Option<char>; 32] = [
-    Some('ю'), Some('а'), Some('б'), Some('ц'), Some('д'), Some('е'), Some('ф'), Some('г'),
-    Some('х'), Some('и'), Some('й'), Some('к'), Some('л'), Some('м'), Some('н'), Some('о'),
-    Some('п'), Some('я'), Some('р'), Some('с'), Some('т'), Some('у'), Some('ж'), Some('в'),
-    Some('ь'), None, Some('з'), Some('ш'), None, Some('щ'), Some('ч'), None,
-];
-
-/// Printable character of an X11 keysym: ASCII, Latin-1, Unicode keysyms, keypad digits and
-/// operators, and the Ukrainian letters of the legacy Cyrillic block.
+/// Printable character of an X11 keysym via `nfua_common_rs::xkb::keysym_to_char`
+/// (ASCII, Latin-1, Unicode, printable NumPad, and Ukrainian Cyrillic).
 fn keysym_to_char(ks: u32) -> Option<char> {
-    if (0x20..=0x7e).contains(&ks) || (0xa0..=0xff).contains(&ks) {
-        return char::from_u32(ks);
-    }
-    if (0x0100_00a0..=0x0110_ffff).contains(&ks) {
-        return char::from_u32(ks - 0x0100_0000).filter(|c| !c.is_control());
-    }
-    match ks {
-        0xffb0..=0xffb9 => char::from_u32('0' as u32 + (ks - 0xffb0)),
-        0xffaa => Some('*'),
-        0xffab => Some('+'),
-        0xffad => Some('-'),
-        0xffae => Some('.'),
-        0xffaf => Some('/'),
-        0x06a4 => Some('є'),
-        0x06a6 => Some('і'),
-        0x06a7 => Some('ї'),
-        0x06ad => Some('ґ'),
-        0x06b0 => Some('№'),
-        0x06b4 => Some('Є'),
-        0x06b6 => Some('І'),
-        0x06b7 => Some('Ї'),
-        0x06bd => Some('Ґ'),
-        0x06c0..=0x06df => CYRILLIC_LOWER[(ks - 0x06c0) as usize],
-        0x06e0..=0x06ff => CYRILLIC_LOWER[(ks - 0x06e0) as usize]
-            .and_then(|c| c.to_uppercase().next()),
-        _ => None,
-    }
+    xkb::keysym_to_char(ks)
 }
 
-/// The X server's keyboard table with every layout group, so the text fields type what the
-/// ACTIVE layout gives (the group is in bits 13-14 of the key event state), not group 1 only.
+/// Multi-group XKB key decoder backed by `nfua_common_rs::xkb::CoreKeymap` so text fields
+/// type Ukrainian, Latin, AltGr, CapsLock, and NumLock keypad digits cleanly.
 struct TypedKeys {
-    min_kc: u8,
-    per: usize,
-    syms: Vec<u32>,
+    core: xkb::CoreKeymap,
+    level3_mask: u16,
 }
 
 impl TypedKeys {
     fn from_connection(conn: &RustConnection) -> Self {
-        let min_kc = conn.setup().min_keycode;
-        let count = conn.setup().max_keycode.saturating_sub(min_kc).saturating_add(1);
-        let rep = conn
-            .get_keyboard_mapping(min_kc, count)
-            .ok()
-            .and_then(|c| c.reply().ok());
-        match rep {
-            Some(r) => Self {
-                min_kc,
-                per: usize::from(r.keysyms_per_keycode),
-                syms: r.keysyms,
-            },
-            None => Self {
-                min_kc,
-                per: 0,
-                syms: Vec::new(),
-            },
+        let core = xkb::CoreKeymap::from_connection(conn);
+        let level3_mask = xkb::level3_mask(conn, &core);
+        Self { core, level3_mask }
+    }
+
+    #[cfg(test)]
+    fn from_parts(min_kc: u8, per: usize, syms: Vec<u32>) -> Self {
+        Self {
+            core: xkb::CoreKeymap::from_parts(min_kc, per, syms),
+            level3_mask: xkb::DEFAULT_LEVEL3_MASK,
         }
     }
 
     fn decode(&self, keycode: u8, state: u16) -> Option<char> {
-        if self.per == 0 || keycode < self.min_kc {
-            return None;
-        }
-        let base = usize::from(keycode - self.min_kc) * self.per;
-        let col = |c: usize| -> u32 {
-            if c < self.per {
-                self.syms.get(base + c).copied().unwrap_or(0)
-            } else {
-                0
-            }
-        };
-        let group = usize::from((state >> 13) & 3);
-        let (mut lo, mut hi) = (col(group * 2), col(group * 2 + 1));
-        if lo == 0 && hi == 0 {
-            // A key the active layout leaves empty falls back to the first group (as X does).
-            lo = col(0);
-            hi = col(1);
-        }
-        let shift = state & 1 != 0;
-        let caps = state & 2 != 0;
-        let sym = if shift && hi != 0 { hi } else { lo };
-        let ch = keysym_to_char(sym)?;
-        if caps && ch.is_alphabetic() {
-            // Caps Lock flips the case of letters (Shift+Caps types lower case).
-            let flipped = if shift {
-                ch.to_lowercase().next()
-            } else {
-                ch.to_uppercase().next()
-            };
-            return flipped.or(Some(ch));
-        }
-        Some(ch)
+        keysym_to_char(self.core.lookup_with_level3(keycode, state, self.level3_mask))
     }
 }
 
@@ -7057,28 +7679,10 @@ pub fn run_gui(opts: UiOptions) -> i32 {
     // every key event's state (a core-only client never sees it, and Ukrainian typed as Latin).
     // An XKB client gets no core MappingNotify: ask for XKB's own keymap events instead, so a
     // layout added during the session (e.g. "Use the layouts now") reaches the text fields.
-    {
-        use x11rb::protocol::xkb::{self as xkbp, ConnectionExt as _};
-        let xkb_on = conn
-            .xkb_use_extension(1, 0)
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .map(|r| r.supported)
-            .unwrap_or(false);
-        if xkb_on {
-            let keymap_events = xkbp::EventType::NEW_KEYBOARD_NOTIFY | xkbp::EventType::MAP_NOTIFY;
-            let _ = conn.xkb_select_events(
-                xkbp::ID::USE_CORE_KBD.into(),
-                xkbp::EventType::from(0u16),
-                keymap_events,
-                xkbp::MapPart::KEY_SYMS,
-                xkbp::MapPart::KEY_SYMS,
-                &xkbp::SelectEventsAux::new(),
-            );
-        }
-    }
+    let xkb_event = xkb::enable_xkb_text_input(&conn);
     let mut phys_keys = PhysicalKeys::from_connection(&conn);
     let mut typed_keys = TypedKeys::from_connection(&conn);
+    let mut clipboard = ClipboardManager::new(&conn).ok();
 
     let mut st = WizardState::new(&opts, scale);
     let (raw_tx, rx): (Sender<BgMsg>, Receiver<BgMsg>) = mpsc::channel();
@@ -7325,10 +7929,12 @@ pub fn run_gui(opts: UiOptions) -> i32 {
                     last_motion = Some((e.event_x as i32, e.event_y as i32));
                     st.pointer = last_motion;
                 }
-                Event::MappingNotify(_)
-                | Event::XkbNewKeyboardNotify(_)
-                | Event::XkbMapNotify(_) => {
+                Event::MappingNotify(_) => {
                     // Keyboard layouts changed (e.g. a layout added in the session): reload the tables.
+                    phys_keys = PhysicalKeys::from_connection(&conn);
+                    typed_keys = TypedKeys::from_connection(&conn);
+                }
+                ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
                     phys_keys = PhysicalKeys::from_connection(&conn);
                     typed_keys = TypedKeys::from_connection(&conn);
                 }
@@ -7344,7 +7950,22 @@ pub fn run_gui(opts: UiOptions) -> i32 {
                     let mx = e.event_x as i32;
                     let my = e.event_y as i32;
                     st.pointer = Some((mx, my));
-                    if st.dragging_sb.take().is_some() {
+                    let had_pressed = st.pressed.is_some();
+                    if let Some(field) = st.dragging_text.take() {
+                        match field {
+                            FocusField::LangSearch => {
+                                if let Some(ref mut lm) = st.lang_modal {
+                                    lm.search_edit.mouse_release();
+                                }
+                            }
+                            FocusField::NetPass => {
+                                st.net_pass_edit.mouse_release();
+                            }
+                            FocusField::None => {}
+                        }
+                        st.pressed = None;
+                        dirty = true;
+                    } else if st.dragging_sb.take().is_some() {
                         st.pressed = None;
                         dirty = true;
                     } else if let Some(act) = release_target(&mut st, mx, my) {
@@ -7370,6 +7991,8 @@ pub fn run_gui(opts: UiOptions) -> i32 {
                             },
                         );
                         dirty = true;
+                    } else if had_pressed {
+                        dirty = true;
                     }
                 }
                 Event::ButtonPress(e) => {
@@ -7391,6 +8014,15 @@ pub fn run_gui(opts: UiOptions) -> i32 {
                                 m.scroll_y = ns;
                                 dirty = true;
                             }
+                        } else if st.step == IDX_NET
+                            && st.net_list_max_scroll > 0
+                            && st.net_list_rect.contains(mx, my)
+                        {
+                            let ns = (st.net_list_scroll + delta).clamp(0, st.net_list_max_scroll);
+                            if ns != st.net_list_scroll {
+                                st.net_list_scroll = ns;
+                                dirty = true;
+                            }
                         } else if st.body_max_scroll[st.step] > 0 {
                             let max_sc = st.body_max_scroll[st.step];
                             let ns = (st.body_scroll[st.step] + delta).clamp(0, max_sc);
@@ -7404,8 +8036,57 @@ pub fn run_gui(opts: UiOptions) -> i32 {
                             st.close_combos();
                             dirty = true;
                         } else if let Some((act, _)) = hit_test(&st, mx, my) {
-                            // Acts on the release over the same control (see ButtonRelease).
-                            st.pressed = Some(act);
+                            let shift = (u16::from(e.state) & 1) != 0;
+                            let pad12 = (12.0 * scale).round() as i32;
+                            match act {
+                                HitAction::LangModalSearch => {
+                                    st.focus = FocusField::LangSearch;
+                                    if let Some(ref mut lm) = st.lang_modal {
+                                        let max_w = (lm.search_rect.w - 2 * pad12).max(20);
+                                        lm.search_edit.mouse_press_x(
+                                            &lm.search,
+                                            false,
+                                            mx - (lm.search_rect.x + pad12),
+                                            max_w,
+                                            &mut text,
+                                            scale,
+                                            shift,
+                                            Instant::now(),
+                                        );
+                                        st.dragging_text = lm
+                                            .search_edit
+                                            .dragging
+                                            .then_some(FocusField::LangSearch);
+                                    }
+                                    st.pressed = None;
+                                    dirty = true;
+                                }
+                                HitAction::NetPassInput => {
+                                    st.focus = FocusField::NetPass;
+                                    let max_w = (st.net_pass_rect.w - 2 * pad12).max(20);
+                                    st.net_pass_edit.mouse_press_x(
+                                        &st.net_pass,
+                                        !st.net_pass_visible,
+                                        mx - (st.net_pass_rect.x + pad12),
+                                        max_w,
+                                        &mut text,
+                                        scale,
+                                        shift,
+                                        Instant::now(),
+                                    );
+                                    st.dragging_text = st
+                                        .net_pass_edit
+                                        .dragging
+                                        .then_some(FocusField::NetPass);
+                                    st.pressed = None;
+                                    dirty = true;
+                                }
+                                _ => {
+                                    // Acts on the release over the same control (see ButtonRelease).
+                                    st.pressed = Some(act);
+                                    dirty = true;
+                                }
+                            }
                         } else {
                             st.pressed = None;
                             st.close_combos();
@@ -7414,9 +8095,21 @@ pub fn run_gui(opts: UiOptions) -> i32 {
                         }
                     }
                 }
+                Event::SelectionRequest(req) => {
+                    if let Some(ref cb) = clipboard {
+                        cb.handle_selection_request(&conn, &req);
+                    }
+                }
+                Event::SelectionClear(sc) => {
+                    if let Some(ref mut cb) = clipboard {
+                        cb.handle_selection_clear(&sc);
+                    }
+                }
                 Event::KeyPress(e) => {
                     let state = u16::from(e.state);
                     let shift = (state & 1) != 0;
+                    let ctrl = (state & MOD_CONTROL) != 0;
+                    let ks0 = phys_keys.shifted_keysym(e.detail, false);
                     let ks = phys_keys.shifted_keysym(e.detail, shift);
                     // The character this key types in the active layout (US, Ukrainian, ...);
                     // none while Ctrl / Alt / Super is held (shortcuts, layout switch keys).
@@ -7426,6 +8119,47 @@ pub fn run_gui(opts: UiOptions) -> i32 {
                         None
                     };
                     if st.lang_modal.is_some() {
+                        if ctrl {
+                            if matches!(ks0, 0x61 | 0x41) {
+                                if let Some(ref mut lm) = st.lang_modal {
+                                    lm.search_edit.select_all(&lm.search);
+                                    dirty = true;
+                                }
+                            } else if matches!(ks0, 0x63 | 0x43) {
+                                if let (Some(ref lm), Some(ref mut cb)) =
+                                    (&st.lang_modal, &mut clipboard)
+                                {
+                                    if let Some(txt) = lm.search_edit.selected_text(&lm.search) {
+                                        cb.set_text(&conn, win, txt);
+                                    }
+                                }
+                            } else if matches!(ks0, 0x78 | 0x58) {
+                                if let Some(ref mut lm) = st.lang_modal {
+                                    if let Some(txt) = lm.search_edit.selected_text(&lm.search) {
+                                        if let Some(ref mut cb) = clipboard {
+                                            cb.set_text(&conn, win, txt);
+                                        }
+                                        lm.search_edit.delete_selection(&mut lm.search);
+                                        lm.scroll_y = 0;
+                                        dirty = true;
+                                    }
+                                }
+                            } else if matches!(ks0, 0x76 | 0x56) {
+                                if let Some(ref mut cb) = clipboard {
+                                    if let Some(pasted) =
+                                        cb.read_text(&conn, win, false, Duration::from_millis(120))
+                                    {
+                                        if let Some(ref mut lm) = st.lang_modal {
+                                            if lm.search_edit.insert_str(&mut lm.search, &pasted) {
+                                                lm.scroll_y = 0;
+                                                dirty = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         match ks {
                             XK_ESCAPE => {
                                 st.lang_modal = None;
@@ -7444,11 +8178,44 @@ pub fn run_gui(opts: UiOptions) -> i32 {
                                 }
                                 dirty = true;
                             }
+                            XK_LEFT => {
+                                if let Some(ref mut lm) = st.lang_modal {
+                                    lm.search_edit.move_left(&lm.search, shift);
+                                    dirty = true;
+                                }
+                            }
+                            XK_RIGHT => {
+                                if let Some(ref mut lm) = st.lang_modal {
+                                    lm.search_edit.move_right(&lm.search, shift);
+                                    dirty = true;
+                                }
+                            }
+                            XK_HOME => {
+                                if let Some(ref mut lm) = st.lang_modal {
+                                    lm.search_edit.move_home(&lm.search, shift);
+                                    dirty = true;
+                                }
+                            }
+                            XK_END => {
+                                if let Some(ref mut lm) = st.lang_modal {
+                                    lm.search_edit.move_end(&lm.search, shift);
+                                    dirty = true;
+                                }
+                            }
                             XK_BACKSPACE => {
                                 if let Some(ref mut lm) = st.lang_modal {
-                                    lm.search.pop();
-                                    lm.scroll_y = 0;
-                                    dirty = true;
+                                    if lm.search_edit.backspace(&mut lm.search) {
+                                        lm.scroll_y = 0;
+                                        dirty = true;
+                                    }
+                                }
+                            }
+                            XK_DELETE => {
+                                if let Some(ref mut lm) = st.lang_modal {
+                                    if lm.search_edit.delete_forward(&mut lm.search) {
+                                        lm.scroll_y = 0;
+                                        dirty = true;
+                                    }
                                 }
                             }
                             XK_UP | XK_PAGE_UP => {
@@ -7469,9 +8236,14 @@ pub fn run_gui(opts: UiOptions) -> i32 {
                             _ => {
                                 if let Some(ch) = typed {
                                     if let Some(ref mut lm) = st.lang_modal {
-                                        lm.search.push(ch);
-                                        lm.scroll_y = 0;
-                                        dirty = true;
+                                        let mut buf = [0u8; 4];
+                                        if lm.search_edit.insert_str(
+                                            &mut lm.search,
+                                            ch.encode_utf8(&mut buf),
+                                        ) {
+                                            lm.scroll_y = 0;
+                                            dirty = true;
+                                        }
                                     }
                                 }
                             }
@@ -7525,22 +8297,95 @@ pub fn run_gui(opts: UiOptions) -> i32 {
                         continue;
                     }
                     match st.focus {
-                        FocusField::NetPass => match ks {
-                            XK_BACKSPACE => {
-                                st.net_pass.pop();
-                                dirty = true;
-                            }
-                            XK_RETURN | XK_KP_ENTER => {
-                                trigger_net_connect(&mut st, &tx);
-                                dirty = true;
-                            }
-                            _ => {
-                                if let Some(ch) = typed {
-                                    st.net_pass.push(ch);
+                        FocusField::NetPass => {
+                            if ctrl {
+                                if matches!(ks0, 0x61 | 0x41) {
+                                    st.net_pass_edit.select_all(&st.net_pass);
                                     dirty = true;
+                                } else if matches!(ks0, 0x63 | 0x43) {
+                                    // Never copy hidden/masked password bullets; allow only when revealed.
+                                    if st.net_pass_visible {
+                                        if let (Some(txt), Some(cb)) = (
+                                            st.net_pass_edit.selected_text(&st.net_pass),
+                                            clipboard.as_mut(),
+                                        ) {
+                                            cb.set_secret_text(&conn, win, txt);
+                                        }
+                                    }
+                                } else if matches!(ks0, 0x78 | 0x58) {
+                                    // Never cut/copy hidden/masked password; allow only when revealed.
+                                    if st.net_pass_visible {
+                                        if let Some(txt) =
+                                            st.net_pass_edit.selected_text(&st.net_pass)
+                                        {
+                                            if let Some(ref mut cb) = clipboard {
+                                                cb.set_secret_text(&conn, win, txt);
+                                            }
+                                            st.net_pass_edit.delete_selection(&mut st.net_pass);
+                                            dirty = true;
+                                        }
+                                    }
+                                } else if matches!(ks0, 0x76 | 0x56) {
+                                    if let Some(ref mut cb) = clipboard {
+                                        if let Some(pasted) = cb.read_text(
+                                            &conn,
+                                            win,
+                                            false,
+                                            Duration::from_millis(120),
+                                        ) {
+                                            if st.net_pass_edit.insert_str(&mut st.net_pass, &pasted)
+                                            {
+                                                dirty = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                match ks {
+                                    XK_LEFT => {
+                                        st.net_pass_edit.move_left(&st.net_pass, shift);
+                                        dirty = true;
+                                    }
+                                    XK_RIGHT => {
+                                        st.net_pass_edit.move_right(&st.net_pass, shift);
+                                        dirty = true;
+                                    }
+                                    XK_HOME => {
+                                        st.net_pass_edit.move_home(&st.net_pass, shift);
+                                        dirty = true;
+                                    }
+                                    XK_END => {
+                                        st.net_pass_edit.move_end(&st.net_pass, shift);
+                                        dirty = true;
+                                    }
+                                    XK_BACKSPACE => {
+                                        if st.net_pass_edit.backspace(&mut st.net_pass) {
+                                            dirty = true;
+                                        }
+                                    }
+                                    XK_DELETE => {
+                                        if st.net_pass_edit.delete_forward(&mut st.net_pass) {
+                                            dirty = true;
+                                        }
+                                    }
+                                    XK_RETURN | XK_KP_ENTER => {
+                                        trigger_net_connect(&mut st, &tx);
+                                        dirty = true;
+                                    }
+                                    _ => {
+                                        if let Some(ch) = typed {
+                                            let mut buf = [0u8; 4];
+                                            if st.net_pass_edit.insert_str(
+                                                &mut st.net_pass,
+                                                ch.encode_utf8(&mut buf),
+                                            ) {
+                                                dirty = true;
+                                            }
+                                        }
+                                    }
                                 }
                             }
-                        },
+                        }
                         FocusField::None | FocusField::LangSearch => match ks {
                             XK_RETURN | XK_KP_ENTER => {
                                 handle_action(
@@ -7576,7 +8421,38 @@ pub fn run_gui(opts: UiOptions) -> i32 {
         }
 
         if let Some((mx, my)) = last_motion {
-            if st.dragging_sb.is_some() {
+            if let Some(ref field) = st.dragging_text {
+                let pad12 = (12.0 * scale).round() as i32;
+                let changed = match field {
+                    FocusField::LangSearch => st.lang_modal.as_mut().is_some_and(|lm| {
+                        let max_w = (lm.search_rect.w - 2 * pad12).max(20);
+                        lm.search_edit.mouse_drag_x(
+                            &lm.search,
+                            false,
+                            mx - (lm.search_rect.x + pad12),
+                            max_w,
+                            &mut text,
+                            scale,
+                        )
+                    }),
+                    FocusField::NetPass => {
+                        let max_w = (st.net_pass_rect.w - 2 * pad12).max(20);
+                        st.net_pass_edit.mouse_drag_x(
+                            &st.net_pass,
+                            !st.net_pass_visible,
+                            mx - (st.net_pass_rect.x + pad12),
+                            max_w,
+                            &mut text,
+                            scale,
+                        )
+                    }
+                    FocusField::None => false,
+                };
+                if changed {
+                    dirty = true;
+                }
+                cursors.set(&conn, win, CursorKind::Text);
+            } else if st.dragging_sb.is_some() {
                 cursors.set(&conn, win, CursorKind::Pointer);
                 if apply_scrollbar_drag(&mut st, my) {
                     dirty = true;
@@ -7588,6 +8464,8 @@ pub fn run_gui(opts: UiOptions) -> i32 {
                 cursors.set(&conn, win, new_cur);
                 if new_hov != st.hovered {
                     st.hovered = new_hov;
+                    dirty = true;
+                } else if st.pressed.is_some() {
                     dirty = true;
                 }
             }
@@ -7622,6 +8500,15 @@ pub fn run_gui(opts: UiOptions) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_card_title_carries_no_stale_release_number() {
+        assert_eq!(quick_card_title(None, "Themes"), "NFUA OS \u{b7} Themes");
+        assert_eq!(quick_card_title(Some("Obsidian"), "Themes"), "NFUA OS \u{b7} Obsidian");
+        assert_eq!(quick_card_title(None, "Теми"), "NFUA OS \u{b7} Теми");
+        let src = include_str!("ui.rs");
+        assert!(!src.contains(&format!("{} 5.0", "{OS_NAME}")), "no hard-coded release number");
+    }
 
     fn dummy_wizard(step: usize) -> WizardState {
         let mut st = WizardState::new(
@@ -7835,11 +8722,11 @@ mod tests {
     #[test]
     fn test_typed_keys_follow_the_active_layout_group() {
         // keycode 40: d D Cyrillic_ve Cyrillic_VE ; keycode 41: f F (no second group)
-        let tk = TypedKeys {
-            min_kc: 40,
-            per: 4,
-            syms: vec![0x64, 0x44, 0x06d7, 0x06f7, 0x66, 0x46, 0, 0],
-        };
+        let tk = TypedKeys::from_parts(
+            40,
+            4,
+            vec![0x64, 0x44, 0x06d7, 0x06f7, 0x66, 0x46, 0, 0],
+        );
         let g1: u16 = 1 << 13;
         assert_eq!(tk.decode(40, 0), Some('d'));
         assert_eq!(tk.decode(40, 1), Some('D'));
@@ -8110,7 +8997,11 @@ mod tests {
             assert!(r.x >= clip.x && r.right() <= right_edge, "{sw}x{sh}@{s}: {r:?} past the edge");
         }
         let live = hits(&|a| matches!(a, HitAction::LookLiveWallpaper(_)));
-        assert_eq!(live.len(), 4, "{sw}x{sh}@{s}: Off / Aurora Silk / Starfield / Polyhedra all shown");
+        assert_eq!(
+            live.len(),
+            studio::LIVE_WALLPAPERS.len(),
+            "{sw}x{sh}@{s}: Off + all 12 shipped live wallpapers shown"
+        );
         for r in &live {
             assert!(r.right() <= right_edge, "{sw}x{sh}@{s}: live wallpaper pill {r:?} past {right_edge}");
             assert!(r.w > px(30.0) && r.h == px(28.0), "pill not clipped: {r:?}");
@@ -8571,6 +9462,8 @@ mod tests {
         st.gate_text = Some("read-only test".into());
         st.lang_modal = Some(LangModalState {
             search: String::new(),
+            search_edit: LineEditState::default(),
+            search_rect: Rect::default(),
             scroll_y: 0,
             max_scroll: 0,
             scrollbar: None,
@@ -8685,5 +9578,211 @@ mod tests {
             assert_eq!(st.current_showcase_wallpaper_id(), Some(id));
             assert_eq!(st.current_live_wallpaper_id(), expected_live);
         }
+    }
+
+    #[test]
+    fn look_note_reserves_constant_slot_without_shifting_controls() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut st = dummy_wizard(IDX_LOOK);
+        st.gate_text = Some("read-only test".into());
+        st.scale = 1.0;
+        let mut surf = ShmSurface::new_offscreen(1400, 960);
+
+        st.look_note = None;
+        render_wizard(&mut st, &mut surf, &mut text);
+        let y_before = st
+            .hits
+            .iter()
+            .find(|h| h.action == HitAction::LookMode("dark".into()))
+            .map(|h| h.rect.y)
+            .expect("LookMode dark hit before note");
+
+        st.look_note = Some(("Applied Aurora Borealis live wallpaper.".into(), "good".into()));
+        render_wizard(&mut st, &mut surf, &mut text);
+        let y_after = st
+            .hits
+            .iter()
+            .find(|h| h.action == HitAction::LookMode("dark".into()))
+            .map(|h| h.rect.y)
+            .expect("LookMode dark hit after note");
+
+        assert_eq!(
+            y_before, y_after,
+            "toggling look_note must not shift controls under the cursor"
+        );
+    }
+
+    #[test]
+    fn ux_bundle_welcome_batch_cta_wifi_scroll_labels_and_kb_note() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut surf = ShmSurface::new_offscreen(1400, 960);
+
+        // 1. Non-English Apps & Updates step title + zero Skip setup vs Skip this step collision
+        for loc in ["en", "uk", "de", "fr", "es", "ja", "ar"] {
+            let step_lbl = localized_step_title(loc, IDX_EXTRAS);
+            assert!(step_lbl.contains('&'), "{loc}: IDX_EXTRAS title must include Apps & Updates, got {step_lbl:?}");
+            let skip_setup = localized_skip_setup(loc);
+            let (skip_mid, _) = localized_skip_step_pair(loc, false);
+            let (skip_final, _) = localized_skip_step_pair(loc, true);
+            assert_ne!(skip_setup, skip_mid, "{loc}: Skip setup must not collide with Skip this step");
+            assert_ne!(skip_setup, skip_final, "{loc}: Skip setup must not collide with final step skip");
+        }
+        assert_eq!(localized_skip_step_pair("en", true).0, "Skip apps & Finish");
+        assert!(skip_setup_body(false).contains("Nothing is changed"));
+        assert!(skip_setup_body(true).contains("already applied live are kept"));
+
+        // 2. Wi-Fi network list scrolls beyond 4 networks & renders Show/Hide password toggle
+        let mut st = dummy_wizard(IDX_NET);
+        st.scale = 1.0;
+        st.net_state = Some(NetworkState {
+            available: true,
+            online: Some(false),
+            state: "disconnected".into(),
+            connectivity: "none".into(),
+            wifi_available: true,
+            wifi_enabled: true,
+            networks: (0..8)
+                .map(|i| network::WifiNetwork {
+                    ssid: format!("Network-{i}"),
+                    security: "WPA2".into(),
+                    signal: 90 - i * 5,
+                    in_use: false,
+                })
+                .collect(),
+            network_app: true,
+            error: None,
+        });
+        st.net_selected_idx = Some(0);
+        render_wizard(&mut st, &mut surf, &mut text);
+        assert!(st.net_list_max_scroll > 0, "8 Wi-Fi networks must make list scrollable");
+        assert!(
+            st.hits.iter().any(|h| h.action == HitAction::NetTogglePassVis && h.enabled),
+            "Show/Hide password toggle must be enabled for secured network"
+        );
+        // Interactive Wi-Fi list scrollbar: thumb drag (incl. off-track) + track click jump
+        let net_sb = st.net_list_scrollbar.expect("Wi-Fi list VScrollbar populated");
+        assert!(try_press_scrollbar(&mut st, net_sb.track_x + 1, net_sb.thumb_y + 2));
+        assert!(matches!(st.dragging_sb, Some(ScrollDrag::NetList(_))));
+        assert!(apply_scrollbar_drag(&mut st, net_sb.track_y + net_sb.track_h + 40));
+        assert_eq!(st.net_list_scroll, st.net_list_max_scroll);
+        assert!(apply_scrollbar_drag(&mut st, net_sb.track_y - 40));
+        assert_eq!(st.net_list_scroll, 0);
+        st.dragging_sb = None;
+        // Track click below thumb jumps down directly
+        assert!(try_press_scrollbar(&mut st, net_sb.hit_x + 1, net_sb.track_y + net_sb.track_h - 2));
+        assert!(st.net_list_scroll > 0);
+        st.dragging_sb = None;
+
+        // Scrolling down reveals network #7
+        st.net_list_scroll = st.net_list_max_scroll;
+        render_wizard(&mut st, &mut surf, &mut text);
+        assert!(st.hits.iter().any(|h| h.action == HitAction::NetRow(7)), "scrolled list must reach row 7");
+
+        // 3. Done page with 3 queued starter apps renders a single batch CTA (no duplicate per-app buttons)
+        let mut st_done = dummy_wizard(IDX_DONE);
+        st_done.scale = 1.0;
+        st_done.result = Some(json!({
+            "parts": {
+                "extras": {
+                    "ok": true,
+                    "launched_entry": "steam",
+                    "launched_entries": ["steam", "discord", "classic-web-fonts"],
+                    "apps": [
+                        { "id": "steam", "title": "Steam", "source": "Archive" },
+                        { "id": "discord", "title": "Discord", "source": "Official .deb" },
+                        { "id": "classic-web-fonts", "title": "Classic Web Fonts", "source": "Recommended" }
+                    ]
+                }
+            }
+        }));
+        render_wizard(&mut st_done, &mut surf, &mut text);
+        let batch_hits: Vec<_> = st_done
+            .hits
+            .iter()
+            .filter(|h| matches!(h.action, HitAction::DoneOpenAllEntries(_)))
+            .collect();
+        assert_eq!(batch_hits.len(), 1, "expected single batch CTA for 3 starter apps");
+        assert!(
+            !st_done.hits.iter().any(|h| matches!(h.action, HitAction::DoneOpenEntry(_, _))),
+            "batch Done view should show one clear batch CTA instead of 3 duplicate buttons"
+        );
+
+        // 4. Keyboard layouts status note lives in Card 3 (sys_kb_note), separate from Sound output (sys_note)
+        let mut st_sys = dummy_wizard(IDX_SYS);
+        st_sys.scale = 1.0;
+        st_sys.sys_kb_note = Some(("Opened Keyboard layouts in Settings.".into(), "dim".into()));
+        st_sys.sys_note = None;
+        render_wizard(&mut st_sys, &mut surf, &mut text);
+        assert!(st_sys.sys_kb_note.is_some() && st_sys.sys_note.is_none());
+    }
+
+    #[test]
+    fn test_welcome_line_edit_mouse_masked_dots_and_numpad_ukrainian() {
+        let mut eng = TextEngine::new(None).expect("UI font");
+        let t0 = Instant::now();
+
+        // 1. Visible language search: click, drag, Shift+click, 2x word (Ukrainian), 3x all
+        let mut q = String::from("Українська uk");
+        let mut ed = LineEditState::default();
+        let x4 = eng.measure_width(&q[..LineEditState::byte_idx(&q, 4)], 12.0, 2.0, FontRole::UiRegular);
+        let x10 = eng.measure_width(&q[..LineEditState::byte_idx(&q, 10)], 12.0, 2.0, FontRole::UiRegular);
+        ed.mouse_press_x(&q, false, x4, 600, &mut eng, 2.0, false, t0);
+        assert_eq!(ed.cursor, 4);
+        assert!(ed.mouse_drag_x(&q, false, x10, 600, &mut eng, 2.0));
+        assert_eq!(ed.selected_text(&q).as_deref(), Some("їнська"));
+        ed.mouse_release();
+
+        // Double-click selects Ukrainian word "Українська"
+        let t1 = t0 + Duration::from_millis(600);
+        ed.mouse_press_x(&q, false, x4, 600, &mut eng, 2.0, false, t1);
+        ed.mouse_press_x(&q, false, x4, 600, &mut eng, 2.0, false, t1 + Duration::from_millis(100));
+        assert_eq!(ed.selected_text(&q).as_deref(), Some("Українська"));
+
+        // Triple-click selects all
+        ed.mouse_press_x(&q, false, x4, 600, &mut eng, 2.0, false, t1 + Duration::from_millis(200));
+        assert_eq!(ed.selected_text(&q).as_deref(), Some("Українська uk"));
+
+        // Typing replaces selection
+        assert!(ed.insert_str(&mut q, "Deutsch"));
+        assert_eq!(q, "Deutsch");
+
+        // 2. Masked password field measures bullet widths (•), NOT plaintext glyph widths
+        let mut pw = String::from("iii WWW");
+        let mut ped = LineEditState::default();
+        let bullets = LineEditState::display_text(&pw, true);
+        let bx3 = eng.measure_width(
+            &bullets[..LineEditState::byte_idx(&bullets, 3)],
+            12.0,
+            2.0,
+            FontRole::UiRegular,
+        );
+        let bx6 = eng.measure_width(
+            &bullets[..LineEditState::byte_idx(&bullets, 6)],
+            12.0,
+            2.0,
+            FontRole::UiRegular,
+        );
+        ped.mouse_press_x(&pw, true, bx3, 600, &mut eng, 2.0, false, t0);
+        assert_eq!(ped.cursor, 3);
+        assert!(ped.mouse_drag_x(&pw, true, bx6, 600, &mut eng, 2.0));
+        assert_eq!(ped.selected_text(&pw).as_deref(), Some(" WW"));
+        ped.mouse_release();
+
+        // Double-click on masked password selects entire field (never reveals word boundaries)
+        let t2 = t0 + Duration::from_millis(1200);
+        ped.mouse_press_x(&pw, true, bx3, 600, &mut eng, 2.0, false, t2);
+        ped.mouse_press_x(&pw, true, bx3, 600, &mut eng, 2.0, false, t2 + Duration::from_millis(100));
+        assert_eq!(ped.selected_text(&pw).as_deref(), Some("iii WWW"));
+        assert!(ped.backspace(&mut pw));
+        assert!(pw.is_empty());
+
+        // 3. NumLock keypad via CoreKeymap
+        let tk = TypedKeys::from_parts(87, 4, vec![0xff9c, 0xffb1, 0, 0]);
+        assert_eq!(tk.decode(87, 0), None);
+        assert_eq!(tk.decode(87, xkb::STATE_MOD2), Some('1'));
     }
 }

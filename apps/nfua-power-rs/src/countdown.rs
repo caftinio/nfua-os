@@ -126,16 +126,11 @@ fn tr_countdown_heading(failed: bool, left: u32) -> String {
         let unit = crate::uk_plural(left as i64, "секунду", "секунди", "секунд");
         return format!("Вимкнення через {left} {unit}");
     }
-    let eng = if left == 1 {
-        "Shutting down in 1 second".to_string()
+    if left == 1 {
+        crate::tr_tpl("Shutting down in 1 second", "Вимкнення через 1 секунду").to_string()
     } else {
-        format!("Shutting down in {left} seconds")
-    };
-    let tr = i18n::tr_dyn(&eng);
-    if tr.as_ref() != eng {
-        tr.into_owned()
-    } else {
-        eng
+        crate::tr_tpl("Shutting down in {0} seconds", "Вимкнення через {0} секунд")
+            .replace("{0}", &left.to_string())
     }
 }
 
@@ -146,14 +141,21 @@ pub enum CountdownOutcome {
     Failed(String),
 }
 
+/// Notice length: 5 s. `NFUA_POWER_COUNTDOWN` may shorten it only inside hidden test runs; a
+/// real session can lengthen it (up to 60 s) but never cut the notice below 5 s.
 fn countdown_seconds() -> u32 {
-    power::power_env("COUNTDOWN")
-        .and_then(|s| s.parse::<f64>().ok())
-        .map(|v| (v.round() as u32).max(1))
+    countdown_seconds_for(power::power_env("COUNTDOWN").as_deref(), power::in_test())
+}
+
+fn countdown_seconds_for(raw: Option<&str>, test: bool) -> u32 {
+    let floor = if test { 1 } else { 5 };
+    raw.and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .map(|v| (v.round().clamp(0.0, 60.0) as u32).max(floor))
         .unwrap_or(5)
 }
 
-/// An automation session (CLAUDE* / NFUA_AUTOMATION) never switches the real PC off; only a
+/// An automation session (agent-session env / NFUA_AUTOMATION) never switches the real PC off; only a
 /// hidden test session may go on, and `safe_system_bus` then insists on a private system bus.
 fn power_off_gate(automation: bool, test: bool) -> Result<(), String> {
     if automation && !test {
@@ -677,6 +679,18 @@ pub fn run_countdown(shot_path: Option<&Path>, theme_override: Option<bool>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notice_is_never_shorter_than_five_seconds_outside_tests() {
+        assert_eq!(countdown_seconds_for(None, false), 5);
+        assert_eq!(countdown_seconds_for(Some("1"), false), 5);
+        assert_eq!(countdown_seconds_for(Some("0"), false), 5);
+        assert_eq!(countdown_seconds_for(Some("-3"), false), 5);
+        assert_eq!(countdown_seconds_for(Some("nan"), false), 5);
+        assert_eq!(countdown_seconds_for(Some("10"), false), 10);
+        assert_eq!(countdown_seconds_for(Some("9999"), false), 60);
+        assert_eq!(countdown_seconds_for(Some("1"), true), 1);
+    }
 
     #[test]
     fn failed_countdown_can_always_be_closed() {

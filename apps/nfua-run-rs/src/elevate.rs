@@ -3,7 +3,7 @@
 //! Pure argv building (unit-tested) plus the policy of what may be elevated: programs, commands,
 //! `.desktop` launchers, aliases and shell lines only. URLs, folders, files, Settings pages and
 //! the power box are opened by the desktop as the user, never as root. An automated session
-//! (`CLAUDE*`, `NFUA_AUTOMATION`, ...) never elevates for real; `--dry-run` only records the argv.
+//! (agent-session env, `NFUA_AUTOMATION`, ...) never elevates for real; `--dry-run` only records the argv.
 
 use crate::resolver::ResolveResult;
 

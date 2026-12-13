@@ -71,7 +71,8 @@ On the live system the NFUA steps run through /usr/libexec/nfua-live/install-ste
 announced as `nfua-setup: run /usr/libexec/nfua-live/install-step STEP TARGET`, a failure as
 `nfua-setup: FAILED: <reason>`.
 
-Real installs refuse to run under automation (CLAUDECODE, CLAUDE_CODE_ENTRYPOINT or NFUA_TEST set).
+Real installs refuse to run under automation (an agent session, NFUA_AGENT_READONLY=1,
+NFUA_AUTOMATION=1 or NFUA_TEST set).
 Exit: 0 done, 1 failed or refused, 2 usage.
 ";
 
@@ -179,8 +180,43 @@ fn load_probe(file: Option<&str>) -> Result<probe::SystemProbe, String> {
 }
 
 /// A plan in either schema (native or the flat version 1 plan).
-fn load_plan(f: &str, probe: &probe::SystemProbe) -> Result<plan::InstallPlan, String> {
-    plan::InstallPlan::from_json_any(&std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?, probe)
+/// When `enforce_secret_perms` is true (real unattended installs) and `f` is a regular file
+/// carrying a plaintext account password or LUKS2 passphrase, verifies on the opened FD (`fstat`)
+/// that the file is owned by root or the current UID and is neither group- nor world-readable.
+fn load_plan_checked(
+    f: &str,
+    probe: &probe::SystemProbe,
+    enforce_secret_perms: bool,
+) -> Result<plan::InstallPlan, String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let mut file = std::fs::File::open(f).map_err(|e| format!("{f}: {e}"))?;
+    let meta = file.metadata().map_err(|e| format!("{f}: stat: {e}"))?;
+    let mut text = String::new();
+    file.read_to_string(&mut text).map_err(|e| format!("{f}: {e}"))?;
+    let parsed = plan::InstallPlan::from_json_any(&text, probe)?;
+    if enforce_secret_perms && meta.file_type().is_file() {
+        let has_secret =
+            !parsed.account.password.is_empty() || (parsed.encrypt_luks2 && !parsed.luks_passphrase.is_empty());
+        if has_secret {
+            // SAFETY: geteuid has no preconditions.
+            let my_uid = unsafe { libc::geteuid() };
+            let uid = meta.uid();
+            if uid != 0 && uid != my_uid {
+                return Err(format!(
+                    "Refusing plan file {f}: contains plaintext password/passphrase but is owned by uid {uid} (expected root or uid {my_uid})"
+                ));
+            }
+            let mode = meta.permissions().mode() & 0o777;
+            if (mode & 0o077) != 0 {
+                return Err(format!(
+                    "Refusing plan file {f}: contains plaintext password/passphrase with insecure permissions {mode:04o} (must not be group/world-readable; run `chmod 0600 {f}`)"
+                ));
+            }
+        }
+    }
+    Ok(parsed)
 }
 
 /// The contract's failure line (stdout, read by the ISO's install test).
@@ -219,7 +255,7 @@ fn real_main() -> Result<u8, String> {
     }
     if let Some(f) = &a.validate {
         let pr = load_probe(a.probe_file.as_deref())?;
-        let p = load_plan(f, &pr)?;
+        let p = load_plan_checked(f, &pr, false)?;
         return match plan::validate_plan(&p, &pr) {
             Ok(steps) => {
                 println!("The plan is valid:");
@@ -239,7 +275,11 @@ fn real_main() -> Result<u8, String> {
         return match unattended(&a, f) {
             Ok(()) => Ok(0),
             Err(e) => {
-                failed(&e);
+                if a.events_json {
+                    eprintln!("nfua-setup: FAILED: {}", e.replace('\n', " "));
+                } else {
+                    failed(&e);
+                }
                 eprintln!("nfua-setup: {e}");
                 Ok(1)
             }
@@ -322,7 +362,7 @@ fn unattended(a: &Args, f: &str) -> Result<(), String> {
             return Err("--probe is for dry runs only: a real install looks at this computer itself".into());
         }
         let pr = load_probe(a.probe_file.as_deref())?;
-        let p = load_plan(f, &pr)?;
+        let p = load_plan_checked(f, &pr, !a.dry_run)?;
         let reboot = p.reboot;
         if let Ok(steps) = plan::validate_plan(&p, &pr) {
             if !a.events_json {
@@ -330,8 +370,13 @@ fn unattended(a: &Args, f: &str) -> Result<(), String> {
                 print_summary(&steps);
             }
         }
+        runner::install_signal_handlers();
         let (tx, rx) = std::sync::mpsc::channel::<runner::ProgressEvent>();
-        let opts = runner::RunOptions { dry_run: a.dry_run, ..Default::default() };
+        let opts = runner::RunOptions {
+            dry_run: a.dry_run,
+            quiet_stdout: a.events_json,
+            ..Default::default()
+        };
         let worker = std::thread::spawn(move || runner::run_install_with(&p, &pr, &opts, tx));
         for ev in rx {
             if a.events_json {
@@ -341,7 +386,8 @@ fn unattended(a: &Args, f: &str) -> Result<(), String> {
                     (Some(s), Some(e)) => format!("  ({s:.0} MB/s, {e} s left)"),
                     _ => String::new(),
                 };
-                let line = format!("[{:>2}/{}] {:5.1}%  {}: {}{rate}", ev.step_idx + 1, ev.step_count, ev.percent, ev.stage, ev.detail);
+                let pct = if ev.percent <= 0.0 { 0.0 } else { ev.percent };
+                let line = format!("[{:>2}/{}] {:5.1}%  {}: {}{rate}", ev.step_idx + 1, ev.step_count, pct, ev.stage, ev.detail);
                 if ev.error.is_some() {
                     eprintln!("{line}");
                 } else {
@@ -352,10 +398,22 @@ fn unattended(a: &Args, f: &str) -> Result<(), String> {
         let report = worker.join().map_err(|_| "the install thread panicked".to_string())??;
         if reboot {
             if a.dry_run {
-                println!("nfua-setup: dry run: would restart now (systemctl -i reboot)");
+                if a.events_json {
+                    eprintln!("nfua-setup: dry run: would restart now (systemctl -i reboot)");
+                } else {
+                    println!("nfua-setup: dry run: would restart now (systemctl -i reboot)");
+                }
             } else {
-                println!("nfua-setup: restarting");
-                let _ = std::process::Command::new("systemctl").args(["-i", "reboot"]).status();
+                if a.events_json {
+                    eprintln!("nfua-setup: restarting");
+                } else {
+                    println!("nfua-setup: restarting");
+                }
+                match std::process::Command::new("systemctl").args(["-i", "reboot"]).status() {
+                    Ok(s) if s.success() => {}
+                    Ok(s) => return Err(format!("reboot command (systemctl -i reboot) failed ({s})")),
+                    Err(e) => return Err(format!("reboot command (systemctl -i reboot) failed: {e}")),
+                }
             }
         }
         if a.print_commands {
@@ -380,5 +438,35 @@ fn main() -> ExitCode {
             eprintln!("nfua-setup: {e}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn load_plan_checked_enforces_0600_for_real_secret_plans_only() {
+        let dir = std::env::temp_dir().join(format!("nfua-setup-main-perm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let plan_path = dir.join("secret-plan.json");
+        let body = serde_json::to_string(&template()).unwrap();
+        std::fs::write(&plan_path, &body).unwrap();
+        std::fs::set_permissions(&plan_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let pr = probe::SystemProbe::default();
+        // Dry-run / validate mode allows 0644 fixture files
+        assert!(load_plan_checked(plan_path.to_str().unwrap(), &pr, false).is_ok());
+        // Real install rejects 0644 file carrying plaintext password
+        let err = load_plan_checked(plan_path.to_str().unwrap(), &pr, true).unwrap_err();
+        assert!(err.contains("0644") && err.contains("chmod 0600"), "{err}");
+
+        // Tightening to 0600 passes real install check
+        std::fs::set_permissions(&plan_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(load_plan_checked(plan_path.to_str().unwrap(), &pr, true).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -18,7 +18,7 @@ fn shoot(text: &mut TextEngine, w: &Wizard, s: f32, pointer: Option<(f32, f32)>,
     let mut surf = ShmSurface::new_offscreen(pw, ph);
     let pal = Palette::new(w.light);
     surf.clear(pal.bg);
-    let mut p = Painter { surf: &mut surf, text, s, pal, modern: w.modern, pointer, clip_y: None };
+    let mut p = Painter { surf: &mut surf, text, s, pal, modern: w.modern, pointer, pressed: None, clip_y: None };
     pages::render(w, &mut p);
     surf.save_png(file).map_err(|e| format!("{}: {e}", file.display()))?;
     println!("{}", file.display());

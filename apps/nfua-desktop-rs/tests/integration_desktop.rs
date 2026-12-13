@@ -325,23 +325,40 @@ fn test_desktop_4k_inotify_r18_hue_shift_live_scenes_and_autopause() {
     };
     assert_eq!(serde_json::from_str::<Value>(&pb_s).unwrap()["ok"], json!(true));
 
-    // 5. Auto-pause when Game Mode state file is active
+    // 5. Auto-pause when Game Mode state file is active. Auto-pause only applies while a live
+    // scene runs (a static wallpaper has nothing to pause), so switch to one first.
+    fs::write(
+        desk_cfg.join("config.json"),
+        json!({
+            "wallpaper": {"color": "#1a3c6e", "style": "fill", "live": "starfield", "live_fps": 30},
+            "wallpaper_hue_shift": "off",
+            "special_names": {"home": "Home"},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    wait_for("the live scene", 5, || env.status()["live_mode"] == json!("starfield"));
     let gm_path = env.runtime.join("nfua-gamemode.json");
     fs::write(&gm_path, r#"{"active":true}"#).unwrap();
+    // Fast pause reasons are re-read on the 1.5 s heartbeat, not on every status request.
+    wait_for("the game mode pause", 5, || env.status()["pause_reason"] == json!("game_mode"));
     let st_gm = env.status();
     assert_eq!(st_gm["live_paused"], Value::Bool(true));
     assert_eq!(st_gm["pause_reason"], json!("game_mode"));
     let _ = fs::remove_file(&gm_path);
+    wait_for("the resume", 5, || env.status()["live_paused"] == json!(false));
 
     // 6. Auto-pause when Lock Screen state file is active
     let ls_dir = env.state.join("nfua").join("lockscreen");
     fs::create_dir_all(&ls_dir).unwrap();
     let ls_path = ls_dir.join("state.json");
     fs::write(&ls_path, r#"{"locked":true}"#).unwrap();
+    wait_for("the lock pause", 5, || env.status()["pause_reason"] == json!("locked"));
     let st_ls = env.status();
     assert_eq!(st_ls["live_paused"], Value::Bool(true));
     assert_eq!(st_ls["pause_reason"], json!("locked"));
     let _ = fs::remove_file(&ls_path);
+    wait_for("the resume", 5, || env.status()["live_paused"] == json!(false));
 
     // 7. Auto-pause when a fullscreen X11 window covers the desktop!
     let (c2, s2) = RustConnection::connect(Some(&env.display)).unwrap();
@@ -1054,6 +1071,9 @@ fn test_desktop_live_scenes_incremental_frames_reach_the_screen_exactly() {
         assert_eq!(st["live_paused"], json!(false));
         let eff = st["live_fps_effective"].as_u64().unwrap();
         assert!((10..=30).contains(&eff), "effective FPS {eff}");
+        // No hardware VBlank on Xvfb: the software timer paces exactly at the adaptive target.
+        assert_eq!(st["live_vblank_divisor"], json!(0));
+        assert_eq!(st["live_fps_target"].as_u64(), Some(eff));
 
         // Freeze it (Game Mode auto-pause) and compare what X shows with the backbuffer.
         fs::write(&gm_path, r#"{"active":true}"#).unwrap();

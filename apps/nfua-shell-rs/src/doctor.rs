@@ -4585,6 +4585,7 @@ fn is_sudo_read_only(prog: Option<&str>, verb: Option<&str>) -> bool {
         ) | ("timedatectl", Some("status" | "show"))
             | ("loginctl", Some("show-session" | "show-user" | "list-sessions"))
             | ("ufw", Some("status"))
+            | ("nft", Some("list"))
     )
 }
 

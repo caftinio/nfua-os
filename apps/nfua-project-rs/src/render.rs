@@ -320,6 +320,27 @@ const CHIP_H: f32 = 22.0;
 const MAX_CHIPS: usize = 4;
 pub const KEY_HINT: &str = "1\u{2013}4: Pick \u{b7} Arrows: Move \u{b7} Enter: Apply \u{b7} Esc: Close";
 
+/// Rate pills `(hz, width)` that fit in `avail` physical px with `gap` between them. Drops the
+/// slowest pill that is not the current, the fastest or 60 Hz (then 60 Hz, then the fastest)
+/// until the row fits; never drops below two pills. Order is kept.
+pub fn fit_rate_pills(pills: &[(i32, i32)], cur: Option<i32>, avail: i32, gap: i32) -> Vec<(i32, i32)> {
+    let row = |v: &[(i32, i32)]| v.iter().map(|p| p.1).sum::<i32>() + gap * (v.len() as i32 - 1).max(0);
+    let top = pills.iter().map(|p| p.0).max();
+    let mut shown = pills.to_vec();
+    while shown.len() > 2 && row(&shown) > avail {
+        let spare = |keep_60: bool, keep_top: bool| {
+            shown.iter().position(|&(r, _)| {
+                Some(r) != cur && !(keep_60 && r == 60) && !(keep_top && Some(r) == top)
+            })
+        };
+        let Some(i) = spare(true, true).or_else(|| spare(false, true)).or_else(|| spare(false, false)) else {
+            break;
+        };
+        shown.remove(i);
+    }
+    shown
+}
+
 /// Render the entire flyout pane atomically into `surf` and return exact hit-test rects.
 pub fn render_flyout(
     surf: &mut ShmSurface,
@@ -557,11 +578,20 @@ pub fn render_flyout(
         let border_w = s(1.0).max(1);
         let (a_r, d_r, _) = text.line_metrics(13.0, scale, FontRole::UiRegular);
 
+        // Measure every label first and drop the slowest extra rates until the row fits, so the
+        // current and the fastest rate always show and "1024 Hz" never clips.
+        let pill_min_w = s(54.0);
+        let mut w_of = |hz: i32| {
+            (text.layout_line(&format!("{hz} Hz"), 13.0, scale, FontRole::UiRegular).width_phys + pill_pad_x * 2)
+                .max(pill_min_w)
+        };
+        let widths: Vec<(i32, i32)> = st.snap.rates.iter().map(|&hz| (hz, w_of(hz))).collect();
+        let shown = fit_rate_pills(&widths, st.snap.current_rate, pw - s(16.0) - s(PAD), pill_gap);
+
         let mut px = s(PAD);
-        for (idx, &hz) in st.snap.rates.iter().enumerate() {
+        for (idx, &(hz, pill_w)) in shown.iter().enumerate() {
             let lbl = format!("{hz} Hz");
             let tw = text.layout_line(&lbl, 13.0, scale, FontRole::UiRegular).width_phys;
-            let pill_w = (tw + pill_pad_x * 2).max(s(54.0));
             if px + pill_w > pw - s(16.0) {
                 break;
             }
@@ -918,6 +948,68 @@ mod tests {
             }
             assert!(hits.tiles[0].y == hits.tiles[1].y && hits.tiles[0].x < hits.tiles[1].x);
             assert!(hits.tiles[2].y > hits.tiles[0].y);
+        }
+    }
+
+    #[test]
+    fn fit_rate_pills_drops_the_slowest_extras_first() {
+        let p = |v: &[i32]| v.iter().map(|&r| (r, 60)).collect::<Vec<_>>();
+        let hz = |v: Vec<(i32, i32)>| v.into_iter().map(|p| p.0).collect::<Vec<_>>();
+        let all = p(&[60, 240, 480, 1024, 2000, 4000]);
+        // 6 × 60 + 5 × 6 = 390 fits in 390, not in 389.
+        assert_eq!(fit_rate_pills(&all, Some(60), 390, 6).len(), 6);
+        assert_eq!(hz(fit_rate_pills(&all, Some(60), 389, 6)), vec![60, 480, 1024, 2000, 4000]);
+        assert_eq!(hz(fit_rate_pills(&all, Some(480), 260, 6)), vec![60, 480, 2000, 4000]);
+        // 60 Hz goes only when nothing else is left to drop; current, fastest and two pills stay.
+        assert_eq!(hz(fit_rate_pills(&all, Some(240), 120, 6)), vec![240, 4000]);
+        assert_eq!(hz(fit_rate_pills(&all, None, 0, 6)), vec![60, 4000]);
+        assert_eq!(hz(fit_rate_pills(&p(&[60, 120, 144]), Some(60), 0, 6)), vec![60, 144]);
+        assert!(fit_rate_pills(&[], None, 0, 6).is_empty());
+    }
+
+    #[test]
+    fn four_digit_rate_pills_fit_unclipped_at_every_scale() {
+        let mut eng = TextEngine::new(None).expect("text engine");
+        let th = dark();
+        let mut snap = snap_two();
+        for (rates, cur) in [
+            (vec![60, 240, 480, 1024, 2000, 4000], 1024),
+            (vec![60, 240, 360, 480, 540, 1000], 60),
+            (vec![120, 1000, 2000, 4000, 8000, 10000], 10000),
+        ] {
+            snap.rates = rates.clone();
+            snap.current_rate = Some(cur);
+            for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+                let s = |v: f32| (v * scale).round() as i32;
+                let w = (360.0 * scale).round() as u32;
+                let mut surf = ShmSurface::new_offscreen(w, (1000.0 * scale).round() as u32);
+                let rs = RenderState {
+                    snap: &snap,
+                    selected: 0,
+                    hovered: HoverTarget::None,
+                    pressed: HoverTarget::None,
+                    busy: false,
+                    message: "",
+                    message_is_err: false,
+                    theme: &th,
+                    scale,
+                };
+                let hits = render_flyout(&mut surf, &mut eng, &rs);
+                let shown: Vec<i32> = hits.rates.iter().map(|r| r.0).collect();
+                assert!(shown.len() >= 2, "{shown:?} at {scale}");
+                assert!(shown.contains(&cur), "current rate dropped: {shown:?} at {scale}");
+                assert!(shown.contains(rates.last().unwrap()), "top rate dropped: {shown:?} at {scale}");
+                assert!(shown.windows(2).all(|p| p[0] < p[1]), "{shown:?}");
+                let mut prev_end = s(PAD);
+                for (i, &(hz, r)) in hits.rates.iter().enumerate() {
+                    let lbl = eng.layout_line(&format!("{hz} Hz"), 13.0, scale, FontRole::UiRegular).width_phys;
+                    assert!(r.w >= lbl + s(10.0) * 2, "{hz} Hz clips at {scale}: {} < {lbl}", r.w);
+                    assert!(r.x >= prev_end, "pills overlap at {scale}");
+                    assert!(r.x + r.w <= w as i32 - s(16.0), "{hz} Hz pill leaves the panel at {scale}");
+                    prev_end = r.x + r.w;
+                    assert_eq!(hits.hit_test(r.x + r.w / 2, r.y + r.h / 2, true, false), HoverTarget::Rate(i));
+                }
+            }
         }
     }
 

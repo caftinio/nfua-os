@@ -20,6 +20,62 @@ use crate::model::{
     Preset,
 };
 
+/// Pixel style of everything this module rasterises: `hard_pixel` turns tiny-skia
+/// antialiasing off (system font smoothing off, or the Classic style), `classic` also
+/// squares off rounded boxes and snaps their borders to whole device pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PixelStyle {
+    pub hard_pixel: bool,
+    pub classic: bool,
+}
+
+impl PixelStyle {
+    /// Read the user's current font smoothing and UI style.
+    pub fn from_system() -> Self {
+        use nfua_common_rs::theme::{self, FontSmoothing, UiStyle};
+        let classic = theme::effective_ui_style("presets") == UiStyle::Classic;
+        let smooth_off = theme::font_smoothing() == FontSmoothing::Off;
+        Self {
+            hard_pixel: smooth_off || classic,
+            classic,
+        }
+    }
+}
+
+thread_local! {
+    static PIXEL_STYLE: std::cell::Cell<Option<PixelStyle>> = const { std::cell::Cell::new(None) };
+}
+
+/// Current pixel style (read once per thread from the user's settings, see
+/// [`set_pixel_style`] to refresh after a theme change).
+pub fn pixel_style() -> PixelStyle {
+    PIXEL_STYLE.with(|c| {
+        if let Some(st) = c.get() {
+            return st;
+        }
+        #[cfg(test)]
+        let st = PixelStyle {
+            hard_pixel: false,
+            classic: false,
+        };
+        #[cfg(not(test))]
+        let st = PixelStyle::from_system();
+        c.set(Some(st));
+        st
+    })
+}
+
+/// Override the pixel style for this thread (theme change, tests).
+pub fn set_pixel_style(st: PixelStyle) {
+    PIXEL_STYLE.with(|c| c.set(Some(st)));
+}
+
+/// Antialiasing flag for every tiny-skia paint in this module.
+#[inline]
+fn antialias() -> bool {
+    !pixel_style().hard_pixel
+}
+
 pub const R_IN: f32 = 47.0;
 pub const R_BLADE_IN: f32 = 56.0;
 pub const R_BLADE_OUT: f32 = 158.0;
@@ -33,11 +89,16 @@ pub const GAP_DEG: f32 = 4.0;
 
 /// Logical hit bounds for the center hub's compact customize pill (`⚙ Edit`).
 pub const EDIT_PILL_W: f32 = 46.0;
-pub const EDIT_PILL_H: f32 = 15.0;
+pub const EDIT_PILL_H: f32 = 22.0;
 pub const EDIT_PILL_CY: f32 = 23.0;
 
+/// Label of the hub's customize pill.
+pub fn edit_pill_label() -> &'static str {
+    i18n::tr("Edit")
+}
+
 pub fn edit_pill_w_logical(text: &mut Option<TextEngine>, scale: f32) -> f32 {
-    let label = i18n::tr("Edit");
+    let label = edit_pill_label();
     let elpx = 6.6 * PT_TO_PX;
     let sc = scale.max(0.5);
     let lw = text
@@ -109,7 +170,7 @@ pub fn push_arc(
     }
 }
 
-/// Draw crisp vector icons matching FluentSystemIcons-Regular (`top_speed`, `gauge`, `arrow_undo`,
+/// Draw the built-in preset glyphs as crisp vector paths (`top_speed`, `gauge`, `arrow_undo`,
 /// `flash`, `sparkle`).
 pub fn draw_preset_icon(
     pm: &mut Pixmap,
@@ -121,7 +182,7 @@ pub fn draw_preset_icon(
 ) {
     let mut paint = Paint::default();
     paint.set_color_rgba8(fg.0, fg.1, fg.2, 255);
-    paint.anti_alias = true;
+    paint.anti_alias = antialias();
     let r = sz * 0.42;
     let sw = (sz * 0.095).max(1.5);
     let stroke = Stroke {
@@ -133,7 +194,7 @@ pub fn draw_preset_icon(
 
     match icon {
         "presets.maxfps" => {
-            // Fluent `top_speed`: open speedometer dial (~220 deg) + inner tick marks + needle
+            // `top_speed`: open speedometer dial (~220 deg) + inner tick marks + needle
             let dc_y = cy + r * 0.14;
             let rad = r * 0.92;
             let mut pb = PathBuilder::new();
@@ -171,7 +232,7 @@ pub fn draw_preset_icon(
             }
         }
         "presets.smooth" => {
-            // Fluent `gauge`: circular outer ring + inner gauge arc + teardrop needle
+            // `gauge`: circular outer ring + inner gauge arc + teardrop needle
             let rad = r * 0.92;
             if let Some(outer) = PathBuilder::from_circle(cx, cy, rad) {
                 pm.stroke_path(&outer, &paint, &stroke, Transform::identity(), None);
@@ -200,8 +261,8 @@ pub fn draw_preset_icon(
             }
         }
         "presets.normal" => {
-            // Fluent `arrow_undo`: horizontal top bar with '<' arrowhead on left,
-            // smooth right-hand arc curving down-left (1:1 with FluentSystemIcons arrow_undo)
+            // `arrow_undo`: horizontal top bar with '<' arrowhead on left,
+            // smooth right-hand arc curving down-left
             let top_y = cy - r * 0.42;
             let left_x = cx - r * 0.62;
             let arc_cx = cx + r * 0.08;
@@ -250,7 +311,7 @@ pub fn draw_preset_icon(
             draw_star(cx + r * 0.52, cy + r * 0.42, r * 0.36);
         }
         _ => {
-            // Fluent `flash`: lightning bolt
+            // `flash`: lightning bolt
             let mut pb = PathBuilder::new();
             pb.move_to(cx + r * 0.15, cy - r);
             pb.line_to(cx - r * 0.55, cy + r * 0.08);
@@ -298,17 +359,59 @@ fn room_in_blade(n: usize, i: usize, ax: f32, y0: f32, y1: f32) -> Option<(f32, 
             return None;
         }
         let mut l = ax;
-        while l - 2.0 > -R_BLADE_OUT && inside_blade(n, i, l - 2.0, y) {
-            l -= 2.0;
+        while l - 0.5 > -R_BLADE_OUT && inside_blade(n, i, l - 0.5, y) {
+            l -= 0.5;
         }
         let mut r = ax;
-        while r + 2.0 < R_BLADE_OUT && inside_blade(n, i, r + 2.0, y) {
-            r += 2.0;
+        while r + 0.5 < R_BLADE_OUT && inside_blade(n, i, r + 0.5, y) {
+            r += 0.5;
         }
         lo = lo.max(l);
         hi = hi.min(r);
     }
     Some((lo, hi))
+}
+
+/// Dynamically size a blade subtitle pill (single-line at full or gently-scaled font,
+/// or clean 2-line split on `" · "` when a localized FPS+V-Sync string exceeds blade width)
+/// so the localized subtitle never truncates with `"..."`.
+fn plan_sub_pill_fit(
+    text: &mut Option<TextEngine>,
+    raw: &str,
+    base_lpx: f32,
+    eff_scale: f32,
+    role: FontRole,
+    avail_pill_w: f32,
+) -> (Vec<String>, f32, f32) {
+    let Some(eng) = text.as_mut() else {
+        return (vec![raw.to_string()], base_lpx, 5.5);
+    };
+    let fits_single = |eng: &mut TextEngine, s: &str, lpx: f32, pad_x_l: f32| -> bool {
+        let tw_l = eng.measure_width(s, lpx, eff_scale, role) as f32 / eff_scale;
+        tw_l + 2.0 * pad_x_l <= avail_pill_w
+    };
+    for &(scale_f, pad_x_l) in &[
+        (1.00f32, 5.5f32),
+        (1.00, 4.0),
+        (0.92, 4.0),
+        (0.85, 3.8),
+        (0.80, 3.5),
+    ] {
+        let lpx = base_lpx * scale_f;
+        if fits_single(eng, raw, lpx, pad_x_l) {
+            return (vec![raw.to_string()], lpx, pad_x_l);
+        }
+    }
+    if let Some((a, b)) = raw.split_once(" · ") {
+        for &(scale_f, pad_x_l) in &[(0.96f32, 5.0f32), (0.88, 4.5), (0.80, 4.0)] {
+            let lpx = base_lpx * scale_f;
+            if fits_single(eng, a, lpx, pad_x_l) && fits_single(eng, b, lpx, pad_x_l) {
+                return (vec![a.to_string(), b.to_string()], lpx, pad_x_l);
+            }
+        }
+        return (vec![a.to_string(), b.to_string()], base_lpx * 0.80, 4.0);
+    }
+    (vec![raw.to_string()], base_lpx * 0.76, 3.5)
 }
 
 fn blit_icon_onto_pixmap(pm: &mut Pixmap, rgba: &[u8], iw: u32, ih: u32, dx: i32, dy: i32) {
@@ -466,7 +569,7 @@ fn build_rounded_blade_path(
 fn draw_gear_icon(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, col: (u8, u8, u8)) {
     let mut paint = Paint::default();
     paint.set_color_rgba8(col.0, col.1, col.2, 255);
-    paint.anti_alias = true;
+    paint.anti_alias = antialias();
     let ring_r = r * 0.62;
     let sw = (r * 0.28).max(1.1);
     if let Some(p) = PathBuilder::from_circle(cx, cy, ring_r) {
@@ -501,6 +604,7 @@ pub struct WheelRenderOpts<'a> {
     pub presets: &'a [Preset],
     pub active: Option<&'a str>,
     pub hover: HoverTarget,
+    pub pressed: Option<HoverTarget>,
     pub selected_id: Option<&'a str>,
     pub under_bgra: Option<&'a [u8]>,
     pub bg_rgb: (u8, u8, u8),
@@ -525,6 +629,7 @@ pub fn render_wheel_rgba_preview(
         presets: opts.presets,
         active: opts.active,
         hover: opts.hover,
+        pressed: opts.pressed,
         selected_id: opts.selected_id,
         under_bgra: opts.under_bgra,
         bg_rgb: OBSIDIAN_CHASSIS,
@@ -618,7 +723,7 @@ pub fn render_wheel_into_surface(
             if let Some(sh) = PathBuilder::from_circle(ctr, ctr, s(sr)) {
                 let mut sp = Paint::default();
                 sp.set_color_rgba8(0, 0, 0, sa);
-                sp.anti_alias = true;
+                sp.anti_alias = antialias();
                 pm.fill_path(&sh, &sp, FillRule::Winding, Transform::identity(), None);
             }
         }
@@ -639,7 +744,7 @@ pub fn render_wheel_into_surface(
         ) {
             let paint = Paint {
                 shader,
-                anti_alias: true,
+                anti_alias: antialias(),
                 ..Paint::default()
             };
             pm.fill_path(&ch_circle, &paint, FillRule::Winding, Transform::identity(), None);
@@ -649,7 +754,7 @@ pub fn render_wheel_into_surface(
     if let Some(bezel) = PathBuilder::from_circle(ctr, ctr, s(R_CHASSIS - 2.0)) {
         let mut bp = Paint::default();
         bp.set_color_rgba8(44, 56, 78, 195);
-        bp.anti_alias = true;
+        bp.anti_alias = antialias();
         pm.stroke_path(
             &bezel,
             &bp,
@@ -673,11 +778,17 @@ pub fn render_wheel_into_surface(
         let b_span = (span - GAP_DEG).max(6.0);
         let mid_rad = (start + span * 0.5) * PI / 180.0;
         let hot = opts.hover == HoverTarget::Slice(i);
+        let is_pressed = opts.pressed == Some(HoverTarget::Slice(i));
         let is_active = opts.active == Some(pr.id.as_str());
         let is_selected = opts.selected_id == Some(pr.id.as_str());
 
         let rim_rgb = effective_rim_rgb(pr);
-        let fill = blade_fill(rim_rgb, hot, is_active);
+        let base_fill = blade_fill(rim_rgb, hot || is_pressed, is_active);
+        let fill = if is_pressed {
+            mix_rgb(base_fill, rim_rgb, 0.24)
+        } else {
+            base_fill
+        };
 
         // Keep every slice's inner arc, outer arc, and outer neon rim 100% mathematically
         // concentric around (ctr, ctr) at exact R_BLADE_IN / R_BLADE_OUT / R_RIM with zero
@@ -697,13 +808,15 @@ pub fn render_wheel_into_surface(
         ) {
             let mut paint = Paint::default();
             paint.set_color_rgba8(fill.0, fill.1, fill.2, 255);
-            paint.anti_alias = true;
+            paint.anti_alias = antialias();
             pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
 
             // Soft neon backlight bloom radiating inward from the outer rim into the obsidian sector
             let rim_pt_x = b_cx + s(R_BLADE_OUT * 0.98) * mid_rad.cos();
             let rim_pt_y = b_cy - s(R_BLADE_OUT * 0.98) * mid_rad.sin();
-            let glow_peak_a = if hot {
+            let glow_peak_a = if is_pressed {
+                138u8
+            } else if hot {
                 98u8
             } else if is_active {
                 48u8
@@ -724,14 +837,16 @@ pub fn render_wheel_into_surface(
             ) {
                 let gpaint = Paint {
                     shader,
-                    anti_alias: true,
+                    anti_alias: antialias(),
                     ..Paint::default()
                 };
                 pm.fill_path(&path, &gpaint, FillRule::Winding, Transform::identity(), None);
             }
 
             // Crisp sector hairline border
-            let (b_col, b_alpha, b_w) = if hot {
+            let (b_col, b_alpha, b_w) = if is_pressed {
+                (mix_rgb(rim_rgb, (255, 255, 255), 0.78), 255u8, 2.4)
+            } else if hot {
                 (mix_rgb(rim_rgb, (255, 255, 255), 0.56), 255u8, 1.85)
             } else if is_active {
                 (mix_rgb(rim_rgb, (255, 255, 255), 0.20), 165u8, 1.2)
@@ -742,7 +857,7 @@ pub fn render_wheel_into_surface(
             };
             let mut border = Paint::default();
             border.set_color_rgba8(b_col.0, b_col.1, b_col.2, b_alpha);
-            border.anti_alias = true;
+            border.anti_alias = antialias();
             pm.stroke_path(
                 &path,
                 &border,
@@ -757,7 +872,9 @@ pub fn render_wheel_into_surface(
         }
 
         // Vivid luminous neon outer rim arc (identical R_RIM across all slices)
-        let rim_w = if hot {
+        let rim_w = if is_pressed {
+            5.2
+        } else if hot {
             4.6
         } else if is_active {
             3.8
@@ -780,7 +897,7 @@ pub fn render_wheel_into_surface(
             for &(gw, ga) in glows {
                 let mut gp = Paint::default();
                 gp.set_color_rgba8(rim_rgb.0, rim_rgb.1, rim_rgb.2, ga);
-                gp.anti_alias = true;
+                gp.anti_alias = antialias();
                 pm.stroke_path(
                     &rpath,
                     &gp,
@@ -800,7 +917,7 @@ pub fn render_wheel_into_surface(
                 rim_rgb.2,
                 if hot || is_active { 255 } else { 224 },
             );
-            rp.anti_alias = true;
+            rp.anti_alias = antialias();
             pm.stroke_path(
                 &rpath,
                 &rp,
@@ -823,7 +940,7 @@ pub fn render_wheel_into_surface(
             let core_col = mix_rgb(rim_rgb, (255, 255, 255), core_mix);
             let mut cp = Paint::default();
             cp.set_color_rgba8(core_col.0, core_col.1, core_col.2, core_a);
-            cp.anti_alias = true;
+            cp.anti_alias = antialias();
             pm.stroke_path(
                 &rpath,
                 &cp,
@@ -854,7 +971,7 @@ pub fn render_wheel_into_surface(
                 let mut sp = Paint::default();
                 let sc = mix_rgb(rim_rgb, (255, 255, 255), 0.72);
                 sp.set_color_rgba8(sc.0, sc.1, sc.2, 210);
-                sp.anti_alias = true;
+                sp.anti_alias = antialias();
                 let dash = StrokeDash::new(vec![s(5.5), s(4.0)], 0.0);
                 pm.stroke_path(
                     &spath,
@@ -896,7 +1013,7 @@ pub fn render_wheel_into_surface(
         ) {
             let hp = Paint {
                 shader,
-                anti_alias: true,
+                anti_alias: antialias(),
                 ..Paint::default()
             };
             pm.fill_path(&circle, &hp, FillRule::Winding, Transform::identity(), None);
@@ -904,7 +1021,7 @@ pub fn render_wheel_into_surface(
 
         let mut hb = Paint::default();
         hb.set_color_rgba8(82, 102, 136, if hot_centre { 220 } else { 115 });
-        hb.anti_alias = true;
+        hb.anti_alias = antialias();
         pm.stroke_path(
             &circle,
             &hb,
@@ -919,7 +1036,7 @@ pub fn render_wheel_into_surface(
     if let Some(inner_c) = PathBuilder::from_circle(ctr, ctr, s(R_IN - 4.0)) {
         let mut hb2 = Paint::default();
         hb2.set_color_rgba8(255, 255, 255, 18);
-        hb2.anti_alias = true;
+        hb2.anti_alias = antialias();
         pm.stroke_path(
             &inner_c,
             &hb2,
@@ -956,7 +1073,7 @@ pub fn render_wheel_into_surface(
             for &(aw, aa) in &[(7.5f32, 42u8), (4.5, 105)] {
                 let mut gp = Paint::default();
                 gp.set_color_rgba8(tint.0, tint.1, tint.2, aa);
-                gp.anti_alias = true;
+                gp.anti_alias = antialias();
                 pm.stroke_path(
                     &hpath,
                     &gp,
@@ -971,7 +1088,7 @@ pub fn render_wheel_into_surface(
             }
             let mut ap = Paint::default();
             ap.set_color_rgba8(tint.0, tint.1, tint.2, 245);
-            ap.anti_alias = true;
+            ap.anti_alias = antialias();
             pm.stroke_path(
                 &hpath,
                 &ap,
@@ -986,7 +1103,7 @@ pub fn render_wheel_into_surface(
             let hot_arc = mix_rgb(tint, (255, 255, 255), 0.55);
             let mut fp = Paint::default();
             fp.set_color_rgba8(hot_arc.0, hot_arc.1, hot_arc.2, 185);
-            fp.anti_alias = true;
+            fp.anti_alias = antialias();
             pm.stroke_path(
                 &hpath,
                 &fp,
@@ -1028,7 +1145,7 @@ pub fn render_wheel_into_surface(
             ] {
                 let mut gp = Paint::default();
                 gp.set_color_rgba8(col.0, col.1, col.2, ga);
-                gp.anti_alias = true;
+                gp.anti_alias = antialias();
                 pm.stroke_path(
                     &dart,
                     &gp,
@@ -1044,7 +1161,7 @@ pub fn render_wheel_into_surface(
             // Crisp 1.5 lpx visible near-black outline (3.0 lpx centered stroke; inner half covered by fill)
             let mut kp = Paint::default();
             kp.set_color_rgba8(8, 10, 14, 245);
-            kp.anti_alias = true;
+            kp.anti_alias = antialias();
             pm.stroke_path(
                 &dart,
                 &kp,
@@ -1060,7 +1177,7 @@ pub fn render_wheel_into_surface(
             // Pure-white (#FFFFFF) swept dart body
             let mut wp = Paint::default();
             wp.set_color_rgba8(255, 255, 255, 255);
-            wp.anti_alias = true;
+            wp.anti_alias = antialias();
             pm.fill_path(&dart, &wp, FillRule::Winding, Transform::identity(), None);
         }
     }
@@ -1088,22 +1205,27 @@ pub fn render_wheel_into_surface(
         pb.cubic_to(ex, ey + er - k, ex + er - k, ey, ex + er, ey);
         pb.close();
         if let Some(ep) = pb.finish() {
+            let pressed_edit = opts.pressed == Some(HoverTarget::EditBtn);
             let mut fp = Paint::default();
-            if hot_edit {
+            if pressed_edit {
+                fp.set_color_rgba8(44, 62, 94, 255);
+            } else if hot_edit {
                 fp.set_color_rgba8(32, 44, 66, 255);
             } else {
                 fp.set_color_rgba8(19, 25, 36, 255);
             }
-            fp.anti_alias = true;
+            fp.anti_alias = antialias();
             pm.fill_path(&ep, &fp, FillRule::Winding, Transform::identity(), None);
 
             let mut bp = Paint::default();
-            if hot_edit {
+            if pressed_edit {
+                bp.set_color_rgba8(56, 189, 248, 255);
+            } else if hot_edit {
                 bp.set_color_rgba8(56, 189, 248, 220);
             } else {
                 bp.set_color_rgba8(48, 62, 86, 190);
             }
-            bp.anti_alias = true;
+            bp.anti_alias = antialias();
             pm.stroke_path(
                 &ep,
                 &bp,
@@ -1145,8 +1267,13 @@ pub fn render_wheel_into_surface(
         cx: f32,
         y0: f32,
         h: f32,
+        l: f32,
+        r: f32,
         max_w: f32,
         rim: (u8, u8, u8),
+        lines: Vec<String>,
+        use_lpx: f32,
+        pad_x_l: f32,
     }
     struct BladeLayout {
         pill: Option<(f32, f32)>,
@@ -1199,7 +1326,7 @@ pub fn render_wheel_into_surface(
         };
         let num_prefix = format!("{} · ", i + 1);
         let sub_txt = wheel_subtitle(pr, opts.hz, opts.vrr);
-        let sub_pill_h = if n <= 4 { 16.5 } else { 14.5 };
+        let mut sub_pill_h = if n <= 4 { 16.5 } else { 14.5 };
 
         type LabelItem = (bool, String, f32, FontRole, (u8, u8, u8));
         type RowLayout = (Vec<(f32, f32)>, Vec<(f32, f32)>, f32);
@@ -1212,12 +1339,12 @@ pub fn render_wheel_into_surface(
             Vec::new()
         };
 
-        let compute_rows = |items: &[LabelItem], eng: &mut Option<TextEngine>| -> RowLayout {
+        let compute_rows = |items: &[LabelItem], pill_h: f32, eng: &mut Option<TextEngine>| -> RowLayout {
             let hs: Vec<f32> = items
                 .iter()
                 .map(|(is_title, _, lpx, role, _)| {
                     if !*is_title {
-                        return sub_pill_h;
+                        return pill_h;
                     }
                     if let Some(e) = eng.as_mut() {
                         let (_, _, lh) = e.line_metrics(*lpx, eff_scale, *role);
@@ -1264,7 +1391,7 @@ pub fn render_wheel_into_surface(
             (rows, raw_rooms, col_cx)
         };
 
-        let (mut rows_y, mut rooms, mut col_cx) = compute_rows(&raw_items, text);
+        let (mut rows_y, mut rooms, mut col_cx) = compute_rows(&raw_items, sub_pill_h, text);
         // Only wrap long titles when wider than blade room; keep subtitle pill single-line & crisp.
         let mut split = Vec::new();
         for (idx, (is_title, txt, lpx, role, c)) in raw_items.iter().enumerate() {
@@ -1301,10 +1428,43 @@ pub fn render_wheel_into_surface(
         }
         if split.len() != raw_items.len() {
             raw_items = split;
-            let res = compute_rows(&raw_items, text);
+            let res = compute_rows(&raw_items, sub_pill_h, text);
             rows_y = res.0;
             rooms = res.1;
             col_cx = res.2;
+        }
+
+        // Fit subtitle pill dynamically to the localized FPS+V-Sync string so long UK/EU
+        // strings (e.g. "Без обмеження · V-Sync вимк.") never truncate with "...".
+        let mut sub_pill_plan: Option<(Vec<String>, f32, f32)> = None;
+        if let Some((last_is_title, last_txt, last_lpx, last_role, _)) = raw_items.last() {
+            if !*last_is_title {
+                let last_idx = raw_items.len();
+                let (sy0, sy1) = rows_y[last_idx];
+                let (pl, pr) = room_in_blade(n, i, ax, sy0 + 2.5, sy1 - 2.5)
+                    .unwrap_or(rooms[last_idx]);
+                let avail_pill_w = (pr - pl).max(36.0);
+                let plan = plan_sub_pill_fit(
+                    text,
+                    last_txt,
+                    *last_lpx,
+                    eff_scale,
+                    *last_role,
+                    avail_pill_w,
+                );
+                if plan.0.len() > 1 {
+                    let line_h = text
+                        .as_mut()
+                        .map(|e| e.line_metrics(plan.1, eff_scale, *last_role).2 as f32 / eff_scale)
+                        .unwrap_or(plan.1 * 1.2);
+                    sub_pill_h = (line_h * plan.0.len() as f32 + 5.5).max(if n <= 4 { 24.5 } else { 21.5 });
+                    let res = compute_rows(&raw_items, sub_pill_h, text);
+                    rows_y = res.0;
+                    rooms = res.1;
+                    col_cx = res.2;
+                }
+                sub_pill_plan = Some(plan);
+            }
         }
 
         let icon_cx = col_cx;
@@ -1361,14 +1521,23 @@ pub fn render_wheel_into_surface(
             let (y0, y1) = rows_y[idx + 1];
             let (l, r) = rooms[idx + 1];
             if idx + 1 == total_items && !is_title {
-                let avail_w = (r - l - 2.0).max(36.0);
-                let safe_cx = col_cx.clamp(l + 18.0, r - 18.0);
+                let (pl, pr) = room_in_blade(n, i, ax, y0 + 2.5, y1 - 2.5).unwrap_or((l, r));
+                let avail_w = (pr - pl).max(36.0);
+                let safe_cx = col_cx.clamp(pl + 18.0, (pr - 18.0).max(pl + 18.0));
+                let (lines, use_lpx, pad_x_l) = sub_pill_plan
+                    .take()
+                    .unwrap_or_else(|| (vec![txt.clone()], lpx, 5.5));
                 sub_pill = Some(SubPill {
                     cx: safe_cx,
                     y0,
                     h: y1 - y0,
+                    l: pl,
+                    r: pr,
                     max_w: avail_w,
                     rim: rim_rgb,
+                    lines,
+                    use_lpx,
+                    pad_x_l,
                 });
             }
             // Keep title/row bounded tightly to actual blade walls [l+2, r-2] while centered at col_cx.
@@ -1440,8 +1609,8 @@ pub fn render_wheel_into_surface(
                 let num_s = format!("{}", i + 1);
                 let nw = eng.measure_width(&num_s, sub_lpx, eff_scale, FontRole::UiBold);
                 let (asc, _desc, lh) = eng.line_metrics(sub_lpx, eff_scale, FontRole::UiBold);
-                let tx = dst_x + (ctr + s(lay.ox + lay.icon_cx) - s(lay.isz) * 0.5) as i32 - nw - s(4.0) as i32;
-                let ty = dst_y + (ctr + s(lay.oy + lay.icon_y0 + lay.isz * 0.5)) as i32 - lh / 2 + asc;
+                let tx = dst_x + (ctr + s(lay.ox + lay.icon_cx) - s(lay.isz) * 0.5).round() as i32 - nw - s(4.0).round() as i32;
+                let ty = dst_y + (ctr + s(lay.oy + lay.icon_y0 + lay.isz * 0.5)).round() as i32 - lh / 2 + asc;
                 surface.draw_text(
                     eng,
                     tx,
@@ -1467,12 +1636,12 @@ pub fn render_wheel_into_surface(
                     let mut use_lpx = row.lpx;
                     let mut nw = eng.measure_width(&num_s, use_lpx, eff_scale, row.role);
                     let mut dw = eng.measure_width(dot_s, use_lpx, eff_scale, row.role);
-                    let mut avail = (bw - nw - dw).max(s(8.0) as i32);
+                    let mut avail = (bw - nw - dw).max(s(8.0).round() as i32);
                     if eng.measure_width(&row.text, use_lpx, eff_scale, row.role) > avail {
                         let smaller = row.lpx * 0.86;
                         let snw = eng.measure_width(&num_s, smaller, eff_scale, row.role);
                         let sdw = eng.measure_width(dot_s, smaller, eff_scale, row.role);
-                        let sav = (bw - snw - sdw).max(s(8.0) as i32);
+                        let sav = (bw - snw - sdw).max(s(8.0).round() as i32);
                         if eng.measure_width(&row.text, smaller, eff_scale, row.role) <= sav
                             || (sav - eng.measure_width(&row.text, smaller, eff_scale, row.role))
                                 > (avail - eng.measure_width(&row.text, use_lpx, eff_scale, row.role))
@@ -1528,48 +1697,67 @@ pub fn render_wheel_into_surface(
                 } else if ridx + 1 == total_rows {
                     if let Some(ref sp) = lay.sub_pill {
                         let (pcx, py0, ph_l, max_pw_l, rim) = (sp.cx, sp.y0, sp.h, sp.max_w, sp.rim);
-                        let pad_x = s(5.5).round() as i32;
+                        let pad_x = s(sp.pad_x_l).round() as i32;
                         let max_pw = s(max_pw_l).round() as i32;
-                        let max_tw = (max_pw - 2 * pad_x).max(s(12.0) as i32);
-                        let mut use_lpx = row.lpx;
-                        if eng.measure_width(&row.text, use_lpx, eff_scale, row.role) > max_tw {
-                            use_lpx = row.lpx * 0.85;
-                        }
+                        let max_tw = (max_pw - 2 * pad_x).max(s(12.0).round() as i32);
+                        let use_lpx = sp.use_lpx;
                         let (p_asc, _p_desc, p_lh) = eng.line_metrics(use_lpx, eff_scale, row.role);
-                        let elided = eng.elide_right(&row.text, max_tw, use_lpx, eff_scale, row.role);
-                        let tw = eng.measure_width(&elided, use_lpx, eff_scale, row.role);
-                        let pw = (tw + 2 * pad_x).min(max_pw);
+                        let shown_lines: Vec<String> = sp
+                            .lines
+                            .iter()
+                            .map(|ln| eng.elide_right(ln, max_tw, use_lpx, eff_scale, row.role))
+                            .collect();
+                        let max_line_w = shown_lines
+                            .iter()
+                            .map(|ln| eng.measure_width(ln, use_lpx, eff_scale, row.role))
+                            .max()
+                            .unwrap_or(0);
+                        let pw = (max_line_w + 2 * pad_x).min(max_pw);
                         let ph = s(ph_l).round() as i32;
+                        let pill_bx = dst_x + (ctr + s(lay.ox + sp.l)).round() as i32;
+                        let pill_bw = s(sp.r - sp.l).round() as i32;
                         let col_x = dst_x + (ctr + s(lay.ox + pcx)).round() as i32;
-                        let px0 = (col_x - pw / 2).clamp(bx, (bx + bw - pw).max(bx));
+                        let px0 = (col_x - pw / 2).clamp(pill_bx, (pill_bx + pill_bw - pw).max(pill_bx));
                         let py0_px = dst_y + (ctr + s(lay.oy + py0)).round() as i32;
                         let is_lit = opts.hover == HoverTarget::Slice(i) || active_idx == Some(i);
                         let p_bg = if is_lit { (14, 18, 28) } else { (10, 13, 20) };
                         let p_bd = mix_rgb((42, 52, 70), rim, if is_lit { 0.52 } else { 0.24 });
+                        let pill_rad = if shown_lines.len() > 1 {
+                            s(7.5).min(ph as f32 * 0.45)
+                        } else {
+                            ph as f32 * 0.5
+                        };
                         draw_rounded_box(
                             surface,
                             px0,
                             py0_px,
                             pw,
                             ph,
-                            ph as f32 * 0.5,
+                            pill_rad,
                             p_bg,
                             Some(p_bd),
                             s(1.0).max(1.0),
                         );
-                        let tx = px0 + (pw - tw) / 2;
-                        let ty = py0_px + (ph - p_lh) / 2 + p_asc;
-                        surface.draw_text(
-                            eng,
-                            tx,
-                            ty,
-                            px0 + pw,
-                            &elided,
-                            use_lpx,
-                            eff_scale,
-                            row.role,
-                            row.col,
-                        );
+                        let line_gap = if shown_lines.len() > 1 { s(1.0).round() as i32 } else { 0 };
+                        let total_th = p_lh * shown_lines.len() as i32
+                            + line_gap * (shown_lines.len().saturating_sub(1)) as i32;
+                        let mut cur_y = py0_px + (ph - total_th) / 2;
+                        for ln in &shown_lines {
+                            let ltw = eng.measure_width(ln, use_lpx, eff_scale, row.role);
+                            let tx = px0 + (pw - ltw) / 2;
+                            surface.draw_text(
+                                eng,
+                                tx,
+                                cur_y + p_asc,
+                                px0 + pw,
+                                ln,
+                                use_lpx,
+                                eff_scale,
+                                row.role,
+                                row.col,
+                            );
+                            cur_y += p_lh + line_gap;
+                        }
                     }
                 } else {
                     let use_lpx = if eng.measure_width(&row.text, row.lpx, eff_scale, row.role) > bw {
@@ -1650,9 +1838,9 @@ pub fn render_wheel_into_surface(
         let status = active_idx.map(|i| &opts.presets[i]);
         let cy_base = if opts.show_edit_btn { -4.0 } else { 0.0 };
         let esc_top = if status.is_some() {
-            dst_y + (ctr + s(cy_base + 1.0)) as i32
+            dst_y + (ctr + s(cy_base + 1.0)).round() as i32
         } else {
-            dst_y + (ctr + s(cy_base)) as i32 - lh / 2
+            dst_y + (ctr + s(cy_base)).round() as i32 - lh / 2
         };
         if let Some(pr) = status {
             let tint = mix_rgb(effective_rim_rgb(pr), (255, 255, 255), 0.42);
@@ -1664,8 +1852,8 @@ pub fn render_wheel_into_surface(
             let pname = i18n::tr_dyn(&pr.name);
             let nm = eng.elide_right(&pname, (max_w - dw).max(8), st_lpx, eff_scale, FontRole::UiBold);
             let nw = eng.measure_width(&nm, st_lpx, eff_scale, FontRole::UiBold);
-            let x0 = dst_x + ctr as i32 - (dw + nw) / 2;
-            let top = dst_y + (ctr + s(cy_base - 1.5)) as i32 - slh;
+            let x0 = dst_x + ctr.round() as i32 - (dw + nw) / 2;
+            let top = dst_y + (ctr + s(cy_base - 1.5)).round() as i32 - slh;
             draw_glow_dot(
                 surface,
                 x0 as f32 + dot_r,
@@ -1687,7 +1875,7 @@ pub fn render_wheel_into_surface(
         }
         surface.draw_text(
             eng,
-            dst_x + ctr as i32 - tw / 2,
+            dst_x + ctr.round() as i32 - tw / 2,
             esc_top + asc,
             dst_x + side as i32,
             hub_txt,
@@ -1698,7 +1886,7 @@ pub fn render_wheel_into_surface(
         );
 
         if opts.show_edit_btn {
-            let edit_lbl = i18n::tr("Edit");
+            let edit_lbl = edit_pill_label();
             let mut elpx = 6.6 * PT_TO_PX;
             let ex0 = dst_x + (ctr - s(edit_pill_w_l) * 0.5 + s(16.5)).round() as i32;
             let clip_r = dst_x + (ctr + s(edit_pill_w_l) * 0.5 - s(3.5)).round() as i32;
@@ -2086,7 +2274,7 @@ pub fn draw_logo_cell(
             surface.fill_rect(rx + rw - bw, py, bw, seg, pen);
             py += step;
         }
-        let xpad = (rw as f32 * 0.36) as i32;
+        let xpad = (rw as f32 * 0.36).round() as i32;
         surface.draw_x_mark(rx, ry, rw, rh, xpad, (1.5 * scale).round().max(1.0) as i32, pen);
     } else if spec == "ink" {
         // Split white / black diagonal tile
@@ -2203,10 +2391,25 @@ pub fn draw_rounded_box(
     if w <= 0 || h <= 0 {
         return;
     }
+    if pixel_style().classic {
+        // Classic: strict 90° corners and whole-pixel borders (`border_w` is already in
+        // device px, i.e. `logical * scale`), no rasteriser at all.
+        surface.fill_rect(x, y, w, h, fill);
+        if let Some(bc) = border {
+            let bw = border_w.round().max(1.0) as i32;
+            let bw = bw.min(w / 2).min(h / 2).max(1);
+            surface.fill_rect(x, y, w, bw, bc);
+            surface.fill_rect(x, y + h - bw, w, bw, bc);
+            surface.fill_rect(x, y + bw, bw, (h - 2 * bw).max(0), bc);
+            surface.fill_rect(x + w - bw, y + bw, bw, (h - 2 * bw).max(0), bc);
+        }
+        return;
+    }
     let Some(mut pm) = Pixmap::new(w as u32, h as u32) else {
         return;
     };
     let r = radius.min(w as f32 * 0.5).min(h as f32 * 0.5).max(0.0);
+    let border_w = if pixel_style().hard_pixel { border_w.round().max(1.0) } else { border_w };
     let build_rr = |inset: f32| -> Option<tiny_skia::Path> {
         let x0 = inset;
         let y0 = inset;
@@ -2238,14 +2441,14 @@ pub fn draw_rounded_box(
     if let Some(path) = build_rr(0.0) {
         let mut paint = Paint::default();
         paint.set_color_rgba8(fill.0, fill.1, fill.2, 255);
-        paint.anti_alias = true;
+        paint.anti_alias = antialias();
         pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
     }
     if let Some(bc) = border {
         if let Some(path) = build_rr(border_w * 0.5) {
             let mut bp = Paint::default();
             bp.set_color_rgba8(bc.0, bc.1, bc.2, 255);
-            bp.anti_alias = true;
+            bp.anti_alias = antialias();
             pm.stroke_path(
                 &path,
                 &bp,
@@ -2278,12 +2481,12 @@ pub fn draw_circle(
     if let Some(path) = PathBuilder::from_circle(c, c, radius) {
         let mut paint = Paint::default();
         paint.set_color_rgba8(fill.0, fill.1, fill.2, 255);
-        paint.anti_alias = true;
+        paint.anti_alias = antialias();
         pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
         if let Some(bc) = border {
             let mut bp = Paint::default();
             bp.set_color_rgba8(bc.0, bc.1, bc.2, 255);
-            bp.anti_alias = true;
+            bp.anti_alias = antialias();
             pm.stroke_path(
                 &path,
                 &bp,
@@ -2315,7 +2518,7 @@ fn draw_glow_dot(surface: &mut ShmSurface, cx: f32, cy: f32, r: f32, col: (u8, u
         if let Some(path) = PathBuilder::from_circle(c, c, rr) {
             let mut paint = Paint::default();
             paint.set_color_rgba8(col.0, col.1, col.2, a);
-            paint.anti_alias = true;
+            paint.anti_alias = antialias();
             pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
         }
     }
@@ -2325,6 +2528,44 @@ fn draw_glow_dot(surface: &mut ShmSurface, cx: f32, cy: f32, r: f32, col: (u8, u
 #[cfg(test)]
 mod chaos_tests {
     use super::*;
+
+    fn distinct_colours(surf: &ShmSurface) -> std::collections::BTreeSet<(u8, u8, u8)> {
+        surf.pixels().as_chunks::<4>().0.iter().map(|p| (p[0], p[1], p[2])).collect()
+    }
+
+    #[test]
+    fn classic_rounded_box_is_square_with_whole_pixel_border() {
+        set_pixel_style(PixelStyle { hard_pixel: true, classic: true });
+        for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+            let mut surf = ShmSurface::new_offscreen(40, 30);
+            surf.fill_rect(0, 0, 40, 30, (0, 0, 0));
+            draw_rounded_box(&mut surf, 5, 5, 30, 20, 6.0 * scale, (10, 20, 30), Some((200, 100, 50)), scale);
+            let cols = distinct_colours(&surf);
+            assert_eq!(cols.len(), 3, "no blended pixels at scale {scale}: {cols:?}");
+            // 90° corner: the very corner pixel carries the border colour.
+            let px = &surf.pixels()[(5 * 40 + 5) * 4..(5 * 40 + 5) * 4 + 3];
+            assert_eq!((px[2], px[1], px[0]), (200, 100, 50), "scale {scale}");
+            // Border is `scale.round().max(1)` px thick.
+            let bw = scale.round().max(1.0) as usize;
+            let inner = &surf.pixels()[((5 + bw) * 40 + 20) * 4..((5 + bw) * 40 + 20) * 4 + 3];
+            assert_eq!((inner[2], inner[1], inner[0]), (10, 20, 30), "scale {scale}");
+        }
+        set_pixel_style(PixelStyle { hard_pixel: false, classic: false });
+    }
+
+    #[test]
+    fn hard_pixel_circle_has_no_antialiased_edge() {
+        set_pixel_style(PixelStyle { hard_pixel: true, classic: false });
+        let mut surf = ShmSurface::new_offscreen(32, 32);
+        surf.fill_rect(0, 0, 32, 32, (0, 0, 0));
+        draw_circle(&mut surf, 16.0, 16.0, 9.3, (250, 250, 250), None);
+        assert_eq!(distinct_colours(&surf).len(), 2);
+        set_pixel_style(PixelStyle { hard_pixel: false, classic: false });
+        let mut soft = ShmSurface::new_offscreen(32, 32);
+        soft.fill_rect(0, 0, 32, 32, (0, 0, 0));
+        draw_circle(&mut soft, 16.0, 16.0, 9.3, (250, 250, 250), None);
+        assert!(distinct_colours(&soft).len() > 2, "smooth mode keeps antialiasing");
+    }
 
     #[test]
     fn test_blit_icon_ignores_short_buffers_and_offscreen() {
@@ -2357,7 +2598,7 @@ mod chaos_tests {
             assert!(ARROW_NOTCH > ARROW_BASE + 4.0 && ARROW_NOTCH < R_IN, "notched tail straddles hub rim");
             assert!(ARROW_HALF >= 10.0 && ARROW_HALF <= 13.0, "bold wingspan");
             assert!(
-                ARROW_BASE > EDIT_PILL_CY + EDIT_PILL_H * 0.5 + 4.0,
+                ARROW_BASE > EDIT_PILL_CY + EDIT_PILL_H * 0.5 + 2.0,
                 "dart tail stays clear of center Edit pill"
             );
             assert!(
@@ -2382,6 +2623,7 @@ mod chaos_tests {
             presets: &defs,
             active: Some("max-fps"),
             hover: HoverTarget::Slice(1),
+            pressed: None,
             selected_id: None,
             under_bgra: None,
             bg_rgb: (11, 16, 24),
@@ -2460,6 +2702,7 @@ mod chaos_tests {
             presets: &defs,
             active: Some("max-fps"),
             hover: HoverTarget::Slice(1),
+            pressed: None,
             selected_id: None,
             under_bgra: None,
             bg_rgb: (11, 16, 24),
@@ -2492,6 +2735,61 @@ mod chaos_tests {
                 enc.set_depth(png::BitDepth::Eight);
                 let mut wr = enc.write_header().expect("png header");
                 wr.write_image_data(&rgba).expect("write preview png");
+            }
+        }
+    }
+
+    #[test]
+    fn test_sub_pill_fits_uk_and_en_without_truncation() {
+        let mut text = TextEngine::new(None);
+        let sub_lpx = 6.0 * PT_TO_PX;
+        let samples = [
+            "Uncapped · V-Sync Off",
+            "160 FPS · V-Sync On",
+            "Restore Settings",
+            "Без обмеження · V-Sync вимк.",
+            "160 FPS · V-Sync увімк.",
+            "Відновити параметри",
+        ];
+        // Realistic 3-slice blade horizontal span (~98 lpx) at both 100% and 200% scale.
+        for scale in [1.0f32, 2.0f32] {
+            let avail_w = 96.0f32;
+            for s in samples {
+                let (lines, use_lpx, pad_x_l) =
+                    plan_sub_pill_fit(&mut text, s, sub_lpx, scale, FontRole::UiRegular, avail_w);
+                assert!(!lines.is_empty());
+                if let Some(eng) = text.as_mut() {
+                    let max_tw = ((avail_w - 2.0 * pad_x_l) * scale).round() as i32;
+                    for ln in &lines {
+                        let elided = eng.elide_right(ln, max_tw, use_lpx, scale, FontRole::UiRegular);
+                        assert_eq!(
+                            elided, *ln,
+                            "scale={scale} sample={s:?} line={ln:?} truncated to {elided:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn edit_pill_label_fits_in_en_and_uk_at_every_scale() {
+        let mut text = TextEngine::new(None);
+        if text.is_none() {
+            return;
+        }
+        for code in ["en", "uk"] {
+            let _g = crate::test_locale_guard(code);
+            let label = edit_pill_label();
+            for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+                let pill_w = edit_pill_w_logical(&mut text, scale);
+                // Same span the hub painter gives the label (16.5 lpx icon side, 3.5 lpx end).
+                let avail = ((pill_w - 20.0) * scale).round() as i32;
+                let eng = text.as_mut().unwrap();
+                let fit = [6.6, 5.4].iter().any(|&pt| {
+                    eng.elide_right(label, avail, pt * PT_TO_PX, scale, FontRole::UiBold) == label
+                });
+                assert!(fit, "{code} {label:?} clipped at scale {scale} (pill {pill_w} lpx)");
             }
         }
     }

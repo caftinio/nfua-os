@@ -437,6 +437,12 @@ impl HotstringMatcher {
     }
 
     pub fn reset(&mut self) {
+        for slot in &mut self.buf {
+            // SAFETY: volatile write ensures sensitive keystrokes are zeroed before clearing.
+            unsafe {
+                std::ptr::write_volatile(slot, '\0');
+            }
+        }
         self.buf.clear();
     }
 

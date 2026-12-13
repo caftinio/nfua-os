@@ -262,6 +262,25 @@ impl KbdWatcher {
         self.refresh() || changed
     }
 
+    /// The X server went away: drop the Xlib display without another call into Xlib (any request
+    /// on a dead connection runs its I/O error handler, which ends the whole process). Only the
+    /// socket is closed; the small Display struct and the loaded library are left as they are.
+    pub fn abandon(&mut self) {
+        if !self.dpy.is_null() {
+            let fd = self.fd();
+            if fd >= 0 {
+                // SAFETY: Closing the socket of our own (now abandoned) Display once.
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+            self.dpy = std::ptr::null_mut();
+        }
+        if let Some(lib) = self.lib.take() {
+            std::mem::forget(lib);
+        }
+    }
+
     pub fn set_caps_override(&mut self, on: bool) {
         self.caps_override = Some(on);
     }

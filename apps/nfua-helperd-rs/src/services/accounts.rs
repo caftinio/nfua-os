@@ -22,6 +22,7 @@ use zbus::message::Body;
 const GROUPS: &str = "io.github.nfuaos.accounts.groups";
 const ADMIN_GROUPS_ACTION: &str = "io.github.nfuaos.accounts.admin-groups";
 const USER_FLAGS: &str = "io.github.nfuaos.accounts.user-flags";
+const EXPIRE_PASSWORD: &str = "io.github.nfuaos.accounts.expire-password";
 const KEEP_FILES: &str = "io.github.nfuaos.accounts.keep-files";
 
 type Sig = &'static [(&'static str, &'static str)];
@@ -192,19 +193,33 @@ impl Db {
     }
 }
 
-/// The account the login screen signs in by itself: the drop-in files in name order, then the main
-/// file, which wins.
+/// Disable core dumps and ptrace inspection for sensitive account helper processes.
+pub fn harden_process_memory() {
+    // SAFETY: `PR_SET_DUMPABLE` and `setrlimit(RLIMIT_CORE, 0)` only affect the current process.
+    unsafe {
+        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+        let lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        libc::setrlimit(libc::RLIMIT_CORE, &lim);
+    }
+}
+
+/// The account the login screen signs in by itself: LightDM files first, then authoritative
+/// `/etc/nfua-dm/nfua-dm.conf` and `/etc/nfua-dm/nfua-dm.conf.d/*.conf` (last wins).
 fn autologin_user(cfg: &Config) -> String {
-    let dir = cfg.path("/etc/lightdm/lightdm.conf.d");
-    let mut files: Vec<PathBuf> = crate::safety::list(&dir);
+    let mut files: Vec<PathBuf> = crate::safety::list(&cfg.path("/etc/lightdm/lightdm.conf.d"));
     files.retain(|f| f.extension().is_some_and(|e| e == "conf"));
     files.push(cfg.path("/etc/lightdm/lightdm.conf"));
+    files.push(cfg.path("/etc/nfua-dm/nfua-dm.conf"));
+    let mut nfua_dropins: Vec<PathBuf> = crate::safety::list(&cfg.path("/etc/nfua-dm/nfua-dm.conf.d"));
+    nfua_dropins.retain(|f| f.extension().is_some_and(|e| e == "conf"));
+    files.extend(nfua_dropins);
+
     let mut user = String::new();
     for text in files.iter().filter_map(|f| fs::read(f).ok()) {
         let mut seat = false;
         for l in String::from_utf8_lossy(&text).lines().map(str::trim) {
             if l.starts_with('[') {
-                seat = matches!(l, "[Seat:*]" | "[SeatDefaults]");
+                seat = matches!(l, "[Seat:*]" | "[SeatDefaults]" | "[Seat:seat0]");
             } else if let Some((k, v)) = l.split_once('=') {
                 if seat && k.trim() == "autologin-user" {
                     user = v.trim().to_string();
@@ -449,6 +464,7 @@ impl Accounts {
         let copied = self.copy_home(&desktop, stage, &from, size, o, &name);
         if copied.is_err() {
             // Only our own half copy: the name could have been given to something else meanwhile.
+            // SAFETY: `geteuid` has no preconditions.
             if desktop.stat_at(stage).is_ok_and(|s| s.st_uid == unsafe { libc::geteuid() } && dirfd::is_dir(&s)) {
                 let _ = desktop.remove_tree(stage);
             }
@@ -470,6 +486,7 @@ impl Accounts {
         // A folder of root's own, closed to everybody else until the very end.
         let private = |d: &Dir| -> Result<libc::ino_t> {
             let st = d.stat().map_err(io_failed)?;
+            // SAFETY: `geteuid` has no preconditions.
             if st.st_uid != unsafe { libc::geteuid() } || st.st_mode & 0o777 != 0o700 {
                 return Err(HelperError::failed("the staging folder on the Desktop was replaced"));
             }
@@ -585,7 +602,9 @@ fn has_running_processes(cfg: &Config, uid: u32) -> bool {
 
 /// Free bytes for everybody on the disk of an open folder.
 fn free_bytes(d: &Dir) -> std::io::Result<u64> {
+    // SAFETY: an all-zero value is valid for this plain C struct.
     let mut v: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: valid descriptor (and C string) for the call; the out-parameter lives for the call.
     if unsafe { libc::fstatvfs(d.fd(), &mut v) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -595,20 +614,37 @@ fn free_bytes(d: &Dir) -> std::io::Result<u64> {
 impl Accounts {
     /// The polkit action of a change to these groups.
     ///
-    /// Privileged root-equivalent groups and any system group (`gid < 1000`) always require fresh
-    /// admin authentication (`admin-groups`), never remembered `auth_admin_keep`.
+    /// Privileged root-equivalent groups, any system group (`gid < 1000`), and any user private
+    /// group (primary GID of any account in `/etc/passwd`) always require fresh admin
+    /// authentication (`admin-groups`), never remembered `auth_admin_keep`.
     fn group_action(&self, names: &[&str]) -> Access {
         if names.iter().any(|n| PRIVILEGED.contains(n)) {
             return Access::Change(ADMIN_GROUPS_ACTION);
         }
-        let sys_group = match rows(&self.cfg, "/etc/group") {
+        let Ok(passwd_rows) = rows(&self.cfg, "/etc/passwd") else {
+            return Access::Change(ADMIN_GROUPS_ACTION);
+        };
+        let primary_gids: BTreeSet<u32> = passwd_rows
+            .iter()
+            .filter_map(|row| row.get(3).and_then(|s| s.parse::<u32>().ok()))
+            .collect();
+        if passwd_rows
+            .iter()
+            .any(|row| row.first().is_some_and(|u| names.contains(&u.as_str())))
+        {
+            return Access::Change(ADMIN_GROUPS_ACTION);
+        }
+        let elevated_group = match rows(&self.cfg, "/etc/group") {
             Ok(list) => list.into_iter().any(|row| {
                 row.first().is_some_and(|g| names.contains(&g.as_str()))
-                    && row.get(2).and_then(|s| s.parse::<u32>().ok()).is_none_or(|gid| gid < 1000)
+                    && row
+                        .get(2)
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .is_none_or(|gid| gid < 1000 || primary_gids.contains(&gid))
             }),
             Err(_) => true,
         };
-        Access::Change(if sys_group { ADMIN_GROUPS_ACTION } else { GROUPS })
+        Access::Change(if elevated_group { ADMIN_GROUPS_ACTION } else { GROUPS })
     }
 }
 
@@ -686,7 +722,7 @@ impl Service for Accounts {
             "ExpirePassword" => {
                 let (user, on): (String, bool) = args(body)?;
                 check_name(&user, "user name")?;
-                Prepared::new(Access::Change(USER_FLAGS), json!({"user": user, "on": on}), move |c| {
+                Prepared::new(Access::Change(EXPIRE_PASSWORD), json!({"user": user, "on": on}), move |c| {
                     self.expire_password(&user, on, c).map(done)
                 })
             }
@@ -776,12 +812,15 @@ mod tests {
         }
         b.call("SetMembers", &("video", &["carol"][..], NONE)).unwrap();
         b.call("SetMembers", &("render", &["carol"][..], NONE)).unwrap();
+        // Another user's primary group (UPG, gid >= 1000 matching /etc/passwd) also requires admin-groups.
+        b.call("SetMembers", &("bob", &["carol"][..], NONE)).unwrap();
         let asked: Vec<String> = b.auth.asked.lock().unwrap().iter().map(|a| a.0.clone()).collect();
         assert_eq!(
             asked,
             [
                 ADMIN_GROUPS_ACTION,
                 GROUPS,
+                ADMIN_GROUPS_ACTION,
                 ADMIN_GROUPS_ACTION,
                 ADMIN_GROUPS_ACTION,
                 ADMIN_GROUPS_ACTION,
@@ -872,6 +911,8 @@ mod tests {
         b.call("ExpirePassword", &("alice", false)).unwrap();
         assert_eq!(run.lines()[0], "Chage -d 0 -- dave");
         assert!(run.lines()[1].starts_with("Chage -d 2") && run.lines()[1].ends_with(" -- alice"));
+        let asked: Vec<String> = b.auth.asked.lock().unwrap().iter().map(|a| a.0.clone()).collect();
+        assert!(asked.iter().all(|a| a == EXPIRE_PASSWORD), "{asked:?}");
     }
 
     #[test]
@@ -918,11 +959,13 @@ mod tests {
     // ---- keep files: real folders, so every account has the uid of whoever runs the tests ----
 
     fn homes(tag: &str) -> Option<TempRoot> {
+        // SAFETY: `getuid` has no preconditions.
         let uid = unsafe { libc::getuid() };
         if !PEOPLE.contains(&uid) {
             return None;
         }
         let r = root(tag);
+        // SAFETY: `getgid` has no preconditions.
         let gid = unsafe { libc::getgid() };
         r.write(
             "/etc/passwd",
@@ -951,6 +994,7 @@ mod tests {
                 } else {
                     use std::os::unix::ffi::OsStrExt;
                     if let Ok(c_to) = std::ffi::CString::new(to.as_os_str().as_bytes()) {
+                        // SAFETY: a valid C string for the call.
                         let _ = unsafe { libc::mkfifo(c_to.as_ptr(), 0o600) };
                     }
                 }
@@ -1042,6 +1086,7 @@ mod tests {
         // Special FIFO inside source home is stripped during copy and never chown'd or counted.
         let fifo = r.path("/home/old/pipe.fifo");
         let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: a valid C string for the call.
         assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
         let b = bench(&r, copier());
         b.call_as(":1.7", "KeepFiles", &("old", "me")).unwrap();
@@ -1050,8 +1095,20 @@ mod tests {
         assert!(std::fs::symlink_metadata(copied.join("pipe.fifo")).is_err(), "FIFO must be dropped");
 
         // Running process matching target UID stops KeepFiles.
+        // SAFETY: `getuid` has no preconditions.
         let uid = unsafe { libc::getuid() };
         r.write("/proc/4242/status", &format!("Name:\tsh\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"));
         assert_eq!(b.call_as(":1.7", "KeepFiles", &("old", "me")).unwrap_err().name().rsplit('.').next().unwrap(), "Invalid");
+    }
+
+    #[test]
+    fn autologin_user_prefers_nfua_dm_conf_over_lightdm() {
+        let r = root("ac-nfuadm");
+        r.write("/etc/lightdm/lightdm.conf", "[SeatDefaults]\nautologin-user=alice\n");
+        assert_eq!(autologin_user(&r.config()), "alice");
+        r.write("/etc/nfua-dm/nfua-dm.conf", "[Seat:*]\nautologin-user=bob\n");
+        assert_eq!(autologin_user(&r.config()), "bob");
+        r.write("/etc/nfua-dm/nfua-dm.conf.d/90-local.conf", "[Seat:*]\nautologin-user=carol\n");
+        assert_eq!(autologin_user(&r.config()), "carol");
     }
 }

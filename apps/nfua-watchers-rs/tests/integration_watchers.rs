@@ -278,6 +278,49 @@ fn test_fmproxy_dbus_show_items_folders_properties_forward_and_quit() {
     let file_uri2 = format!("file://{}/second.txt", sample_dir.display());
     let dir_uri = format!("file://{}", sample_dir.display());
 
+    // Verify FileManager1 and org.xfce.FileManager live on DIFFERENT D-Bus connections
+    // so Flatpak sandboxes allowed FileManager1 cannot reach /org/xfce/FileManager.
+    let fm1_owner: String = bus
+        .call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "GetNameOwner",
+            &("org.freedesktop.FileManager1",),
+        )
+        .expect("GetNameOwner FileManager1")
+        .body()
+        .deserialize()
+        .unwrap();
+    let xfce_owner: String = bus
+        .call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "GetNameOwner",
+            &("org.xfce.FileManager",),
+        )
+        .expect("GetNameOwner XfceFileManager")
+        .body()
+        .deserialize()
+        .unwrap();
+    assert_ne!(
+        fm1_owner, xfce_owner,
+        "FileManager1 and org.xfce.FileManager must own separate D-Bus connections"
+    );
+    // Calling /org/xfce/FileManager via FileManager1's bus connection must fail!
+    let cross_err = bus.call_method(
+        Some("org.freedesktop.FileManager1"),
+        "/org/xfce/FileManager",
+        Some("org.xfce.FileManager"),
+        "Execute",
+        &(dir_uri.clone(), "run.sh", Vec::<String>::new(), "", "id0"),
+    );
+    assert!(
+        cross_err.is_err(),
+        "FileManager1 bus connection must not expose /org/xfce/FileManager"
+    );
+
     // ShowItems with 2 files in same dir must deduplicate to 1 Explorer OPEN\tselect:...
     bus.call_method(
         Some("org.freedesktop.FileManager1"),
@@ -293,7 +336,7 @@ fn test_fmproxy_dbus_show_items_folders_properties_forward_and_quit() {
         "/org/freedesktop/FileManager1",
         Some("org.freedesktop.FileManager1"),
         "ShowFolders",
-        &(vec![dir_uri.clone()], "id2"),
+        &(vec![dir_uri.clone(), file_uri.clone()], "id2"),
     )
     .expect("ShowFolders");
 
@@ -315,7 +358,17 @@ fn test_fmproxy_dbus_show_items_folders_properties_forward_and_quit() {
     )
     .expect("DisplayTrash");
 
-    // Forwarded Thunar 4.20 methods (CreateFile + Execute)
+    // DisplayFolderAndSelect must reject path traversal filenames
+    let bad_sel = bus.call_method(
+        Some("org.xfce.FileManager"),
+        "/org/xfce/FileManager",
+        Some("org.xfce.FileManager"),
+        "DisplayFolderAndSelect",
+        &(dir_uri.clone(), "../escape", "", "id4b"),
+    );
+    assert!(bad_sel.is_err(), "DisplayFolderAndSelect must reject ../escape");
+
+    // Forwarded Thunar 4.20 safe method (CreateFile from unsandboxed host caller)
     bus.call_method(
         Some("org.xfce.FileManager"),
         "/org/xfce/FileManager",
@@ -325,14 +378,15 @@ fn test_fmproxy_dbus_show_items_folders_properties_forward_and_quit() {
     )
     .expect("CreateFile");
 
-    bus.call_method(
+    // Dangerous Execute method must be refused with AccessDenied and NEVER forwarded to Thunar
+    let exec_res = bus.call_method(
         Some("org.xfce.FileManager"),
         "/org/xfce/FileManager",
         Some("org.xfce.FileManager"),
         "Execute",
         &(dir_uri, "run.sh", Vec::<String>::new(), "", "id6"),
-    )
-    .expect("Execute");
+    );
+    assert!(exec_res.is_err(), "Execute must be denied by fmproxy");
 
     // Emit TrashChanged from mock Thunar and verify proxy re-emits & counts it
     thunar_conn
@@ -346,16 +400,17 @@ fn test_fmproxy_dbus_show_items_folders_properties_forward_and_quit() {
         .expect("emit TrashChanged");
 
     let msgs = received.lock().unwrap().clone();
-    assert_eq!(msgs.len(), 4, "expected 4 explorer wire messages: {msgs:?}");
+    assert_eq!(msgs.len(), 5, "expected 5 explorer wire messages: {msgs:?}");
     assert_eq!(msgs[0], format!("OPEN\tselect:{}", sample_file.display()));
     assert_eq!(msgs[1], format!("OPEN\t{}", sample_dir.display()));
-    assert_eq!(msgs[2], format!("PROPS\t{}", sample_file.display()));
-    assert_eq!(msgs[3], "OPEN\ttrash:");
+    // Non-directory passed to ShowFolders must select instead of opening as folder/archive
+    assert_eq!(msgs[2], format!("OPEN\tselect:{}", sample_file.display()));
+    assert_eq!(msgs[3], format!("PROPS\t{}", sample_file.display()));
+    assert_eq!(msgs[4], "OPEN\ttrash:");
 
     let fwds = forwarded.lock().unwrap().clone();
-    assert_eq!(fwds.len(), 2, "expected 2 forwarded Thunar calls: {fwds:?}");
+    assert_eq!(fwds.len(), 1, "only CreateFile should forward to Thunar: {fwds:?}");
     assert!(fwds[0].starts_with("CreateFile:"));
-    assert!(fwds[1].starts_with("Execute:"));
 
     // Wait briefly for trash_signals counter to reflect re-emission
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -369,8 +424,8 @@ fn test_fmproxy_dbus_show_items_folders_properties_forward_and_quit() {
         let st: Value = serde_json::from_slice(&out.stdout).unwrap();
         if st["trash_signals"].as_u64().unwrap_or(0) >= 1 {
             assert_eq!(st["running"], true);
-            assert_eq!(st["calls_explorer"], 4);
-            assert_eq!(st["calls_forwarded"], 2);
+            assert_eq!(st["calls_explorer"], 5);
+            assert_eq!(st["calls_forwarded"], 1);
             trash_seen = true;
             break;
         }
@@ -1238,6 +1293,7 @@ fn test_evtwatch_dedup_rlimit_redaction_inbox_and_hooks() {
     fs::write(
         &evt_cfg,
         json!({
+            "enabled": true,
             "badge_levels": ["critical", "error"],
             "inbox_levels": ["critical"],
             "secret_files": [secret_file.to_string_lossy()],
@@ -1420,4 +1476,94 @@ fn test_evtwatch_dedup_rlimit_redaction_inbox_and_hooks() {
         thread::sleep(Duration::from_millis(15));
     }
     panic!("nfua-evtwatch-rs did not exit on --quit");
+}
+
+#[test]
+fn test_evtwatch_default_off_exits_cleanly_and_force_runs() {
+    let sb = Sandbox::new("evtwatch-optin", false);
+    let bin = env!("CARGO_BIN_EXE_nfua-evtwatch-rs");
+
+    let evt_data = sb.data.join("nfua/eventviewer");
+    let evt_cfg = sb.cfg.join("nfua/eventviewer/watcher.json");
+
+    // 1. Fresh install (missing watcher.json): exits 0 cleanly without creating lock or config
+    let start = Instant::now();
+    let out = sb
+        .cmd(bin, &["--daemon"])
+        .env("NFUA_EVENTVIEWER_DATA", &evt_data)
+        .env("NFUA_EVENTVIEWER_WATCHER_CONFIG", &evt_cfg)
+        .output()
+        .expect("run nfua-evtwatch-rs default-off");
+    assert!(out.status.success(), "default-off must exit 0");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "default-off must exit immediately"
+    );
+    assert!(!evt_cfg.exists(), "default-off must not create watcher.json");
+    assert!(
+        !evt_data.join("watcher.lock").exists(),
+        "default-off must not create watcher.lock"
+    );
+
+    // 2. Existing config without enabled=true: still exits 0 cleanly
+    fs::create_dir_all(evt_cfg.parent().unwrap()).unwrap();
+    fs::write(&evt_cfg, json!({"show_icon": "always"}).to_string()).unwrap();
+    let out2 = sb
+        .cmd(bin, &["--daemon"])
+        .env("NFUA_EVENTVIEWER_DATA", &evt_data)
+        .env("NFUA_EVENTVIEWER_WATCHER_CONFIG", &evt_cfg)
+        .output()
+        .expect("run nfua-evtwatch-rs without enabled");
+    assert!(out2.status.success(), "missing enabled key must exit 0");
+
+    // 3. --force overrides opt-in gate and starts cleanly
+    let test_events = sb.root.join("force-events.jsonl");
+    fs::write(&test_events, "").unwrap();
+    let mut daemon = ChildGuard(
+        sb.cmd(bin, &["--daemon", "--force"])
+            .env("NFUA_EVENTVIEWER_DATA", &evt_data)
+            .env("NFUA_EVENTVIEWER_WATCHER_CONFIG", &evt_cfg)
+            .env("NFUA_EVENTVIEWER_TEST_EVENTS", &test_events)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn nfua-evtwatch-rs --force"),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut running = false;
+    while Instant::now() < deadline {
+        let st_out = sb
+            .cmd(bin, &["--status"])
+            .env("NFUA_EVENTVIEWER_DATA", &evt_data)
+            .env("NFUA_EVENTVIEWER_WATCHER_CONFIG", &evt_cfg)
+            .output()
+            .unwrap();
+        if let Ok(v) = serde_json::from_slice::<Value>(&st_out.stdout) {
+            if v["running"] == true {
+                running = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(running, "nfua-evtwatch-rs --force did not report running");
+
+    assert!(sb
+        .cmd(bin, &["--quit"])
+        .env("NFUA_EVENTVIEWER_DATA", &evt_data)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if let Ok(Some(code)) = daemon.0.try_wait() {
+            assert!(code.success());
+            return;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    panic!("nfua-evtwatch-rs --force did not exit on --quit");
 }

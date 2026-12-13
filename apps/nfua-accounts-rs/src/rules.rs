@@ -680,7 +680,7 @@ pub fn password(_state: &State, user: &User, empty: bool, admin_after: Option<bo
     }
 }
 
-pub fn autologin(_state: &State, user: Option<&User>, on: bool) -> Verdict {
+pub fn autologin(state: &State, user: Option<&User>, on: bool) -> Verdict {
     let is_en = i18n::active_locale() == "en";
     if on {
         let Some(u) = user else {
@@ -696,8 +696,9 @@ pub fn autologin(_state: &State, user: Option<&User>, on: bool) -> Verdict {
             warning: Some(if is_en {
                 format!(
                     "Sign in automatically as {}?\n\nAnyone who turns on this PC gets {}'s desktop \
-                     without a password. The lock screen still protects it after Win+L. The local app \
-                     keyring also stays unlocked so browsers and apps don't prompt on every launch. \
+                     without a password. The lock screen still protects it after Win+L. An existing \
+                     password-encrypted login keyring will stay locked and prompt for its password \
+                     when browsers or apps open unless you set a blank keyring password. \
                      Takes effect the next time the PC starts.",
                     u.display(),
                     u.display()
@@ -712,6 +713,22 @@ pub fn autologin(_state: &State, user: Option<&User>, on: bool) -> Verdict {
             }),
         }
     } else {
+        let mut msg = i18n::tr(
+            "Ask for a user name and password when this PC starts? Takes effect the next time the PC starts.",
+        )
+        .to_string();
+        let home_to_check = user
+            .map(|u| std::path::PathBuf::from(&u.home))
+            .or_else(|| state.me().map(|u| std::path::PathBuf::from(&u.home)));
+        if home_to_check
+            .as_deref()
+            .is_some_and(crate::autologin::has_plaintext_login_keyring)
+        {
+            msg.push_str(
+                "\n\nNote: your login keyring (~/.local/share/keyrings/login.keyring) is currently \
+                 unencrypted (plaintext) and will not be re-encrypted automatically.",
+            );
+        }
         Verdict {
             ok: true,
             reason: None,
@@ -719,12 +736,7 @@ pub fn autologin(_state: &State, user: Option<&User>, on: bool) -> Verdict {
             typed: None,
             target: Vec::new(),
             helper: false,
-            warning: Some(
-                i18n::tr(
-                    "Ask for a user name and password when this PC starts? Takes effect the next time the PC starts.",
-                )
-                .into(),
-            ),
+            warning: Some(msg),
         }
     }
 }

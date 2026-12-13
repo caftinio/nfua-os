@@ -328,12 +328,12 @@ fn tr_plan_text(name: &str) -> Cow<'static, str> {
 }
 
 fn tr_time_text(minutes: i64) -> String {
+    if minutes <= 0 {
+        return tr_power("Never").into_owned();
+    }
+    let h = minutes / 60;
+    let m = minutes % 60;
     if crate::is_uk() {
-        if minutes <= 0 {
-            return "Ніколи".into();
-        }
-        let h = minutes / 60;
-        let m = minutes % 60;
         if h > 0 && m > 0 {
             let hw = crate::uk_plural(h, "година", "години", "годин");
             let mw = crate::uk_plural(m, "хвилина", "хвилини", "хвилин");
@@ -346,38 +346,52 @@ fn tr_time_text(minutes: i64) -> String {
         let mw = crate::uk_plural(m, "хвилина", "хвилини", "хвилин");
         return format!("{m} {mw}");
     }
-    let eng = power::time_text(minutes);
-    let tr = i18n::tr_dyn(&eng);
-    if tr.as_ref() != eng {
-        tr.into_owned()
+    if h > 0 && m > 0 {
+        return match (h, m) {
+            (1, 1) => crate::tr_tpl("1 hour 1 minute", "1 година 1 хвилина").to_string(),
+            (1, _) => crate::tr_tpl("1 hour {0} minutes", "1 година {0} хвилин")
+                .replace("{0}", &m.to_string()),
+            (_, 1) => crate::tr_tpl("{0} hours 1 minute", "{0} годин 1 хвилина")
+                .replace("{0}", &h.to_string()),
+            _ => crate::tr_tpl("{0} hours {1} minutes", "{0} годин {1} хвилин")
+                .replace("{0}", &h.to_string())
+                .replace("{1}", &m.to_string()),
+        };
+    }
+    if h > 0 {
+        return if h == 1 {
+            crate::tr_tpl("1 hour", "1 година").to_string()
+        } else {
+            crate::tr_tpl("{0} hours", "{0} годин").replace("{0}", &h.to_string())
+        };
+    }
+    if m == 1 {
+        crate::tr_tpl("1 minute", "1 хвилина").to_string()
     } else {
-        eng
+        crate::tr_tpl("{0} minutes", "{0} хвилин").replace("{0}", &m.to_string())
     }
 }
 
 fn tr_error_text<'a>(s: &'a str) -> Cow<'a, str> {
-    if crate::is_uk() {
-        if let Some(tail) = s.strip_prefix("Not saved: ") {
-            return Cow::Owned(format!("Не збережено: {tail}"));
-        }
+    if let Some(tail) = s.strip_prefix("Not saved: ") {
+        return Cow::Owned(
+            crate::tr_tpl("Not saved: {0}", "Не збережено: {0}").replace("{0}", tail),
+        );
     }
     tr_power(s)
 }
 
 fn tr_upower_state(s: &str) -> Cow<'_, str> {
-    if crate::is_uk() {
-        return Cow::Borrowed(match s {
-            "charging" => "заряджається",
-            "discharging" => "розряджається",
-            "empty" => "розряджена",
-            "fully charged" => "повністю заряджена",
-            "pending charge" => "очікує заряджання",
-            "pending discharge" => "очікує розряджання",
-            "unknown" => "невідомо",
-            other => other,
-        });
-    }
-    Cow::Borrowed(s)
+    Cow::Borrowed(match s {
+        "charging" => crate::tr_tpl("charging", "заряджається"),
+        "discharging" => crate::tr_tpl("discharging", "розряджається"),
+        "empty" => crate::tr_tpl("empty", "розряджена"),
+        "fully charged" => crate::tr_tpl("fully charged", "повністю заряджена"),
+        "pending charge" => crate::tr_tpl("pending charge", "очікує заряджання"),
+        "pending discharge" => crate::tr_tpl("pending discharge", "очікує розряджання"),
+        "unknown" => crate::tr_tpl("unknown", "невідомо"),
+        other => other,
+    })
 }
 
 pub struct UiOpts {
@@ -528,7 +542,7 @@ struct AppState {
     search_text: String,
     search_focused: bool,
     result_error: Option<String>,
-    /// Opened from an automation session (CLAUDE* / NFUA_AUTOMATION): show everything, change nothing.
+    /// Opened from an automation session (agent-session env / NFUA_AUTOMATION): show everything, change nothing.
     read_only: bool,
     scroll_y: i32,
     content_h: i32,
@@ -2749,11 +2763,11 @@ fn render_quick_settings_card(
     let pill_lbl = tr_power("All timings \u{2192}");
     let ep_w = text.measure_width(&pill_lbl, 10.0, scale, FontRole::UiBold) + px(16.0, scale);
     let plan_tr = tr_plan_text(active_plan);
-    let header_title = if crate::is_uk() {
-        format!("Таймінги дисплея, сну й кнопок ({plan_tr})")
-    } else {
-        format!("Display, Sleep & Button Timings ({plan_tr})")
-    };
+    let header_title = crate::tr_tpl(
+        "Display, Sleep & Button Timings ({0})",
+        "Таймінги дисплея, сну й кнопок ({0})",
+    )
+    .replace("{0}", &plan_tr);
     draw_section_header(
         surf,
         text,
@@ -3285,31 +3299,32 @@ fn draw_profile_badge(
 fn build_honest_text(info: &PlansInfo, cooling: &CoolingState) -> (String, bool) {
     let mut parts = Vec::new();
     let mut is_warn = false;
-    let uk = crate::is_uk();
     if let Some(ref err) = info.error {
-        if uk {
-            parts.push(format!(
-                "power-profiles-daemon не відповів ({err}); схеми все одно керують дисплеєм, сном, екраном блокування, зупинкою дисків та охолодженням локально."
-            ));
-        } else {
-            parts.push(format!(
-                "power-profiles-daemon did not answer ({err}); plans still control display, sleep, lock screen, drive spindown, and cooling locally."
-            ));
-        }
+        parts.push(
+            crate::tr_tpl(
+                "power-profiles-daemon did not answer ({0}); plans still control display, sleep, lock screen, drive spindown, and cooling locally.",
+                "power-profiles-daemon не відповів ({0}); схеми все одно керують дисплеєм, сном, екраном блокування, зупинкою дисків та охолодженням локально.",
+            )
+            .replace("{0}", err),
+        );
         is_warn = true;
     } else if info.only_placeholder() {
         if !Path::new("/sys/devices/system/cpu/cpu0/cpufreq").is_dir() {
-            parts.push(if uk {
-                "Частота CPU залишається на рівні прошивки на цьому ПК (немає драйвера частоти CPU; power-profiles-daemon використовує драйвер-заглушку), тоді як Висока та Максимальна продуктивність усе одно керують дисплеєм, сном, блокуванням і вентиляторами.".into()
-            } else {
-                "CPU clock speed stays at firmware speed on this PC (no CPU frequency driver; power-profiles-daemon uses its placeholder driver), while High performance and Maximum performance still control display, sleep, lock screen, drive spindown, and fan/cooling behavior cleanly.".to_string()
-            });
+            parts.push(
+                crate::tr_tpl(
+                    "CPU clock speed stays at firmware speed on this PC (no CPU frequency driver; power-profiles-daemon uses its placeholder driver), while High performance and Maximum performance still control display, sleep, lock screen, drive spindown, and fan/cooling behavior cleanly.",
+                    "Частота CPU залишається на рівні прошивки на цьому ПК (немає драйвера частоти CPU; power-profiles-daemon використовує драйвер-заглушку), тоді як Висока та Максимальна продуктивність усе одно керують дисплеєм, сном, блокуванням і вентиляторами.",
+                )
+                .to_string(),
+            );
         } else {
-            parts.push(if uk {
-                "power-profiles-daemon використовує драйвер-заглушку на цьому ПК, тому частота CPU залишається на рівні прошивки, поки Висока та Максимальна продуктивність керують дисплеєм, сном, екраном блокування та охолодженням.".into()
-            } else {
-                "power-profiles-daemon uses its placeholder driver on this PC, so CPU clock speed stays at firmware speed while High performance and Maximum performance still control display, sleep, lock screen, drive spindown, and fan/cooling behavior cleanly.".to_string()
-            });
+            parts.push(
+                crate::tr_tpl(
+                    "power-profiles-daemon uses its placeholder driver on this PC, so CPU clock speed stays at firmware speed while High performance and Maximum performance still control display, sleep, lock screen, drive spindown, and fan/cooling behavior cleanly.",
+                    "power-profiles-daemon використовує драйвер-заглушку на цьому ПК, тому частота CPU залишається на рівні прошивки, поки Висока та Максимальна продуктивність керують дисплеєм, сном, екраном блокування та охолодженням.",
+                )
+                .to_string(),
+            );
         }
     }
     if cooling.platform_profile.available {
@@ -3324,17 +3339,22 @@ fn build_honest_text(info: &PlansInfo, cooling: &CoolingState) -> (String, bool)
         } else {
             cooling.platform_profile.choices.join(", ")
         };
-        if uk {
-            parts.push(format!("Профіль охолодження: {cur} (варіанти: {ch})."));
-        } else {
-            parts.push(format!("Cooling profile: {cur} (choices: {ch})."));
-        }
+        parts.push(
+            crate::tr_tpl(
+                "Cooling profile: {0} (choices: {1}).",
+                "Профіль охолодження: {0} (варіанти: {1}).",
+            )
+            .replace("{0}", &cur)
+            .replace("{1}", &ch),
+        );
     }
-    parts.push(if uk {
-        "Кожна схема живлення зберігає власні параметри дисплея, сну, блокування екрана й зупинки дисків (від мережі та від батареї).".into()
-    } else {
-        "Each power plan keeps its own display, sleep, lock screen, and drive spindown settings (plugged in and on battery).".to_string()
-    });
+    parts.push(
+        crate::tr_tpl(
+            "Each power plan keeps its own display, sleep, lock screen, and drive spindown settings (plugged in and on battery).",
+            "Кожна схема живлення зберігає власні параметри дисплея, сну, блокування екрана й зупинки дисків (від мережі та від батареї).",
+        )
+        .to_string(),
+    );
     (parts.join(" "), is_warn)
 }
 
@@ -3401,13 +3421,9 @@ fn render_edit_page(
 ) -> i32 {
     let pal = st.pal;
     let t1 = scale.round().max(1.0) as i32;
-    let uk = crate::is_uk();
     let plan_name = tr_plan_text(&st.edit_draft.plan);
-    let heading = if uk {
-        format!("{}: {plan_name}", tr_power("Edit Plan Settings"))
-    } else {
-        format!("Edit Plan Settings: {plan_name}")
-    };
+    let heading = crate::tr_tpl("Edit Plan Settings: {0}", "Зміна параметрів схеми: {0}")
+        .replace("{0}", &plan_name);
     let sub = tr_power(
         "Choose the display and sleep timeouts that you want this power plan to apply.",
     );
@@ -3440,11 +3456,13 @@ fn render_edit_page(
     // ---- Card 1: Display & Sleep Timings
     let sleep_warn = if !st.can_sleep {
         let can_val = power::can("suspend");
-        Some(if uk {
-            format!("Цей ПК не підтримує сплячий режим (logind CanSuspend = {can_val}).")
-        } else {
-            format!("This PC cannot sleep (logind CanSuspend = {can_val}).")
-        })
+        Some(
+            crate::tr_tpl(
+                "This PC cannot sleep (logind CanSuspend = {0}).",
+                "Цей ПК не підтримує сплячий режим (logind CanSuspend = {0}).",
+            )
+            .replace("{0}", &can_val),
+        )
     } else {
         None
     };
@@ -3678,26 +3696,31 @@ fn render_edit_page(
             let pct_s = bat.percent.map(|p| format!("{:.0}", p)).unwrap_or_else(|| "?".into());
             let st_raw = bat.state.as_deref().unwrap_or("unknown");
             let st_s = tr_upower_state(st_raw);
-            if uk {
-                format!("Заряд батареї зараз: {pct_s}% ({st_s}).")
-            } else {
-                format!("Battery now: {pct_s}% ({st_s}).")
-            }
-        } else if uk {
-            "UPower не повідомляє про наявність батареї.".to_string()
+            crate::tr_tpl(
+                "Battery now: {0}% ({1}).",
+                "Заряд батареї зараз: {0}% ({1}).",
+            )
+            .replace("{0}", &pct_s)
+            .replace("{1}", &st_s)
         } else {
-            "No battery reported by UPower.".to_string()
+            crate::tr_tpl(
+                "No battery reported by UPower.",
+                "UPower не повідомляє про наявність батареї.",
+            )
+            .to_string()
         };
         let saver_note = if offered_saver {
-            if uk {
-                format!("{now_txt} Економія заряду перемикає на схему «Енергозбереження» від батареї та повертає попередню схему після підключення до мережі.")
-            } else {
-                format!("{now_txt} Battery saver switches to the Power saver plan while on battery and back to the plan you had when you plug in.")
-            }
-        } else if uk {
-            format!("{now_txt} Економія заряду недоступна: power-profiles-daemon не надає профіль power-saver.")
+            crate::tr_tpl(
+                "{0} Battery saver switches to the Power saver plan while on battery and back to the plan you had when you plug in.",
+                "{0} Економія заряду перемикає на схему «Енергозбереження» від батареї та повертає попередню схему після підключення до мережі.",
+            )
+            .replace("{0}", &now_txt)
         } else {
-            format!("{now_txt} Battery saver is not available: power-profiles-daemon offers no Power saver plan.")
+            crate::tr_tpl(
+                "{0} Battery saver is not available: power-profiles-daemon offers no Power saver plan.",
+                "{0} Економія заряду недоступна: power-profiles-daemon не надає профіль power-saver.",
+            )
+            .replace("{0}", &now_txt)
         };
         let note_lines = wrap_lines(text, &saver_note, inner_w, 11.5, scale, FontRole::UiRegular);
         let (_, _, nlh) = text.line_metrics(11.5, scale, FontRole::UiRegular);
@@ -3832,15 +3855,12 @@ fn render_edit_page(
 
     // ---- Helpful Note & Quick Links Card
     let never_word = tr_power("Never");
-    let note = if uk {
-        format!(
-            "Ці таймінги діють для схеми «{plan_name}» (від мережі та від батареї). Дисплей вимикається, а ПК засинає лише після такого часу бездіяльності без руху миші чи натискань клавіш; «{never_word}» залишає екран і ПК увімкненими."
-        )
-    } else {
-        format!(
-            "These times apply to the {plan_name} plan (plugged in and on battery). The display turns off and the PC sleeps only after that much idle time without keyboard or mouse input; Never keeps the screen and PC on."
-        )
-    };
+    let note = crate::tr_tpl(
+        "These times apply to the {0} plan (plugged in and on battery). The display turns off and the PC sleeps only after that much idle time without keyboard or mouse input; {1} keeps the screen and PC on.",
+        "Ці таймінги діють для схеми «{0}» (від мережі та від батареї). Дисплей вимикається, а ПК засинає лише після такого часу бездіяльності без руху миші чи натискань клавіш; «{1}» залишає екран і ПК увімкненими.",
+    )
+    .replace("{0}", &plan_name)
+    .replace("{1}", &never_word);
     let note_lines = wrap_lines(text, &note, inner_w, 11.5, scale, FontRole::UiRegular);
     let (_, _, nlh) = text.line_metrics(11.5, scale, FontRole::UiRegular);
     let nh = note_lines.len() as i32 * (nlh + px(2.0, scale));
@@ -4240,7 +4260,6 @@ fn render_buttons_page(
     y += card2_h + px(12.0, scale);
 
     // ---- Card 3: Active Power Button Handler
-    let uk = crate::is_uk();
     let by = st
         .outside
         .get("power_key_handled_by")
@@ -4254,41 +4273,39 @@ fn render_buttons_page(
                 .map(|p| p.to_string())
                 .unwrap_or_else(|| "?".into());
             (
-                if uk {
-                    format!("«Електроживлення» обробляє кнопку живлення (PID обробника {pid}).")
-                } else {
-                    format!("Power Options handles the power button (handler pid {pid}).")
-                },
+                crate::tr_tpl(
+                    "Power Options handles the power button (handler pid {0}).",
+                    "«Електроживлення» обробляє кнопку живлення (PID обробника {0}).",
+                )
+                .replace("{0}", &pid),
                 pal.cp_ok,
                 false,
             )
         }
         Some(power::XFPM) => (
-            if uk {
-                "Менеджер живлення Xfce усе ще обробляє кнопку живлення: ці параметри запрацюють після перемикання (install.py)."
-            } else {
-                "Xfce Power Manager still handles the power button: these settings take effect after the switch-over (install.py)."
-            }
-            .into(),
+            crate::tr_tpl(
+                "Another power manager currently handles the power button: these settings take effect once Power Options takes over.",
+                "Інший менеджер живлення зараз обробляє кнопку живлення: ці параметри запрацюють, щойно «Електроживлення» перехопить керування.",
+            )
+            .to_string(),
             pal.cp_text,
             false,
         ),
         Some(other) => (
-            if uk {
-                format!("{other} утримує кнопку живлення.")
-            } else {
-                format!("{other} holds the power button.")
-            },
+            crate::tr_tpl(
+                "{0} holds the power button.",
+                "{0} утримує кнопку живлення.",
+            )
+            .replace("{0}", other),
             pal.cp_text,
             false,
         ),
         None => (
-            if uk {
-                "Жоден процес не перехоплює кнопку живлення: її натискання зараз миттєво вимкне ПК (типова поведінка logind)."
-            } else {
-                "Nothing holds the power button: pressing it now switches the PC off at once (logind's own default)."
-            }
-            .into(),
+            crate::tr_tpl(
+                "Nothing holds the power button: pressing it now switches the PC off at once (logind's own default).",
+                "Жоден процес не перехоплює кнопку живлення: її натискання зараз миттєво вимкне ПК (типова поведінка logind).",
+            )
+            .to_string(),
             pal.cp_warn,
             true,
         ),
@@ -4632,11 +4649,7 @@ fn render_advanced_page(
         },
         TreeGroup {
             id: "sleep",
-            title: if crate::is_uk() {
-                "Сон".into()
-            } else {
-                tr_power("Sleep").into_owned()
-            },
+            title: tr_power("Sleep").into_owned(),
             items: sleep_items,
         },
         TreeGroup {
@@ -4748,9 +4761,9 @@ fn render_advanced_page(
                 let unit = crate::uk_plural(n, "пункт", "пункти", "пунктів");
                 format!("{n} {unit}")
             } else if g.items.len() == 1 {
-                "1 item".to_string()
+                crate::tr_tpl("1 item", "1 пункт").to_string()
             } else {
-                format!("{} items", g.items.len())
+                crate::tr_tpl("{0} items", "{0} пунктів").replace("{0}", &g.items.len().to_string())
             };
             let cw = text.measure_width(&cnt, 10.5, scale, FontRole::UiRegular);
             text.draw_line_bgra(
@@ -5315,9 +5328,7 @@ pub fn run_ui(opts: UiOpts) -> i32 {
                 Event::MappingNotify(m) if m.request != Mapping::POINTER => {
                     tkeys = SearchKeys::from_connection(&conn);
                 }
-                Event::Unknown(ref raw)
-                    if xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) =>
-                {
+                ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
                     tkeys = SearchKeys::from_connection(&conn);
                 }
                 Event::LeaveNotify(_) => {

@@ -91,6 +91,28 @@ pub fn gamemode_state_path() -> PathBuf {
         .join("state.json")
 }
 
+/// Resolve `$XDG_RUNTIME_DIR/nfua/remote-active.json` (fallback `/tmp/nfua-remote-active-<uid>.json`
+/// when `XDG_RUNTIME_DIR` is unset, or explicit `NFUA_REMOTE_ACTIVE_FILE` override for tests).
+pub fn remote_active_state_path() -> PathBuf {
+    if let Ok(p) = env::var("NFUA_REMOTE_ACTIVE_FILE") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(xdg) = env::var("XDG_RUNTIME_DIR") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed)
+                .join("nfua")
+                .join("remote-active.json");
+        }
+    }
+    // SAFETY: `geteuid()` is always safe to call.
+    let uid = unsafe { libc::geteuid() };
+    PathBuf::from(format!("/tmp/nfua-remote-active-{uid}.json"))
+}
+
 pub fn presets_state_path() -> PathBuf {
     if let Ok(p) = env::var("NFUA_PRESETS_STATE") {
         if !p.is_empty() {
@@ -283,6 +305,14 @@ pub fn key_table() -> KeyTable {
             "Grace period before pinning a withdrawn process on the Taskbar Wall (ms)",
         ),
     );
+    t.insert(
+        "tasks.middle_click",
+        KeySpec::word(
+            "new",
+            &["new", "close", "none"],
+            "Middle-click action on a taskbar app button: new, close, or none",
+        ),
+    );
     // Start button & glow
     t.insert(
         "start.logo_pattern",
@@ -330,6 +360,28 @@ pub fn key_table() -> KeyTable {
     t.insert(
         "start.logo_effects",
         KeySpec::bool(true, "Master switch for Start button glow and pattern effects"),
+    );
+    t.insert(
+        "start.logo_privacy",
+        KeySpec::bool(
+            false,
+            "Keep mic, camera, and recording privacy indicators active when Start logo effects are off",
+        ),
+    );
+    t.insert(
+        "start.logo_low_contrast",
+        KeySpec::word(
+            "outline",
+            &["outline", "lift", "as_is"],
+            "Low-contrast Start logo square handling: outline, lift, or as_is",
+        ),
+    );
+    t.insert(
+        "start.logo_camera",
+        KeySpec::bool(
+            true,
+            "Show active camera indicator on Start logo middle-row outer squares",
+        ),
     );
     t.insert(
         "start.tooltip",
@@ -394,6 +446,7 @@ pub fn key_table() -> KeyTable {
     );
     // Volume & Clock & Solar Clock
     t.insert("volume.step", KeySpec::int(5, 1, 50, "Volume scroll step (%)"));
+    t.insert("volume.boost_max", KeySpec::int(100, 100, 150, "Highest volume of the mixer sliders (%)"));
     t.insert(
         "clock.time",
         KeySpec::text("%H:%M", 32, false, "Clock time format (%H:%M, %H:%M:%S, %I:%M %p)"),
@@ -654,6 +707,7 @@ pub struct TaskbarConfig {
     pub drag_threshold: i32,
     pub wall_enabled: bool,
     pub wall_grace_ms: u64,
+    pub tasks_middle_click: String,
     pub locked: bool,
     pub autohide: bool,
     pub hard_edge: bool,
@@ -667,6 +721,9 @@ pub struct TaskbarConfig {
     pub glow_pulse: bool,
     pub preset_glow: bool,
     pub logo_effects: bool,
+    pub logo_privacy: bool,
+    pub logo_low_contrast: String,
+    pub logo_camera: bool,
     pub pinned: Vec<String>,
     pub tray_show_all: bool,
     pub tray_new_overflow: bool,
@@ -674,6 +731,8 @@ pub struct TaskbarConfig {
     pub tray_order: Vec<String>,
     pub tray_pitch: i32,
     pub volume_step: i32,
+    /// Highest level the flyout's sliders reach; past 100 needs a second drag.
+    pub volume_boost_max: u16,
     pub peek_use_peek: bool,
     pub drives_enabled: bool,
     pub drives_autoplay: String,
@@ -696,12 +755,62 @@ pub struct TaskbarConfig {
     pub battery_show_percent: bool,
 }
 
+fn region_clock_time_fallback(region: &Map<String, Value>) -> &'static str {
+    match region.get("clock").and_then(Value::as_str) {
+        Some("12") => "%I:%M %p",
+        _ => "%H:%M",
+    }
+}
+
+fn region_week_start_fallback(region: &Map<String, Value>) -> i32 {
+    match region.get("week_start") {
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "monday" | "mon" | "0" => 0,
+            "tuesday" | "tue" | "1" => 1,
+            "wednesday" | "wed" | "2" => 2,
+            "thursday" | "thu" | "3" => 3,
+            "friday" | "fri" | "4" => 4,
+            "saturday" | "sat" | "5" => 5,
+            "sunday" | "sun" | "6" => 6,
+            _ => 0,
+        },
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0).clamp(0, 6) as i32,
+        _ => 0,
+    }
+}
+
+fn normalize_low_contrast(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "lift" | "shade" => "lift".to_string(),
+        "as_is" | "as-is" => "as_is".to_string(),
+        _ => "outline".to_string(),
+    }
+}
+
+fn normalize_middle_click(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "close" => "close".to_string(),
+        "none" => "none".to_string(),
+        _ => "new".to_string(),
+    }
+}
+
 impl TaskbarConfig {
     pub fn from_raw(raw: &Map<String, Value>) -> Self {
         Self::from_raw_for_display(raw, 0, 1.0)
     }
 
     pub fn from_raw_for_display(raw: &Map<String, Value>, mon_h: i32, scale: f32) -> Self {
+        let region = config::read(&paths::shell_file("region.json"));
+        Self::from_raw_with_region(raw, &region, mon_h, scale)
+    }
+
+    pub fn from_raw_with_region(
+        raw: &Map<String, Value>,
+        region: &Map<String, Value>,
+        mon_h: i32,
+        scale: f32,
+    ) -> Self {
         let get_str = |k: &str, d: &str| {
             read_nested(raw, k)
                 .and_then(|v| v.as_str())
@@ -914,6 +1023,7 @@ impl TaskbarConfig {
             drag_threshold: get_i32("tasks.drag_threshold", 6).clamp(1, 200),
             wall_enabled: get_bool("tasks.wall", true),
             wall_grace_ms,
+            tasks_middle_click: normalize_middle_click(&get_str("tasks.middle_click", "new")),
             locked: get_bool("locked", true),
             autohide: get_bool("autohide", false),
             hard_edge: get_bool("hard_edge", true),
@@ -927,6 +1037,9 @@ impl TaskbarConfig {
             glow_pulse: get_bool("start.glow_pulse", false),
             preset_glow: get_bool("start.preset_glow", true),
             logo_effects: get_bool("start.logo_effects", true),
+            logo_privacy: get_bool("start.logo_privacy", false),
+            logo_low_contrast: normalize_low_contrast(&get_str("start.logo_low_contrast", "outline")),
+            logo_camera: get_bool("start.logo_camera", true),
             pinned,
             tray_show_all: get_bool("tray.show_all", false),
             tray_new_overflow: get_str("tray.new_icons", "bar") == "overflow",
@@ -934,13 +1047,21 @@ impl TaskbarConfig {
             tray_order,
             tray_pitch,
             volume_step: get_i32("volume.step", 5).clamp(1, 50),
+            volume_boost_max: get_i32("volume.boost_max", 100).clamp(100, 150) as u16,
             peek_use_peek: get_bool("peek.use_peek", true),
             drives_enabled: get_bool("drives.enabled", true),
             drives_autoplay: get_str("drives.autoplay", "ask"),
             show_clock: get_bool("system_icons.clock", true),
-            clock_time_fmt: get_str("clock.time", "%H:%M"),
+            clock_time_fmt: read_nested(raw, "clock.time")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| region_clock_time_fallback(region).to_string()),
             clock_date_fmt: get_str("clock.date", "%d.%m.%Y"),
-            clock_week_start: get_i32("clock.week_start", 0).clamp(0, 6),
+            clock_week_start: read_nested(raw, "clock.week_start")
+                .and_then(|v| v.as_i64())
+                .map(|n| (n as i32).clamp(0, 6))
+                .unwrap_or_else(|| region_week_start_fallback(region)),
             clock_seconds: get_bool("clock.seconds", false),
             solar_lat: get_f64_opt("solarclock.lat"),
             solar_lon: get_f64_opt("solarclock.lon"),

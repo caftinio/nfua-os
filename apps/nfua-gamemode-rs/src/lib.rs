@@ -7,7 +7,7 @@
 //!   `--off-token TOKEN`, `--dry-run`, `--help`, `--version`.
 //! - Paths: `~/.config/nfua/gamemode/settings.json`, `$XDG_RUNTIME_DIR/nfua/gamemode/state.json`,
 //!   `~/.local/state/nfua/gamemode/modes.log`, `~/.local/share/nfua/gamemode/logs/`.
-//! - Safety: `CLAUDE*`/`ANTIGRAVITY_*`/`AGY_*` automation gate, `NFUA_GAMEMODE_TEST_ROOT`
+//! - Safety: agent-session automation gate (see `agent_gate`), `NFUA_GAMEMODE_TEST_ROOT`
 //!   descendant fencing, AUD-84 crash-safe pre-freeze persistence, guaranteed rollback on
 //!   `--off` / game exit / lock / sign-out / shutdown / crash / SIGTERM.
 
@@ -414,6 +414,11 @@ mod tests {
             let logs = dir.join("logs");
             fs::create_dir_all(&home).unwrap();
             fs::create_dir_all(&rt).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&rt, fs::Permissions::from_mode(0o700)).unwrap();
+            }
             fs::create_dir_all(&logs).unwrap();
 
             let keys = [

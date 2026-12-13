@@ -697,6 +697,7 @@ fn decode_pdf_thumb(path: &Path, sz: u32) -> Option<IconPixmap> {
     let mut cmd = Command::new("pdftoppm");
     cmd.args(["-png", "-f", "1", "-l", "1", "-singlefile", "-scale-to"])
         .arg(sz.to_string())
+        .arg("--")
         .arg(path)
         .arg(&prefix);
     let ok = run_capture_with_timeout(cmd, EXTERNAL_DECODER_TIMEOUT).is_some();

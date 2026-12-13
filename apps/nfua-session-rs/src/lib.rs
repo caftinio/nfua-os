@@ -29,6 +29,7 @@ use nfua_common_rs::ipc::{self, AskResult, LineServer};
 use nfua_common_rs::{cli, config as store, lockwatch, paths};
 use serde_json::{json, Map, Value};
 use x11rb::connection::Connection;
+use x11rb::protocol::xinput::KeyEventFlags;
 use x11rb::protocol::xproto::{AtomEnum, ChangeWindowAttributesAux, ConnectionExt, EventMask, Mapping};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -36,9 +37,10 @@ use x11rb::rust_connection::RustConnection;
 use config::{SessionConfig, APP};
 use hotkeys::{Binding, HotkeyEngine};
 use inputprefs::InputPrefs;
-use keyboard::{KeyboardConfig, LayoutSwitcher, LiveNames};
+use keyboard::{KeyboardConfig, LayoutSwitcher, LiveNames, XkbLiveState};
+use keyrepeat::RepeatConn;
 use mimelock::MimeLock;
-use supervisor::Supervisor;
+use supervisor::{Exit, Supervisor};
 use xsettings::{Sources, XSettingsServer};
 
 type AnyError = Box<dyn std::error::Error>;
@@ -58,6 +60,7 @@ nfua-sessiond: session supervisor, XSETTINGS server and global hotkeys
   --reload                     read settings and hotkeys again
   --reload-xsettings | --reload-hotkeys
   --reload-keyboard            set the keyboard layouts of keyboard.json again
+  --restart-service NAME       start a session service again (also one that gave up)
   --import-shortcuts FILE      add the hotkeys of an old shortcut file (XML)
   --get KEY | --set KEY VALUE | --keys [--json]
   --version | --help";
@@ -175,11 +178,19 @@ struct Daemon {
     keys: Option<HotkeyEngine>,
     sup: Supervisor,
     hotkey_error: Option<String>,
+    /// A hotkey list from the file (or its recovery) is grabbed. Until then a broken file is
+    /// moved aside and the defaults are used; afterwards the working keys stay while it is broken.
+    hotkeys_live: bool,
     /// The input settings in force.
     input: InputPrefs,
     watching_devices: bool,
     mime_lock: MimeLock,
     wm_check: u32,
+    /// Selection `_NFUA_SESSION_RAW_HOOKS` owned while XI2 raw hooks are active, plus
+    /// root property `_NFUA_WM_RAW_SUPER_DELEGATED` set by `nfua-wm` when it suspends raw keys.
+    raw_hooks_sel: u32,
+    raw_super_delegated: u32,
+    raw_hooks_win: Option<u32>,
     /// Root PropertyNotify is selected so `_NET_SUPPORTING_WM_CHECK` wakes the loop at once.
     watching_root: bool,
     /// `dbus-update-activation-environment`, running beside the window manager's start.
@@ -194,10 +205,39 @@ struct Daemon {
     switcher: LayoutSwitcher,
     /// When a freshly plugged keyboard gets the layouts (a short pause lets it settle).
     keyboard_due: Option<Instant>,
+    /// `setxkbmap` running beside the loop for a plugged keyboard or a changed `keyboard.json`.
+    keyboard_job: Option<KeyboardJob>,
+    /// The layouts changed again while the job ran: set them once more afterwards.
+    keyboard_again: bool,
+    /// `nfua-keybinder --apply-remaps`, which loads the key remaps `setxkbmap` drops.
+    remaps_pid: Option<i32>,
+    remaps_again: bool,
+    /// Session lock state, kept up to date by a listener thread (no D-Bus call per hotkey).
+    lock: Option<lockwatch::LockWatchListener>,
+    /// Connection the key repeat is set over.
+    repeat: RepeatConn,
+    /// `systemctl reboot` / `poweroff`, asked for once the programs are gone.
+    power_job: Option<(i32, Instant)>,
+    power_asked: bool,
+    power_code: i32,
 }
 
 /// Pause between a plugged keyboard and setting its layouts.
 const PLUG_SETTLE: Duration = Duration::from_millis(300);
+/// Longest wait for the restart / power-off request, which may show a password prompt.
+const POWER_WAIT: Duration = Duration::from_secs(120);
+/// Kept through the first step of a restart or power-off: the request may need its prompt.
+const POWER_HOLD: &[&str] = &["nfua-polkit-agent"];
+
+/// A `setxkbmap` run that the loop waits for without blocking.
+struct KeyboardJob {
+    pid: i32,
+    deadline: Instant,
+    killed: bool,
+    /// Layout group and Num Lock from before, put back afterwards.
+    saved: Option<XkbLiveState>,
+    cfg: KeyboardConfig,
+}
 
 impl Daemon {
     fn load_config(&mut self) {
@@ -212,9 +252,9 @@ impl Daemon {
 
     /// Bring the keyboard repeat in line with the settings. Keyboards that come later start with their
     /// own values, so this also runs when the keyboard mapping changes.
-    fn apply_key_repeat(&self) {
-        if self.mode == Mode::Session {
-            if let Err(e) = self.cfg.key_repeat().apply() {
+    fn apply_key_repeat(&mut self) {
+        if self.mode == Mode::Session && !self.x_gone {
+            if let Err(e) = self.repeat.apply(self.cfg.key_repeat()) {
                 log(&format!("key repeat: {e}"));
             }
         }
@@ -278,6 +318,10 @@ impl Daemon {
             return Ok(false);
         }
         self.keyboard_due = None;
+        if self.keyboard_job.is_some() {
+            // The running job may set older layouts: these are set again once it is over.
+            self.keyboard_again = true;
+        }
         let mut result = Ok(false);
         if force || self.keyboard_applied.as_ref() != Some(&self.keyboard) {
             let live = LiveNames::read(&self.conn, self.root);
@@ -290,13 +334,7 @@ impl Daemon {
             match &result {
                 Ok(true) => {
                     self.keyboard_applied = Some(self.keyboard.clone());
-                    // setxkbmap may reset the repeat of the core keyboard and clear group/NumLock.
-                    self.apply_key_repeat();
-                    let want_group = saved.map(|s| s.group);
-                    let want_numlock = self.cfg.numlock().or_else(|| saved.map(|s| s.numlock));
-                    if let Err(e) = self.switcher.apply_xkb_state(want_group, want_numlock) {
-                        log(&format!("keyboard state: {e}"));
-                    }
+                    self.after_setxkbmap(saved);
                 }
                 Ok(false) => self.keyboard_applied = Some(self.keyboard.clone()),
                 Err(e) => log(&format!("keyboard: {e}")),
@@ -307,6 +345,108 @@ impl Daemon {
         }
         self.update_switcher();
         result
+    }
+
+    /// After a successful `setxkbmap`: it may reset the repeat of the core keyboard, clear the
+    /// layout group and Num Lock, and it always drops the key remaps of `nfua-keybinder`.
+    fn after_setxkbmap(&mut self, saved: Option<XkbLiveState>) {
+        self.apply_key_repeat();
+        let want_group = saved.map(|s| s.group);
+        let want_numlock = self.cfg.numlock().or_else(|| saved.map(|s| s.numlock));
+        if let Err(e) = self.switcher.apply_xkb_state(want_group, want_numlock) {
+            log(&format!("keyboard state: {e}"));
+        }
+        self.reapply_remaps(Instant::now());
+    }
+
+    /// Start `setxkbmap` for the layouts of `keyboard.json` beside the loop (a plugged keyboard, a
+    /// changed file); the hotkeys keep working while it runs. `force`: even when they are set.
+    fn start_keyboard_job(&mut self, force: bool, now: Instant) {
+        if self.mode != Mode::Session || self.x_gone || self.sup.stopping() {
+            return;
+        }
+        self.keyboard_due = None;
+        if self.keyboard_job.is_some() {
+            self.keyboard_again = true;
+            return;
+        }
+        if !force && self.keyboard_applied.as_ref() == Some(&self.keyboard) {
+            self.update_switcher();
+            return;
+        }
+        let live = LiveNames::read(&self.conn, self.root);
+        let Some(args) = keyboard::setxkbmap_args(&self.keyboard, &live) else {
+            // No layouts in the file: XKB stays as it is, only the remaps come back.
+            self.keyboard_applied = Some(self.keyboard.clone());
+            self.update_switcher();
+            if force {
+                self.reapply_remaps(now);
+            }
+            return;
+        };
+        let saved = self.switcher.read_xkb_state();
+        match keyboard::spawn_setxkbmap(&args) {
+            Ok(pid) => {
+                self.keyboard_job = Some(KeyboardJob {
+                    pid,
+                    deadline: now + keyboard::SETXKBMAP_WAIT,
+                    killed: false,
+                    saved,
+                    cfg: self.keyboard.clone(),
+                });
+            }
+            Err(e) => {
+                log(&format!("keyboard: setxkbmap: {e}"));
+                self.keyboard_error = Some(format!("setxkbmap: {e}"));
+            }
+        }
+    }
+
+    /// The `setxkbmap` job ended.
+    fn finish_keyboard_job(&mut self, exit: Exit, now: Instant) {
+        let Some(job) = self.keyboard_job.take() else { return };
+        if exit == Exit::Code(0) {
+            self.keyboard_applied = Some(job.cfg);
+            self.keyboard_error = None;
+            if !self.x_gone {
+                self.after_setxkbmap(job.saved);
+            }
+        } else {
+            let why = if job.killed { "took too long".to_string() } else { format!("{exit:?}") };
+            log(&format!("keyboard: setxkbmap: {why}"));
+            self.keyboard_error = Some(format!("setxkbmap: {why}"));
+        }
+        if !self.keyboard.layouts.is_empty() {
+            self.watch_devices();
+        }
+        self.update_switcher();
+        if std::mem::take(&mut self.keyboard_again) {
+            self.keyboard_due = Some(now);
+        }
+    }
+
+    /// Load the key remaps of `nfua-keybinder` again (Caps Lock as Menu and the like), which every
+    /// `setxkbmap` and every newly plugged keyboard drops. Runs beside the loop, bounded in time.
+    fn reapply_remaps(&mut self, now: Instant) {
+        if self.mode != Mode::Session || self.x_gone || self.sup.stopping() {
+            return;
+        }
+        if !keyboard::has_keybinder_remaps(&keyboard::keybinder_remaps_file()) {
+            return;
+        }
+        if self.remaps_pid.is_some_and(|p| self.sup.app_running(p)) {
+            self.remaps_again = true;
+            return;
+        }
+        let argv = ["nfua-keybinder", "--apply-remaps"].map(String::from);
+        match self.sup.run_app_bounded(&argv, keyboard::REMAPS_WAIT, now) {
+            Ok(pid) => self.remaps_pid = Some(pid),
+            Err(e) => {
+                log(&format!("key remaps: {e}"));
+                self.remaps_pid = None;
+            }
+        }
+        self.remaps_again = false;
     }
 
     /// Turn the release switcher on or off for what the file and the X server say now.
@@ -330,6 +470,76 @@ impl Daemon {
                 self.switcher.set_mode(None);
             }
         }
+        self.sync_raw_button_mask();
+    }
+
+    fn sync_raw_button_mask(&mut self) {
+        let armed = self.switcher.trigger_held()
+            || self.keys.as_ref().is_some_and(HotkeyEngine::super_tap_armed);
+        if let Some(e) = &mut self.keys {
+            e.set_raw_button_armed(&self.conn, armed);
+        }
+        self.sync_raw_hooks_selection();
+    }
+
+    /// Claim `_NFUA_SESSION_RAW_HOOKS` while XI2 raw keys are selected so `nfua-wm` can suspend
+    /// its duplicate raw key watcher during fullscreen games without losing Super or Ctrl+Alt+Del.
+    fn sync_raw_hooks_selection(&mut self) {
+        if self.mode != Mode::Session || self.x_gone {
+            return;
+        }
+        let want = self.keys.as_ref().is_some_and(HotkeyEngine::raw_selected);
+        match (want, self.raw_hooks_win) {
+            (true, None) => {
+                if let Ok(win) = self.conn.generate_id() {
+                    let aux = x11rb::protocol::xproto::CreateWindowAux::new();
+                    if self
+                        .conn
+                        .create_window(
+                            0,
+                            win,
+                            self.root,
+                            -10,
+                            -10,
+                            1,
+                            1,
+                            0,
+                            x11rb::protocol::xproto::WindowClass::INPUT_ONLY,
+                            0,
+                            &aux,
+                        )
+                        .is_ok()
+                        && self.conn.set_selection_owner(win, self.raw_hooks_sel, x11rb::CURRENT_TIME).is_ok()
+                    {
+                        let _ = self.conn.flush();
+                        self.raw_hooks_win = Some(win);
+                    }
+                }
+            }
+            (false, Some(win)) => {
+                let _ = self.conn.set_selection_owner(x11rb::NONE, self.raw_hooks_sel, x11rb::CURRENT_TIME);
+                let _ = self.conn.destroy_window(win);
+                let _ = self.conn.flush();
+                self.raw_hooks_win = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn wm_delegated_super_tap(&self) -> bool {
+        self.conn
+            .get_property(
+                false,
+                self.root,
+                self.raw_super_delegated,
+                x11rb::protocol::xproto::AtomEnum::CARDINAL,
+                0,
+                1,
+            )
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32()?.next())
+            == Some(1)
     }
 
     fn reload_keyboard(&mut self) -> Result<String, String> {
@@ -388,23 +598,40 @@ impl Daemon {
 
     fn reload_hotkeys(&mut self) -> Result<usize, String> {
         let Some(engine) = &mut self.keys else { return Ok(0) };
+        let mut notice = None;
         let list = if self.cfg.flag("hotkeys") {
-            match hotkeys::load_hotkeys(&config::hotkeys_file()) {
-                Ok(list) => hotkeys::effective_hotkeys(list),
-                Err(why) => {
-                    // The working hotkeys stay while the file is broken.
+            let (file, skel) = (config::hotkeys_file(), Path::new(hotkeys::SKEL_HOTKEYS));
+            let read = hotkeys::read_for_use(&file, skel);
+            match read.problem {
+                None => read.list,
+                Some(why) if self.hotkeys_live => {
+                    // Keys are grabbed already: they stay while the file is broken (a save may be
+                    // half-written right now); the file is recovered at the next start.
                     self.hotkey_error = Some(why.clone());
                     return Err(why);
+                }
+                Some(_) => {
+                    // Nothing grabbed yet: never run a session without its keys. The broken
+                    // file goes to hotkeys.json.bad and the defaults take its place.
+                    let rec = hotkeys::recover_broken(&file, skel);
+                    notice = rec.problem;
+                    rec.list
                 }
             }
         } else {
             Vec::new()
         };
-        self.hotkey_error = None;
+        if let Some(n) = &notice {
+            log(&format!("hotkeys: {n}"));
+        }
+        self.hotkey_error = notice;
         engine
             .set_hotkeys(&self.conn, &list)
             .map_err(|e| e.to_string())?;
-        Ok(engine.bindings().len())
+        let count = engine.bindings().len();
+        self.hotkeys_live = !list.is_empty();
+        self.sync_raw_hooks_selection();
+        Ok(count)
     }
 
     fn reload_all(&mut self) -> Result<(), String> {
@@ -425,7 +652,12 @@ impl Daemon {
             return "OK already ending";
         }
         self.ending = Some(how);
-        self.sup.begin_stop(Instant::now());
+        let hold = if how == Ending::Logout { &[][..] } else { POWER_HOLD };
+        self.sup.begin_stop_holding(Instant::now(), hold);
+        if let Some(job) = &self.keyboard_job {
+            // SAFETY: our own unreaped child.
+            unsafe { libc::kill(job.pid, libc::SIGKILL) };
+        }
         "OK ending the session"
     }
 
@@ -442,6 +674,7 @@ impl Daemon {
             let mut handled = false;
             let mut remap = false;
             let mut plugged = false;
+            let mut plugged_keyboard = false;
             loop {
                 let ev = match self.conn.poll_for_event() {
                     Ok(Some(ev)) => ev,
@@ -468,19 +701,36 @@ impl Daemon {
                         self.switcher.on_press(&self.conn, u32::from(k.detail), k.time);
                         let job = self.keys.as_mut().and_then(|e| e.on_press(&k)).map(Binding::job);
                         self.run_hotkey(job);
+                        self.sync_raw_button_mask();
                     }
                     Event::XinputRawKeyPress(k) => {
                         self.switcher.on_press(&self.conn, k.detail, k.time);
                         if let Some(e) = &mut self.keys {
-                            e.on_raw(&self.conn, k.detail, k.time);
+                            let repeat = u32::from(k.flags) & u32::from(KeyEventFlags::KEY_REPEAT) != 0;
+                            e.on_raw(&self.conn, k.detail, k.time, repeat);
                         }
+                        self.sync_raw_button_mask();
                     }
                     Event::XinputRawKeyRelease(k) => {
                         if let Err(e) = self.switcher.on_release(k.detail) {
                             log(&format!("layout switch: {e}"));
                         }
+                        let super_tap = self.keys.as_mut().is_some_and(|e| e.on_raw_release(k.detail, k.time));
+                        self.sync_raw_button_mask();
+                        if super_tap && self.wm_delegated_super_tap() {
+                            self.run_hotkey(Some((
+                                "Super".into(),
+                                vec!["nfua-startmenu".into(), "--toggle".into()],
+                            )));
+                        }
                     }
-                    Event::XinputRawButtonPress(_) => self.switcher.on_button(),
+                    Event::XinputRawButtonPress(_) => {
+                        self.switcher.on_button();
+                        if let Some(e) = &mut self.keys {
+                            e.on_raw_button();
+                        }
+                        self.sync_raw_button_mask();
+                    }
                     Event::KeyRelease(k) => {
                         if let Err(e) = self.switcher.on_release(u32::from(k.detail)) {
                             log(&format!("layout switch: {e}"));
@@ -488,8 +738,12 @@ impl Daemon {
                         if let Some(e) = &mut self.keys {
                             e.on_release(&k);
                         }
+                        self.sync_raw_button_mask();
                     }
-                    Event::XinputHierarchy(h) => plugged |= inputprefs::device_added(&h),
+                    Event::XinputHierarchy(h) => {
+                        plugged |= inputprefs::device_added(&h);
+                        plugged_keyboard |= inputprefs::keyboard_added(&h);
+                    }
                     Event::MappingNotify(m) => remap |= m.request != Mapping::POINTER,
                     _ => {}
                 }
@@ -499,9 +753,10 @@ impl Daemon {
             }
             if plugged {
                 self.apply_pointers();
-                if !self.keyboard.layouts.is_empty() {
-                    self.keyboard_due = Some(Instant::now() + PLUG_SETTLE);
-                }
+            }
+            if plugged_keyboard {
+                // Bursts (a keyboard with several interfaces) end in one run, after a short pause.
+                self.keyboard_due = Some(Instant::now() + PLUG_SETTLE);
             }
             if remap && self.switcher.active() {
                 if let Err(e) = self.switcher.refresh_codes(&self.conn) {
@@ -513,7 +768,7 @@ impl Daemon {
                 self.update_switcher();
             }
             if let (true, Some(e)) = (remap, &mut self.keys) {
-                if let Err(err) = e.regrab(&self.conn) {
+                if let Err(err) = e.on_mapping_change(&self.conn) {
                     log(&format!("grabbing the hotkeys again: {err}"));
                 }
             }
@@ -529,12 +784,21 @@ impl Daemon {
         if self.sup.stopping() {
             return;
         }
-        if !hotkeys::allowed_while_locked(&argv) && lockwatch::is_session_locked() {
+        if !hotkeys::allowed_while_locked(&argv) && self.session_locked() {
             log(&format!("{accel}: not run, the session is locked"));
             return;
         }
         if let Err(e) = self.sup.run_app(&argv) {
             log(&format!("{accel}: {e}"));
+        }
+    }
+
+    /// The session is locked: a live lock screen marker, or a lock the listener saw on the bus.
+    /// Never a D-Bus round trip here; while the bus is unreachable only a lock seen before counts.
+    fn session_locked(&self) -> bool {
+        match &self.lock {
+            Some(l) => l.is_locked_hint(),
+            None => lockwatch::has_live_lock_marker(),
         }
     }
 
@@ -551,9 +815,7 @@ impl Daemon {
         let (kbd_changed, changed): (Vec<_>, Vec<_>) = changed.into_iter().partition(|p| *p == kbd);
         if !kbd_changed.is_empty() && self.mode == Mode::Session {
             self.load_keyboard();
-            if let Err(e) = self.apply_keyboard(false) {
-                log(&e);
-            }
+            self.start_keyboard_job(false, Instant::now());
         }
         if changed.is_empty() {
             return;
@@ -591,12 +853,18 @@ impl Daemon {
         }
     }
 
+    /// `_NET_SUPPORTING_WM_CHECK` on the root names a window that names itself the same way: a
+    /// stale value left by a window manager that died (or any other client) does not count.
     fn wm_ready(&self) -> bool {
-        self.conn
-            .get_property(false, self.root, self.wm_check, AtomEnum::WINDOW, 0, 1)
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .is_some_and(|r| r.value_len > 0)
+        let read = |win: u32| {
+            self.conn
+                .get_property(false, win, self.wm_check, AtomEnum::WINDOW, 0, 1)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .and_then(|r| r.value32().and_then(|mut v| v.next()))
+        };
+        let on_root = read(self.root);
+        wm_check_valid(on_root, on_root.and_then(read))
     }
 
     fn state(&self) -> Map<String, Value> {
@@ -651,13 +919,10 @@ impl Daemon {
     fn command(&mut self, line: &str, peer: u32) -> Option<String> {
         let (verb, rest) = line.split_once(' ').unwrap_or((line, ""));
         let verb = verb.trim_start_matches("--").to_ascii_uppercase();
-        // The command line refuses this as well, but a raw socket client would get past it.
-        if matches!(verb.as_str(), "LOGOUT" | "QUIT" | "REBOOT" | "POWEROFF")
-            && !paths::in_test()
-            && peer_in_automation(peer)
-        {
+        // Fail-closed automation gate on ALL mutating verbs (only PING/STATUS/GET are read-only).
+        if is_mutating_verb(&verb) && !paths::in_test() && ipc::peer_is_automation(peer) {
             log(&format!("{verb} from pid {peer} refused: automation session"));
-            return Some("ERR refused: an automation session may not end the session".into());
+            return Some("ERR refused: an automation session may not mutate session state".into());
         }
         let done = |r: Result<String, String>| match r {
             Ok(t) => format!("OK {t}"),
@@ -677,15 +942,8 @@ impl Daemon {
             "RELOAD-HOTKEYS" => done(self.reload_hotkeys().map(|n| format!("{n} hotkeys"))),
             "RELOAD-KEYBOARD" if session => done(self.reload_keyboard()),
             "RELOAD-KEYBOARD" => "ERR this instance does not run the session".into(),
-            "IMPORT-SHORTCUTS" => {
-                let r = hotkeys::import_into(Path::new(rest.trim()), &config::hotkeys_file());
-                if r.is_ok() {
-                    if let Err(e) = self.reload_hotkeys() {
-                        log(&e);
-                    }
-                }
-                done(r.map(|v| v.to_string()))
-            }
+            "RESTART-SERVICE" if session => done(self.sup.restart_service(rest.trim(), Instant::now())),
+            "RESTART-SERVICE" => "ERR this instance does not run the session".into(),
             "STATUS" | "GET" | "SET" | "SETMANY" | "DO" => {
                 let hook = if rest.is_empty() { verb } else { format!("{verb} {rest}") };
                 let mut changes = Map::new();
@@ -712,8 +970,8 @@ impl Daemon {
         })
     }
 
-    /// Run until the session ends.
-    fn run(&mut self, mut server: Option<LineServer>, signals: RawFd) -> Result<(), AnyError> {
+    /// The files the loop watches.
+    fn watched_files(&self) -> Vec<PathBuf> {
         let mut files = Sources::watched_files();
         files.push(config::config_file());
         if self.keys.is_some() {
@@ -721,46 +979,151 @@ impl Daemon {
         }
         if self.mode == Mode::Session {
             files.push(config::keyboard_file());
-        }
-        if self.mode == Mode::Session {
             files.extend([mimelock::lock_file(), mimelock::mimeapps_file()]);
+        }
+        files
+    }
+
+    /// A child the loop itself waits for ended. `false`: not one of those.
+    fn own_child_ended(&mut self, pid: i32, exit: Exit, now: Instant) -> bool {
+        if self.keyboard_job.as_ref().is_some_and(|j| j.pid == pid) {
+            self.finish_keyboard_job(exit, now);
+            return true;
+        }
+        if self.power_job.is_some_and(|(p, _)| p == pid) {
+            self.power_job = None;
+            if exit != Exit::Code(0) {
+                log(&format!("the restart / power-off request ended with {exit:?}"));
+                self.power_code = 1;
+            }
+            self.sup.power_done(now);
+            return true;
+        }
+        false
+    }
+
+    /// Helpers the loop runs beside itself: deadlines, follow-ups.
+    fn tick_jobs(&mut self, now: Instant) {
+        if let Some(job) = &mut self.keyboard_job {
+            if !job.killed && now >= job.deadline {
+                job.killed = true;
+                // SAFETY: our own unreaped child.
+                unsafe { libc::kill(job.pid, libc::SIGKILL) };
+            }
+        }
+        if self.remaps_again && !self.remaps_pid.is_some_and(|p| self.sup.app_running(p)) {
+            self.reapply_remaps(now);
+        }
+        if let Some((pid, at)) = self.power_job {
+            if now >= at {
+                log("the restart / power-off request took too long");
+                // SAFETY: our own unreaped child.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+                self.power_job = None;
+                self.power_code = 1;
+                self.sup.power_done(now);
+            }
+        }
+    }
+
+    /// Ask for the restart or power-off. The programs are gone by now; the polkit agent and the
+    /// window manager still run, so a password prompt (another user signed in) can be answered.
+    fn ask_power(&mut self, now: Instant) {
+        let verb = match self.ending {
+            Some(Ending::Reboot) => "reboot",
+            Some(Ending::Poweroff) => "poweroff",
+            _ => {
+                self.sup.power_done(now);
+                return;
+            }
+        };
+        if paths::in_test() || paths::in_automation() {
+            // A test or automation session only leaves a note.
+            let note = paths::runtime_dir().join("nfua-sessiond.power");
+            let _ = std::fs::write(note, format!("{verb}\n"));
+            self.sup.power_done(now);
+            return;
+        }
+        match Command::new("systemctl").arg(verb).stdin(Stdio::null()).spawn() {
+            Ok(child) => self.power_job = Some((child.id() as i32, now + POWER_WAIT)),
+            Err(e) => {
+                log(&format!("systemctl {verb}: {e}"));
+                self.power_code = 1;
+                self.sup.power_done(now);
+            }
+        }
+    }
+
+    /// Run until the session ends. `watch` is `None` when inotify is out of instances: the session
+    /// still runs, only edited settings files are not noticed by themselves.
+    fn run(&mut self, mut server: Option<LineServer>, signals: RawFd, mut watch: Option<Watch>) {
+        if self.mode == Mode::Session {
             self.mime_lock.start(Instant::now());
         }
-        let mut watch = Watch::new(files)?;
+        let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(16);
+        let mut ready = PollReady::ALL;
         loop {
-            for sig in drain_signals(signals) {
-                if sig != libc::SIGCHLD {
-                    self.end(Ending::Logout);
+            let now = Instant::now();
+            if ready.signals {
+                for sig in drain_signals(signals) {
+                    if sig != libc::SIGCHLD {
+                        self.end(Ending::Logout);
+                    }
+                }
+                for (pid, exit) in supervisor::reap_children() {
+                    if !self.own_child_ended(pid, exit, now) {
+                        self.sup.on_exit(pid, exit, now);
+                    }
                 }
             }
-            let now = Instant::now();
-            for (pid, exit) in supervisor::reap_children() {
-                self.sup.on_exit(pid, exit, now);
+            let mut x_activity = ready.x11;
+            if ready.ipc {
+                if let Some(s) = &mut server {
+                    s.poll_once(|line, peer| self.command(line, peer));
+                    x_activity = true;
+                }
             }
-            if let Some(s) = &mut server {
-                s.poll_once(|line, peer| self.command(line, peer));
+            if ready.watch {
+                let changed = watch.as_mut().map(Watch::changes).unwrap_or_default();
+                if !changed.is_empty() {
+                    self.files_changed(&changed);
+                    x_activity = true;
+                }
             }
-            let changed = watch.changes();
-            self.files_changed(&changed);
             self.tick_mime_lock(now);
             if self.keyboard_due.is_some_and(|at| now >= at) {
-                // A keyboard was plugged in: it starts with the server's default layout.
-                if let Err(e) = self.apply_keyboard(true) {
-                    log(&e);
+                // A keyboard was plugged in: it starts with the server's default layout and keymap.
+                self.start_keyboard_job(true, now);
+                x_activity = true;
+            }
+            if let (false, Some(e)) = (self.x_gone, &mut self.keys) {
+                if e.retry_deadline().is_some_and(|at| now >= at) {
+                    if let Err(err) = e.retry_grabs(&self.conn, now) {
+                        log(&format!("grabbing the hotkeys again: {err}"));
+                    }
+                    x_activity = true;
                 }
             }
+            self.tick_jobs(now);
 
             self.sup.set_env_pending(self.activation.pending(now));
             let waiting = self.sup.waiting_for_wm();
             self.watch_root(waiting);
             let wm_ready = waiting && !self.x_gone && self.wm_ready();
             self.sup.tick(now, wm_ready);
+            if self.sup.power_due() && !self.power_asked {
+                self.power_asked = true;
+                self.ask_power(now);
+            }
             if waiting && !self.sup.waiting_for_wm() {
                 self.watch_root(false);
             }
+            if waiting {
+                x_activity = true;
+            }
 
             // Last, because everything above may have queued events.
-            if !self.x_gone && !self.drain_x() {
+            if x_activity && !self.x_gone && !self.drain_x() {
                 log("another XSETTINGS manager took over");
                 if self.mode == Mode::XSettingsOnly {
                     // The socket goes first: the new manager binds it once our window is gone.
@@ -775,84 +1138,91 @@ impl Daemon {
                 log("the display is gone");
                 self.end(Ending::Logout);
             }
-            if self.ending.is_some() && self.sup.all_gone() {
-                return Ok(());
+            if self.ending.is_some() && self.sup.all_gone() && self.power_job.is_none() {
+                return;
             }
-            self.wait(&server, &watch, signals);
+            ready = self.wait(&mut pfds, &server, watch.as_ref(), signals);
         }
     }
 
-    fn wait(&self, server: &Option<LineServer>, watch: &Watch, signals: RawFd) {
-        let mut fds = vec![signals, watch.inner.as_raw_fd()];
-        if !self.x_gone {
-            fds.push(self.conn.stream().as_raw_fd());
-        }
+    fn wait(
+        &self,
+        pfds: &mut Vec<libc::pollfd>,
+        server: &Option<LineServer>,
+        watch: Option<&Watch>,
+        signals: RawFd,
+    ) -> PollReady {
+        pfds.clear();
+        pfds.push(libc::pollfd { fd: signals, events: libc::POLLIN, revents: 0 });
+        // A negative fd is skipped by poll(2).
+        let watch_fd = watch.map_or(-1, |w| w.inner.as_raw_fd());
+        pfds.push(libc::pollfd { fd: watch_fd, events: libc::POLLIN, revents: 0 });
+        let x_idx = if !self.x_gone {
+            let idx = pfds.len();
+            pfds.push(libc::pollfd { fd: self.conn.stream().as_raw_fd(), events: libc::POLLIN, revents: 0 });
+            Some(idx)
+        } else {
+            None
+        };
+        let ipc_start = pfds.len();
         if let Some(s) = server {
-            fds.push(s.listener_fd());
-            fds.extend(s.client_fds());
+            pfds.push(libc::pollfd { fd: s.listener_fd(), events: libc::POLLIN, revents: 0 });
+            for cfd in s.client_fds_iter() {
+                pfds.push(libc::pollfd { fd: cfd, events: libc::POLLIN, revents: 0 });
+            }
         }
-        let mut pfds: Vec<libc::pollfd> = fds
-            .into_iter()
-            .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 })
-            .collect();
         let now = Instant::now();
-        let due = [self.sup.next_deadline(now), self.mime_lock.deadline(), self.activation.deadline(), self.keyboard_due]
-            .into_iter()
-            .flatten()
-            .min();
+        let due = [
+            self.sup.next_deadline(now),
+            self.mime_lock.deadline(),
+            self.activation.deadline(),
+            self.keyboard_due,
+            self.keys.as_ref().and_then(HotkeyEngine::retry_deadline),
+            self.keyboard_job.as_ref().filter(|j| !j.killed).map(|j| j.deadline),
+            self.power_job.map(|(_, at)| at),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         let timeout = due.map_or(-1, |at| {
             let left = at.saturating_duration_since(now);
             // Rounded up, or the last millisecond would be spent spinning.
             left.as_micros().div_ceil(1000).min(3_600_000) as libc::c_int
         });
         // SAFETY: a valid array of pollfd; EINTR simply ends the wait.
-        unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
+        if rc < 0 {
+            return PollReady { signals: true, ..PollReady::default() };
+        }
+        if rc == 0 {
+            return PollReady::default();
+        }
+        PollReady {
+            signals: pfds[0].revents != 0,
+            watch: pfds[1].revents != 0,
+            x11: x_idx.is_some_and(|i| pfds[i].revents != 0),
+            ipc: pfds[ipc_start..].iter().any(|p| p.revents != 0),
+        }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PollReady {
+    signals: bool,
+    watch: bool,
+    x11: bool,
+    ipc: bool,
+}
+
+impl PollReady {
+    const ALL: Self = Self { signals: true, watch: true, x11: true, ipc: true };
 }
 
 // ------------------------------------------------------------------------------ IPC peers
 
-/// Environment variables that mark an automation session. `nfua_common_rs::paths` keeps the same
-/// list privately and only for its own process.
-fn env_is_automation(blob: &[u8]) -> bool {
-    const PREFIXES: &[&[u8]] = &[b"CLAUDE", b"ANTIGRAVITY_", b"AGY_"];
-    blob.split(|&b| b == 0).any(|pair| {
-        let Some(eq) = pair.iter().position(|&b| b == b'=') else { return false };
-        let (key, value) = (&pair[..eq], &pair[eq + 1..]);
-        !value.is_empty()
-            && (PREFIXES.iter().any(|p| key.starts_with(p)) || (key == b"NFUA_AUTOMATION" && value != b"0"))
-    })
-}
-
-/// Parent pid from a `/proc/<pid>/stat` line (the name in brackets may hold anything).
-fn parent_from_stat(stat: &str) -> Option<u32> {
-    stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
-}
-
-/// Whether the IPC peer `pid` or one of its ancestors runs in an automation session. The walk ends at
-/// this daemon (programs it started), at the service manager or at pid 1.
-fn peer_in_automation(pid: u32) -> bool {
-    peer_in_automation_in(Path::new("/proc"), pid, std::process::id())
-}
-
-fn peer_in_automation_in(proc_root: &Path, mut pid: u32, me: u32) -> bool {
-    for _ in 0..64 {
-        if pid <= 1 || pid == me {
-            return false;
-        }
-        let dir = proc_root.join(pid.to_string());
-        if std::fs::read_to_string(dir.join("comm")).is_ok_and(|c| c.trim() == "systemd") {
-            return false;
-        }
-        if std::fs::read(dir.join("environ")).is_ok_and(|env| env_is_automation(&env)) {
-            return true;
-        }
-        match std::fs::read_to_string(dir.join("stat")).ok().as_deref().and_then(parent_from_stat) {
-            Some(parent) => pid = parent,
-            None => return false,
-        }
-    }
-    false
+/// Returns true for every IPC verb that mutates daemon or session state.
+fn is_mutating_verb(verb: &str) -> bool {
+    !matches!(verb, "PING" | "STATUS" | "GET")
 }
 
 // ------------------------------------------------------------------------------ start-up
@@ -1018,24 +1388,19 @@ fn apply_saved_display_mode() -> String {
     }
 }
 
-/// Restart or turn off the PC. A test or automation session only leaves a note.
-fn power(verb: &str) -> i32 {
-    if paths::in_test() || paths::in_automation() {
-        let note = paths::runtime_dir().join("nfua-sessiond.power");
-        let _ = std::fs::write(note, format!("{verb}\n"));
-        return 0;
+/// `_NET_SUPPORTING_WM_CHECK` read from the root window and from the window it names: a window
+/// manager is up when both name the same window.
+fn wm_check_valid(on_root: Option<u32>, on_child: Option<u32>) -> bool {
+    matches!((on_root, on_child), (Some(w), Some(c)) if w != 0 && w == c)
+}
+
+/// The session lock listener (system bus: logind; session bus: the lock screen). Not in a test
+/// harness unless it names its own bus: tests use lock markers only.
+fn lock_listener() -> Option<lockwatch::LockWatchListener> {
+    if paths::in_test() && env::var_os("NFUA_LOCKWATCH_SYSTEM_BUS").is_none() {
+        return None;
     }
-    match Command::new("systemctl").arg(verb).stdin(Stdio::null()).status() {
-        Ok(s) if s.success() => 0,
-        Ok(s) => {
-            log(&format!("systemctl {verb}: {s}"));
-            1
-        }
-        Err(e) => {
-            log(&format!("systemctl {verb}: {e}"));
-            1
-        }
-    }
+    Some(lockwatch::LockWatchListener::spawn(lockwatch::LockWatchConfig::default(), |_| {}))
 }
 
 /// The socket of a manager that is just leaving may linger for a moment.
@@ -1076,10 +1441,12 @@ fn run_daemon(mode: Mode, replace: bool) -> Result<i32, AnyError> {
 
     let (conn, screen) = x11rb::connect(None)?;
     let root = conn.setup().roots[screen].root;
-    let wm_check = conn
-        .intern_atom(false, b"_NET_SUPPORTING_WM_CHECK")?
-        .reply()?
-        .atom;
+    let wm_check_c = conn.intern_atom(false, b"_NET_SUPPORTING_WM_CHECK")?;
+    let raw_hooks_sel_c = conn.intern_atom(false, b"_NFUA_SESSION_RAW_HOOKS")?;
+    let raw_super_delegated_c = conn.intern_atom(false, b"_NFUA_WM_RAW_SUPER_DELEGATED")?;
+    let wm_check = wm_check_c.reply()?.atom;
+    let raw_hooks_sel = raw_hooks_sel_c.reply()?.atom;
+    let raw_super_delegated = raw_super_delegated_c.reply()?.atom;
     let xs = if mode == Mode::XSettingsOnly || cfg.flag("xsettings") {
         match XSettingsServer::acquire(&conn, screen, replace, &cfg) {
             Ok(x) => Some(x),
@@ -1110,10 +1477,14 @@ fn run_daemon(mode: Mode, replace: bool) -> Result<i32, AnyError> {
         keys: (mode == Mode::Session).then(|| HotkeyEngine::new(root)),
         sup,
         hotkey_error: None,
+        hotkeys_live: false,
         input: InputPrefs::default(),
         watching_devices: false,
         mime_lock: MimeLock::default(),
         wm_check,
+        raw_hooks_sel,
+        raw_super_delegated,
+        raw_hooks_win: None,
         watching_root: false,
         activation,
         ending: None,
@@ -1123,6 +1494,23 @@ fn run_daemon(mode: Mode, replace: bool) -> Result<i32, AnyError> {
         keyboard_error: None,
         switcher: LayoutSwitcher::default(),
         keyboard_due: None,
+        keyboard_job: None,
+        keyboard_again: false,
+        remaps_pid: None,
+        remaps_again: false,
+        lock: if mode == Mode::Session { lock_listener() } else { None },
+        repeat: RepeatConn::default(),
+        power_job: None,
+        power_asked: false,
+        power_code: 0,
+    };
+    // Before any child starts: a failure here must never leave children without their supervisor.
+    let watch = match Watch::new(daemon.watched_files()) {
+        Ok(w) => Some(w),
+        Err(e) => {
+            log(&format!("settings files are not watched (read with --reload): {e}"));
+            None
+        }
     };
     if mode == Mode::Session {
         let (xml, target) = (config::legacy_shortcuts_xml(), config::hotkeys_file());
@@ -1154,14 +1542,11 @@ fn run_daemon(mode: Mode, replace: bool) -> Result<i32, AnyError> {
         daemon.apply_input();
         // Restore saved display resolution / refresh rate / layout before starting WM & desktop.
         log(&apply_saved_display_mode());
+        daemon.sup.adopt_orphans();
         daemon.sup.start(&daemon.cfg, &desktops, Instant::now());
     }
-    daemon.run(server, signals)?;
-    Ok(match daemon.ending {
-        Some(Ending::Reboot) => power("reboot"),
-        Some(Ending::Poweroff) => power("poweroff"),
-        _ => 0,
-    })
+    daemon.run(server, signals, watch);
+    Ok(daemon.power_code)
 }
 
 // ------------------------------------------------------------------------------ command line
@@ -1246,6 +1631,7 @@ fn real_main(args: &[String]) -> i32 {
         [verb @ ("--reload" | "--reload-xsettings" | "--reload-hotkeys" | "--reload-keyboard")] => {
             tell(&verb[2..].to_ascii_uppercase())
         }
+        ["--restart-service", name] => tell(&format!("RESTART-SERVICE {name}")),
         ["--import-shortcuts", file] => import_shortcuts(file),
         _ => {
             eprintln!("{HELP}");
@@ -1316,15 +1702,27 @@ mod tests {
     }
 
     #[test]
-    fn automation_peers_are_found_up_the_parent_chain() {
-        assert!(env_is_automation(b"A=1\0CLAUDECODE=1\0"));
-        assert!(env_is_automation(b"NFUA_AUTOMATION=yes"));
-        for no in [&b""[..], b"CLAUDE_X=\0", b"NFUA_AUTOMATION=0", b"PATH=/CLAUDE\0junk\0=CLAUDE", b"\xff\xfe"] {
-            assert!(!env_is_automation(no), "{no:?}");
+    fn automation_peers_and_mutating_verbs_are_fail_closed() {
+        assert!(!is_mutating_verb("PING"));
+        assert!(!is_mutating_verb("STATUS"));
+        assert!(!is_mutating_verb("GET"));
+        for v in [
+            "LOGOUT",
+            "QUIT",
+            "REBOOT",
+            "POWEROFF",
+            "RELOAD",
+            "RELOAD-XSETTINGS",
+            "RELOAD-HOTKEYS",
+            "RELOAD-KEYBOARD",
+            "SET",
+            "SETMANY",
+            "DO",
+            "IMPORT-SHORTCUTS",
+            "RESTART-SERVICE",
+        ] {
+            assert!(is_mutating_verb(v), "{v} must be gated as mutating");
         }
-        assert_eq!(parent_from_stat("42 (a) b) S 7 42 42 0"), Some(7));
-        assert_eq!(parent_from_stat("42 (truncated"), None);
-        assert_eq!(parent_from_stat(""), None);
 
         let base = env::temp_dir().join(format!("nfua-session-proc-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -1335,7 +1733,8 @@ mod tests {
             std::fs::write(d.join("stat"), format!("{pid} ({comm}) S {ppid} 1 1 0")).unwrap();
             std::fs::write(d.join("environ"), env).unwrap();
         };
-        proc(10, "agent", 5, b"CLAUDECODE=1\0");
+        // The neutral marker stands for every automation session the gate knows.
+        proc(10, "agent", 5, b"NFUA_AGENT_READONLY=1\0");
         proc(11, "sh", 10, b"PATH=/bin\0");
         proc(12, "nfua-sessiond", 11, b"PATH=/bin\0");
         proc(20, "nfua-sessiond", 1, b"PATH=/bin\0");
@@ -1344,12 +1743,12 @@ mod tests {
         proc(31, "app", 30, b"PATH=/bin\0");
         proc(40, "loop", 40, b"PATH=/bin\0");
         proc(50, "orphan", 999, b"");
-        assert!(peer_in_automation_in(&base, 12, 20), "a grandparent is an agent");
-        assert!(!peer_in_automation_in(&base, 21, 20), "started by this daemon");
-        assert!(!peer_in_automation_in(&base, 31, 20), "the walk ends at the service manager");
-        assert!(!peer_in_automation_in(&base, 40, 20), "a loop ends");
-        assert!(!peer_in_automation_in(&base, 50, 20), "a vanished parent ends the walk");
-        assert!(!peer_in_automation_in(&base, 0, 20), "unknown peer");
+        assert!(ipc::peer_is_automation_in(&base, 12, 20), "a grandparent is an agent");
+        assert!(!ipc::peer_is_automation_in(&base, 21, 20), "started by this daemon");
+        assert!(!ipc::peer_is_automation_in(&base, 31, 20), "the walk ends at the service manager");
+        assert!(ipc::peer_is_automation_in(&base, 40, 20), "a loop fails closed");
+        assert!(ipc::peer_is_automation_in(&base, 50, 20), "a vanished parent fails closed");
+        assert!(ipc::peer_is_automation_in(&base, 0, 20), "unknown peer fails closed");
         std::fs::remove_dir_all(&base).unwrap();
     }
 
@@ -1372,5 +1771,14 @@ mod tests {
         let t = Instant::now();
         assert_eq!(run_with_timeout(hung, Duration::from_millis(120)), None);
         assert!(t.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn the_wm_check_window_has_to_name_itself() {
+        assert!(wm_check_valid(Some(0x40_0001), Some(0x40_0001)));
+        assert!(!wm_check_valid(None, None), "no window manager yet");
+        assert!(!wm_check_valid(Some(0x40_0001), None), "stale: the window is gone or does not say so");
+        assert!(!wm_check_valid(Some(0x40_0001), Some(0x40_0002)), "names another window");
+        assert!(!wm_check_valid(Some(0), Some(0)));
     }
 }

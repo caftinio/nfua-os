@@ -832,8 +832,8 @@ fn tiles_for(pal: &Palette, kind: StressKind, s: Option<&StressSnapshot>) -> Vec
                 },
             );
             flips.col = r.map(|r| if r.bit_errors > 0 { pal.bad_fg } else { pal.good_fg });
-            let unit_gib = if crate::i18n::is_uk() { "ГіБ" } else { "GiB" };
-            let unit_gbps = if crate::i18n::is_uk() { "ГБ/с" } else { "GB/s" };
+            let unit_gib = crate::i18n::tr("GiB");
+            let unit_gbps = crate::i18n::tr("GB/s");
             vec![
                 tile(
                     crate::i18n::tr("TESTED"),
@@ -1111,7 +1111,7 @@ fn telemetry(c: &mut Ctx, st: &StressUi, x: i32, y0: i32, w: i32) -> i32 {
             ) + c.s(6);
         }
         if let Some(e) = &g.error {
-            let gpu_lbl = if crate::i18n::is_uk() { "ГП" } else { "GPU" };
+            let gpu_lbl = crate::i18n::tr("GPU");
             y += c.wrapped(x, y, w, &format!("{gpu_lbl}: {e}"), 11.5, FontRole::UiBold, pal.bad_fg) + c.s(6);
         }
     }

@@ -50,9 +50,7 @@ fn load_automation_meta() -> (Vec<String>, String) {
         }
     }
 
-    if !prefixes.iter().any(|p| p == "ANTIGRAVITY_") {
-        prefixes.push("ANTIGRAVITY_".to_string());
-    }
+    // The built-in agent-session prefixes are matched by hash in `agent_gate` (always on).
     (prefixes, label)
 }
 
@@ -83,7 +81,10 @@ pub fn dry_run_message(label: &str, cmd: &str) -> String {
 
 pub fn is_marker_key(key: &str) -> bool {
     let (prefixes, _) = load_automation_meta();
-    key == "NFUA_AUTOMATION" || prefixes.iter().any(|p| key.starts_with(p.as_str()))
+    key == "NFUA_AUTOMATION"
+        || key == nfua_common_rs::agent_gate::READONLY_VAR
+        || nfua_common_rs::agent_gate::is_agent_env_key(key.as_bytes())
+        || prefixes.iter().any(|p| key.starts_with(p.as_str()))
 }
 
 fn marker_keys_in_map(env_map: &HashMap<String, String>) -> Vec<String> {
@@ -91,7 +92,7 @@ fn marker_keys_in_map(env_map: &HashMap<String, String>) -> Vec<String> {
         .keys()
         .filter(|k| is_marker_key(k))
         .filter(|k| {
-            if k.as_str() == "NFUA_AUTOMATION" {
+            if k.as_str() == "NFUA_AUTOMATION" || k.as_str() == nfua_common_rs::agent_gate::READONLY_VAR {
                 env_map
                     .get(*k)
                     .map(|v| !v.is_empty() && v != "0")
@@ -215,8 +216,13 @@ pub fn gate_pid(pid: u32) -> Option<String> {
             continue;
         }
         let key_bytes = entry.split(|&b| b == b'=').next().unwrap_or(entry);
+        let value = entry.get(key_bytes.len() + 1..).unwrap_or(b"");
         let key = String::from_utf8_lossy(key_bytes).into_owned();
-        if key == "NFUA_AUTOMATION" || prefixes.iter().any(|p| key.starts_with(p.as_str())) {
+        if key == "NFUA_AUTOMATION"
+            || nfua_common_rs::agent_gate::is_agent_env_key(key_bytes)
+            || nfua_common_rs::agent_gate::is_agent_env_pair(key_bytes, value)
+            || prefixes.iter().any(|p| key.starts_with(p.as_str()))
+        {
             found.push(key);
         }
     }

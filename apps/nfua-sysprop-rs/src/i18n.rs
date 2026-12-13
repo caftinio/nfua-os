@@ -9,6 +9,10 @@ pub fn reload() {
     let _ = nfua_common_rs::i18n::reload_active_locale();
 }
 
+pub fn is_en() -> bool {
+    nfua_common_rs::i18n::current_locale() == "en"
+}
+
 pub fn is_uk() -> bool {
     matches!(nfua_common_rs::i18n::current_locale(), "uk" | "uk_UA" | "uk-UA")
 }
@@ -164,38 +168,80 @@ pub fn tr(key: &'static str) -> &'static str {
         "Run the selected backup right now." => "Запустити вибрану резервну копію просто зараз.",
 
         // ---- Tab 4: Remote ----
-        "Game & Desktop Streaming Host (Sunshine)" => "Сервер трансляції ігор і стільниці (Sunshine)",
-        "Stream your desktop and games over your local network with hardware encoding." => {
-            "Транслюйте робочий стіл та ігри локальною мережею з апаратним кодуванням."
+        "NFUA Remote — Streaming Host" => "NFUA Remote — Сервер трансляції",
+        "Stream your desktop and games over LAN with hardware encoding, 6-digit PIN pairing, and mobile QR connect." => {
+            "Транслюйте стільницю та ігри в локальній мережі з апаратним кодуванням, 6-значним PIN і QR-кодом."
         }
+        "Status: Running (user service)" => "Стан: виконується (служба користувача)",
+        "Status: Running" => "Стан: виконується",
+        "Status: Stopped" => "Стан: зупинено",
         "Status: Not installed" => "Стан: не встановлено",
-        "Not installed. No streaming ports are open by default." => {
-            "Не встановлено. Порти трансляції за замовчуванням закриті."
+        "NFUA Remote is not installed. No streaming ports are open by default." => {
+            "NFUA Remote не встановлено. Порти трансляції за замовчуванням закриті."
         }
-        "Install Sunshine..." => "Встановити Sunshine...",
         "Start at login" => "Запускати при вході",
-        "Stop Sunshine" => "Зупинити Sunshine",
-        "Start Sunshine" => "Запустити Sunshine",
-        "Open Pairing Web UI..." => "Вебінтерфейс підключення...",
+        "Stop Host" => "Зупинити хост",
+        "Start Host" => "Запустити хост",
+        "Open NFUA Remote..." => "Відкрити NFUA Remote...",
         "Private Firewall..." => "Брандмауер...",
-        "Connect to Another PC (Moonlight)" => "Підключення до іншого ПК (Moonlight)",
-        "Connect to another PC running Sunshine or a compatible host.\nStatus: Not installed" => {
-            "Підключіться до іншого ПК із Sunshine або сумісним сервером.\nСтан: не встановлено"
+        "NFUA Remote — Connect to Another PC" => "NFUA Remote — Підключення до іншого ПК",
+        "Connect to another PC running NFUA Remote with low-latency hardware streaming.\nStatus: Built-in" => {
+            "Підключайтеся до іншого ПК з NFUA Remote із низькою затримкою та апаратним потоком.\nСтан: вбудовано"
         }
-        "Open Moonlight" => "Відкрити Moonlight",
-        "Install Moonlight..." => "Встановити Moonlight...",
+        "Connect to another PC running NFUA Remote with low-latency hardware streaming.\nStatus: Not installed" => {
+            "Підключайтеся до іншого ПК з NFUA Remote із низькою затримкою та апаратним потоком.\nСтан: не встановлено"
+        }
+        "Open NFUA Remote" => "Відкрити NFUA Remote",
         "Remote Desktop & SSH" => "Віддалений робочий стіл і SSH",
-        "Install OpenSSH..." => "Встановити OpenSSH...",
-        "Stop SSH" => "Зупинити SSH",
-        "Start SSH" => "Запустити SSH",
-        "Open SSH Port (22)" => "Відкрити порт SSH (22)",
-        "Close SSH Port (22)" => "Закрити порт SSH (22)",
-        "Open Ports..." => "Відкрити порти...",
+        "Enable SSH access (port 22)" => "Увімкнути доступ SSH (порт 22)",
+        "OpenSSH server: {0}  ·  xrdp: {1}" => "Сервер OpenSSH: {0}  ·  xrdp: {1}",
+        "Connect:" => "Підключення:",
+        "Copied" => "Скопійовано",
+        "No network address found." => "Мережеву адресу не знайдено.",
+        "Opening port 22/tcp in the firewall..." => "Відкриття порту 22/tcp у брандмауері...",
+        "Stopping the SSH server..." => "Зупинення сервера SSH...",
+        "Removing the firewall rule for port 22/tcp..." => "Видалення правила брандмауера для порту 22/tcp...",
+        "If the firewall is on, port 22/tcp is opened on Private networks, for local addresses only. Your own firewall rules are not changed." => {
+            "Якщо брандмауер увімкнено, порт 22/tcp відкривається лише в приватних мережах і лише для локальних адрес. Ваші власні правила брандмауера не змінюються."
+        }
+        "Turn off SSH access?" => "Вимкнути доступ SSH?",
+        "This stops and disables the SSH server (ssh.service and ssh.socket) and removes the port 22/tcp rule that System Properties added. Other firewall rules are not changed." => {
+            "Сервер SSH (ssh.service і ssh.socket) буде зупинено й вимкнено, а правило для порту 22/tcp, яке додали «Властивості системи», видалено. Інші правила брандмауера не змінюються."
+        }
+        "SSH is on. This network is Public, so the firewall still blocks SSH here; set it to Private in the firewall to allow it." => {
+            "SSH увімкнено. Ця мережа загальнодоступна, тому брандмауер і далі блокує тут SSH; щоб дозволити, позначте її в брандмауері як приватну."
+        }
+        "New SSH connections to this computer will be refused; you will be asked for your administrator password." => {
+            "Нові підключення SSH до цього комп'ютера буде відхилено; система запитає пароль адміністратора."
+        }
+        "Turn off" => "Вимкнути",
+        "Could not turn on SSH access.\n\n{0}" => "Не вдалося увімкнути доступ SSH.\n\n{0}",
+        "Could not turn off SSH access.\n\n{0}" => "Не вдалося вимкнути доступ SSH.\n\n{0}",
+        "SSH access is on, but the firewall rule for port 22/tcp could not be added.\n\n{0}" => {
+            "Доступ SSH увімкнено, але не вдалося додати правило брандмауера для порту 22/tcp.\n\n{0}"
+        }
+        "SSH access is off, but the firewall rule for port 22/tcp could not be removed.\n\n{0}" => {
+            "Доступ SSH вимкнено, але не вдалося видалити правило брандмауера для порту 22/tcp.\n\n{0}"
+        }
+        "SSH is on; port 22/tcp was not opened in the firewall (password window closed)." => {
+            "SSH увімкнено; порт 22/tcp у брандмауері не відкрито (вікно пароля закрито)."
+        }
+        "SSH is off; the firewall rule for port 22/tcp was kept (password window closed)." => {
+            "SSH вимкнено; правило брандмауера для порту 22/tcp залишено (вікно пароля закрито)."
+        }
+        "SSH is off; other firewall rules still allow port 22/tcp." => {
+            "SSH вимкнено; інші правила брандмауера досі дозволяють порт 22/tcp."
+        }
+        "SSH access is still being changed." => "Доступ SSH ще змінюється.",
+        "If you close System Properties now, a package installation in progress finishes, but the remaining steps (starting the server, the firewall rule) are not done." => {
+            "Якщо закрити «Властивості системи» зараз, встановлення пакунка завершиться, але решту кроків (запуск сервера, правило брандмауера) не буде виконано."
+        }
         "Port 22/tcp: Allowed (firewall on)" => "Порт 22/tcp: Дозволено (брандмауер увімк.)",
         "Port 22/tcp: Blocked (firewall on)" => "Порт 22/tcp: Заблоковано (брандмауер увімк.)",
         "Port 22/tcp: Not filtered (firewall off)" => "Порт 22/tcp: Не фільтрується (брандмауер вимк.)",
         "Port 22/tcp: Firewall status unknown" => "Порт 22/tcp: Стан брандмауера невідомий",
-        "No command found to start Sunshine." => "Не знайдено команди для запуску Sunshine.",
+        "No command found to start NFUA Remote." => "Не знайдено команди для запуску NFUA Remote.",
+        "Could not stop NFUA Remote host." => "Не вдалося зупинити хост NFUA Remote.",
 
         // ---- Main context menu / About / Shortcuts / Exit restart ----
         "Copy computer name" => "Копіювати ім'я комп'ютера",
@@ -554,40 +600,237 @@ pub fn tr(key: &'static str) -> &'static str {
             "Спершу зберігається копія /etc/hostname і /etc/hosts; система запитає ваш пароль."
         }
 
+        // ---- Units & short status fragments ----
+        "GB" => "ГБ",
+        "MB" => "МБ",
+        "KB" => "КБ",
+        "B" => "Б",
+        "never" => "ніколи",
+        "(succeeded)" => "(успішно)",
+        "(system)" => "(системний)",
+        "(user service)" => "(служба користувача)",
+        "not known" => "невідомо",
+        "unavailable" => "недоступний",
+        "space not measured yet" => "розмір ще не виміряно",
+        "Protection is off: no restore points are made." => {
+            "Захист вимкнено: точки відновлення не створюються."
+        }
+        "No restore points yet." => "Точок відновлення ще немає.",
+        "Network time is off, so neither system corrects the clock on its own." => {
+            "Мережевий час вимкнено, тому жодна система не коригує годинник самостійно."
+        }
+        "It runs the backup's system unit now." => {
+            "Це запустить системний модуль копіювання просто зараз."
+        }
+        "Enable remote SSH access?" => "Увімкнути віддалений доступ SSH?",
+        "Install the SSH server?" => "Встановити сервер SSH?",
+        "Install" => "Встановити",
+        "Installing..." => "Встановлення...",
+        "This installs OpenSSH, then enables and starts ssh.service and configures it to start at boot." => {
+            "Буде встановлено OpenSSH, після чого ssh.service буде увімкнено, запущено й налаштовано на запуск під час ввімкнення ПК."
+        }
+        "The openssh-server package is downloaded and installed, with a restore point first." => {
+            "Пакунок openssh-server буде завантажено й встановлено; перед цим створюється точка відновлення."
+        }
+        "Waiting for the administrator password..." => "Очікування пароля адміністратора...",
+        "Preparing the installation..." => "Підготовка до встановлення...",
+        "Refreshing the package lists..." => "Оновлення списків пакунків...",
+        "Downloading... {0}%" => "Завантаження... {0}%",
+        "Installing... {0}%" => "Встановлення... {0}%",
+        "Starting the SSH server..." => "Запуск сервера SSH...",
+        "Could not install the SSH server.\n\n{0}" => "Не вдалося встановити сервер SSH.\n\n{0}",
+        "Wait" => "Зачекати",
+        "Close anyway" => "Усе одно закрити",
+        "Enable SSH" => "Увімкнути SSH",
+        "This enables and starts ssh.service (OpenSSH) and configures it to start at boot." => {
+            "Це увімкне та запустить ssh.service (OpenSSH) і налаштує його запуск під час ввімкнення ПК."
+        }
+        "Remote users will be able to sign in over port 22/tcp whenever the firewall or network permits it." => {
+            "Віддалені користувачі зможуть підключатися до порту 22/tcp, якщо це дозволяє брандмауер або мережа."
+        }
+        "Make sure local accounts use strong passwords or SSH keys; you will be asked for your administrator password." => {
+            "Переконайтеся, що облікові записи мають надійні паролі або ключі SSH; система запитає пароль адміністратора."
+        }
+        "New User Variable" => "Нова змінна користувача",
+        "New System Variable" => "Нова системна змінна",
+        "Edit User Variable" => "Зміна змінної користувача",
+        "Edit System Variable" => "Зміна системної змінної",
+        "If it is wrong, the next sign-in may show no windows at all or lose your files' places." => {
+            "Якщо значення хибне, наступний вхід може не відкрити жодного вікна або втратити ваші теки."
+        }
+        "Wrong code there can stop programs, sudo and the sign-in from starting, and it runs with the rights of every account that signs in." => {
+            "Помилковий код може заблокувати запуск програм, sudo і вхід у систему та виконується з правами кожного користувача."
+        }
+        "Without /usr/bin and /bin the sign-in, sudo and most commands are not found; a folder in front of the system's own (or a relative one) runs its programs instead of the real commands, also for root sign-ins." => {
+            "Без /usr/bin і /bin не працюватимуть вхід, sudo та більшість команд; зайва або відносна тека попереду може підмінити системні утиліти, зокрема для root."
+        }
+
+        // ---- Parameterized UI templates ----
+        "Compressed swap in RAM ({0})" => "Стиснена підкачка в ОЗП ({0})",
+        "{0} on the system drive" => "{0} на системному диску",
+        "{0} (yours)" => "{0} (ваш)",
+        "Managed by {0}" => "Керується: {0}",
+        "Set by {0}" => "Задано: {0}",
+        "From the package file {0}: set a system variable of the same name to override it" => {
+            "З файлу пакета {0}: створіть однойменну системну змінну, щоб перевизначити її"
+        }
+        "{0} MB (priority {1})" => "{0} МБ (пріоритет {1})",
+        "Restore points do not answer: {0}" => "Точки відновлення не відповідають: {0}",
+        "1 restore point, using {0}" => "1 точка відновлення, використано {0}",
+        "{0} restore points, using {1}" => "{0} точок відновлення, використано {1}",
+        "; newest: {0} {1}" => "; найновіша: {0} {1}",
+        "A restore to {0} runs at the next start." => {
+            "Відновлення до {0} запуститься при наступному старті."
+        }
+        "{0} (it reads the boot menu, which only root may read, and changes it)." => {
+            "{0} (він читає та змінює меню завантаження, доступне лише root)."
+        }
+        "{0} is set by the sign-in itself (LightDM, systemd, your account)." => {
+            "{0} задається самим входом у систему (LightDM, systemd, ваш обліковий запис)."
+        }
+        "{0} makes programs load or run extra code first (a library, module, plugin or start-up script)." => {
+            "{0} змушує програми спершу завантажувати або виконувати додатковий код (бібліотеку, модуль, плагін чи скрипт)."
+        }
+        "{0} decides where every command is found." => {
+            "{0} визначає, де система шукає всі команди."
+        }
+        "Restart required to apply the new computer name ({0})." => {
+            "Потрібне перезавантаження, щоб застосувати нове ім'я комп'ютера ({0})."
+        }
+        "Remove the old name {0} from /etc/hosts" => {
+            "Прибрати старе ім'я {0} із /etc/hosts"
+        }
+        "Not readable: {0}" => "Не вдається прочитати: {0}",
+        "Last run: {0}{1}.  Next run: {2}." => "Останній запуск: {0}{1}.  Наступний: {2}.",
+        "No backups are listed. Add your backup timers to {0}." => {
+            "Резервних копій не додано. Додайте таймери копіювання до {0}."
+        }
+        "Status: {0}{1}" => "Стан: {0}{1}",
+        "OpenSSH server: {0}\nxrdp: {1}\n{2}" => "Сервер OpenSSH: {0}\nxrdp: {1}\n{2}",
+        "/etc/hosts was not changed.\n\n{0}" => "/etc/hosts не змінено.\n\n{0}",
+        "What: {0}\n\nWhere: {1}\n\nRestore: {2}\n\nSchedule: user timer {3} ({4}). Size: {5}\n\nTo turn it on or off, use the Task Scheduler." => {
+            "Що: {0}\n\nКуди: {1}\n\nВідновлення: {2}\n\nРозклад: користувацький таймер {3} ({4}). Розмір: {5}\n\nЩоб увімкнути або вимкнути його, відкрийте Планувальник завдань."
+        }
+        "What: {0}\n\nWhere: {1}\n\nRestore: {2}\n\nSchedule: system timer {3} ({4}). Size: {5}\n\nTo turn it on or off, use the Task Scheduler." => {
+            "Що: {0}\n\nКуди: {1}\n\nВідновлення: {2}\n\nРозклад: системний таймер {3} ({4}). Розмір: {5}\n\nЩоб увімкнути або вимкнути його, відкрийте Планувальник завдань."
+        }
+        "Run the backup \"{0}\" now?" => "Запустити резервне копіювання «{0}» зараз?",
+        "It runs as the system unit {0}; you are asked for your password." => {
+            "Запуск відбувається як системний модуль {0}; система запитає пароль."
+        }
+        "The backup did not start.\n\n{0}" => "Резервне копіювання не запустилося.\n\n{0}",
+        "Could not change NFUA Remote startup setting.\n\n{0}" => {
+            "Не вдалося змінити автозапуск NFUA Remote.\n\n{0}"
+        }
+        "Could not toggle NFUA Remote host.\n\n{0}" => "Не вдалося перемкнути стан хоста NFUA Remote.\n\n{0}",
+        "Could not change the SSH server.\n\n{0}" => "Не вдалося змінити стан сервера SSH.\n\n{0}",
+        "The computer description was not changed.\n\n{0}" => {
+            "Опис комп'ютера не змінено.\n\n{0}"
+        }
+        "Type {0} to confirm:" => "Введіть {0} для підтвердження:",
+        "{0} already exists: use Edit." => "{0} уже існує: скористайтеся «Змінити».",
+        "{0}   (system + sign-in: 1 folder)" => "{0}   (система + вхід: 1 тека)",
+        "{0}   (system + sign-in: {1} folders)" => "{0}   (система + вхід: {1} тек)",
+        "Missing: {0}. Without them the sign-in, sudo and most commands are not found." => {
+            "Бракує: {0}. Без них не працюватимуть вхід, sudo та більшість команд."
+        }
+        "At the next sign-in your own files ({0}) also reach programs started from the desktop, not only services." => {
+            "Під час наступного входу ваші файли ({0}) також діятимуть для програм робочого столу, а не лише для служб."
+        }
+        "User variables for {0}" => "Змінні користувача для {0}",
+        "Changing {0} can break the next sign-in" => "Зміна {0} може зламати наступний вхід",
+        "Where: {0}" => "Де: {0}",
+        "Variables: {0}" => "Змінні: {0}",
+        "The system variables were not changed.\n\n{0}" => "Системні змінні не змінено.\n\n{0}",
+        "Your user variables were not saved:\n\n{0}" => "Ваші змінні користувача не збережено:\n\n{0}",
+        "(current: {0})" => "(поточна: {0})",
+        "In the boot menu now: {0}." => "Зараз у меню завантаження: {0}.",
+        "The clock mode could not be read (timedated): {0}" => {
+            "Не вдалося прочитати режим годинника (timedated): {0}"
+        }
+        "Now: local time ({0})." => "Зараз: місцевий час ({0}).",
+        "On this PC the list still shows for {0} seconds: the boot loader always shows it when the time is 0 and another system is found." => {
+            "На цьому ПК список усе одно показується {0} с: завантажувач завжди відкриває меню, коли час 0 і знайдено іншу систему."
+        }
+        "Saved {0}.\n\nIn the other OS: open it (double-click, Yes), then restart. From then on it keeps the hardware clock in UTC, as Linux does." => {
+            "Збережено {0}.\n\nВ іншій ОС: відкрийте файл (подвійний клік, «Так»), а потім перезавантажтеся. Відтоді вона триматиме апаратний годинник у UTC, як Linux."
+        }
+        "{0} on {1}" => "{0} на {1}",
+        "os-prober found:\n\n{0}" => "os-prober знайшов:\n\n{0}",
+        "The clock mode was not changed: {0}" => "Режим годинника не змінено: {0}",
+        "The boot menu was not changed: {0}" => "Меню завантаження не змінено: {0}",
+        "Selected drive:   {0}" => "Вибраний диск:   {0}",
+        "Total paging file size for all drives:   {0}" => {
+            "Загальний обсяг файлу довантаження:   {0}"
+        }
+        "Current boot:   {0}" => "Поточне завантаження:   {0}",
+        "{0} (pending reboot)" => "{0} (потрібне перезавантаження)",
+        "Next boot:      {0}" => "Наступне завантаження: {0}",
+        "{0} entries ({1} mitigated, {2} vulnerable, {3} not affected)" => {
+            "{0} записів ({1} пом'якшено, {2} вразливі, {3} не стосується)"
+        }
+        "Full computer name:  {0}" => "Повне ім'я комп'ютера:  {0}",
+        "NetBIOS computer name: {0}" => "NetBIOS-ім'я комп'ютера: {0}",
+        "The computer name is longer than 15 characters. Older computers and folder sharing (Samba's NetBIOS name) will see it shortened to \"{0}\". Do you want to continue?" => {
+            "Ім'я комп'ютера довше за 15 символів. Старіші системи та спільні теки (NetBIOS-ім'я Samba) бачитимуть його скороченим до «{0}». Продовжити?"
+        }
+        "Rename this computer to {0}?" => "Перейменувати цей комп'ютер на {0}?",
+        "The new name takes effect when you restart the PC. Things that know this PC as {0}:" => {
+            "Нове ім'я почне діяти після перезавантаження. Для вузлів, які знали цей ПК як {0}:"
+        }
+        "Other computers: drive mappings and ssh known_hosts entries for {0} stop matching." => {
+            "Інші комп'ютери: підключені диски та записи ssh known_hosts для {0} перестануть збігатися."
+        }
+        "Devices and services on your network that use {0}.local." => {
+            "Пристрої та служби в мережі, що використовують {0}.local."
+        }
+        "The computer was not renamed.\n\n{0}" => "Комп'ютер не перейменовано.\n\n{0}",
+        "The package manager stopped with exit code {0}." => "Менеджер пакунків завершився з кодом {0}.",
+        "Could not undo: {0}" => "Не вдалося скасувати: {0}",
+        "Already done: {0}" => "Уже виконано: {0}",
+
         _ => key,
     }
 }
 
 pub fn tr_dyn<'a>(s: &'a str) -> Cow<'a, str> {
+    if is_en() {
+        return Cow::Borrowed(s);
+    }
     let cat = nfua_common_rs::i18n::tr_dyn(s);
     if cat.as_ref() != s {
         return cat;
     }
-    if !is_uk() {
-        return Cow::Borrowed(s);
-    }
-    let tr_s = tr_exact_uk(s);
-    if tr_s != s {
-        return Cow::Borrowed(tr_s);
+    if is_uk() {
+        let tr_s = tr_exact_uk(s);
+        if tr_s != s {
+            return Cow::Borrowed(tr_s);
+        }
     }
     if let Some(rest) = s.strip_prefix("Compressed swap in RAM (").and_then(|x| x.strip_suffix(')')) {
-        return Cow::Owned(format!("Стиснена підкачка в ОЗП ({rest})"));
+        return Cow::Owned(tr("Compressed swap in RAM ({0})").replace("{0}", rest));
     }
     if let Some(rest) = s.strip_suffix(" on the system drive") {
-        return Cow::Owned(format!("{rest} на системному диску"));
+        return Cow::Owned(tr("{0} on the system drive").replace("{0}", rest));
     }
     if let Some(rest) = s.strip_suffix(" (yours)") {
-        return Cow::Owned(format!("{rest} (ваш)"));
+        return Cow::Owned(tr("{0} (yours)").replace("{0}", rest));
+    }
+    if let Some(code) = s.strip_prefix("The package manager stopped with exit code ").and_then(|x| x.strip_suffix('.')) {
+        return Cow::Owned(tr("The package manager stopped with exit code {0}.").replace("{0}", code));
     }
     if let Some(rest) = s.strip_prefix("Managed by ") {
-        return Cow::Owned(format!("Керується: {rest}"));
+        return Cow::Owned(tr("Managed by {0}").replace("{0}", rest));
     }
     if let Some(rest) = s.strip_prefix("Set by ") {
-        return Cow::Owned(format!("Задано: {rest}"));
+        return Cow::Owned(tr("Set by {0}").replace("{0}", rest));
     }
     if let Some(rest) = s.strip_prefix("From the package file ") {
         if let Some((p, _)) = rest.split_once(": set a system variable of the same name to override it") {
-            return Cow::Owned(format!("З файлу пакета {p}: створіть однойменну системну змінну, щоб перевизначити її"));
+            return Cow::Owned(
+                tr("From the package file {0}: set a system variable of the same name to override it")
+                    .replace("{0}", p),
+            );
         }
     }
     Cow::Borrowed(s)
@@ -595,6 +838,37 @@ pub fn tr_dyn<'a>(s: &'a str) -> Cow<'a, str> {
 
 fn tr_exact_uk(s: &str) -> &str {
     match s {
+        "The password window was closed, so SSH access was not turned on. Nothing was left changed." => {
+            "Вікно пароля закрито, тому доступ SSH не увімкнено. Нічого не залишилося зміненим."
+        }
+        "SSH access could not be turned on, and the steps already done could not all be undone. Check the SSH server in Services." => {
+            "Не вдалося увімкнути доступ SSH, і не всі вже виконані кроки вдалося скасувати. Перевірте сервер SSH у «Службах»."
+        }
+        "The password window was closed part-way: SSH access is only partly off. Click the checkbox again to finish." => {
+            "Вікно пароля закрито на півдорозі: доступ SSH вимкнено лише частково. Клацніть прапорець ще раз, щоб завершити."
+        }
+        "The SSH server is not running after the start." => "Після запуску сервер SSH не працює.",
+        "The service did not start." => "Служба не запустилася.",
+        "The service did not stop." => "Служба не зупинилася.",
+        "The service did not finish starting in time." => "Служба не встигла запуститися вчасно.",
+        "The service did not finish stopping in time." => "Служба не встигла зупинитися вчасно.",
+        "The change was saved, but systemd did not reload its settings." => {
+            "Зміну збережено, але systemd не перечитав свої налаштування."
+        }
+        "The system did not answer in time." => "Система не відповіла вчасно.",
+        "The package helper stopped answering." => "Помічник пакунків перестав відповідати.",
+        "The package helper gave an unreadable answer." => "Помічник пакунків дав незрозумілу відповідь.",
+        "The installation was cancelled." => "Встановлення скасовано.",
+        "The package manager failed." => "Помилка менеджера пакунків.",
+        "The system bus connection closed." => "З'єднання із системною шиною закрито.",
+        "Turning on SSH access requires confirmation." => "Щоб увімкнути доступ SSH, потрібне підтвердження.",
+        "Turning off SSH access requires confirmation." => "Щоб вимкнути доступ SSH, потрібне підтвердження.",
+        "The package was installed, but systemd does not know ssh.service yet. Reopen System Properties." => {
+            "Пакунок встановлено, але systemd ще не бачить ssh.service. Відкрийте «Властивості системи» ще раз."
+        }
+        "The package helper (nfua-helperd) is not installed, so packages cannot be installed from here." => {
+            "Помічник пакунків (nfua-helperd) не встановлено, тому встановлювати пакунки звідси неможливо."
+        }
         "The System Properties helper is not installed: run nfua-sysprop's installer." => {
             "Помічник властивостей системи не встановлено: запустіть інсталятор nfua-sysprop."
         }
@@ -641,12 +915,7 @@ fn tr_exact_uk(s: &str) -> &str {
 
 fn tr_if_known_key(s: &str) -> &str {
     match s {
-        "Install OpenSSH..." => tr("Install OpenSSH..."),
-        "Stop SSH" => tr("Stop SSH"),
-        "Start SSH" => tr("Start SSH"),
-        "Open SSH Port (22)" => tr("Open SSH Port (22)"),
-        "Close SSH Port (22)" => tr("Close SSH Port (22)"),
-        "Open Ports..." => tr("Open Ports..."),
+        "Installing..." => tr("Installing..."),
         "Port 22/tcp: Allowed (firewall on)" => tr("Port 22/tcp: Allowed (firewall on)"),
         "Port 22/tcp: Blocked (firewall on)" => tr("Port 22/tcp: Blocked (firewall on)"),
         "Port 22/tcp: Not filtered (firewall off)" => tr("Port 22/tcp: Not filtered (firewall off)"),
@@ -660,57 +929,109 @@ fn tr_if_known_key(s: &str) -> &str {
     }
 }
 
+/// The detail lines under an SSH access error: the steps it could not undo or had already done
+/// read in the user's language; tool output (apt, systemd) stays as it came.
+pub fn ssh_detail_tr(detail: &str) -> String {
+    if is_en() {
+        return detail.to_string();
+    }
+    detail
+        .lines()
+        .map(|l| {
+            if let Some(rest) = l.strip_prefix("Could not undo: ") {
+                tr("Could not undo: {0}").replace("{0}", rest)
+            } else if let Some(rest) = l.strip_prefix("Already done: ") {
+                tr("Already done: {0}").replace("{0}", rest)
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Status-line text for an "Enable / disable SSH access" step.
+pub fn ssh_access_status(stage: &crate::remote_ssh::AccessStage) -> String {
+    let (key, pct) = stage.text();
+    let t = match key {
+        "Waiting for the administrator password..." => tr("Waiting for the administrator password..."),
+        "Preparing the installation..." => tr("Preparing the installation..."),
+        "Refreshing the package lists..." => tr("Refreshing the package lists..."),
+        "Downloading... {0}%" => tr("Downloading... {0}%"),
+        "Installing... {0}%" => tr("Installing... {0}%"),
+        "Starting the SSH server..." => tr("Starting the SSH server..."),
+        "Opening port 22/tcp in the firewall..." => tr("Opening port 22/tcp in the firewall..."),
+        "Stopping the SSH server..." => tr("Stopping the SSH server..."),
+        "Removing the firewall rule for port 22/tcp..." => tr("Removing the firewall rule for port 22/tcp..."),
+        other => other,
+    };
+    match pct {
+        Some(p) => t.replace("{0}", &p.to_string()),
+        None => t.to_string(),
+    }
+}
+
 pub fn format_size(bytes: u64) -> String {
     let raw = crate::sysinfo::format_size(bytes);
-    if !is_uk() {
+    if is_en() {
         return raw;
     }
     if let Some(n) = raw.strip_suffix(" GB") {
-        format!("{n} ГБ")
+        format!("{n} {}", tr("GB"))
     } else if let Some(n) = raw.strip_suffix(" MB") {
-        format!("{n} МБ")
+        format!("{n} {}", tr("MB"))
     } else if let Some(n) = raw.strip_suffix(" KB") {
-        format!("{n} КБ")
+        format!("{n} {}", tr("KB"))
     } else if let Some(n) = raw.strip_suffix(" B") {
-        format!("{n} Б")
+        format!("{n} {}", tr("B"))
     } else {
         raw
     }
 }
 
 pub fn mb_unit() -> &'static str {
-    if is_uk() { "МБ" } else { "MB" }
+    tr("MB")
 }
 
 pub fn unit_priority(mb: u64, priority: i32) -> String {
-    if is_uk() {
-        format!("{mb} МБ (пріоритет {priority})")
-    } else {
+    if is_en() {
         format!("{mb} (priority {priority})")
+    } else {
+        tr("{0} MB (priority {1})")
+            .replace("{0}", &mb.to_string())
+            .replace("{1}", &priority.to_string())
     }
 }
 
 pub fn restore_detail_tr(st: &serde_json::Value) -> String {
-    if !is_uk() {
+    if is_en() {
         return crate::sysinfo::restore_detail(st);
     }
     if let Some(err) = st.get("error").and_then(serde_json::Value::as_str) {
-        return format!("Точки відновлення не відповідають: {err}");
+        return tr("Restore points do not answer: {0}").replace("{0}", err);
     }
     let prot = st.get("protection").and_then(serde_json::Value::as_bool).unwrap_or(false);
     let n = st.get("points").and_then(serde_json::Value::as_u64).unwrap_or(0);
     let mut text = if !prot && n == 0 {
-        "Захист вимкнено: точки відновлення не створюються.".to_string()
+        tr("Protection is off: no restore points are made.").to_string()
     } else if n == 0 {
-        "Точок відновлення ще немає.".to_string()
+        tr("No restore points yet.").to_string()
     } else {
         let used = st
             .get("used_bytes")
             .and_then(serde_json::Value::as_u64)
             .map(format_size)
-            .unwrap_or_else(|| "розмір ще не виміряно".into());
-        let noun = uk_plural(n as usize, "точка відновлення", "точки відновлення", "точок відновлення");
-        let mut s = format!("{n} {noun}, використано {used}");
+            .unwrap_or_else(|| tr("space not measured yet").into());
+        let mut s = if is_uk() {
+            let noun = uk_plural(n as usize, "точка відновлення", "точки відновлення", "точок відновлення");
+            format!("{n} {noun}, використано {used}")
+        } else if n == 1 {
+            tr("1 restore point, using {0}").replace("{0}", &used)
+        } else {
+            tr("{0} restore points, using {1}")
+                .replace("{0}", &n.to_string())
+                .replace("{1}", &used)
+        };
         if let Some(new) = st.get("newest").and_then(serde_json::Value::as_object) {
             let when = new
                 .get("time")
@@ -719,7 +1040,7 @@ pub fn restore_detail_tr(st: &serde_json::Value) -> String {
                 .or_else(|| new.get("created").and_then(serde_json::Value::as_str).map(String::from))
                 .unwrap_or_default();
             let desc = new.get("description").and_then(serde_json::Value::as_str).unwrap_or("");
-            s.push_str(&format!("; найновіша: {when} {desc}"));
+            s.push_str(&tr("; newest: {0} {1}").replace("{0}", &when).replace("{1}", desc));
         }
         format!("{}.", s.trim_end())
     };
@@ -728,7 +1049,8 @@ pub fn restore_detail_tr(st: &serde_json::Value) -> String {
         .and_then(|p| p.get("id"))
         .and_then(serde_json::Value::as_str)
     {
-        text.push_str(&format!("\nВідновлення до {id} запуститься при наступному старті."));
+        text.push('\n');
+        text.push_str(&tr("A restore to {0} runs at the next start.").replace("{0}", id));
     }
     if !crate::sysinfo::restore_helper_ok(st) {
         text.push('\n');
@@ -738,7 +1060,7 @@ pub fn restore_detail_tr(st: &serde_json::Value) -> String {
 }
 
 pub fn source_list_tr(from: &str) -> String {
-    if !is_uk() {
+    if is_en() {
         return from.to_string();
     }
     from.split("; ")
@@ -748,7 +1070,7 @@ pub fn source_list_tr(from: &str) -> String {
 }
 
 pub fn helper_reason_tr(raw: &str) -> String {
-    if !is_uk() {
+    if is_en() {
         return raw.to_string();
     }
     let clean = raw
@@ -757,26 +1079,145 @@ pub fn helper_reason_tr(raw: &str) -> String {
         .unwrap_or(raw);
     let head = tr_dyn(clean);
     let head_t = head.trim_end().trim_end_matches('.');
-    format!("{head_t} (він читає та змінює меню завантаження, доступне лише root).")
+    tr("{0} (it reads the boot menu, which only root may read, and changes it).")
+        .replace("{0}", head_t)
 }
 
 pub fn risk_words_tr(kind: crate::rules::RiskKind, name: &str) -> (String, &'static str) {
-    if !is_uk() {
-        let (a, b) = kind.words(name);
-        return (a, b);
+    if is_en() {
+        return kind.words(name);
     }
     match kind {
         crate::rules::RiskKind::Session => (
-            format!("{name} задається самим входом у систему (LightDM, systemd, ваш обліковий запис)."),
-            "Якщо значення хибне, наступний вхід може не відкрити жодного вікна або втратити ваші теки.",
+            tr("{0} is set by the sign-in itself (LightDM, systemd, your account).")
+                .replace("{0}", name),
+            tr("If it is wrong, the next sign-in may show no windows at all or lose your files' places."),
         ),
         crate::rules::RiskKind::Loader => (
-            format!("{name} змушує програми спершу завантажувати або виконувати додатковий код (бібліотеку, модуль, плагін чи скрипт)."),
-            "Помилковий код може заблокувати запуск програм, sudo і вхід у систему та виконується з правами кожного користувача.",
+            tr("{0} makes programs load or run extra code first (a library, module, plugin or start-up script).")
+                .replace("{0}", name),
+            tr("Wrong code there can stop programs, sudo and the sign-in from starting, and it runs with the rights of every account that signs in."),
         ),
         crate::rules::RiskKind::Path => (
-            format!("{name} визначає, де система шукає всі команди."),
-            "Без /usr/bin і /bin не працюватимуть вхід, sudo та більшість команд; зайва або відносна тека попереду може підмінити системні утиліти, зокрема для root.",
+            tr("{0} decides where every command is found.").replace("{0}", name),
+            tr("Without /usr/bin and /bin the sign-in, sudo and most commands are not found; a folder in front of the system's own (or a relative one) runs its programs instead of the real commands, also for root sign-ins."),
         ),
+    }
+}
+
+#[cfg(test)]
+pub(crate) static TEST_LOCALE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Reset(String);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            let _ = nfua_common_rs::i18n::set_active_locale(&self.0);
+        }
+    }
+
+    /// `"…"` source literals with their escapes resolved.
+    fn unescape(lit: &str) -> String {
+        let mut out = String::new();
+        let mut it = lit.chars();
+        while let Some(c) = it.next() {
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            match it.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some(o) => out.push(o),
+                None => {}
+            }
+        }
+        out
+    }
+
+    /// The text of a string literal that starts at `rest` (up to its closing quote).
+    fn literal(rest: &str) -> Option<&str> {
+        let mut esc = false;
+        for (i, c) in rest.char_indices() {
+            match c {
+                '\\' if !esc => esc = true,
+                '"' if !esc => return Some(&rest[..i]),
+                _ => esc = false,
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn ukrainian_texts_have_no_russian_letters() {
+        let src = include_str!("i18n.rs");
+        let bad: Vec<&str> = src.lines().filter(|l| l.chars().any(|c| "ыэёъЫЭЁЪ".contains(c))).filter(|l| !l.contains("ыэёъЫЭЁЪ")).collect();
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// Every literal passed to `tr` or `tr_dyn` in this crate reads in Ukrainian, from the shared
+    /// catalog or the table here.
+    #[test]
+    fn every_tr_literal_has_ukrainian() {
+        let _guard = TEST_LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = Reset(nfua_common_rs::i18n::active_locale());
+        nfua_common_rs::i18n::set_active_locale("uk").unwrap();
+        // Names that stay as they are in every language.
+        let keep = ["NFUA OS"];
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+        let mut missing = Vec::new();
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let text = std::fs::read_to_string(e.path()).unwrap();
+            for call in ["tr(\"", "tr_dyn(\""] {
+                let mut rest = text.as_str();
+                while let Some(i) = rest.find(call) {
+                    let prev = rest[..i].chars().last();
+                    rest = &rest[i + call.len()..];
+                    if prev.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                        continue;
+                    }
+                    let Some(lit) = literal(rest) else { break };
+                    let en = unescape(lit);
+                    if keep.contains(&en.as_str()) {
+                        continue;
+                    }
+                    let leaked: &'static str = Box::leak(en.clone().into_boxed_str());
+                    if tr(leaked) == leaked && tr_dyn(leaked) == leaked {
+                        missing.push(format!("{}: {en}", e.file_name().to_string_lossy()));
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "untranslated: {missing:#?}");
+    }
+
+    #[test]
+    fn ssh_job_messages_read_in_ukrainian() {
+        let _guard = TEST_LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = Reset(nfua_common_rs::i18n::active_locale());
+        nfua_common_rs::i18n::set_active_locale("uk").unwrap();
+        for m in [
+            crate::ssh_install::HELPER_SILENT,
+            "The package helper gave an unreadable answer.",
+            "The installation was cancelled.",
+            "The package manager failed.",
+            "The system bus connection closed.",
+            crate::remote_ssh::ENABLE_INTERRUPTED,
+            crate::remote_ssh::DISABLE_INTERRUPTED,
+            crate::remote_ssh::UNDO_FAILED,
+            crate::remote_ssh::NOT_SERVING,
+        ] {
+            assert_ne!(tr_dyn(m), m, "{m}");
+        }
+        assert_eq!(tr_dyn("The package manager stopped with exit code 100."), "Менеджер пакунків завершився з кодом 100.");
+        assert_eq!(
+            ssh_detail_tr("Could not undo: stop ssh.service: denied\nE: apt said no\nAlready done: enable ssh.service"),
+            "Не вдалося скасувати: stop ssh.service: denied\nE: apt said no\nУже виконано: enable ssh.service"
+        );
+        nfua_common_rs::i18n::set_active_locale("en").unwrap();
+        assert_eq!(ssh_detail_tr("Could not undo: x"), "Could not undo: x");
     }
 }

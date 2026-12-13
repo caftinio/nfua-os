@@ -1102,6 +1102,7 @@ fn run_gui(opts: LaunchOpts) -> i32 {
                 Event::FocusOut(fo) => {
                     if let Some(idx) = state.notes.iter().position(|n| n.win == fo.event) {
                         state.notes[idx].focused = false;
+                        state.notes[idx].clear_pressed_strip();
                         if state.notes[idx].dirty
                             && state.notes[idx].flush(
                                 &state.conn,
@@ -1142,8 +1143,15 @@ fn run_gui(opts: LaunchOpts) -> i32 {
                 }
                 Event::ButtonRelease(br) => {
                     if let Some(idx) = state.notes.iter().position(|n| n.win == br.event) {
-                        state.notes[idx].on_button_release();
-                        dirty_notes.push(state.notes[idx].win);
+                        let (need, act) = state.notes[idx].on_button_release(
+                            br.event_x as i32,
+                            br.event_y as i32,
+                            br.detail,
+                        );
+                        if need {
+                            dirty_notes.push(state.notes[idx].win);
+                        }
+                        handle_note_action(&mut state, idx, act);
                     } else if let Some(ref mut lw) = state.list_win {
                         if lw.win == br.event && lw.on_button_release() {
                             dirty_list = true;
@@ -1239,9 +1247,7 @@ fn run_gui(opts: LaunchOpts) -> i32 {
                 Event::MappingNotify(m) if m.request != Mapping::POINTER => {
                     state.reload_keymaps();
                 }
-                Event::Unknown(ref raw)
-                    if xkb_event.is_some_and(|code| nfua_common_rs::xkb::is_xkb_keymap_change(raw, code)) =>
-                {
+                ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
                     state.reload_keymaps();
                 }
                 _ => {}

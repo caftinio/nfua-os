@@ -1,7 +1,7 @@
 //! Spring-mass window motion: snap, maximize, restore and keyboard tiling glide instead of jumping.
 //!
 //! Every animated value is a damped harmonic oscillator `a = -k (x - target) - c v`, stepped with its
-//! exact closed-form solution, so any frame time (a 360 Hz tick or a 250 ms stall) gives the same curve
+//! exact closed-form solution, so any frame time (a 4000 Hz tick or a 250 ms stall) gives the same curve
 //! and nothing can ever blow up. A window is one [`RectSpring`] (x, y, w, h) plus an optional appear
 //! spring (scale and fade of the open pop-in, only drawn for windows the WM already composites).
 //!
@@ -10,10 +10,16 @@
 //! active set. With nothing active [`PhysicsWorld::next_frame`] is `None` and the main loop sleeps in
 //! `poll(2)` without a timer, exactly as without physics. With the setting `off` nothing is ever added.
 //!
+//! Every body is paced by the refresh period of the output it is shown on (a window on a 60 Hz
+//! monitor glides at 60 Hz while one on a 1024 Hz monitor glides at 1024 Hz); bodies with the same
+//! period share one cadence, so mixed outputs never add wake-ups per window.
+//!
 //! Stepping allocates nothing: bodies live in one vector that keeps its capacity, settled windows are
 //! reported through a caller-owned buffer.
 
 use crate::geom::Rect;
+use crate::wm::MOVE_PACE_MIN;
+use nfua_common_rs::display_hz;
 use std::time::{Duration, Instant};
 
 /// The `window_physics` setting.
@@ -91,8 +97,11 @@ pub const MAX_SPEED: f64 = 12_000.0;
 /// Longest time one step covers. The solution is exact for any step; this only keeps a window that
 /// was frozen for seconds (a stopped process) from finishing the motion on a stale clock.
 pub const MAX_STEP: Duration = Duration::from_millis(250);
-/// Frame pace while something moves (160 Hz).
+/// Frame pace while something moves (160 Hz) until a display period is set.
 pub const FRAME: Duration = Duration::from_micros(6_250);
+/// Slowest frame pace: displays slower than 60 Hz still step the motion at 60 Hz (keeps the curve
+/// smooth on 24/30 Hz TVs).
+pub const SLOWEST_FRAME: Duration = Duration::from_nanos(16_666_667);
 /// Hard safety ceiling on a single animated motion so a misbehaving target/bound pair can never spin forever.
 pub const MAX_GLIDE_DURATION: Duration = Duration::from_secs(4);
 
@@ -277,6 +286,12 @@ pub struct Body {
     pub bounds: Option<Rect>,
     /// When this motion started, used to enforce [`MAX_GLIDE_DURATION`].
     pub started_at: Instant,
+    /// Frame pace of this body (the period of the output it is on); `None` = the world's pace.
+    pub frame: Option<Duration>,
+    /// Cadence grid: when this body's previous frame was due (late wake-ups never add up).
+    pub grid: Instant,
+    /// The instant the body's state is exact for (the time of its last step).
+    pub sim: Instant,
 }
 
 impl Body {
@@ -343,15 +358,22 @@ impl Appearance {
     }
 }
 
+/// A frame period usable for pacing: within the display sanity bounds, at most [`SLOWEST_FRAME`]
+/// and never faster than [`MOVE_PACE_MIN`] (one `ConfigureWindow` per 125 us at most).
+fn usable_frame(period: Duration) -> Option<Duration> {
+    let ns = u64::try_from(period.as_nanos()).unwrap_or(u64::MAX);
+    display_hz::sane_period_ns(ns).then(|| period.clamp(MOVE_PACE_MIN, SLOWEST_FRAME))
+}
+
 /// All windows in motion.
 #[derive(Debug, Clone, Default)]
 pub struct PhysicsWorld {
     mode: PhysicsMode,
     bodies: Vec<Body>,
-    /// When the bodies were last stepped.
-    last: Option<Instant>,
-    /// Frame pace while active.
+    /// Frame pace of bodies without their own (the fastest output).
     frame: Option<Duration>,
+    /// Bodies moved by the last [`Self::step`] and still in motion (reused, never shrinks).
+    stepped: Vec<u32>,
 }
 
 impl PhysicsWorld {
@@ -370,7 +392,7 @@ impl PhysicsWorld {
         if mode == PhysicsMode::Off {
             ended.extend(self.bodies.iter().map(|b| b.id));
             self.bodies.clear();
-            self.last = None;
+            self.stepped.clear();
         }
     }
 
@@ -403,27 +425,63 @@ impl PhysicsWorld {
         self.bodies.iter_mut().find(|b| b.id == id)
     }
 
-    /// Frame pace (160 Hz unless set).
+    /// Default frame pace (160 Hz unless set).
     pub fn frame(&self) -> Duration {
         self.frame.unwrap_or(FRAME)
     }
 
-    /// Pace the frames to a display refresh rate (clamped to 60..=360 Hz).
+    fn frame_of(&self, b: &Body) -> Duration {
+        b.frame.unwrap_or_else(|| self.frame())
+    }
+
+    /// Pace the frames to a display refresh period. Slower than 60 Hz still steps at 60 Hz, faster than
+    /// 8000 Hz at 8000 Hz (corrupt periods outside the display sanity bounds fall back to [`FRAME`]).
+    pub fn set_frame_period(&mut self, period: Duration) {
+        self.frame = usable_frame(period);
+    }
+
+    /// Hz convenience (tests, settings): the exact rounded period of `hz`.
     pub fn set_refresh_hz(&mut self, hz: f64) {
-        self.frame = (hz.is_finite() && hz > 0.0).then(|| Duration::from_secs_f64(1.0 / hz.clamp(60.0, 360.0)));
+        match display_hz::period_from_hz(hz) {
+            Some(p) => self.set_frame_period(p),
+            None => self.frame = None,
+        }
+    }
+
+    /// Pace body `id` by `period` (the output it is shown on). A body joins the cadence of another
+    /// with the same pace, so windows on one output share every wake-up.
+    pub fn set_body_period(&mut self, id: u32, period: Duration) {
+        let want = usable_frame(period);
+        let Some(i) = self.bodies.iter().position(|b| b.id == id) else { return };
+        if self.bodies[i].frame == want {
+            return;
+        }
+        let effective = want.unwrap_or_else(|| self.frame());
+        let peer = self
+            .bodies
+            .iter()
+            .find(|o| o.id != id && self.frame_of(o) == effective)
+            .map(|o| o.grid);
+        let b = &mut self.bodies[i];
+        b.frame = want;
+        if let Some(grid) = peer {
+            b.grid = grid;
+        }
+    }
+
+    /// Shortest frame pace among the bodies in motion; `None` while nothing moves.
+    pub fn min_frame(&self) -> Option<Duration> {
+        self.bodies.iter().map(|b| self.frame_of(b)).min()
     }
 
     /// When the next frame is due; `None` while nothing moves (no timer at all).
     pub fn next_frame(&self) -> Option<Instant> {
-        if self.bodies.is_empty() {
-            return None;
-        }
-        Some(self.last.map_or_else(Instant::now, |t| t + self.frame()))
+        self.bodies.iter().map(|b| b.grid + self.frame_of(b)).min()
     }
 
-    /// Milliseconds (rounded up) until the next frame; `None` while nothing moves.
-    pub fn next_frame_ms(&self, now: Instant) -> Option<i32> {
-        self.next_frame().map(|t| t.saturating_duration_since(now).as_micros().div_ceil(1000) as i32)
+    /// Bodies the last [`Self::step`] moved that are still in motion.
+    pub fn stepped(&self) -> &[u32] {
+        &self.stepped
     }
 
     /// Glide window `id` from `from` to `to`. A window already in motion keeps where it is and how fast
@@ -453,8 +511,8 @@ impl PhysicsWorld {
             rect.pos.x.v = vx;
             rect.pos.y.v = vy;
         }
-        self.wake(now);
-        self.bodies.push(Body { id, rect, appear: None, bounds: None, started_at: now });
+        let grid = self.join_grid(now);
+        self.bodies.push(Body { id, rect, appear: None, bounds: None, started_at: now, frame: None, grid, sim: now });
         true
     }
 
@@ -468,13 +526,16 @@ impl PhysicsWorld {
             b.appear = Some(spring);
             return true;
         }
-        self.wake(now);
+        let grid = self.join_grid(now);
         self.bodies.push(Body {
             id,
             rect: RectSpring::new(at, at),
             appear: Some(spring),
             bounds: None,
             started_at: now,
+            frame: None,
+            grid,
+            sim: now,
         });
         true
     }
@@ -522,44 +583,46 @@ impl PhysicsWorld {
         Some(self.bodies.swap_remove(at).rect.current())
     }
 
-    fn wake(&mut self, now: Instant) {
-        if self.bodies.is_empty() {
-            self.last = Some(now);
-        }
+    /// Cadence grid for a body that starts at `now`: the one of a body already in motion at the
+    /// default pace (shared wake-ups), else `now`.
+    fn join_grid(&self, now: Instant) -> Instant {
+        let frame = self.frame();
+        self.bodies.iter().find(|b| self.frame_of(b) == frame).map_or(now, |b| b.grid)
     }
 
-    /// Advance every body to `now`. Windows that came to rest are put exactly on their target, leave
-    /// the world and are added to `settled`. Nothing is allocated.
+    /// Advance every body whose frame is due to `now` (a body due within an eighth of its frame
+    /// rides along, so outputs with close cadences share a wake-up). Windows that came to rest are put
+    /// exactly on their target, leave the world and are added to `settled`; the others that moved are
+    /// listed in [`Self::stepped`]. Nothing is allocated.
     pub fn step(&mut self, now: Instant, settled: &mut Vec<u32>) {
+        self.stepped.clear();
         let Some(p) = self.mode.params() else {
             settled.extend(self.bodies.iter().map(|b| b.id));
             self.bodies.clear();
-            self.last = None;
             return;
         };
-        let prev = self.last;
-        let dt = prev.map_or(Duration::ZERO, |t| now.saturating_duration_since(t)).min(MAX_STEP);
-        let frame = self.frame();
-        // Phase-lock the cadence grid when waking at/after the due tick without advancing into the future
-        // if stepped early by high-rate tests.
-        self.last = Some(match prev {
-            Some(p_at) if p_at + frame <= now => (p_at + frame).max(now - frame),
-            _ => now,
-        });
-        let dt = dt.as_secs_f64();
+        let default = self.frame();
         for b in &mut self.bodies {
-            b.step(p, dt);
+            let frame = b.frame.unwrap_or(default);
+            let due = b.grid + frame;
+            if due > now + frame / 8 {
+                continue;
+            }
+            let dt = now.saturating_duration_since(b.sim).min(MAX_STEP);
+            b.sim = b.sim.max(now);
+            // Phase-locked: a late wake-up does not shift the cadence, a very late one restarts it.
+            b.grid = if due <= now { now.checked_sub(frame).map_or(due, |back| due.max(back)) } else { due };
+            b.step(p, dt.as_secs_f64());
             let expired = now.saturating_duration_since(b.started_at) >= MAX_GLIDE_DURATION;
             if expired || b.at_rest() {
                 b.settle();
                 settled.push(b.id);
+            } else {
+                self.stepped.push(b.id);
             }
         }
         // Settled bodies sit exactly on their target with zero speed, so they are the ones at rest.
         self.bodies.retain(|b| !b.at_rest());
-        if self.bodies.is_empty() {
-            self.last = None;
-        }
     }
 }
 
@@ -578,12 +641,15 @@ pub const MIN_THROW: f64 = 300.0;
 /// Time constant of the friction on a free throw: a throw at `v` glides `v * GLIDE_TAU` px.
 pub const GLIDE_TAU: f64 = 0.09;
 
-const SAMPLES: usize = 64;
+/// Pointer samples kept: the whole [`THROW_WINDOW`] of an 8000 Hz mouse (480) fits.
+const SAMPLES: usize = 512;
 
 /// Pointer speed at the end of a drag, from the samples of the last [`THROW_WINDOW`].
-#[derive(Debug, Clone, Copy)]
+///
+/// The ring is boxed (16 KiB) and reused: it is allocated once with the WM, never per drag.
+#[derive(Debug, Clone)]
 pub struct DragVelocity {
-    samples: [(f64, f64, Option<Instant>); SAMPLES],
+    samples: Box<[(f64, f64, Option<Instant>); SAMPLES]>,
     next: usize,
     x11_anchor: Option<(u32, Instant)>,
     last_at: Option<Instant>,
@@ -593,7 +659,7 @@ pub struct DragVelocity {
 impl Default for DragVelocity {
     fn default() -> Self {
         Self {
-            samples: [(0.0, 0.0, None); SAMPLES],
+            samples: Box::new([(0.0, 0.0, None); SAMPLES]),
             next: 0,
             x11_anchor: None,
             last_at: None,
@@ -603,8 +669,13 @@ impl Default for DragVelocity {
 }
 
 impl DragVelocity {
+    /// Forget every sample (in place: no allocation).
     pub fn clear(&mut self) {
-        *self = Self::default();
+        self.samples.fill((0.0, 0.0, None));
+        self.next = 0;
+        self.x11_anchor = None;
+        self.last_at = None;
+        self.release_at = None;
     }
 
     pub fn used_x11(&self) -> bool {
@@ -670,7 +741,7 @@ impl DragVelocity {
             return (0.0, 0.0);
         };
         let (mut n, mut st, mut sx, mut sy, mut stt, mut stx, mut sty) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-        for &(x, y, at) in &self.samples {
+        for &(x, y, at) in self.samples.iter() {
             let Some(at) = at else { continue };
             let age = newest.saturating_duration_since(at);
             if age > THROW_WINDOW || at > newest {
@@ -739,12 +810,14 @@ pub fn is_throw(velocity: (f64, f64)) -> bool {
 mod tests {
     use super::*;
 
-    const HZ: [f64; 5] = [60.0, 144.0, 160.0, 240.0, 360.0];
+    const HZ: [f64; 8] = [60.0, 144.0, 160.0, 240.0, 360.0, 1024.0, 2000.0, 4000.0];
 
+    /// Step `world` at `hz` (paced at that rate) until it is still or `limit` passed.
     fn run(world: &mut PhysicsWorld, start: Instant, hz: f64, limit: Duration) -> (Vec<Rect>, Instant) {
         let mut shown = Vec::new();
         let mut settled = Vec::new();
-        let frame = Duration::from_secs_f64(1.0 / hz);
+        world.set_refresh_hz(hz);
+        let frame = world.frame();
         let mut now = start;
         while world.is_active() && now - start < limit {
             now += frame;
@@ -786,7 +859,6 @@ mod tests {
         assert!(!w.appear(1, rect(0, 0, 100, 100), now));
         assert!(!w.is_active());
         assert_eq!(w.next_frame(), None);
-        assert_eq!(w.next_frame_ms(now), None);
     }
 
     #[test]
@@ -858,7 +930,7 @@ mod tests {
             let (shown, end) = run(&mut w, t0, hz, Duration::from_secs(2));
             assert!(!w.is_active(), "settled at {hz} Hz");
             assert_eq!(w.next_frame(), None, "no timer once still: 0 % idle CPU");
-            assert_eq!(w.next_frame_ms(end), None);
+            assert!(end > t0);
             // Every edge moves monotonically, no overshoot anywhere.
             for pair in shown.windows(2) {
                 let (a, b) = (pair[0], pair[1]);
@@ -867,7 +939,7 @@ mod tests {
             }
             // A glide the eye can follow, yet done fast: most of the way in ~240 ms, within 24 px of
             // a 1620 px travel in well under 400 ms.
-            let frame = Duration::from_secs_f64(1.0 / hz);
+            let frame = w.frame();
             let at = |px: i32| shown.iter().position(|r| (r.x - to.x).abs() <= px && (r.w - to.w).abs() <= px).unwrap();
             let t = |n: usize| frame * (n as u32 + 1);
             assert!(t(at(1620 / 10)) >= Duration::from_millis(120), "{hz} Hz: visible, not a jump");
@@ -981,6 +1053,20 @@ mod tests {
         }
         let (fx, fy) = f.velocity(t0 + Duration::from_millis(7));
         assert!((fx.hypot(fy) - MAX_THROW).abs() < 1e-6, "{fx} {fy}");
+        // An 8000 Hz mouse: the whole 60 ms window counts (480 samples), not just the newest 8 ms.
+        let mut fast = DragVelocity::default();
+        let mut x = 0.0f64;
+        for i in 0..1600u64 {
+            // 1000 px/s, then 3000 px/s for the very last 8 ms.
+            x += if i >= 1536 { 3000.0 / 8000.0 } else { 1000.0 / 8000.0 };
+            fast.push(x.round() as i32, 0, t0 + Duration::from_micros(i * 125));
+        }
+        let (vx, _) = fast.velocity(t0 + Duration::from_micros(1599 * 125));
+        assert!(vx > 1000.0 && vx < 2200.0, "the whole window, not the last 64 samples: {vx}");
+        let ptr = fast.samples.as_ptr();
+        fast.clear();
+        assert_eq!(fast.samples.as_ptr(), ptr, "cleared in place");
+        assert_eq!(fast.velocity(t0), (0.0, 0.0));
         // One sample, or none: still.
         let mut one = DragVelocity::default();
         assert_eq!(one.velocity(t0), (0.0, 0.0));
@@ -1123,15 +1209,69 @@ mod tests {
         let mut w = PhysicsWorld::new(PhysicsMode::Springs);
         assert_eq!(w.frame(), FRAME);
         w.set_refresh_hz(144.0);
-        assert_eq!(w.frame(), Duration::from_secs_f64(1.0 / 144.0));
+        assert_eq!(w.frame(), Duration::from_nanos(6_944_444));
+        w.set_frame_period(Duration::from_nanos(6_944_444));
+        assert_eq!(w.frame(), Duration::from_nanos(6_944_444), "the exact period, no Hz round trip");
+        w.set_refresh_hz(1024.0);
+        assert_eq!(w.frame(), Duration::from_nanos(976_563));
+        w.set_refresh_hz(8_000.0);
+        assert_eq!(w.frame(), MOVE_PACE_MIN, "8000 Hz is the fastest pace");
         w.set_refresh_hz(10_000.0);
-        assert_eq!(w.frame(), Duration::from_secs_f64(1.0 / 360.0));
+        assert_eq!(w.frame(), MOVE_PACE_MIN, "faster outputs still step at 125 us");
+        w.set_refresh_hz(100_000.0);
+        assert_eq!(w.frame(), MOVE_PACE_MIN);
+        w.set_refresh_hz(200_000.0);
+        assert_eq!(w.frame(), FRAME, "corrupt (beyond the sanity bound): the default");
+        w.set_refresh_hz(24.0);
+        assert_eq!(w.frame(), SLOWEST_FRAME, "a 24 Hz TV still steps at 60 Hz");
+        w.set_frame_period(Duration::ZERO);
+        assert_eq!(w.frame(), FRAME);
         w.set_refresh_hz(f64::NAN);
         assert_eq!(w.frame(), FRAME);
         let t0 = Instant::now();
         w.animate(1, rect(0, 0, 10, 10), rect(500, 0, 10, 10), None, t0);
         assert_eq!(w.next_frame(), Some(t0 + FRAME));
-        assert_eq!(w.next_frame_ms(t0), Some(7));
+        assert_eq!(w.min_frame(), Some(FRAME));
+        assert_eq!(w.next_frame().map(|t| t.saturating_duration_since(t0)), Some(Duration::from_micros(6_250)));
+    }
+
+    #[test]
+    fn each_body_glides_at_the_pace_of_its_own_output() {
+        let mut w = PhysicsWorld::new(PhysicsMode::Springs);
+        let t0 = Instant::now();
+        let (hz60, hz1024) = (Duration::from_nanos(16_666_667), Duration::from_nanos(976_563));
+        w.set_frame_period(hz1024);
+        w.animate(1, rect(0, 0, 400, 300), rect(1500, 0, 400, 300), None, t0);
+        w.animate(2, rect(4000, 0, 400, 300), rect(5000, 0, 400, 300), None, t0);
+        w.set_body_period(2, hz60);
+        w.set_body_period(1, hz1024);
+        assert_eq!(w.min_frame(), Some(hz1024));
+        assert_eq!(w.next_frame(), Some(t0 + hz1024));
+        let mut settled = Vec::new();
+        let (mut fast, mut slow) = (0, 0);
+        let mut now = t0;
+        while now < t0 + Duration::from_millis(100) {
+            now = w.next_frame().unwrap();
+            w.step(now, &mut settled);
+            fast += usize::from(w.stepped().contains(&1));
+            slow += usize::from(w.stepped().contains(&2));
+        }
+        assert!((100..=104).contains(&fast), "1024 Hz body: {fast} frames in 100 ms");
+        assert!((5..=7).contains(&slow), "60 Hz body: {slow} frames in 100 ms");
+        // The two still land exactly on their targets.
+        while w.is_active() {
+            now = w.next_frame().unwrap();
+            w.step(now, &mut settled);
+        }
+        settled.sort_unstable();
+        assert_eq!(settled, [1, 2]);
+        // A third body on the same output joins the existing cadence instead of adding wake-ups.
+        w.animate(3, rect(0, 0, 10, 10), rect(900, 0, 10, 10), None, now);
+        w.animate(4, rect(0, 0, 10, 10), rect(900, 0, 10, 10), None, now + Duration::from_micros(300));
+        w.set_body_period(3, hz60);
+        w.set_body_period(4, hz60);
+        let grids: Vec<Instant> = w.bodies.iter().map(|b| b.grid).collect();
+        assert_eq!(grids[0], grids[1], "one shared grid per pace");
     }
 
     #[test]
@@ -1212,6 +1352,11 @@ mod tests {
         locked.animate(1, rect(0, 0, 400, 300), rect(1600, 0, 400, 300), None, t0);
         let mut settled = Vec::new();
         locked.step(t0 + f + Duration::from_micros(150), &mut settled);
+        assert_eq!(locked.next_frame(), Some(t0 + f * 2));
+        assert_eq!(locked.stepped(), [1]);
+        // A wake-up long before the next frame steps nothing (the main loop sleeps on).
+        locked.step(t0 + f + Duration::from_micros(300), &mut settled);
+        assert!(locked.stepped().is_empty());
         assert_eq!(locked.next_frame(), Some(t0 + f * 2));
 
         // X11-timestamped burst velocity survives coalescing and 45ms stillness check.

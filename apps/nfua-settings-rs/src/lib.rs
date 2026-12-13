@@ -11,14 +11,17 @@ mod cpu_clocks;
 mod catalog;
 mod default_lock;
 mod display_layout;
+mod display_scales;
 mod dropdown;
 mod framepace;
 mod gpu_clocks;
 mod gpu_tuning;
+mod hdr_page;
 mod l10n;
 pub mod lang_picker;
 pub mod mixed_hz;
 pub mod mouseprops;
+mod pkg_install;
 mod render;
 mod render_live;
 mod solar_presets;
@@ -40,12 +43,14 @@ use nfua_common_rs::cli::{self, KeyTable};
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::config::{self, FileSig};
 use nfua_common_rs::dialogs;
+use nfua_common_rs::glass::{GlassConfig, GlassLiveMode, GlassStrength};
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::modern_ui::ModernPaletteId;
+use nfua_common_rs::monitor_scale::{self, ScaleChange, ScaleMode, WindowScale};
 use nfua_common_rs::paths::{self, XdgKind};
-use nfua_common_rs::shm_surface::{self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_ESCAPE};
-use nfua_common_rs::text::{TextEngine, TextMode};
+use nfua_common_rs::shm_surface::{self, PhysicalKeys, ShmSurface, XK_ESCAPE};
+use nfua_common_rs::text::{FontRole, TextEngine, TextMode};
 use nfua_common_rs::theme::{self, FontSmoothing, ThemeMode, UiStyle};
 use nfua_common_rs::wheel::WheelCoalescer;
 use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
@@ -63,7 +68,8 @@ use crate::assets::SettingsAssets;
 use crate::catalog::{ItemAction, ItemKind, PageItem, SearchHit, COMMUNITY_LINKS, PATCH_NOTES_URL};
 use crate::display_layout::{Monitor, Pending};
 use crate::render::{
-    FrameLayout, OpenDropdown, RenderView, ViewMode, CLASSIC_H, CLASSIC_W, FIRST_H, FIRST_W,
+    BannerKind, FrameLayout, OpenDropdown, RenderView, ViewMode, CLASSIC_H, CLASSIC_W, FIRST_H,
+    FIRST_W,
 };
 use crate::sysdata::{HardwareInfo, StorageDrive, UpdateSnapshot};
 
@@ -72,14 +78,22 @@ const XK_RETURN: u32 = 0xff0d;
 const XK_KP_ENTER: u32 = 0xff8d;
 const XK_LEFT: u32 = 0xff51;
 const XK_UP: u32 = 0xff52;
+const XK_RIGHT: u32 = 0xff53;
 const XK_DOWN: u32 = 0xff54;
 const XK_HOME: u32 = 0xff50;
 const XK_PAGE_UP: u32 = 0xff55;
 const XK_PAGE_DOWN: u32 = 0xff56;
 const XK_END: u32 = 0xff57;
 const XK_DELETE: u32 = 0xffff;
+const XK_KP_HOME: u32 = 0xff95;
+const XK_KP_LEFT: u32 = 0xff96;
+const XK_KP_RIGHT: u32 = 0xff98;
+const XK_KP_END: u32 = 0xff9c;
+const XK_KP_DELETE: u32 = 0xff9f;
 const XK_F1: u32 = 0xffbe;
 const XK_F5: u32 = 0xffc2;
+const STATUS_BANNER_TTL: Duration = Duration::from_secs(6);
+const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(400);
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -171,6 +185,8 @@ struct AsyncData {
     updates: Option<UpdateSnapshot>,
     update_auto: Option<sys_backends::UpdateAutoState>,
     updates_started: bool,
+    /// Pending update count returned when a user-triggered update recheck finishes.
+    update_check_done: Option<usize>,
     apps_cache: Option<(usize, Vec<(String, String)>)>,
     apps_started: bool,
     drives: Vec<StorageDrive>,
@@ -237,6 +253,18 @@ struct AsyncData {
     usb_started: bool,
     font_lists: Option<backends::FontLists>,
     font_lists_started: bool,
+    /// An Orca install through the package helper is running (maybe on a polkit prompt).
+    orca_busy: bool,
+    /// Latest step of the running Orca install, taken by the main loop.
+    orca_stage: Option<pkg_install::Stage>,
+    /// The finished Orca install, taken by the main loop.
+    orca_result: Option<Result<(), pkg_install::PkgError>>,
+    /// A language pack install through the package helper is running.
+    lang_pack_busy: bool,
+    /// Latest step of the running language pack install, taken by the main loop.
+    lang_pack_stage: Option<pkg_install::Stage>,
+    /// The finished language pack install, taken by the main loop.
+    lang_pack_result: Option<Result<lang_picker::ImeEnvOutcome, pkg_install::PkgError>>,
 }
 
 struct AppState {
@@ -246,9 +274,11 @@ struct AppState {
     apps_light: bool,
     custom_colour_mode: bool,
     ui_style: UiStyle,
+    glass_cfg: GlassConfig,
     modern_palette: ModernPaletteId,
     accent_hex: String,
     palette_target: String,
+    pending_custom_color: bool,
     icon_style: String,
     home_layout: String,
     show_details: bool,
@@ -267,6 +297,10 @@ struct AppState {
     show_update_history: bool,
     show_font_details: bool,
     status_banner: String,
+    status_banner_kind: Option<BannerKind>,
+    status_banner_set_at: Option<Instant>,
+    status_banner_last_seen: String,
+    update_check_pending: bool,
     open_dropdown: Option<OpenDropdown>,
     dragging_slider: Option<String>,
     /// Button armed by a left press; it runs on release over the same hit (drag-off cancels).
@@ -278,8 +312,29 @@ struct AppState {
     focused_text_buf: String,
     /// Ctrl+A in a text field: the next typed character replaces the whole value.
     focused_text_all: bool,
+    /// Caret character index inside `focused_text_buf`.
+    focused_text_cursor: usize,
+    /// Selection anchor character index while highlighting text in `focused_text_buf`.
+    focused_text_sel_anchor: Option<usize>,
+    /// True while left-button drag-selecting inside `focused_text_buf`.
+    focused_text_dragging: bool,
+    /// Timestamp, coordinates, key, and streak count (1/2/3) for double/triple-click in inline text fields.
+    focused_text_last_click_at: Option<Instant>,
+    focused_text_last_click_pos: (i32, i32),
+    focused_text_last_click_key: Option<String>,
+    focused_text_click_count: u8,
     /// Ctrl+A in the search box: the next typed character replaces the query.
     search_all: bool,
+    /// Caret character index inside `search_text`.
+    search_cursor: usize,
+    /// Selection anchor character index while highlighting text in `search_text`.
+    search_sel_anchor: Option<usize>,
+    /// True while left-button drag-selecting inside `search_text`.
+    search_dragging: bool,
+    /// Timestamp, coordinates, and streak count (1/2/3) for double/triple-click in search box.
+    search_last_click_at: Option<Instant>,
+    search_last_click_pos: (i32, i32),
+    search_click_count: u8,
     hw: HardwareInfo,
     hw_loaded: bool,
     bench: sysdata::BenchElo,
@@ -290,8 +345,15 @@ struct AppState {
     adv_mode_msg: String,
     /// Scales picked per output and not applied yet.
     adv_sel_scales: HashMap<String, f64>,
+    /// "Mixed scales" picked and not applied yet.
+    adv_sel_mixed: Option<ScaleMode>,
     /// A display change that goes away by itself unless it is kept, and the seconds last drawn.
     display_pending: Option<Pending>,
+    /// Scale mode that goes with `display_pending` (written to `display-scales.json` on keep).
+    display_pending_mode: Option<ScaleMode>,
+    /// "Use HDR" row: probed when the Display page opens (and once more when the display details
+    /// arrive), dropped when it closes. `bool` = made with the display details.
+    hdr_probe: Option<(bool, hdr_page::HdrProbe)>,
     display_secs: u64,
     gpu_pl_draft: Option<u32>,
     /// Unsaved GPU clock controls (None = show what is applied).
@@ -336,6 +398,7 @@ impl AppState {
         let shell_light = th.shell_mode == ThemeMode::Light;
         let apps_light = th.apps_mode == ThemeMode::Light;
         let ui_style = backends::read_ui_style();
+        let glass_cfg = backends::read_glass_config();
         let modern_palette = backends::read_modern_palette();
         let icon_style = backends::own_read_str("icon_style", "line");
         let home_layout = backends::own_read_str("home_layout", "stacked");
@@ -391,14 +454,16 @@ impl AppState {
             apps_light,
             custom_colour_mode: shell_light != apps_light,
             ui_style,
+            glass_cfg,
             modern_palette,
             accent_hex: th.accent,
             palette_target: "accent".into(),
+            pending_custom_color: false,
             icon_style,
             home_layout,
             show_details,
             search_text: String::new(),
-            search_focused: false,
+            search_focused: matches!(mode, ViewMode::Home),
             search_hits: Vec::new(),
             search_sel: 0,
             hover_id: None,
@@ -412,6 +477,10 @@ impl AppState {
             show_update_history: false,
             show_font_details: false,
             status_banner: String::new(),
+            status_banner_kind: None,
+            status_banner_set_at: None,
+            status_banner_last_seen: String::new(),
+            update_check_pending: false,
             open_dropdown: None,
             dragging_slider: None,
             armed_hit: None,
@@ -421,7 +490,20 @@ impl AppState {
             focused_text_key: None,
             focused_text_buf: String::new(),
             focused_text_all: false,
+            focused_text_cursor: 0,
+            focused_text_sel_anchor: None,
+            focused_text_dragging: false,
+            focused_text_last_click_at: None,
+            focused_text_last_click_pos: (0, 0),
+            focused_text_last_click_key: None,
+            focused_text_click_count: 0,
             search_all: false,
+            search_cursor: 0,
+            search_sel_anchor: None,
+            search_dragging: false,
+            search_last_click_at: None,
+            search_last_click_pos: (0, 0),
+            search_click_count: 0,
             hw,
             hw_loaded,
             bench,
@@ -431,7 +513,10 @@ impl AppState {
             adv_sel_rate: None,
             adv_mode_msg: String::new(),
             adv_sel_scales: HashMap::new(),
+            adv_sel_mixed: None,
             display_pending: None,
+            display_pending_mode: None,
+            hdr_probe: None,
             display_secs: 0,
             gpu_pl_draft: None,
             gpu_clk_draft: None,
@@ -809,17 +894,31 @@ impl AppState {
         }
         self.ensure_sidebar_active_visible = matches!(next, ViewMode::Page(_));
         self.open_dropdown = None;
+        self.dd_ui = dropdown::DropdownUi::default();
+        self.armed_hit = None;
+        self.hover_id = None;
+        self.dragging_slider = None;
+        self.dragging_scrollbar = None;
+        self.dragging_sidebar_scrollbar = None;
+        self.dragging_lang_scrollbar = None;
         self.focused_text_key = None;
         self.search_text.clear();
         self.search_hits.clear();
+        self.search_sel = 0;
         self.search_focused = false;
         self.search_all = false;
+        self.search_cursor = 0;
+        self.search_sel_anchor = None;
+        self.search_dragging = false;
         self.focused_text_all = false;
-        self.status_banner.clear();
+        self.focused_text_cursor = 0;
+        self.focused_text_sel_anchor = None;
+        self.focused_text_dragging = false;
+        self.clear_status();
+        self.adv_mode_msg.clear();
         self.lang_query.clear();
         self.lang_draft = None;
         self.lang_scroll = 0;
-        self.dragging_lang_scrollbar = None;
         self.mixed_hz_pin_enabled =
             mixed_hz::read_pin_fastest_enabled(&mixed_hz::default_config_dir());
         self.active_locale = lang_picker::active_locale();
@@ -850,12 +949,33 @@ impl AppState {
         };
     }
 
+    /// Adapt pixel-denominated scroll offsets and transient pointer/dropdown state on a live
+    /// per-monitor DPI transition (`WindowScale::on_event`), preserving current page & history.
+    fn on_scale_change(&mut self, ch: ScaleChange) {
+        if self.scroll_y > 0 {
+            self.scroll_y = monitor_scale::convert_len(self.scroll_y, ch.old, ch.new).max(0);
+        }
+        if self.sidebar_scroll_y > 0 {
+            self.sidebar_scroll_y =
+                monitor_scale::convert_len(self.sidebar_scroll_y, ch.old, ch.new).max(0);
+        }
+        self.open_dropdown = None;
+        self.dd_ui = dropdown::DropdownUi::default();
+        self.armed_hit = None;
+        self.hover_id = None;
+        self.dragging_slider = None;
+        self.dragging_scrollbar = None;
+        self.dragging_sidebar_scrollbar = None;
+        self.dragging_lang_scrollbar = None;
+    }
+
     fn refresh_live(&mut self) {
         let th = theme::current_theme();
         self.shell_light = th.shell_mode == ThemeMode::Light;
         self.apps_light = th.apps_mode == ThemeMode::Light;
         self.custom_colour_mode = self.shell_light != self.apps_light;
         self.ui_style = backends::read_ui_style();
+        self.glass_cfg = backends::read_glass_config();
         self.modern_palette = backends::read_modern_palette();
         self.accent_hex = th.accent;
         self.icon_style = backends::own_read_str("icon_style", "line");
@@ -887,11 +1007,156 @@ impl AppState {
         self.rebuild_page_items();
     }
 
+    fn set_status(&mut self, msg: impl Into<String>, kind: BannerKind) {
+        self.set_status_at(msg, kind, Instant::now());
+    }
+
+    fn set_status_at(&mut self, msg: impl Into<String>, kind: BannerKind, now: Instant) {
+        let s = msg.into();
+        self.status_banner = s.clone();
+        self.status_banner_kind = Some(kind);
+        self.status_banner_set_at = Some(now);
+        self.status_banner_last_seen = s;
+    }
+
+    fn clear_status(&mut self) {
+        self.status_banner.clear();
+        self.status_banner_kind = None;
+        self.status_banner_set_at = None;
+        self.status_banner_last_seen.clear();
+        self.update_check_pending = false;
+    }
+
+    fn effective_banner_kind(&self) -> BannerKind {
+        if let Some(k) = self.status_banner_kind {
+            return k;
+        }
+        if render::status_is_error(&self.status_banner) {
+            BannerKind::Error
+        } else if self.status_banner.starts_with("Dry-run:")
+            || self.status_banner.starts_with("Dry run:")
+        {
+            BannerKind::Info
+        } else {
+            BannerKind::Success
+        }
+    }
+
+    fn sync_status_banner_timer(&mut self, now: Instant) {
+        if self.status_banner != self.status_banner_last_seen {
+            self.status_banner_last_seen = self.status_banner.clone();
+            self.status_banner_kind = None;
+            self.status_banner_set_at = (!self.status_banner.is_empty()).then_some(now);
+        }
+    }
+
+    fn tick_status_banner(&mut self, now: Instant) -> bool {
+        self.sync_status_banner_timer(now);
+        if self.status_banner.is_empty() || self.update_check_pending {
+            return false;
+        }
+        if self.effective_banner_kind() == BannerKind::Error {
+            return false;
+        }
+        if let Some(at) = self.status_banner_set_at {
+            if now.saturating_duration_since(at) >= STATUS_BANNER_TTL {
+                self.clear_status();
+                return true;
+            }
+        }
+        false
+    }
+
+    fn status_banner_remaining_ms(&self, now: Instant) -> Option<i32> {
+        if self.status_banner.is_empty() || self.update_check_pending {
+            return None;
+        }
+        if self.effective_banner_kind() == BannerKind::Error {
+            return None;
+        }
+        let at = self.status_banner_set_at?;
+        let elapsed = now.saturating_duration_since(at);
+        let rem = STATUS_BANNER_TTL.saturating_sub(elapsed);
+        Some(rem.as_millis().min(i32::MAX as u128) as i32)
+    }
+
+    fn poll_async_completions(&mut self, now: Instant) -> bool {
+        let (orca_stage, orca_result) = self
+            .async_data
+            .lock()
+            .map(|mut g| (g.orca_stage.take(), g.orca_result.take()))
+            .unwrap_or_default();
+        let mut changed = false;
+        if let Some(stage) = orca_stage {
+            self.set_status_at(a11y_page::orca_stage_text(stage), BannerKind::Info, now);
+            changed = true;
+        }
+        if let Some(res) = orca_result {
+            self.a11y_orca_installed = a11y_page::is_orca_installed();
+            match a11y_page::orca_result_text(&res) {
+                Some((true, msg)) => self.set_status_at(msg, BannerKind::Success, now),
+                Some((false, msg)) => self.set_status_at(msg, BannerKind::Error, now),
+                // The password dialog was closed: drop the "waiting" text, say nothing else.
+                None => {
+                    self.status_banner.clear();
+                    self.status_banner_kind = None;
+                    self.status_banner_set_at = None;
+                    self.status_banner_last_seen.clear();
+                }
+            }
+            changed = true;
+        }
+        let (lp_stage, lp_result) = self
+            .async_data
+            .lock()
+            .map(|mut g| (g.lang_pack_stage.take(), g.lang_pack_result.take()))
+            .unwrap_or_default();
+        if let Some(stage) = lp_stage {
+            self.set_status_at(lang_picker::extra_pack_stage_text(stage), BannerKind::Info, now);
+            changed = true;
+        }
+        if let Some(res) = lp_result {
+            match lang_picker::extra_pack_result_text(&res) {
+                Some((true, msg)) => self.set_status_at(msg, BannerKind::Success, now),
+                Some((false, msg)) => self.set_status_at(msg, BannerKind::Error, now),
+                // The password dialog was closed: drop the "waiting" text, say nothing else.
+                None => {
+                    self.status_banner.clear();
+                    self.status_banner_kind = None;
+                    self.status_banner_set_at = None;
+                    self.status_banner_last_seen.clear();
+                }
+            }
+            changed = true;
+        }
+        let done = self
+            .async_data
+            .lock()
+            .ok()
+            .and_then(|mut g| g.update_check_done.take());
+        if let Some(pending) = done {
+            if self.update_check_pending {
+                self.update_check_pending = false;
+                if pending == 0 {
+                    self.set_status_at("You're up to date", BannerKind::Success, now);
+                } else if pending == 1 {
+                    self.set_status_at("1 update available", BannerKind::Info, now);
+                } else {
+                    self.set_status_at(format!("{pending} updates available"), BannerKind::Info, now);
+                }
+                return true;
+            }
+        }
+        changed
+    }
+
     fn trigger_update_recheck(&mut self) {
         if backends::is_sandboxed() {
-            self.status_banner = "Dry-run: would run nfua-install --updates check".into();
+            self.update_check_pending = false;
+            self.set_status("Dry-run: would check for updates", BannerKind::Info);
         } else {
-            self.status_banner = "Checking for updates (nfua-install --updates check)…".into();
+            self.update_check_pending = true;
+            self.set_status("Checking for updates…", BannerKind::Info);
         }
         let ad = Arc::clone(&self.async_data);
         let wake_w = self.wake_w;
@@ -900,8 +1165,10 @@ impl AppState {
             let up = sysdata::load_update_status();
             let ua = sys_backends::load_update_auto_state();
             if let Ok(mut g) = ad.lock() {
+                let pending = up.pending_updates;
                 g.updates = Some(up);
                 g.update_auto = Some(ua);
+                g.update_check_done = Some(pending);
             }
             wake_fd(wake_w);
         });
@@ -1031,8 +1298,8 @@ impl AppState {
     fn apply_display_choice(&mut self) {
         // Read afresh: the way back must lead to what is on the screen now, not when the page opened.
         let info = AdvancedDisplayInfo::collect();
-        let global = display_layout::session_scale();
-        let now = display_layout::active_monitors(&info.outputs, global);
+        let (now, current_mode) = monitors_with_scales(&info);
+        let mode = self.adv_sel_mixed.unwrap_or(current_mode);
         let out = self
             .adv_sel_output
             .as_deref()
@@ -1057,37 +1324,46 @@ impl AppState {
             }
             m.scale = self.adv_sel_scales.get(&m.output).copied().unwrap_or(m.scale);
         }
-        // Duplicated displays stay on top of each other.
+        let mixed = display_scales::mixed_possible(&now);
+        // Native mode and only scales changed: no mode switch, nothing on the screen re-syncs. The WM
+        // redraws the frames and tells per-monitor apps their new scale at once.
+        if mixed && mode == ScaleMode::Native && display_scales::scale_only(&want, &now) {
+            self.adv_mode_msg = match keep_scales(&info.outputs, &want, mode) {
+                Ok(()) => "Applied. Window frames and NFUA apps changed size right away; other apps change after you sign out.".into(),
+                Err(e) => format!("Scales not saved: {e}"),
+            };
+            self.display_choice_done();
+            return;
+        }
+        // Duplicated displays stay on top of each other; single-monitor mode changes also require
+        // the 15-second live RandR Keep/Revert confirmation before saving or syncing Xorg.
         let arrange = !display_layout::duplicated(&now) && (now.len() > 1 || now.iter().any(Monitor::scaled));
         let result = if arrange {
-            display_layout::plan(&want).and_then(|want| {
+            display_layout::plan_in(&want, mode).and_then(|want| {
                 display_layout::apply(&info, &want, &now, &mut display_layout::live_run, Instant::now())
             })
         } else {
-            // One picture: a plain mode change.
-            adv_display::apply_display_mode(&info, &o.output, w, h, rate).map(|msg| {
-                for m in want.iter_mut().filter(|m| m.output == o.output) {
-                    m.fit_native();
-                }
-                self.adv_mode_msg = match display_layout::save(&display_layout::mode_file(), &info.backend, &want) {
-                    Ok(()) => {
-                        // Xorg starts in this mode from now on: no re-sync at the next sign-in.
-                        let w = self.wake_w;
-                        display_layout::sync_xorg_in_background(&want, &info, move || wake_fd(w));
-                        msg
-                    }
-                    Err(e) => format!("{msg} Not saved for the next sign-in: {e}"),
-                };
-                None
-            })
+            for m in want.iter_mut().filter(|m| m.output == o.output) {
+                m.fit_native();
+            }
+            display_layout::apply(&info, &want, &now, &mut display_layout::live_run, Instant::now())
         };
         match result {
             Ok(Some(p)) => {
                 self.open_dropdown = None;
                 self.display_secs = p.seconds_left(Instant::now());
                 self.display_pending = Some(p);
+                self.display_pending_mode = mixed.then_some(mode);
             }
-            Ok(None) => self.display_choice_done(),
+            Ok(None) => {
+                // Nothing to switch on the screen, but the mode or a scale may be new.
+                if mixed && (mode != current_mode || want.iter().zip(&now).any(|(a, b)| a.scale != b.scale)) {
+                    if let Err(e) = keep_scales(&info.outputs, &want, mode) {
+                        self.adv_mode_msg = format!("Scales not saved: {e}");
+                    }
+                }
+                self.display_choice_done();
+            }
             Err(e) => self.adv_mode_msg = e,
         }
     }
@@ -1106,24 +1382,30 @@ impl AppState {
         self.adv_sel_res = None;
         self.adv_sel_rate = None;
         self.adv_sel_scales.clear();
+        self.adv_sel_mixed = None;
         self.trigger_adv_display_refresh();
     }
 
     /// Answer "Keep these display settings?".
     fn finish_display(&mut self, keep: bool) {
         let Some(p) = self.display_pending.take() else { return };
+        let mode = self.display_pending_mode.take();
         self.adv_mode_msg = if keep {
             let what = display_layout::describe(&p.monitors);
-            match p.keep(&display_layout::mode_file()).and_then(display_layout::set_session_scale) {
-                Ok(()) => {
-                    // Best-effort, in the background: the mode is kept whatever the helper says.
-                    let shown = self.async_data.lock().ok().and_then(|g| g.adv_display.clone());
-                    if let Some(info) = shown {
-                        let w = self.wake_w;
-                        display_layout::sync_xorg_in_background(&p.monitors, &info, move || wake_fd(w));
-                    }
-                    format!("Applied {what}. Sign out and back in to resize apps that are open.")
+            let outputs = self.async_data.lock().ok().and_then(|g| g.adv_display.as_ref().map(|i| i.outputs.clone()));
+            let scales = || match mode {
+                Some(mode) => keep_scales(&outputs.unwrap_or_default(), &p.monitors, mode),
+                None => Ok(()),
+            };
+            match p.keep(&display_layout::mode_file()).and_then(display_layout::set_session_scale).and_then(|()| scales()) {
+                // User-space display-mode.json persists across sign-ins automatically via
+                // nfua-session (--apply-display-mode), so routine Hz/resolution/scale changes
+                // never interrupt the user with a root Polkit/Xorg password prompt.
+                // Explicit boot-time Xorg sync remains available via `--sync-display-xorg`.
+                Ok(()) if mode.is_some() => {
+                    format!("Applied {what}. Apps that are not per-monitor yet resize after you sign out.")
                 }
+                Ok(()) => format!("Applied {what}. Sign out and back in to resize apps that are open."),
                 Err(e) => format!("Applied {what}, but not saved: {e}"),
             }
         } else {
@@ -1185,6 +1467,708 @@ impl AppState {
         self.search_sel = 0;
     }
 
+    fn search_char_len(&self) -> usize {
+        self.search_text.chars().count()
+    }
+
+    fn search_sel_range(&self) -> Option<(usize, usize)> {
+        let n = self.search_char_len();
+        let cur = self.search_cursor.min(n);
+        if let Some(a) = self.search_sel_anchor {
+            let a = a.min(n);
+            if a != cur {
+                return Some((a.min(cur), a.max(cur)));
+            }
+        }
+        if self.search_all && n > 0 {
+            return Some((0, n));
+        }
+        None
+    }
+
+    fn sync_search_all(&mut self) {
+        let n = self.search_char_len();
+        self.search_cursor = self.search_cursor.min(n);
+        if let Some(a) = self.search_sel_anchor {
+            let a = a.min(n);
+            if a == self.search_cursor && !self.search_dragging {
+                self.search_sel_anchor = None;
+            } else {
+                self.search_sel_anchor = Some(a);
+            }
+        }
+        self.search_all = n > 0 && self.search_sel_range() == Some((0, n));
+    }
+
+    fn search_selected_text(&self) -> Option<String> {
+        let (lo, hi) = self.search_sel_range()?;
+        let lo_b = char_to_byte(&self.search_text, lo);
+        let hi_b = char_to_byte(&self.search_text, hi);
+        Some(self.search_text[lo_b..hi_b].to_string())
+    }
+
+    fn search_delete_selection(&mut self) -> bool {
+        let Some((lo, hi)) = self.search_sel_range() else {
+            return false;
+        };
+        let lo_b = char_to_byte(&self.search_text, lo);
+        let hi_b = char_to_byte(&self.search_text, hi);
+        self.search_text.replace_range(lo_b..hi_b, "");
+        self.search_cursor = lo;
+        self.search_sel_anchor = None;
+        self.search_all = false;
+        true
+    }
+
+    fn search_insert_str(&mut self, ins: &str) {
+        self.search_delete_selection();
+        let n = self.search_char_len();
+        let cur = self.search_cursor.min(n);
+        let b = char_to_byte(&self.search_text, cur);
+        self.search_text.insert_str(b, ins);
+        self.search_cursor = cur + ins.chars().count();
+        self.search_sel_anchor = None;
+        self.search_all = false;
+        self.update_search();
+    }
+
+    fn search_backspace(&mut self) {
+        if self.search_delete_selection() {
+            self.update_search();
+            return;
+        }
+        let n = self.search_char_len();
+        let cur = self.search_cursor.min(n);
+        if cur > 0 {
+            let lo_b = char_to_byte(&self.search_text, cur - 1);
+            let hi_b = char_to_byte(&self.search_text, cur);
+            self.search_text.replace_range(lo_b..hi_b, "");
+            self.search_cursor = cur - 1;
+            self.search_sel_anchor = None;
+            self.search_all = false;
+            self.update_search();
+        }
+    }
+
+    fn search_delete_forward(&mut self) {
+        if self.search_delete_selection() {
+            self.update_search();
+            return;
+        }
+        let n = self.search_char_len();
+        let cur = self.search_cursor.min(n);
+        if cur < n {
+            let lo_b = char_to_byte(&self.search_text, cur);
+            let hi_b = char_to_byte(&self.search_text, cur + 1);
+            self.search_text.replace_range(lo_b..hi_b, "");
+            self.search_cursor = cur;
+            self.search_sel_anchor = None;
+            self.search_all = false;
+            self.update_search();
+        }
+    }
+
+    fn search_move_left(&mut self, shift: bool) {
+        let n = self.search_char_len();
+        let cur = self.search_cursor.min(n);
+        if shift {
+            if self.search_sel_anchor.is_none() {
+                self.search_sel_anchor = Some(if self.search_all && n > 0 { 0 } else { cur });
+            }
+            self.search_cursor = cur.saturating_sub(1);
+            self.sync_search_all();
+        } else {
+            if let Some((lo, _)) = self.search_sel_range() {
+                self.search_cursor = lo;
+            } else {
+                self.search_cursor = cur.saturating_sub(1);
+            }
+            self.search_sel_anchor = None;
+            self.search_all = false;
+        }
+    }
+
+    fn search_move_right(&mut self, shift: bool) {
+        let n = self.search_char_len();
+        let cur = self.search_cursor.min(n);
+        if shift {
+            if self.search_sel_anchor.is_none() {
+                self.search_sel_anchor = Some(if self.search_all && n > 0 { 0 } else { cur });
+            }
+            self.search_cursor = (cur + 1).min(n);
+            self.sync_search_all();
+        } else {
+            if let Some((_, hi)) = self.search_sel_range() {
+                self.search_cursor = hi;
+            } else {
+                self.search_cursor = (cur + 1).min(n);
+            }
+            self.search_sel_anchor = None;
+            self.search_all = false;
+        }
+    }
+
+    fn search_move_home(&mut self, shift: bool) {
+        let n = self.search_char_len();
+        let cur = self.search_cursor.min(n);
+        if shift {
+            if self.search_sel_anchor.is_none() {
+                self.search_sel_anchor = Some(if self.search_all && n > 0 { n } else { cur });
+            }
+            self.search_cursor = 0;
+            self.sync_search_all();
+        } else {
+            self.search_cursor = 0;
+            self.search_sel_anchor = None;
+            self.search_all = false;
+        }
+    }
+
+    fn search_move_end(&mut self, shift: bool) {
+        let n = self.search_char_len();
+        let cur = self.search_cursor.min(n);
+        if shift {
+            if self.search_sel_anchor.is_none() {
+                self.search_sel_anchor = Some(if self.search_all && n > 0 { 0 } else { cur });
+            }
+            self.search_cursor = n;
+            self.sync_search_all();
+        } else {
+            self.search_cursor = n;
+            self.search_sel_anchor = None;
+            self.search_all = false;
+        }
+    }
+
+    fn search_select_all(&mut self) {
+        let n = self.search_char_len();
+        self.search_cursor = n;
+        self.search_sel_anchor = (n > 0).then_some(0);
+        self.search_all = n > 0;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_search_press(
+        &mut self,
+        layout: &FrameLayout,
+        mx: i32,
+        my: i32,
+        shift: bool,
+        now: Instant,
+        text: &mut TextEngine,
+        scale: f32,
+    ) {
+        let max_dist = ((6.0 * scale).round() as i32).max(6);
+        let same_spot = (mx - self.search_last_click_pos.0).abs() <= max_dist
+            && (my - self.search_last_click_pos.1).abs() <= max_dist;
+        let rapid = self
+            .search_last_click_at
+            .is_some_and(|t| now.saturating_duration_since(t) <= MULTI_CLICK_WINDOW);
+        let click_count = if rapid && same_spot {
+            match self.search_click_count {
+                1 => 2,
+                2 => 3,
+                _ => 1,
+            }
+        } else {
+            1
+        };
+        self.search_last_click_at = Some(now);
+        self.search_last_click_pos = (mx, my);
+        self.search_click_count = click_count;
+
+        let idx = layout
+            .search_box
+            .map(|g| text_char_index_at_x(text, &self.search_text, mx - g.text_x, g.font_px, scale))
+            .unwrap_or_else(|| self.search_char_len());
+
+        self.search_focused = true;
+        match click_count {
+            2 => {
+                let (lo, hi) = word_bounds_at(&self.search_text, idx);
+                self.search_sel_anchor = (lo != hi).then_some(lo);
+                self.search_cursor = hi;
+                self.search_dragging = false;
+                self.sync_search_all();
+            }
+            3 => {
+                self.search_dragging = false;
+                self.search_select_all();
+            }
+            _ => {
+                if shift {
+                    let n = self.search_char_len();
+                    let cur = self.search_cursor.min(n);
+                    if self.search_sel_anchor.is_none() {
+                        self.search_sel_anchor = Some(cur);
+                    }
+                    self.search_cursor = idx;
+                    self.search_dragging = true;
+                    self.sync_search_all();
+                } else {
+                    self.search_cursor = idx;
+                    self.search_sel_anchor = Some(idx);
+                    self.search_dragging = true;
+                    self.search_all = false;
+                }
+            }
+        }
+    }
+
+    fn handle_search_drag(
+        &mut self,
+        layout: &FrameLayout,
+        mx: i32,
+        text: &mut TextEngine,
+        scale: f32,
+    ) -> bool {
+        if !self.search_dragging {
+            return false;
+        }
+        let Some(g) = layout.search_box else {
+            return false;
+        };
+        let idx = text_char_index_at_x(text, &self.search_text, mx - g.text_x, g.font_px, scale);
+        if idx != self.search_cursor {
+            self.search_cursor = idx;
+            self.sync_search_all();
+            return true;
+        }
+        false
+    }
+
+    fn search_move_word(&mut self, dir: i32, shift: bool) {
+        let n = self.search_char_len();
+        let cur = self.search_cursor.min(n);
+        let next = if dir < 0 {
+            word_prev_boundary(&self.search_text, cur)
+        } else {
+            word_next_boundary(&self.search_text, cur)
+        };
+        if shift {
+            if self.search_sel_anchor.is_none() {
+                self.search_sel_anchor = Some(if self.search_all && n > 0 {
+                    if next == 0 { n } else { 0 }
+                } else {
+                    cur
+                });
+            }
+            self.search_cursor = next;
+            self.sync_search_all();
+        } else {
+            self.search_cursor = next;
+            self.search_sel_anchor = None;
+            self.search_all = false;
+        }
+    }
+
+    fn search_backspace_word(&mut self) {
+        if self.search_delete_selection() {
+            self.update_search();
+            return;
+        }
+        let cur = self.search_cursor.min(self.search_char_len());
+        let start = word_prev_boundary(&self.search_text, cur);
+        if start < cur {
+            let lo_b = char_to_byte(&self.search_text, start);
+            let hi_b = char_to_byte(&self.search_text, cur);
+            self.search_text.replace_range(lo_b..hi_b, "");
+            self.search_cursor = start;
+            self.search_sel_anchor = None;
+            self.search_all = false;
+            self.update_search();
+        }
+    }
+
+    fn search_delete_word(&mut self) {
+        if self.search_delete_selection() {
+            self.update_search();
+            return;
+        }
+        let n = self.search_char_len();
+        let cur = self.search_cursor.min(n);
+        let end = word_next_boundary(&self.search_text, cur);
+        if end > cur {
+            let lo_b = char_to_byte(&self.search_text, cur);
+            let hi_b = char_to_byte(&self.search_text, end);
+            self.search_text.replace_range(lo_b..hi_b, "");
+            self.search_cursor = cur;
+            self.search_sel_anchor = None;
+            self.search_all = false;
+            self.update_search();
+        }
+    }
+
+    fn handle_search_release(&mut self) -> bool {
+        if !self.search_dragging {
+            return false;
+        }
+        self.search_dragging = false;
+        if self.search_sel_anchor == Some(self.search_cursor) {
+            self.search_sel_anchor = None;
+        }
+        self.sync_search_all();
+        true
+    }
+
+    // ---- Secondary inline text field editing (`focused_text_buf`: ItemKind::Text & lang_search) ----
+
+    fn focused_text_char_len(&self) -> usize {
+        self.focused_text_buf.chars().count()
+    }
+
+    fn focused_text_sel_range(&self) -> Option<(usize, usize)> {
+        let n = self.focused_text_char_len();
+        let cur = self.focused_text_cursor.min(n);
+        if let Some(a) = self.focused_text_sel_anchor {
+            let a = a.min(n);
+            if a != cur {
+                return Some((a.min(cur), a.max(cur)));
+            }
+        }
+        if self.focused_text_all && n > 0 {
+            return Some((0, n));
+        }
+        None
+    }
+
+    fn sync_focused_text_all(&mut self) {
+        let n = self.focused_text_char_len();
+        self.focused_text_cursor = self.focused_text_cursor.min(n);
+        if let Some(a) = self.focused_text_sel_anchor {
+            let a = a.min(n);
+            if a == self.focused_text_cursor && !self.focused_text_dragging {
+                self.focused_text_sel_anchor = None;
+            } else {
+                self.focused_text_sel_anchor = Some(a);
+            }
+        }
+        self.focused_text_all = n > 0 && self.focused_text_sel_range() == Some((0, n));
+    }
+
+    fn sync_focused_text_side_effects(&mut self) {
+        if self.focused_text_key.as_deref() == Some("lang_search") {
+            self.lang_query = self.focused_text_buf.clone();
+            self.lang_scroll = 0;
+        }
+    }
+
+    fn focused_text_selected_text(&self) -> Option<String> {
+        let (lo, hi) = self.focused_text_sel_range()?;
+        let lo_b = char_to_byte(&self.focused_text_buf, lo);
+        let hi_b = char_to_byte(&self.focused_text_buf, hi);
+        Some(self.focused_text_buf[lo_b..hi_b].to_string())
+    }
+
+    fn focused_text_delete_selection(&mut self) -> bool {
+        let Some((lo, hi)) = self.focused_text_sel_range() else {
+            return false;
+        };
+        let lo_b = char_to_byte(&self.focused_text_buf, lo);
+        let hi_b = char_to_byte(&self.focused_text_buf, hi);
+        self.focused_text_buf.replace_range(lo_b..hi_b, "");
+        self.focused_text_cursor = lo;
+        self.focused_text_sel_anchor = None;
+        self.focused_text_all = false;
+        true
+    }
+
+    fn focused_text_insert_str(&mut self, ins: &str) {
+        self.focused_text_delete_selection();
+        let n = self.focused_text_char_len();
+        let cur = self.focused_text_cursor.min(n);
+        let b = char_to_byte(&self.focused_text_buf, cur);
+        self.focused_text_buf.insert_str(b, ins);
+        self.focused_text_cursor = cur + ins.chars().count();
+        self.focused_text_sel_anchor = None;
+        self.focused_text_all = false;
+        self.sync_focused_text_side_effects();
+    }
+
+    fn focused_text_backspace(&mut self) {
+        if self.focused_text_delete_selection() {
+            self.sync_focused_text_side_effects();
+            return;
+        }
+        let n = self.focused_text_char_len();
+        let cur = self.focused_text_cursor.min(n);
+        if cur > 0 {
+            let lo_b = char_to_byte(&self.focused_text_buf, cur - 1);
+            let hi_b = char_to_byte(&self.focused_text_buf, cur);
+            self.focused_text_buf.replace_range(lo_b..hi_b, "");
+            self.focused_text_cursor = cur - 1;
+            self.focused_text_sel_anchor = None;
+            self.focused_text_all = false;
+            self.sync_focused_text_side_effects();
+        }
+    }
+
+    fn focused_text_backspace_word(&mut self) {
+        if self.focused_text_delete_selection() {
+            self.sync_focused_text_side_effects();
+            return;
+        }
+        let cur = self.focused_text_cursor.min(self.focused_text_char_len());
+        let start = word_prev_boundary(&self.focused_text_buf, cur);
+        if start < cur {
+            let lo_b = char_to_byte(&self.focused_text_buf, start);
+            let hi_b = char_to_byte(&self.focused_text_buf, cur);
+            self.focused_text_buf.replace_range(lo_b..hi_b, "");
+            self.focused_text_cursor = start;
+            self.focused_text_sel_anchor = None;
+            self.focused_text_all = false;
+            self.sync_focused_text_side_effects();
+        }
+    }
+
+    fn focused_text_delete_forward(&mut self) {
+        if self.focused_text_delete_selection() {
+            self.sync_focused_text_side_effects();
+            return;
+        }
+        let n = self.focused_text_char_len();
+        let cur = self.focused_text_cursor.min(n);
+        if cur < n {
+            let lo_b = char_to_byte(&self.focused_text_buf, cur);
+            let hi_b = char_to_byte(&self.focused_text_buf, cur + 1);
+            self.focused_text_buf.replace_range(lo_b..hi_b, "");
+            self.focused_text_cursor = cur;
+            self.focused_text_sel_anchor = None;
+            self.focused_text_all = false;
+            self.sync_focused_text_side_effects();
+        }
+    }
+
+    fn focused_text_delete_word(&mut self) {
+        if self.focused_text_delete_selection() {
+            self.sync_focused_text_side_effects();
+            return;
+        }
+        let n = self.focused_text_char_len();
+        let cur = self.focused_text_cursor.min(n);
+        let end = word_next_boundary(&self.focused_text_buf, cur);
+        if end > cur {
+            let lo_b = char_to_byte(&self.focused_text_buf, cur);
+            let hi_b = char_to_byte(&self.focused_text_buf, end);
+            self.focused_text_buf.replace_range(lo_b..hi_b, "");
+            self.focused_text_cursor = cur;
+            self.focused_text_sel_anchor = None;
+            self.focused_text_all = false;
+            self.sync_focused_text_side_effects();
+        }
+    }
+
+    fn focused_text_move_left(&mut self, shift: bool) {
+        let n = self.focused_text_char_len();
+        let cur = self.focused_text_cursor.min(n);
+        if shift {
+            if self.focused_text_sel_anchor.is_none() {
+                self.focused_text_sel_anchor = Some(if self.focused_text_all && n > 0 { 0 } else { cur });
+            }
+            self.focused_text_cursor = cur.saturating_sub(1);
+            self.sync_focused_text_all();
+        } else {
+            if let Some((lo, _)) = self.focused_text_sel_range() {
+                self.focused_text_cursor = lo;
+            } else {
+                self.focused_text_cursor = cur.saturating_sub(1);
+            }
+            self.focused_text_sel_anchor = None;
+            self.focused_text_all = false;
+        }
+    }
+
+    fn focused_text_move_right(&mut self, shift: bool) {
+        let n = self.focused_text_char_len();
+        let cur = self.focused_text_cursor.min(n);
+        if shift {
+            if self.focused_text_sel_anchor.is_none() {
+                self.focused_text_sel_anchor = Some(if self.focused_text_all && n > 0 { 0 } else { cur });
+            }
+            self.focused_text_cursor = (cur + 1).min(n);
+            self.sync_focused_text_all();
+        } else {
+            if let Some((_, hi)) = self.focused_text_sel_range() {
+                self.focused_text_cursor = hi;
+            } else {
+                self.focused_text_cursor = (cur + 1).min(n);
+            }
+            self.focused_text_sel_anchor = None;
+            self.focused_text_all = false;
+        }
+    }
+
+    fn focused_text_move_word(&mut self, dir: i32, shift: bool) {
+        let n = self.focused_text_char_len();
+        let cur = self.focused_text_cursor.min(n);
+        let next = if dir < 0 {
+            word_prev_boundary(&self.focused_text_buf, cur)
+        } else {
+            word_next_boundary(&self.focused_text_buf, cur)
+        };
+        if shift {
+            if self.focused_text_sel_anchor.is_none() {
+                self.focused_text_sel_anchor = Some(if self.focused_text_all && n > 0 {
+                    if next == 0 { n } else { 0 }
+                } else {
+                    cur
+                });
+            }
+            self.focused_text_cursor = next;
+            self.sync_focused_text_all();
+        } else {
+            self.focused_text_cursor = next;
+            self.focused_text_sel_anchor = None;
+            self.focused_text_all = false;
+        }
+    }
+
+    fn focused_text_move_home(&mut self, shift: bool) {
+        let n = self.focused_text_char_len();
+        let cur = self.focused_text_cursor.min(n);
+        if shift {
+            if self.focused_text_sel_anchor.is_none() {
+                self.focused_text_sel_anchor = Some(if self.focused_text_all && n > 0 { n } else { cur });
+            }
+            self.focused_text_cursor = 0;
+            self.sync_focused_text_all();
+        } else {
+            self.focused_text_cursor = 0;
+            self.focused_text_sel_anchor = None;
+            self.focused_text_all = false;
+        }
+    }
+
+    fn focused_text_move_end(&mut self, shift: bool) {
+        let n = self.focused_text_char_len();
+        let cur = self.focused_text_cursor.min(n);
+        if shift {
+            if self.focused_text_sel_anchor.is_none() {
+                self.focused_text_sel_anchor = Some(if self.focused_text_all && n > 0 { 0 } else { cur });
+            }
+            self.focused_text_cursor = n;
+            self.sync_focused_text_all();
+        } else {
+            self.focused_text_cursor = n;
+            self.focused_text_sel_anchor = None;
+            self.focused_text_all = false;
+        }
+    }
+
+    fn focused_text_select_all(&mut self) {
+        let n = self.focused_text_char_len();
+        self.focused_text_cursor = n;
+        self.focused_text_sel_anchor = (n > 0).then_some(0);
+        self.focused_text_all = n > 0;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_focused_text_press(
+        &mut self,
+        layout: &FrameLayout,
+        key: &str,
+        mx: i32,
+        my: i32,
+        shift: bool,
+        now: Instant,
+        text: &mut TextEngine,
+        scale: f32,
+    ) {
+        let max_dist = ((6.0 * scale).round() as i32).max(6);
+        let same_spot = self.focused_text_last_click_key.as_deref() == Some(key)
+            && (mx - self.focused_text_last_click_pos.0).abs() <= max_dist
+            && (my - self.focused_text_last_click_pos.1).abs() <= max_dist;
+        let rapid = self
+            .focused_text_last_click_at
+            .is_some_and(|t| now.saturating_duration_since(t) <= MULTI_CLICK_WINDOW);
+        let click_count = if rapid && same_spot {
+            match self.focused_text_click_count {
+                1 => 2,
+                2 => 3,
+                _ => 1,
+            }
+        } else {
+            1
+        };
+        self.focused_text_last_click_at = Some(now);
+        self.focused_text_last_click_pos = (mx, my);
+        self.focused_text_last_click_key = Some(key.to_string());
+        self.focused_text_click_count = click_count;
+
+        let idx = layout
+            .text_box(key)
+            .map(|g| text_char_index_at_x(text, &self.focused_text_buf, mx - g.text_x, g.font_px, scale))
+            .unwrap_or_else(|| self.focused_text_char_len());
+
+        match click_count {
+            2 => {
+                let (lo, hi) = word_bounds_at(&self.focused_text_buf, idx);
+                self.focused_text_sel_anchor = (lo != hi).then_some(lo);
+                self.focused_text_cursor = hi;
+                self.focused_text_dragging = false;
+                self.sync_focused_text_all();
+            }
+            3 => {
+                self.focused_text_dragging = false;
+                self.focused_text_select_all();
+            }
+            _ => {
+                if shift {
+                    let n = self.focused_text_char_len();
+                    let cur = self.focused_text_cursor.min(n);
+                    if self.focused_text_sel_anchor.is_none() {
+                        self.focused_text_sel_anchor = Some(cur);
+                    }
+                    self.focused_text_cursor = idx;
+                    self.focused_text_dragging = true;
+                    self.sync_focused_text_all();
+                } else {
+                    self.focused_text_cursor = idx;
+                    self.focused_text_sel_anchor = Some(idx);
+                    self.focused_text_dragging = true;
+                    self.focused_text_all = false;
+                }
+            }
+        }
+    }
+
+    fn handle_focused_text_drag(
+        &mut self,
+        layout: &FrameLayout,
+        mx: i32,
+        text: &mut TextEngine,
+        scale: f32,
+    ) -> bool {
+        if !self.focused_text_dragging {
+            return false;
+        }
+        let Some(ref key) = self.focused_text_key else {
+            return false;
+        };
+        let Some(g) = layout.text_box(key) else {
+            return false;
+        };
+        let idx = text_char_index_at_x(text, &self.focused_text_buf, mx - g.text_x, g.font_px, scale);
+        if idx != self.focused_text_cursor {
+            self.focused_text_cursor = idx;
+            self.sync_focused_text_all();
+            return true;
+        }
+        false
+    }
+
+    fn handle_focused_text_release(&mut self) -> bool {
+        if !self.focused_text_dragging {
+            return false;
+        }
+        self.focused_text_dragging = false;
+        if self.focused_text_sel_anchor == Some(self.focused_text_cursor) {
+            self.focused_text_sel_anchor = None;
+        }
+        self.sync_focused_text_all();
+        true
+    }
+
     fn apply_theme_write(&mut self) {
         let sh = if self.shell_light { "light" } else { "dark" };
         let ap = if self.apps_light { "light" } else { "dark" };
@@ -1194,6 +2178,11 @@ impl AppState {
     fn apply_ui_style(&mut self, style: UiStyle) {
         self.ui_style = style;
         let _ = backends::write_ui_style(style);
+    }
+
+    fn apply_glass_config(&mut self, cfg: GlassConfig) {
+        self.glass_cfg = cfg;
+        let _ = backends::write_glass_config(cfg);
     }
 
     fn apply_modern_palette(&mut self, palette: ModernPaletteId) {
@@ -1208,6 +2197,15 @@ impl AppState {
         m.insert("show_details".into(), json!(self.show_details));
         m.insert("ui_style".into(), json!(self.ui_style.as_str()));
         m.insert("modern_palette".into(), json!(self.modern_palette.as_str()));
+        m.insert("glass_enabled".into(), json!(self.glass_cfg.glass_enabled));
+        m.insert(
+            "glass_strength".into(),
+            json!(self.glass_cfg.glass_strength.as_str()),
+        );
+        m.insert(
+            "glass_live_wallpaper".into(),
+            json!(self.glass_cfg.glass_live_wallpaper.as_str()),
+        );
         m
     }
 
@@ -1247,6 +2245,28 @@ impl AppState {
                     backends::write_modern_palette(parsed)?;
                 }
             }
+            "glass_enabled" => {
+                if let Some(b) = val.as_bool() {
+                    self.glass_cfg.glass_enabled = b;
+                    backends::write_glass_config(self.glass_cfg)?;
+                }
+            }
+            "glass_strength" => {
+                if let Some(s) = val.as_str() {
+                    let parsed = GlassStrength::from_str_opt(s)
+                        .ok_or_else(|| format!("glass_strength: invalid value {s:?}"))?;
+                    self.glass_cfg.glass_strength = parsed;
+                    backends::write_glass_config(self.glass_cfg)?;
+                }
+            }
+            "glass_live_wallpaper" => {
+                if let Some(s) = val.as_str() {
+                    let parsed = GlassLiveMode::from_str_opt(s)
+                        .ok_or_else(|| format!("glass_live_wallpaper: invalid value {s:?}"))?;
+                    self.glass_cfg.glass_live_wallpaper = parsed;
+                    backends::write_glass_config(self.glass_cfg)?;
+                }
+            }
             _ => return Err(format!("unknown key {key}")),
         }
         Ok(())
@@ -1259,6 +2279,55 @@ impl AppState {
             ViewMode::ClassicSystem => "system-classic",
             ViewMode::MouseProperties(_) => "mouse-properties",
         }
+    }
+}
+
+fn apply_frames_colour(hex: &str) {
+    let mut patch = Map::new();
+    patch.insert("title_active".into(), json!(hex));
+    patch.insert("title_follow_accent".into(), json!(false));
+    let _ = config::merge_write(&backends::frames_cfg_path(), &patch, &[], true);
+    backends::notify_frames();
+}
+
+fn apply_taskbar_colour(hex: &str) {
+    let tb_path = sysdata::taskbar_cfg_path();
+    let mut tb_patch = Map::new();
+    tb_patch.insert("accent".into(), json!(true));
+    tb_patch.insert("colors.accent".into(), json!(hex));
+    let _ = config::merge_write(
+        &tb_path,
+        &tb_patch,
+        &["colors.background", "colors.text"],
+        true,
+    );
+    let tf = theme::theme_file();
+    if tf.exists() {
+        let _ = config::merge_write(&tf, &Map::new(), &["taskbar_bg"], true);
+    }
+    backends::run_detached("nfua-taskbar", &["--set", "accent=true"]);
+    backends::run_detached("nfua-taskbar", &["--set", "colors.background=null"]);
+    backends::run_detached("nfua-taskbar", &["--set", "colors.text=null"]);
+    backends::run_detached_owned(
+        "nfua-taskbar".into(),
+        vec!["--set".into(), format!("colors.accent={hex}")],
+    );
+}
+
+fn apply_live_wallpaper(wp: &str) {
+    let dpath = sysdata::desktop_cfg_path();
+    let mut patch = Map::new();
+    patch.insert("wallpaper.live".into(), json!(wp));
+    if wp == "off" {
+        patch.insert("wallpaper_hue_shift".into(), json!("off"));
+    }
+    let _ = config::merge_write(&dpath, &patch, &[], true);
+    backends::run_detached_owned(
+        "nfua-desktop".into(),
+        vec!["--set".into(), format!("wallpaper.live={wp}")],
+    );
+    if wp == "off" {
+        backends::run_detached("nfua-desktop", &["--set", "wallpaper_hue_shift=off"]);
     }
 }
 
@@ -1443,18 +2512,14 @@ fn probe_randr_summary(conn: &RustConnection, root: Window) -> Vec<String> {
         .and_then(|c| c.reply().ok())
         .ok_or(())
     else {
-        return vec!["Primary Display: 3840x2160 @ 160 Hz (200% scale)".into()];
+        return vec![DISPLAYS_UNAVAILABLE.into()];
     };
-    let mut mode_hz = std::collections::HashMap::new();
-    for m in &res.modes {
-        let tot = (m.htotal as f64) * (m.vtotal as f64);
-        let hz = if tot > 0.0 {
-            m.dot_clock as f64 / tot
-        } else {
-            60.0
-        };
-        mode_hz.insert(m.id, hz);
-    }
+    // Exact rate as xrandr shows it; modes with corrupt timings are left out, never guessed.
+    let mode_hz: std::collections::HashMap<u32, f64> = res
+        .modes
+        .iter()
+        .filter_map(|m| Some((m.id, nfua_common_rs::display_hz::mode_refresh_hz(m)?)))
+        .collect();
     for &oid in &res.outputs {
         if let Ok(info) = randr::get_output_info(conn, oid, res.config_timestamp)
             .ok()
@@ -1469,8 +2534,7 @@ fn probe_randr_summary(conn: &RustConnection, root: Window) -> Vec<String> {
                         .and_then(|ck| ck.reply().ok())
                         .ok_or(())
                     {
-                        let hz = mode_hz.get(&c.mode).copied().unwrap_or(60.0);
-                        out.push(format!("{nm}: {}x{} @ {:.0} Hz", c.width, c.height, hz));
+                        out.push(randr_summary_line(&nm, c.width, c.height, mode_hz.get(&c.mode).copied()));
                         continue;
                     }
                 }
@@ -1479,9 +2543,48 @@ fn probe_randr_summary(conn: &RustConnection, root: Window) -> Vec<String> {
         }
     }
     if out.is_empty() {
-        out.push("Primary Display: 3840x2160 @ 160 Hz".into());
+        out.push(DISPLAYS_UNAVAILABLE.into());
     }
     out
+}
+
+/// Value of a Number item after one `-`/`+` click: a fixed step, or the refresh-rate stops for
+/// the custom live wallpaper cap.
+fn number_step(key: &str, cur: i64, dir: i64, step: i64) -> i64 {
+    if key == catalog::LIVE_FPS_CUSTOM_KEY {
+        catalog::step_live_fps(cur, dir)
+    } else {
+        cur + dir * step
+    }
+}
+
+/// Combos of the display mode widget that open a list (`choice:<key>`).
+const ADV_DISPLAY_CHOICES: [&str; 5] = ["advdisp_output", "advdisp_res", "advdisp_rate", "advdisp_scale", "advdisp_mixed"];
+
+/// The "Mixed scales" list under its combo, named in `loc`.
+fn mixed_scales_dropdown(loc: &str, current: ScaleMode, h: &render::HitRect) -> OpenDropdown {
+    OpenDropdown {
+        key: "advdisp_mixed".into(),
+        x: h.x,
+        y: h.y + h.h,
+        w: h.w,
+        options: [ScaleMode::Native, ScaleMode::Uniform]
+            .iter()
+            .map(|m| (m.as_str().to_string(), l10n::tr_for(loc, render::mixed_scales_label(*m)).to_string()))
+            .collect(),
+        current: current.as_str().into(),
+    }
+}
+
+/// Shown when RandR cannot describe any display (never a made-up mode).
+const DISPLAYS_UNAVAILABLE: &str = "Not available";
+
+/// `HDMI-0: 3840x2160 @ 144 Hz`, or just the size when the rate is unknown.
+fn randr_summary_line(name: &str, w: u16, h: u16, hz: Option<f64>) -> String {
+    match hz {
+        Some(hz) => format!("{name}: {w}x{h} @ {hz:.0} Hz"),
+        None => format!("{name}: {w}x{h}"),
+    }
 }
 
 fn save_surface_png(surf: &ShmSurface, path: &Path) -> Result<(), String> {
@@ -1522,21 +2625,33 @@ fn paint_state(
         .map(|g| g.clone())
         .unwrap_or_default();
     let monitors = match (st.mode, snap.adv_display.as_ref()) {
-        (ViewMode::Page("display" | "advanced-display"), Some(info)) => {
-            display_layout::active_monitors(&info.outputs, display_layout::session_scale())
-        }
-        _ => Vec::new(),
+        (ViewMode::Page("display" | "advanced-display"), Some(info)) => monitors_with_scales(info),
+        _ => (Vec::new(), ScaleMode::Native),
     };
+    let (monitors, scale_mode) = monitors;
+    let scale_mode = st.adv_sel_mixed.unwrap_or(scale_mode);
     if matches!(st.mode, ViewMode::Page("fonts")) {
         render::refresh_font_preview(&st.font_preview, text.mode());
+    }
+    // "Use HDR": read-only probe while the Display page is open, nothing at all otherwise.
+    if matches!(st.mode, ViewMode::Page("display")) {
+        let have = snap.adv_display.is_some();
+        if st.hdr_probe.as_ref().is_none_or(|(had, _)| !had && have) {
+            let outputs = snap.adv_display.as_ref().map(|i| i.outputs.as_slice()).unwrap_or_default();
+            st.hdr_probe = Some((have, hdr_page::HdrProbe::collect(outputs)));
+        }
+    } else {
+        st.hdr_probe = None;
     }
     let per_monitor = monitors.len() > 1 && !display_layout::duplicated(&monitors);
     if per_monitor {
         // Every monitor has its own scale then.
         st.page_items.retain(|i| i.key != "display.scale");
     }
+    st.sync_status_banner_timer(Instant::now());
     let loc = l10n::view_locale(&st.active_locale);
     let banner_tr = l10n::translate_backend_message(loc, &st.status_banner);
+    let banner_kind = Some(st.effective_banner_kind());
     let adv_msg_tr = l10n::translate_backend_message(loc, &st.adv_mode_msg);
     let gpu_res_tr = snap
         .gpu_clk_result
@@ -1552,6 +2667,7 @@ fn paint_state(
         apps_light: st.apps_light,
         custom_colour_mode: st.custom_colour_mode,
         ui_style: st.ui_style,
+        glass_cfg: st.glass_cfg,
         modern_palette: st.modern_palette,
         accent_hex: &st.accent_hex,
         palette_target: &st.palette_target,
@@ -1563,6 +2679,7 @@ fn paint_state(
         search_hits: &st.search_hits,
         search_sel: st.search_sel,
         hover_id: st.hover_id.as_deref(),
+        armed_id: st.armed_hit.as_deref(),
         scroll_y: st.scroll_y,
         sidebar_scroll_y: st.sidebar_scroll_y,
         ensure_sidebar_active_visible: st.ensure_sidebar_active_visible,
@@ -1572,6 +2689,7 @@ fn paint_state(
         show_update_history: st.show_update_history,
         show_font_details: st.show_font_details,
         status_banner: banner_tr.as_ref(),
+        status_banner_kind: banner_kind,
         open_dropdown: st.open_dropdown.as_ref(),
         dropdown_scroll: st.dd_ui.scroll,
         dropdown_query: &st.dd_ui.query,
@@ -1579,7 +2697,11 @@ fn paint_state(
         focused_text_key: st.focused_text_key.as_deref(),
         focused_text_buf: &st.focused_text_buf,
         focused_text_all: st.focused_text_all,
+        focused_text_cursor: st.focused_text_cursor,
+        focused_text_sel_anchor: st.focused_text_sel_anchor,
         search_all: st.search_all,
+        search_cursor: st.search_cursor,
+        search_sel_anchor: st.search_sel_anchor,
         hw: &st.hw,
         bench: &st.bench,
         drives: &snap.drives,
@@ -1592,6 +2714,8 @@ fn paint_state(
         adv_mode_msg: adv_msg_tr.as_ref(),
         adv_sel_scales: &st.adv_sel_scales,
         monitors: if per_monitor { &monitors } else { &[] },
+        scale_mode,
+        hdr: st.hdr_probe.as_ref().map(|(_, p)| p),
         display_secs: st.display_pending.as_ref().map(|_| st.display_secs),
         updates: snap.updates.as_ref(),
         update_auto: snap.update_auto.as_ref(),
@@ -1640,6 +2764,7 @@ fn paint_state(
         active_locale: &st.active_locale,
         a11y_cfg: st.a11y_cfg.clone(),
         a11y_orca_installed: st.a11y_orca_installed,
+        a11y_orca_busy: snap.orca_busy,
         page_items: &st.page_items,
     };
     let layout = render::render_frame(surf, text, assets, &view, scale);
@@ -1653,6 +2778,117 @@ fn paint_state(
         st.dd_ui.scroll = g.first;
     }
     layout
+}
+
+fn char_to_byte(s: &str, char_idx: usize) -> usize {
+    s.char_indices().nth(char_idx).map(|(b, _)| b).unwrap_or(s.len())
+}
+
+/// Find the closest character boundary in `s` for a click `rel_x` pixels right of text origin.
+pub fn text_char_index_at_x(
+    text: &mut TextEngine,
+    s: &str,
+    rel_x: i32,
+    font_px: f32,
+    scale: f32,
+) -> usize {
+    if rel_x <= 0 || s.is_empty() {
+        return 0;
+    }
+    let mut prev_w = 0;
+    for (idx, (byte_idx, ch)) in s.char_indices().enumerate() {
+        let next_byte = byte_idx + ch.len_utf8();
+        let next_w = text.measure_width(&s[..next_byte], font_px, scale, FontRole::UiRegular);
+        if rel_x < (prev_w + next_w) / 2 {
+            return idx;
+        }
+        prev_w = next_w;
+    }
+    s.chars().count()
+}
+
+/// Character range `[lo, hi)` of the word (or whitespace / punctuation run) containing `char_idx`.
+pub fn word_bounds_at(s: &str, char_idx: usize) -> (usize, usize) {
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len();
+    if n == 0 {
+        return (0, 0);
+    }
+    let idx = char_idx.min(n - 1);
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let target_word = is_word(chars[idx]);
+    let target_ws = chars[idx].is_whitespace();
+    let same_class = |c: char| {
+        if target_word {
+            is_word(c)
+        } else if target_ws {
+            c.is_whitespace()
+        } else {
+            !is_word(c) && !c.is_whitespace()
+        }
+    };
+    let mut lo = idx;
+    while lo > 0 && same_class(chars[lo - 1]) {
+        lo -= 1;
+    }
+    let mut hi = idx + 1;
+    while hi < n && same_class(chars[hi]) {
+        hi += 1;
+    }
+    (lo, hi)
+}
+
+/// Previous word boundary before `char_idx` (for Ctrl+Left / Ctrl+Backspace).
+pub fn word_prev_boundary(s: &str, char_idx: usize) -> usize {
+    let chars: Vec<char> = s.chars().collect();
+    let mut target = char_idx.min(chars.len());
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    while target > 0 && chars[target - 1].is_whitespace() {
+        target -= 1;
+    }
+    if target > 0 {
+        let start_word = is_word(chars[target - 1]);
+        while target > 0 && !chars[target - 1].is_whitespace() && is_word(chars[target - 1]) == start_word {
+            target -= 1;
+        }
+    }
+    target
+}
+
+/// Next word boundary after `char_idx` (for Ctrl+Right / Ctrl+Delete).
+pub fn word_next_boundary(s: &str, char_idx: usize) -> usize {
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len();
+    let mut target = char_idx.min(n);
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    while target < n && chars[target].is_whitespace() {
+        target += 1;
+    }
+    if target < n {
+        let start_word = is_word(chars[target]);
+        while target < n && !chars[target].is_whitespace() && is_word(chars[target]) == start_word {
+            target += 1;
+        }
+    }
+    target
+}
+
+/// Build a calm, plain-English toast message and tone for `Verify link`.
+pub(crate) fn format_verify_link_banner(link: &adv_display::LinkHealth) -> (String, BannerKind) {
+    if link.verified {
+        (format!("Link verified: {}", link.summary), BannerKind::Success)
+    } else if link.permission_denied {
+        (link.verify_detail.clone(), BannerKind::Error)
+    } else if link.edid_verified {
+        (
+            "Display link verified from monitor EDID (live HDMI cable register telemetry isn't exposed by this GPU driver).".into(),
+            BannerKind::Info,
+        )
+    } else if !link.verify_detail.is_empty() {
+        (format!("Display link check: {}", link.verify_detail), BannerKind::Info)
+    } else {
+        (format!("Display link status: {}", link.summary), BannerKind::Info)
+    }
 }
 
 /// Type `ins` into a one-line edit box; a Ctrl+A selection (`all`) is replaced.
@@ -1704,6 +2940,9 @@ fn commit_focused_text(st: &mut AppState) {
         return;
     };
     st.focused_text_all = false;
+    st.focused_text_cursor = 0;
+    st.focused_text_sel_anchor = None;
+    st.focused_text_dragging = false;
     if key == "lang_search" {
         st.lang_query = st.focused_text_buf.clone();
         return;
@@ -1763,6 +3002,30 @@ fn page_binding<'a>(items: &'a [PageItem], key: &str) -> Option<&'a backends::Se
         | ItemKind::Text { binding, .. } => Some(binding),
         _ => None,
     })
+}
+
+/// Active monitors with the scales NFUA draws them at, and the scale mode in use. In native mode
+/// RandR shows every monitor 1:1, so the scales come from `display-scales.json`.
+fn monitors_with_scales(info: &AdvancedDisplayInfo) -> (Vec<Monitor>, ScaleMode) {
+    let global = display_layout::session_scale();
+    let mut mons = display_layout::active_monitors(&info.outputs, global);
+    let path = display_scales::file();
+    let mode = display_scales::mode_now(&path, &mons);
+    if mode == ScaleMode::Native {
+        display_scales::fill_native_scales(&mut mons, &info.outputs, display_scales::read(&path).as_ref(), global);
+    }
+    (mons, mode)
+}
+
+/// Save the per-monitor scales and the mode, and the main display's scale as the session scale (the
+/// file the WM, Xft.dpi and every app that is not per-monitor follow).
+fn keep_scales(outputs: &[adv_display::DisplayOutput], monitors: &[Monitor], mode: ScaleMode) -> Result<(), String> {
+    if let Some(why) = display_layout::refusal() {
+        return Err(why);
+    }
+    display_scales::write(&display_scales::file(), outputs, monitors, mode)?;
+    let main = monitors.iter().find(|m| m.primary).or(monitors.first());
+    main.map_or(Ok(()), |m| display_layout::set_session_scale(m.scale))
 }
 
 /// Location preset picked on the Night light page: fill both coordinate fields.
@@ -1861,7 +3124,7 @@ fn apply_slider_at(st: &mut AppState, layout: &FrameLayout, key: &str, px: i32) 
         }
         "live_disp_brightness" => {
             let br_copy = st.async_data.lock().ok().and_then(|mut g| {
-                let b = g.brightness.as_mut()?;
+                let b = g.brightness.as_mut().filter(|b| b.has_target())?;
                 b.level = Some(stepped);
                 Some(b.clone())
             });
@@ -1933,12 +3196,106 @@ fn apply_sidebar_scrollbar_drag(st: &mut AppState, layout: &FrameLayout, my: i32
     st.ensure_sidebar_active_visible = false;
 }
 
+/// Navigate to a search hit and expand any parent expander (`it.under`) so the matched setting
+/// is immediately visible whether triggered by click or `Enter`.
+fn open_search_hit(st: &mut AppState, sh: &SearchHit) {
+    if sh.page_id == "system-classic" {
+        st.navigate_to(ViewMode::ClassicSystem, true);
+    } else {
+        st.navigate_to(ViewMode::Page(sh.page_id), true);
+        if let Some(ik) = sh.item_key {
+            for it in &st.page_items {
+                if it.key == ik {
+                    if let Some(u) = it.under {
+                        st.open_expanders.insert(u.to_string());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Handle `Esc` in the main Settings window by stepping back gracefully instead of quitting:
+/// close open dropdown → clear non-empty search text → blur search / text focus →
+/// clear status banner → navigate back on sub-pages. Never terminates Settings.
+fn handle_escape(st: &mut AppState) -> bool {
+    if st.open_dropdown.is_some() {
+        st.open_dropdown = None;
+        st.dd_ui = dropdown::DropdownUi::default();
+        return true;
+    }
+    if !st.search_text.is_empty() {
+        st.search_text.clear();
+        st.search_hits.clear();
+        st.search_sel = 0;
+        st.search_all = false;
+        st.search_cursor = 0;
+        st.search_sel_anchor = None;
+        st.search_dragging = false;
+        return true;
+    }
+    if st.search_focused || st.focused_text_key.is_some() {
+        st.search_focused = false;
+        st.search_all = false;
+        st.search_sel_anchor = None;
+        st.search_dragging = false;
+        st.focused_text_key = None;
+        st.focused_text_all = false;
+        st.focused_text_cursor = 0;
+        st.focused_text_sel_anchor = None;
+        st.focused_text_dragging = false;
+        return true;
+    }
+    if !st.status_banner.is_empty() {
+        st.clear_status();
+        return true;
+    }
+    if st.mode != ViewMode::Home {
+        st.go_back();
+        return true;
+    }
+    false
+}
+
+/// While a dropdown is open, either handle clicks on its own parts (scrollbar / search / body),
+/// let `dd_pick:*` fall through to selection, or swallow any outside click by closing the popup
+/// immediately with zero click-through to controls underneath (and clicking its trigger closes it).
+fn handle_open_dropdown_press(
+    st: &mut AppState,
+    layout: &FrameLayout,
+    hit: Option<&render::HitRect>,
+    mx: i32,
+    my: i32,
+) -> Option<bool> {
+    st.open_dropdown.as_ref()?;
+    if let Some(h) = hit {
+        if let Some(repaint) = dropdown_click(&h.id, layout, &mut st.dd_ui, mx, my) {
+            return Some(repaint);
+        }
+        if !h.id.starts_with("dd_pick:") {
+            st.open_dropdown = None;
+            st.dd_ui = dropdown::DropdownUi::default();
+            st.armed_hit = None;
+            return Some(true);
+        }
+        None
+    } else {
+        st.open_dropdown = None;
+        st.dd_ui = dropdown::DropdownUi::default();
+        st.armed_hit = None;
+        st.search_focused = false;
+        Some(true)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_click(
     st: &mut AppState,
     layout: &FrameLayout,
     mx: i32,
     my: i32,
+    shift: bool,
+    scale: f32,
     conn: &RustConnection,
     win: Window,
     clip: &mut ClipboardManager,
@@ -1948,51 +3305,74 @@ fn handle_click(
         // Nothing else answers while the question is open.
         let hit = layout.hits.iter().rev().find(|h| h.contains(mx, my)).map(|h| h.id.as_str());
         match hit {
-            Some("display:keep") => st.finish_display(true),
-            Some("display:revert") => st.finish_display(false),
+            Some(id @ ("display:keep" | "display:revert")) => {
+                if st.armed_hit.as_deref() != Some(id) {
+                    st.armed_hit = Some(id.to_string());
+                    st.hover_id = Some(id.to_string());
+                    return true;
+                }
+                st.finish_display(id == "display:keep");
+            }
             _ => return false,
         }
         return true;
     }
-    commit_focused_text(st);
-    st.search_all = false;
-
     // Search hits take top priority if visible
     let hit = layout.hits.iter().rev().find(|h| h.contains(mx, my)).cloned();
 
-    // Clicking outside an open dropdown closes it
-    let had_dd = st.open_dropdown.is_some();
-    if let Some(ref h) = hit {
-        if had_dd {
-            if let Some(repaint) = dropdown_click(&h.id, layout, &mut st.dd_ui, mx, my) {
-                return repaint;
-            }
-        }
-        if !h.id.starts_with("dd_pick:") {
-            st.open_dropdown = None;
-        }
-    } else {
-        st.open_dropdown = None;
-        st.search_focused = false;
-        return had_dd;
+    // Only commit the previously focused text field when clicking outside it, so clicking inside
+    // an already-focused field places the caret / starts a drag / double-clicks without wiping edits.
+    let same_focused_text = hit.as_ref().is_some_and(|h| {
+        (h.id == "lang_search" && st.focused_text_key.as_deref() == Some("lang_search"))
+            || h.id
+                .strip_prefix("text:")
+                .is_some_and(|k| st.focused_text_key.as_deref() == Some(k))
+    });
+    if !same_focused_text {
+        commit_focused_text(st);
     }
 
-    let h = hit.unwrap();
+    // Clicking outside an open dropdown closes it and swallows the click (no click-through).
+    if let Some(repaint) = handle_open_dropdown_press(st, layout, hit.as_ref(), mx, my) {
+        st.search_all = false;
+        st.search_sel_anchor = None;
+        st.search_dragging = false;
+        return repaint;
+    }
+    let Some(h) = hit else {
+        let had_sf = st.search_focused;
+        st.search_focused = false;
+        st.search_all = false;
+        st.search_sel_anchor = None;
+        st.search_dragging = false;
+        st.armed_hit = None;
+        return had_sf;
+    };
+
     let id = h.id.as_str();
-    st.search_focused = id == "search";
-    // MouseUp buttons: the press only arms them; `release_armed` runs them.
-    if arms_on_release(id) && st.armed_hit.as_deref() != Some(id) {
-        st.armed_hit = Some(id.to_string());
+    if id == "search" {
+        st.handle_search_press(layout, mx, my, shift, Instant::now(), text, scale);
         return true;
     }
-
-    if id == "search" {
+    st.search_all = false;
+    st.search_sel_anchor = None;
+    st.search_dragging = false;
+    st.search_focused = id.starts_with("search_hit:");
+    // MouseUp controls: the press only arms them; `ButtonRelease` runs them if still over `id`.
+    if arms_on_release(id) && st.armed_hit.as_deref() != Some(id) {
+        st.armed_hit = Some(id.to_string());
+        st.hover_id = Some(id.to_string());
         return true;
     }
     if id == "lang_search" {
-        st.focused_text_key = Some("lang_search".into());
-        st.focused_text_buf = st.lang_query.clone();
-        st.focused_text_all = false;
+        if st.focused_text_key.as_deref() != Some("lang_search") {
+            st.focused_text_key = Some("lang_search".into());
+            st.focused_text_buf = st.lang_query.clone();
+            st.focused_text_all = false;
+            st.focused_text_sel_anchor = None;
+            st.focused_text_cursor = st.focused_text_buf.chars().count();
+        }
+        st.handle_focused_text_press(layout, "lang_search", mx, my, shift, Instant::now(), text, scale);
         return true;
     }
     if id == "lang_sb" {
@@ -2007,7 +3387,7 @@ fn handle_click(
         return true;
     }
     if id == "toast:dismiss" {
-        st.status_banner.clear();
+        st.clear_status();
         return true;
     }
     if id == "scrollbar:thumb" || id == "scrollbar:track" {
@@ -2036,20 +3416,7 @@ fn handle_click(
     if let Some(idx_s) = id.strip_prefix("search_hit:") {
         if let Ok(idx) = idx_s.parse::<usize>() {
             if let Some(sh) = st.search_hits.get(idx).cloned() {
-                if sh.page_id == "system-classic" {
-                    st.navigate_to(ViewMode::ClassicSystem, true);
-                } else {
-                    st.navigate_to(ViewMode::Page(sh.page_id), true);
-                    if let Some(ik) = sh.item_key {
-                        for it in &st.page_items {
-                            if it.key == ik {
-                                if let Some(u) = it.under {
-                                    st.open_expanders.insert(u.to_string());
-                                }
-                            }
-                        }
-                    }
-                }
+                open_search_hit(st, &sh);
                 return true;
             }
         }
@@ -2112,7 +3479,7 @@ fn handle_click(
             });
             return true;
         }
-        if matches!(key, "advdisp_output" | "advdisp_res" | "advdisp_rate" | "advdisp_scale") {
+        if ADV_DISPLAY_CHOICES.contains(&key) {
             let info_opt = st.async_data.lock().ok().and_then(|g| g.adv_display.clone());
             if let Some(info) = info_opt {
                 let target_out = st
@@ -2147,8 +3514,13 @@ fn handle_click(
                         });
                         return true;
                     }
+                    if key == "advdisp_mixed" {
+                        let cur = st.adv_sel_mixed.unwrap_or_else(|| monitors_with_scales(&info).1);
+                        st.open_dropdown = Some(mixed_scales_dropdown(&st.active_locale, cur, &h));
+                        return true;
+                    }
                     if key == "advdisp_scale" {
-                        let mons = display_layout::active_monitors(&info.outputs, display_layout::session_scale());
+                        let (mons, _) = monitors_with_scales(&info);
                         let cur = st
                             .adv_sel_scales
                             .get(&out.output)
@@ -2224,11 +3596,7 @@ fn handle_click(
                                 .iter()
                                 .map(|&r| {
                                     let rs = adv_display::format_rate(r);
-                                    let lbl = if l10n::is_uk(loc) {
-                                        rs.replace(" Hz", " Гц")
-                                    } else {
-                                        rs
-                                    };
+                                    let lbl = l10n::tr_rate_str(loc, &rs);
                                     (format!("{r:.2}"), lbl)
                                 })
                                 .collect();
@@ -2289,7 +3657,45 @@ fn handle_click(
             st.apply_ui_style(style);
             st.status_banner = match style {
                 UiStyle::Classic => "Shell & menu style set to Classic.".into(),
-                UiStyle::Modern => "Shell & menu style set to Modern (Soft Fluent).".into(),
+                UiStyle::Modern => "Shell & menu style set to Modern (Soft).".into(),
+            };
+            return true;
+        }
+    }
+    if id == "glass_enabled:toggle" {
+        let mut next = st.glass_cfg;
+        next.glass_enabled = !next.glass_enabled;
+        st.apply_glass_config(next);
+        st.status_banner = if next.glass_enabled {
+            "Glass Transparency enabled.".into()
+        } else {
+            "Glass Transparency disabled.".into()
+        };
+        return true;
+    }
+    if let Some(s_val) = id.strip_prefix("glass_strength:") {
+        if let Some(strength) = GlassStrength::from_str_opt(s_val) {
+            let mut next = st.glass_cfg;
+            next.glass_strength = strength;
+            st.apply_glass_config(next);
+            st.status_banner = match strength {
+                GlassStrength::Subtle => "Glass Style set to Subtle.".into(),
+                GlassStrength::Balanced => "Glass Style set to Balanced.".into(),
+                GlassStrength::Frosted => "Glass Style set to Frosted.".into(),
+            };
+            return true;
+        }
+    }
+    if let Some(l_val) = id.strip_prefix("glass_live:") {
+        if let Some(live) = GlassLiveMode::from_str_opt(l_val) {
+            let mut next = st.glass_cfg;
+            next.glass_live_wallpaper = live;
+            st.apply_glass_config(next);
+            st.status_banner = match live {
+                GlassLiveMode::Live144Hz => "Live Wallpaper Glass set to 144 Hz Live.".into(),
+                GlassLiveMode::StaticSnapshot => {
+                    "Live Wallpaper Glass set to Static Snapshot.".into()
+                }
             };
             return true;
         }
@@ -2314,19 +3720,16 @@ fn handle_click(
             st.accent_hex = hex.to_string();
             st.apply_theme_write();
         } else if st.palette_target == "frames" {
-            let _ = backends::write_dotted(&backends::frames_cfg_path(), "title_active", json!(hex));
-            backends::notify_frames();
+            apply_frames_colour(hex);
             st.status_banner = format!("Window frames colour set to {hex}");
         } else if st.palette_target == "taskbar" {
-            let _ = backends::write_dotted(&sysdata::taskbar_cfg_path(), "accent", json!(true));
-            let _ = backends::write_dotted(&sysdata::taskbar_cfg_path(), "colors.accent", json!(hex));
-            backends::run_detached("nfua-taskbar", &["--set", "accent=true"]);
-            backends::run_detached_owned(
-                "nfua-taskbar".into(),
-                vec!["--set".into(), format!("colors.accent={hex}")],
-            );
+            apply_taskbar_colour(hex);
             st.status_banner = format!("Taskbar tint set to {hex}");
         }
+        return true;
+    }
+    if id == "accent_custom" {
+        st.pending_custom_color = true;
         return true;
     }
     if id == "accent_reset" {
@@ -2335,7 +3738,7 @@ fn handle_click(
         return true;
     }
     if let Some(wp) = id.strip_prefix("livewp:") {
-        let _ = backends::write_dotted(&sysdata::desktop_cfg_path(), "wallpaper.live", json!(wp));
+        apply_live_wallpaper(wp);
         st.status_banner = format!("Live Wallpaper set to {wp}");
         return true;
     }
@@ -2371,6 +3774,23 @@ fn handle_click(
         );
         return true;
     }
+    if id == "hdr_toggle" {
+        // Writes the setting only: HDR itself happens in the separate game session. An agent
+        // session never changes it (stand-in configs under the test harness included).
+        if hdr_toggle_blocked() {
+            st.set_status(l10n::tr("Not changed in an agent session."), BannerKind::Info);
+            return true;
+        }
+        // Disabled (no display takes HDR10): nothing is written, the switch stays Off.
+        if let Some(cfg) = st.hdr_probe.as_ref().and_then(|(_, p)| p.toggled()) {
+            st.hdr_probe = None;
+            if let Err(e) = cfg.save_to(&nfua_common_rs::hdr::config_file()) {
+                st.set_status(format!("HDR setting not saved: {e}"), BannerKind::Error);
+            }
+            // Probed again with the new setting on the next frame.
+        }
+        return true;
+    }
     if id == "font_smoothing_toggle" {
         let next = !backends::read_font_smoothing();
         let _ = backends::write_font_smoothing(next);
@@ -2390,22 +3810,14 @@ fn handle_click(
         match sub {
             "refresh" => {
                 st.adv_mode_msg.clear();
-                st.status_banner = "Refreshing display telemetry…".into();
+                st.set_status("Refreshing display telemetry…", BannerKind::Info);
                 st.trigger_adv_display_refresh();
                 return true;
             }
             "verify_link" => {
                 st.adv_mode_msg.clear();
                 let info = AdvancedDisplayInfo::collect();
-                let banner = if info.link.verified {
-                    format!("Link verified: {}", info.link.summary)
-                } else if info.link.permission_denied {
-                    info.link.verify_detail.clone()
-                } else if !info.link.verify_detail.is_empty() {
-                    format!("Link probe: {} ({})", info.link.verify_detail, info.link.badge)
-                } else {
-                    format!("Link status: {} — {}", info.link.badge, info.link.summary)
-                };
+                let (banner, kind) = format_verify_link_banner(&info.link);
                 let outs = mixed_hz::from_display_outputs(&info.outputs);
                 let sync_status =
                     mixed_hz::describe_display_sync_line(&outs, &mixed_hz::default_config_dir());
@@ -2415,7 +3827,7 @@ fn handle_click(
                     g.mixed_hz_sync_status = Some(sync_status);
                 }
                 st.adv_mode_msg = banner.clone();
-                st.status_banner = banner;
+                st.set_status(banner, kind);
                 return true;
             }
             "apply_mode" => {
@@ -2473,14 +3885,14 @@ fn handle_click(
                         if cur == 0 {
                             30
                         } else {
-                            (cur + 1).min(1000)
+                            (cur + 1).min(adv_display::MAX_FPS_CAP)
                         }
                     }
                     "cap_inc10" => {
                         if cur == 0 {
                             60
                         } else {
-                            (cur + 10).min(1000)
+                            (cur + 10).min(adv_display::MAX_FPS_CAP)
                         }
                     }
                     "cap_dec" => {
@@ -2571,7 +3983,7 @@ fn handle_click(
         for item in &st.page_items {
             if item.key == key {
                 if let ItemKind::Number { min, max, step, binding, .. } = &item.kind {
-                    let next = (binding.read_i64() - step).clamp(*min, *max);
+                    let next = number_step(key, binding.read_i64(), -1, *step).clamp(*min, *max);
                     let _ = binding.write(json!(next));
                     return true;
                 }
@@ -2582,7 +3994,7 @@ fn handle_click(
         for item in &st.page_items {
             if item.key == key {
                 if let ItemKind::Number { min, max, step, binding, .. } = &item.kind {
-                    let next = (binding.read_i64() + step).clamp(*min, *max);
+                    let next = number_step(key, binding.read_i64(), 1, *step).clamp(*min, *max);
                     let _ = binding.write(json!(next));
                     return true;
                 }
@@ -2593,9 +4005,14 @@ fn handle_click(
         for item in &st.page_items {
             if item.key == key {
                 if let ItemKind::Text { binding, .. } = &item.kind {
-                    st.focused_text_key = Some(key.to_string());
-                    st.focused_text_buf = binding.read_str();
-                    st.focused_text_all = false;
+                    if st.focused_text_key.as_deref() != Some(key) {
+                        st.focused_text_key = Some(key.to_string());
+                        st.focused_text_buf = binding.read_str();
+                        st.focused_text_all = false;
+                        st.focused_text_sel_anchor = None;
+                        st.focused_text_cursor = st.focused_text_buf.chars().count();
+                    }
+                    st.handle_focused_text_press(layout, key, mx, my, shift, Instant::now(), text, scale);
                     return true;
                 }
             }
@@ -2803,6 +4220,13 @@ fn apply_dd_pick(st: &mut AppState, key: &str, val: &str) -> bool {
                 });
                 st.adv_sel_rate = top_rate;
             }
+        }
+        return true;
+    }
+    if key == "advdisp_mixed" {
+        if let Some(m) = ScaleMode::parse(val) {
+            st.adv_sel_mixed = Some(m);
+            st.adv_mode_msg.clear();
         }
         return true;
     }
@@ -3592,16 +5016,37 @@ fn handle_laptop_action(st: &mut AppState, act: &str) -> bool {
     true
 }
 
-/// Hits that run on ButtonRelease instead of ButtonPress: the USB page's buttons and the links to it,
-/// the Keyboard page's ↑ / ↓ / × layout buttons and its Add picker.
+/// Hits that arm on `ButtonPress` and fire strictly on matching `ButtonRelease`.
+///
+/// Immediate-on-press controls (sliders, scrollbars, text inputs, dropdown-open triggers,
+/// dropdown popup parts, and passive viewports) return `false`; every button, toggle, link,
+/// pill, stepper, expander, and nav item returns `true`.
 fn arms_on_release(id: &str) -> bool {
-    id.starts_with("live:usb_")
-        || id.starts_with("live:kbl_")
-        || id.starts_with("live:gpuclk_")
-        || id.starts_with("live:pmz_")
-        || id.starts_with("live:gput_")
-        || id.starts_with("live:cpuclk_")
-        || matches!(id, "action:mouse.usb" | "action:lat.usb" | "choice:live_xkb_add")
+    if id == "choice:live_xkb_add" {
+        return true;
+    }
+    if matches!(
+        id,
+        "search"
+            | "lang_search"
+            | "lang_sb"
+            | "lang_list_viewport"
+            | "scrollbar:thumb"
+            | "scrollbar:track"
+            | "sidebar_scrollbar:thumb"
+            | "sidebar_scrollbar:track"
+            | "dd_sb"
+            | "dd_search"
+            | "dd_body"
+            | "dd_empty"
+    ) || id.starts_with("slider:")
+        || id.starts_with("text:")
+        || id.starts_with("choice:")
+        || id.starts_with("dd_pick:")
+    {
+        return false;
+    }
+    !id.is_empty()
 }
 
 /// The card's clock range and the controls' state (the draft, else what is applied).
@@ -4468,6 +5913,9 @@ fn handle_live_action(st: &mut AppState, act: &str) -> bool {
             if st.focused_text_key.as_deref() == Some("lang_search") {
                 st.focused_text_buf.clear();
                 st.focused_text_all = false;
+                st.focused_text_cursor = 0;
+                st.focused_text_sel_anchor = None;
+                st.focused_text_dragging = false;
             }
             true
         }
@@ -4488,12 +5936,20 @@ fn handle_live_action(st: &mut AppState, act: &str) -> bool {
             apply_locale_live(st, &target);
             true
         }
-        other if other.starts_with("lang_install_extras:") => {
-            let code = &other["lang_install_extras:".len()..];
-            match lang_picker::install_language_extra_pack(code) {
-                Ok(msg) => st.status_banner = msg,
+        other if other.starts_with("lang_download_pack:") => {
+            let code = &other["lang_download_pack:".len()..];
+            match lang_picker::download_language_pack(code) {
+                Ok(msg) => {
+                    apply_locale_live(st, code);
+                    st.status_banner = msg;
+                }
                 Err(e) => st.status_banner = e,
             }
+            true
+        }
+        other if other.starts_with("lang_install_extras:") => {
+            let code = other["lang_install_extras:".len()..].to_string();
+            start_lang_pack_install(st, &code);
             true
         }
         other if other.starts_with("a11y_cv_mode:") => {
@@ -4552,12 +6008,107 @@ fn handle_live_action(st: &mut AppState, act: &str) -> bool {
             true
         }
         "a11y_install_orca" => {
-            match a11y_page::install_orca_screen_reader() {
-                Ok(msg) | Err(msg) => st.status_banner = msg,
-            }
+            start_orca_install(st);
             true
         }
         _ => false,
+    }
+}
+
+/// Install the Orca pack through the root helper `io.github.nfuaos.Install1` on a worker thread
+/// (polkit asks for the password there). Progress and the result reach the main loop through
+/// `async_data` + the wake pipe. Tests, sandbox and automation sessions only dry-run.
+fn start_orca_install(st: &mut AppState) {
+    if let Some(dry) = a11y_page::orca_install_gate() {
+        st.status_banner = dry;
+        return;
+    }
+    let Ok(mut g) = st.async_data.lock() else { return };
+    if g.orca_busy {
+        return;
+    }
+    g.orca_busy = true;
+    g.orca_stage = None;
+    g.orca_result = None;
+    drop(g);
+    st.set_status(a11y_page::orca_stage_text(pkg_install::Stage::Authorizing), BannerKind::Info);
+    let ad = Arc::clone(&st.async_data);
+    let wake_w = st.wake_w;
+    let ad_w = Arc::clone(&ad);
+    let spawned = std::thread::Builder::new().name("settings-orca-install".into()).spawn(move || {
+        let res = pkg_install::HelperPkg::system().and_then(|pkg| {
+            a11y_page::install_orca_with(&pkg, &mut |stage| {
+                if let Ok(mut g) = ad_w.lock() {
+                    g.orca_stage = Some(stage);
+                }
+                wake_fd(wake_w);
+            })
+        });
+        if let Ok(mut g) = ad_w.lock() {
+            g.orca_busy = false;
+            g.orca_stage = None;
+            g.orca_result = Some(res);
+        }
+        wake_fd(wake_w);
+    });
+    if let Err(e) = spawned {
+        if let Ok(mut g) = ad.lock() {
+            g.orca_busy = false;
+        }
+        st.set_status(format!("Could not install the Orca screen reader: {e}"), BannerKind::Error);
+    }
+}
+
+/// Install a language's optional input method / font pack through the root helper
+/// `io.github.nfuaos.Install1` on a worker thread (polkit asks for the password there), then write
+/// the Fcitx5 drop-in when the pack needs it. Progress and the result reach the main loop through
+/// `async_data` + the wake pipe. Tests, sandbox and automation sessions only dry-run.
+fn start_lang_pack_install(st: &mut AppState, code: &str) {
+    let (meta, pack) = match lang_picker::extra_pack_for(code) {
+        Ok(found) => found,
+        Err(e) => {
+            st.status_banner = e;
+            return;
+        }
+    };
+    if let Some(dry) = lang_picker::extra_pack_install_gate(meta, &pack) {
+        st.status_banner = dry;
+        return;
+    }
+    let Ok(mut g) = st.async_data.lock() else { return };
+    if g.lang_pack_busy {
+        return;
+    }
+    g.lang_pack_busy = true;
+    g.lang_pack_stage = None;
+    g.lang_pack_result = None;
+    drop(g);
+    st.set_status(lang_picker::extra_pack_stage_text(pkg_install::Stage::Authorizing), BannerKind::Info);
+    let ad = Arc::clone(&st.async_data);
+    let wake_w = st.wake_w;
+    let ad_w = Arc::clone(&ad);
+    let config_root = paths::xdg_base(XdgKind::Config);
+    let spawned = std::thread::Builder::new().name("settings-lang-pack".into()).spawn(move || {
+        let res = pkg_install::HelperPkg::system().and_then(|pkg| {
+            lang_picker::install_extra_pack_with(&pkg, &pack, &config_root, &mut |stage| {
+                if let Ok(mut g) = ad_w.lock() {
+                    g.lang_pack_stage = Some(stage);
+                }
+                wake_fd(wake_w);
+            })
+        });
+        if let Ok(mut g) = ad_w.lock() {
+            g.lang_pack_busy = false;
+            g.lang_pack_stage = None;
+            g.lang_pack_result = Some(res);
+        }
+        wake_fd(wake_w);
+    });
+    if let Err(e) = spawned {
+        if let Ok(mut g) = ad.lock() {
+            g.lang_pack_busy = false;
+        }
+        st.set_status(format!("Could not install the language pack: {e}"), BannerKind::Error);
     }
 }
 
@@ -4634,7 +6185,21 @@ fn run_gui(
             return 1;
         }
     };
-    let scale = detect_scale_strict(Some(&conn), screen_num);
+    let (def_w, def_h, min_w, min_h, geom_key) = if is_classic {
+        (CLASSIC_W, CLASSIC_H, 720, 420, "classic-system")
+    } else {
+        (FIRST_W, FIRST_H, 500, 400, "main")
+    };
+    let geom_store = WindowGeomStore::for_app("settings").ok();
+    let saved_centre = if shot_path.is_some() {
+        None
+    } else {
+        geom_store
+            .as_ref()
+            .and_then(|gs| gs.load(geom_key, 1.0))
+            .map(|g| (g.x + g.w as i32 / 2, g.y + g.h as i32 / 2))
+    };
+    let mut scale = WindowScale::guess(&conn, screen_num, saved_centre);
     let mut pkeys = PhysicalKeys::from_connection(&conn);
     // Layout-aware text input (Ukrainian group, AltGr, Caps Lock) for the search box and text
     // fields; shortcuts keep using the physical group-0 keys above.
@@ -4642,17 +6207,11 @@ fn run_gui(
     let mut text_keys = xkb::CoreKeymap::from_connection(&conn);
     let mut level3 = xkb::level3_mask(&conn, &text_keys);
 
-    let (def_w, def_h, min_w, min_h, geom_key) = if is_classic {
-        (CLASSIC_W, CLASSIC_H, 720, 420, "classic-system")
-    } else {
-        (FIRST_W, FIRST_H, 500, 400, "main")
-    };
     let def_pw = ((def_w as f32) * scale).round() as u32;
     let def_ph = ((def_h as f32) * scale).round() as u32;
-    let min_pw = ((min_w as f32) * scale).round() as u32;
-    let min_ph = ((min_h as f32) * scale).round() as u32;
+    let mut min_pw = ((min_w as f32) * scale).round() as u32;
+    let mut min_ph = ((min_h as f32) * scale).round() as u32;
 
-    let geom_store = WindowGeomStore::for_app("settings").ok();
     let saved = if shot_path.is_some() {
         SavedGeom::new(80, 60, def_pw, def_ph, false, scale)
     } else {
@@ -4677,6 +6236,7 @@ fn run_gui(
         None,
         EventMask::EXPOSURE
             | EventMask::STRUCTURE_NOTIFY
+            | EventMask::PROPERTY_CHANGE
             | EventMask::KEY_PRESS
             | EventMask::BUTTON_PRESS
             | EventMask::BUTTON_RELEASE
@@ -4692,6 +6252,7 @@ fn run_gui(
     let gc = win_ctx.gc;
     let depth = win_ctx.depth;
     let wm_delete = win_ctx.wm_delete_window;
+    let mut win_scale = WindowScale::attach(&conn, root, win, scale);
 
     let wake = WakePipe::new();
     let wake_r = wake.as_ref().map(|w| w.read_fd).unwrap_or(-1);
@@ -4738,6 +6299,7 @@ fn run_gui(
                 ViewMode::Page("bluetooth") => g.bluetooth_state.is_some(),
                 ViewMode::Page("notifications") => g.notif_senders.is_some(),
                 ViewMode::Page("usb") => g.usb_topology.is_some(),
+                ViewMode::Page("fonts") => g.font_lists.is_some(),
                 _ => true,
             });
             if ready {
@@ -4814,7 +6376,14 @@ fn run_gui(
     let mut queued_ev: Option<Event> = None;
 
     while !STOP.load(Ordering::SeqCst) {
-        let mut need_repaint = state.tick_display(Instant::now());
+        let now = Instant::now();
+        let mut need_repaint = state.tick_display(now);
+        if state.poll_async_completions(now) {
+            need_repaint = true;
+        }
+        if state.tick_status_banner(now) {
+            need_repaint = true;
+        }
 
         // 1. Drain IPC requests
         if let Some(ref mut srv) = ipc_server {
@@ -4901,24 +6470,37 @@ fn run_gui(
             }
             if should_quit {
                 STOP.store(true, Ordering::SeqCst);
+                break;
             }
         }
 
         // 2. Drain X11 events (coalescing MotionNotify to eliminate hover/drag flicker!)
         let mut last_motion: Option<(i32, i32)> = None;
         while let Some(ev) = queued_ev.take().or_else(|| conn.poll_for_event().ok().flatten()) {
+            // Moved to a monitor of another scale: rebuild cursors, min-size hints, icons,
+            // scroll offsets, and repaint at the new DPI; WM's ConfigureNotify brings the new size.
+            if let Some(ch) = win_scale.on_event(&conn, &ev) {
+                scale = ch.new;
+                min_pw = ((min_w as f32) * scale).round().max(1.0) as u32;
+                min_ph = ((min_h as f32) * scale).round().max(1.0) as u32;
+                window_geom::apply_min_size_hints(&conn, win, min_pw, min_ph);
+                cursors.release(&conn);
+                cursors = CursorManager::new(&conn, screen_num, scale);
+                assets.clear_icons();
+                state.on_scale_change(ch);
+                need_repaint = true;
+                if matches!(ev, Event::ConfigureNotify(_)) {
+                    queued_ev = Some(ev);
+                }
+                break;
+            }
             match ev {
                 Event::MappingNotify(m) if m.request != Mapping::POINTER => {
                     pkeys = PhysicalKeys::from_connection(&conn);
                     text_keys = xkb::CoreKeymap::from_connection(&conn);
                     level3 = xkb::level3_mask(&conn, &text_keys);
                 }
-                Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => {
-                    pkeys = PhysicalKeys::from_connection(&conn);
-                    text_keys = xkb::CoreKeymap::from_connection(&conn);
-                    level3 = xkb::level3_mask(&conn, &text_keys);
-                }
-                Event::Unknown(ref raw) if xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) => {
+                ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
                     pkeys = PhysicalKeys::from_connection(&conn);
                     text_keys = xkb::CoreKeymap::from_connection(&conn);
                     level3 = xkb::level3_mask(&conn, &text_keys);
@@ -4956,10 +6538,27 @@ fn run_gui(
                     last_motion = Some((mn.event_x as i32, mn.event_y as i32));
                 }
                 Event::ButtonRelease(br) if br.detail == 1 => {
+                    if state.handle_search_release() {
+                        need_repaint = true;
+                    }
+                    if state.handle_focused_text_release() {
+                        need_repaint = true;
+                    }
                     if let Some(armed) = state.armed_hit.clone() {
                         let (mx, my) = (br.event_x as i32, br.event_y as i32);
                         if released_on_armed(&armed, &layout.hits, mx, my) {
-                            handle_click(&mut state, &layout, mx, my, &conn, win, &mut clip, &mut text);
+                            handle_click(
+                                &mut state,
+                                &layout,
+                                mx,
+                                my,
+                                br.state.contains(KeyButMask::SHIFT),
+                                scale,
+                                &conn,
+                                win,
+                                &mut clip,
+                                &mut text,
+                            );
                             // A picker opened on release starts like one opened on press.
                             if let Some(dd) = state.open_dropdown.as_ref() {
                                 state.dd_ui = dropdown::DropdownUi::open(dd);
@@ -5003,8 +6602,8 @@ fn run_gui(
                                 if next != state.lang_scroll {
                                     state.lang_scroll = next;
                                     need_repaint = true;
+                                    continue;
                                 }
-                                continue;
                             }
                         }
                         // Inherit global nfua-scroll 3x bursts directly without coalescing
@@ -5036,6 +6635,8 @@ fn run_gui(
                             &layout,
                             bp.event_x as i32,
                             bp.event_y as i32,
+                            bp.state.contains(KeyButMask::SHIFT),
+                            scale,
                             &conn,
                             win,
                             &mut clip,
@@ -5060,7 +6661,9 @@ fn run_gui(
                 Event::KeyPress(e) => {
                     let ctrl = e.state.contains(KeyButMask::CONTROL);
                     let alt = e.state.contains(KeyButMask::MOD1);
+                    let shift = e.state.contains(KeyButMask::SHIFT);
                     let ks = pkeys.group0_keysym(e.detail);
+                    let raw_ks = text_keys.lookup_with_level3(e.detail, u16::from(e.state), level3);
                     let typed = typed_text_char(&text_keys, level3, e.detail, u16::from(e.state), ctrl || alt);
 
                     if state.display_pending.is_some() {
@@ -5075,6 +6678,7 @@ fn run_gui(
                             let _ = conn.flush();
                         };
                         let about = l10n::about_info(&state.active_locale);
+                        let about_info = about.as_about_info();
                         dialogs::show_about_dialog(
                             &conn,
                             screen_num,
@@ -5082,7 +6686,7 @@ fn run_gui(
                             &mut text,
                             scale,
                             light_now,
-                            &about,
+                            &about_info,
                             &mut repaint_cb,
                         );
                         need_repaint = true;
@@ -5090,8 +6694,16 @@ fn run_gui(
                         state.refresh_live();
                         need_repaint = true;
                     } else if ctrl && (ks == b'f' as u32 || ks == b'F' as u32) {
+                        state.open_dropdown = None;
+                        state.dd_ui = dropdown::DropdownUi::default();
                         state.search_focused = true;
+                        state.search_dragging = false;
+                        state.search_select_all();
                         state.focused_text_key = None;
+                        state.focused_text_all = false;
+                        state.focused_text_cursor = 0;
+                        state.focused_text_sel_anchor = None;
+                        state.focused_text_dragging = false;
                         need_repaint = true;
                     } else if alt && ks == XK_LEFT {
                         state.go_back();
@@ -5132,23 +6744,65 @@ fn run_gui(
                             }
                         }
                     } else if ks == XK_ESCAPE {
-                        if !state.search_text.is_empty() {
-                            state.search_text.clear();
-                            state.search_hits.clear();
+                        if handle_escape(&mut state) {
                             need_repaint = true;
-                        } else if state.focused_text_key.is_some() {
-                            state.focused_text_key = None;
-                            need_repaint = true;
-                        } else {
-                            STOP.store(true, Ordering::SeqCst);
                         }
                     } else if state.search_focused {
                         if ctrl && (ks == b'a' as u32 || ks == b'A' as u32) {
-                            state.search_all = !state.search_text.is_empty();
+                            state.search_select_all();
+                            need_repaint = true;
+                        } else if ctrl && (ks == b'c' as u32 || ks == b'C' as u32) {
+                            if let Some(sel) = state.search_selected_text() {
+                                clip.set_text(&conn, win, sel);
+                            }
+                        } else if ctrl && (ks == b'x' as u32 || ks == b'X' as u32) {
+                            if let Some(sel) = state.search_selected_text() {
+                                clip.set_text(&conn, win, sel);
+                                state.search_delete_selection();
+                                state.update_search();
+                                need_repaint = true;
+                            }
+                        } else if ctrl && (ks == b'v' as u32 || ks == b'V' as u32) {
+                            if let Some(pasted) =
+                                clip.read_text(&conn, win, false, Duration::from_millis(150))
+                            {
+                                let clean: String = pasted.chars().filter(|c| *c >= ' ').take(80).collect();
+                                state.search_insert_str(&clean);
+                                need_repaint = true;
+                            }
+                        } else if ks == XK_LEFT || (typed.is_none() && raw_ks == XK_KP_LEFT) {
+                            if ctrl {
+                                state.search_move_word(-1, shift);
+                            } else {
+                                state.search_move_left(shift);
+                            }
+                            need_repaint = true;
+                        } else if ks == XK_RIGHT || (typed.is_none() && raw_ks == XK_KP_RIGHT) {
+                            if ctrl {
+                                state.search_move_word(1, shift);
+                            } else {
+                                state.search_move_right(shift);
+                            }
+                            need_repaint = true;
+                        } else if ks == XK_HOME || (typed.is_none() && raw_ks == XK_KP_HOME) {
+                            state.search_move_home(shift);
+                            need_repaint = true;
+                        } else if ks == XK_END || (typed.is_none() && raw_ks == XK_KP_END) {
+                            state.search_move_end(shift);
                             need_repaint = true;
                         } else if ks == XK_BACKSPACE {
-                            text_edit_backspace(&mut state.search_text, &mut state.search_all);
-                            state.update_search();
+                            if ctrl {
+                                state.search_backspace_word();
+                            } else {
+                                state.search_backspace();
+                            }
+                            need_repaint = true;
+                        } else if ks == XK_DELETE || (typed.is_none() && raw_ks == XK_KP_DELETE) {
+                            if ctrl {
+                                state.search_delete_word();
+                            } else {
+                                state.search_delete_forward();
+                            }
                             need_repaint = true;
                         } else if ks == XK_DOWN && !state.search_hits.is_empty() {
                             state.search_sel = (state.search_sel + 1).min(state.search_hits.len() - 1);
@@ -5158,37 +6812,69 @@ fn run_gui(
                             need_repaint = true;
                         } else if ks == XK_RETURN || ks == XK_KP_ENTER {
                             if let Some(sh) = state.search_hits.get(state.search_sel).cloned() {
-                                if sh.page_id == "system-classic" {
-                                    state.navigate_to(ViewMode::ClassicSystem, true);
-                                } else {
-                                    state.navigate_to(ViewMode::Page(sh.page_id), true);
-                                }
+                                open_search_hit(&mut state, &sh);
+                                need_repaint = true;
+                            }
+                        } else if let Some(ch) = typed {
+                            state.search_insert_str(ch.encode_utf8(&mut [0; 4]));
+                            need_repaint = true;
+                        }
+                    } else if state.focused_text_key.is_some() {
+                        let is_lang_search = state.focused_text_key.as_deref() == Some("lang_search");
+                        if ctrl && (ks == b'a' as u32 || ks == b'A' as u32) {
+                            state.focused_text_select_all();
+                            need_repaint = true;
+                        } else if ctrl && (ks == b'c' as u32 || ks == b'C' as u32) {
+                            if let Some(sel) = state.focused_text_selected_text() {
+                                clip.set_text(&conn, win, sel);
+                            }
+                        } else if ctrl && (ks == b'x' as u32 || ks == b'X' as u32) {
+                            if let Some(sel) = state.focused_text_selected_text() {
+                                clip.set_text(&conn, win, sel);
+                                state.focused_text_delete_selection();
+                                state.sync_focused_text_side_effects();
                                 need_repaint = true;
                             }
                         } else if ctrl && (ks == b'v' as u32 || ks == b'V' as u32) {
                             if let Some(pasted) =
                                 clip.read_text(&conn, win, false, Duration::from_millis(150))
                             {
-                                let clean: String = pasted.chars().filter(|c| *c >= ' ').take(80).collect();
-                                text_edit_insert(&mut state.search_text, &mut state.search_all, &clean);
-                                state.update_search();
+                                let clean: String = pasted.chars().filter(|c| *c >= ' ').take(200).collect();
+                                state.focused_text_insert_str(&clean);
                                 need_repaint = true;
                             }
-                        } else if let Some(ch) = typed {
-                            text_edit_insert(&mut state.search_text, &mut state.search_all, ch.encode_utf8(&mut [0; 4]));
-                            state.update_search();
+                        } else if ks == XK_LEFT || (typed.is_none() && raw_ks == XK_KP_LEFT) {
+                            if ctrl {
+                                state.focused_text_move_word(-1, shift);
+                            } else {
+                                state.focused_text_move_left(shift);
+                            }
                             need_repaint = true;
-                        }
-                    } else if state.focused_text_key.is_some() {
-                        let is_lang_search = state.focused_text_key.as_deref() == Some("lang_search");
-                        if ctrl && (ks == b'a' as u32 || ks == b'A' as u32) {
-                            state.focused_text_all = !state.focused_text_buf.is_empty();
+                        } else if ks == XK_RIGHT || (typed.is_none() && raw_ks == XK_KP_RIGHT) {
+                            if ctrl {
+                                state.focused_text_move_word(1, shift);
+                            } else {
+                                state.focused_text_move_right(shift);
+                            }
+                            need_repaint = true;
+                        } else if ks == XK_HOME || (typed.is_none() && raw_ks == XK_KP_HOME) {
+                            state.focused_text_move_home(shift);
+                            need_repaint = true;
+                        } else if ks == XK_END || (typed.is_none() && raw_ks == XK_KP_END) {
+                            state.focused_text_move_end(shift);
                             need_repaint = true;
                         } else if ks == XK_BACKSPACE {
-                            text_edit_backspace(&mut state.focused_text_buf, &mut state.focused_text_all);
-                            if is_lang_search {
-                                state.lang_query = state.focused_text_buf.clone();
-                                state.lang_scroll = 0;
+                            if ctrl {
+                                state.focused_text_backspace_word();
+                            } else {
+                                state.focused_text_backspace();
+                            }
+                            need_repaint = true;
+                        } else if ks == XK_DELETE || (typed.is_none() && raw_ks == XK_KP_DELETE) {
+                            if ctrl {
+                                state.focused_text_delete_word();
+                            } else {
+                                state.focused_text_delete_forward();
                             }
                             need_repaint = true;
                         } else if ks == XK_RETURN || ks == XK_KP_ENTER {
@@ -5200,33 +6886,27 @@ fn run_gui(
                                 commit_focused_text(&mut state);
                             }
                             need_repaint = true;
-                        } else if ctrl && (ks == b'v' as u32 || ks == b'V' as u32) {
-                            if let Some(pasted) =
-                                clip.read_text(&conn, win, false, Duration::from_millis(150))
-                            {
-                                let clean: String = pasted.chars().filter(|c| *c >= ' ').take(200).collect();
-                                text_edit_insert(&mut state.focused_text_buf, &mut state.focused_text_all, &clean);
-                                if is_lang_search {
-                                    state.lang_query = state.focused_text_buf.clone();
-                                    state.lang_scroll = 0;
-                                }
-                                need_repaint = true;
-                            }
                         } else if let Some(ch) = typed {
-                            text_edit_insert(&mut state.focused_text_buf, &mut state.focused_text_all, ch.encode_utf8(&mut [0; 4]));
-                            if is_lang_search {
-                                state.lang_query = state.focused_text_buf.clone();
-                                state.lang_scroll = 0;
-                            }
+                            state.focused_text_insert_str(ch.encode_utf8(&mut [0; 4]));
                             need_repaint = true;
                         }
                     } else if ks == XK_BACKSPACE {
                         state.go_back();
                         need_repaint = true;
+                    } else if state.mode == ViewMode::Home && !ctrl && !alt {
+                        if let Some(ch) = typed {
+                            state.search_focused = true;
+                            state.search_insert_str(ch.encode_utf8(&mut [0; 4]));
+                            need_repaint = true;
+                        }
                     }
                 }
                 _ => {}
             }
+        }
+
+        if STOP.load(Ordering::SeqCst) {
+            break;
         }
 
         // Apply coalesced MotionNotify once per frame (zero hover/drag flicker!)
@@ -5259,6 +6939,14 @@ fn run_gui(
             } else if let Some(ref skey) = state.dragging_slider.clone() {
                 apply_slider_at(&mut state, &layout, skey, mx);
                 need_repaint = true;
+            } else if state.search_dragging {
+                if state.handle_search_drag(&layout, mx, &mut text, scale) {
+                    need_repaint = true;
+                }
+            } else if state.focused_text_dragging {
+                if state.handle_focused_text_drag(&layout, mx, &mut text, scale) {
+                    need_repaint = true;
+                }
             } else {
                 let top_hit = layout.hits.iter().rev().find(|h| h.contains(mx, my));
                 let new_hover = top_hit.map(|h| h.id.clone());
@@ -5280,6 +6968,52 @@ fn run_gui(
                     need_repaint = true;
                 }
             }
+        }
+
+        if state.pending_custom_color {
+            state.pending_custom_color = false;
+            let mut tok = nfua_common_rs::modern_ui::ModernTokens::for_palette(
+                nfua_common_rs::modern_ui::current_palette_id(),
+                state.apps_light,
+                &state.accent_hex,
+            );
+            tok.apply_overrides(&nfua_common_rs::modern_ui::current_custom_colors());
+            if theme::effective_ui_style("nfua-settings") == theme::UiStyle::Classic {
+                tok.r_window = 0;
+                tok.r_card = 0;
+                tok.r_input = 0;
+                tok.r_tile = 0;
+                tok.r_pill = 0;
+            }
+            let init_hex = state.accent_hex.clone();
+            let title = l10n::tr_for(&state.active_locale, "Custom color...");
+            let mut repaint_cb = || {
+                let _ = surface.present(&conn, win, gc, depth);
+                let _ = conn.flush();
+            };
+            if let Some(hex) = nfua_common_rs::color_picker::show_color_picker_dialog(
+                &conn,
+                screen_num,
+                win,
+                &mut text,
+                scale,
+                title,
+                &init_hex,
+                &tok,
+                &mut repaint_cb,
+            ) {
+                if state.palette_target == "accent" {
+                    state.accent_hex = hex;
+                    state.apply_theme_write();
+                } else if state.palette_target == "frames" {
+                    apply_frames_colour(&hex);
+                    state.status_banner = format!("Window frames colour set to {hex}");
+                } else if state.palette_target == "taskbar" {
+                    apply_taskbar_colour(&hex);
+                    state.status_banner = format!("Taskbar tint set to {hex}");
+                }
+            }
+            need_repaint = true;
         }
 
         // Keep live PageWatcher synced with the active page's bound config files
@@ -5317,6 +7051,9 @@ fn run_gui(
         }
 
         // Never sleep in poll(2) if x11rb already buffered an event in userspace!
+        if STOP.load(Ordering::SeqCst) {
+            break;
+        }
         if let Ok(Some(ev)) = conn.poll_for_event() {
             queued_ev = Some(ev);
             continue;
@@ -5360,11 +7097,14 @@ fn run_gui(
                 revents: 0,
             });
         }
-        let timeout = idle_poll_timeout_ms(
+        let mut timeout = idle_poll_timeout_ms(
             state.display_pending.is_some(),
             wake_r >= 0,
             page_watcher.fully_covered(),
         );
+        if let Some(rem_ms) = state.status_banner_remaining_ms(Instant::now()) {
+            timeout = timeout.min(rem_ms.max(50));
+        }
         let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
         let mut async_or_ext_changed = false;
         if n > 0 {
@@ -5374,6 +7114,10 @@ fn run_gui(
                     async_or_ext_changed = true;
                 }
             }
+        }
+        let wake_now = Instant::now();
+        if state.poll_async_completions(wake_now) || state.tick_status_banner(wake_now) {
+            async_or_ext_changed = true;
         }
         // Check for any external config/theme/font changes (instant via inotify + mtime fallback)
         if page_watcher.poll_changed() {
@@ -5446,6 +7190,7 @@ fn handle_cli_hooks(args: &[String], is_classic: bool) -> Option<i32> {
                         let th = theme::current_theme();
                         let style = backends::read_ui_style();
                         let palette = backends::read_modern_palette();
+                        let gcfg = backends::read_glass_config();
                         let mut m = Map::new();
                         m.insert("running".into(), json!(false));
                         m.insert("visible".into(), json!(false));
@@ -5462,12 +7207,19 @@ fn handle_cli_hooks(args: &[String], is_classic: bool) -> Option<i32> {
                         );
                         m.insert("ui_style".into(), json!(style.as_str()));
                         m.insert("modern_palette".into(), json!(palette.as_str()));
+                        m.insert("glass_enabled".into(), json!(gcfg.glass_enabled));
+                        m.insert("glass_strength".into(), json!(gcfg.glass_strength.as_str()));
+                        m.insert(
+                            "glass_live_wallpaper".into(),
+                            json!(gcfg.glass_live_wallpaper.as_str()),
+                        );
                         m.insert("has_light".into(), json!(true));
                         m
                     },
                     || ipc::lock_pid(app_id),
                 );
                 if let Some(Value::Object(settings)) = st.get_mut("settings") {
+                    let gcfg = backends::read_glass_config();
                     settings.insert(
                         "ui_style".into(),
                         json!(backends::read_ui_style().as_str()),
@@ -5475,6 +7227,12 @@ fn handle_cli_hooks(args: &[String], is_classic: bool) -> Option<i32> {
                     settings.insert(
                         "modern_palette".into(),
                         json!(backends::read_modern_palette().as_str()),
+                    );
+                    settings.insert("glass_enabled".into(), json!(gcfg.glass_enabled));
+                    settings.insert("glass_strength".into(), json!(gcfg.glass_strength.as_str()));
+                    settings.insert(
+                        "glass_live_wallpaper".into(),
+                        json!(gcfg.glass_live_wallpaper.as_str()),
                     );
                 }
                 println!(
@@ -5484,23 +7242,36 @@ fn handle_cli_hooks(args: &[String], is_classic: bool) -> Option<i32> {
                 );
                 return Some(cli::OK);
             }
-            "--get" if rest.len() == 1 && matches!(rest[0].as_str(), "ui_style" | "modern_palette") => {
+            "--get"
+                if rest.len() == 1
+                    && matches!(
+                        rest[0].as_str(),
+                        "ui_style"
+                            | "modern_palette"
+                            | "glass_enabled"
+                            | "glass_strength"
+                            | "glass_live_wallpaper"
+                    ) =>
+            {
                 let key = rest[0].as_str();
                 let fallback = || match key {
-                    "ui_style" => backends::read_ui_style().as_str(),
-                    _ => backends::read_modern_palette().as_str(),
+                    "ui_style" => json!(backends::read_ui_style().as_str()),
+                    "modern_palette" => json!(backends::read_modern_palette().as_str()),
+                    "glass_enabled" => json!(backends::read_glass_config().glass_enabled),
+                    "glass_strength" => json!(backends::read_glass_config().glass_strength.as_str()),
+                    _ => json!(backends::read_glass_config().glass_live_wallpaper.as_str()),
                 };
                 match ipc::ask(&sock, &format!("GET {key}"), Duration::from_millis(800)) {
                     AskResult::Reply(r) if r.starts_with("OK") => {
                         let tail = r[2..].trim();
                         if tail.is_empty() {
-                            println!("\"{}\"", fallback());
+                            println!("{}", serde_json::to_string(&fallback()).unwrap_or_else(|_| "null".into()));
                         } else {
                             println!("{tail}");
                         }
                     }
                     _ => {
-                        println!("\"{}\"", fallback());
+                        println!("{}", serde_json::to_string(&fallback()).unwrap_or_else(|_| "null".into()));
                     }
                 }
                 return Some(cli::OK);
@@ -5508,9 +7279,13 @@ fn handle_cli_hooks(args: &[String], is_classic: bool) -> Option<i32> {
             "--set" => {
                 let multi = rest.len() >= 2 && rest.iter().all(|a| a.contains('='));
                 if multi
-                    && rest
-                        .iter()
-                        .any(|a| a.starts_with("ui_style=") || a.starts_with("modern_palette="))
+                    && rest.iter().any(|a| {
+                        a.starts_with("ui_style=")
+                            || a.starts_with("modern_palette=")
+                            || a.starts_with("glass_enabled=")
+                            || a.starts_with("glass_strength=")
+                            || a.starts_with("glass_live_wallpaper=")
+                    })
                 {
                     let mut pairs = Map::new();
                     for arg in rest {
@@ -5551,6 +7326,37 @@ fn handle_cli_hooks(args: &[String], is_classic: bool) -> Option<i32> {
                                         if let Err(e) = backends::write_modern_palette(p) {
                                             eprintln!(
                                                 "{app_id}: cannot write modern_palette: {e}"
+                                            );
+                                            return Some(cli::REFUSED);
+                                        }
+                                    }
+                                } else if k == "glass_enabled" {
+                                    if let Some(b) = v.as_bool() {
+                                        let mut g = backends::read_glass_config();
+                                        g.glass_enabled = b;
+                                        if let Err(e) = backends::write_glass_config(g) {
+                                            eprintln!("{app_id}: cannot write glass_enabled: {e}");
+                                            return Some(cli::REFUSED);
+                                        }
+                                    }
+                                } else if k == "glass_strength" {
+                                    if let Some(s) = v.as_str().and_then(GlassStrength::from_str_opt)
+                                    {
+                                        let mut g = backends::read_glass_config();
+                                        g.glass_strength = s;
+                                        if let Err(e) = backends::write_glass_config(g) {
+                                            eprintln!("{app_id}: cannot write glass_strength: {e}");
+                                            return Some(cli::REFUSED);
+                                        }
+                                    }
+                                } else if k == "glass_live_wallpaper" {
+                                    if let Some(m) = v.as_str().and_then(GlassLiveMode::from_str_opt)
+                                    {
+                                        let mut g = backends::read_glass_config();
+                                        g.glass_live_wallpaper = m;
+                                        if let Err(e) = backends::write_glass_config(g) {
+                                            eprintln!(
+                                                "{app_id}: cannot write glass_live_wallpaper: {e}"
                                             );
                                             return Some(cli::REFUSED);
                                         }
@@ -5607,8 +7413,30 @@ fn handle_cli_hooks(args: &[String], is_classic: bool) -> Option<i32> {
                                 .strip_prefix("modern_palette=")
                                 .map(|v| ("modern_palette", v))
                         })
+                        .or_else(|| {
+                            rest[0]
+                                .strip_prefix("glass_enabled=")
+                                .map(|v| ("glass_enabled", v))
+                        })
+                        .or_else(|| {
+                            rest[0]
+                                .strip_prefix("glass_strength=")
+                                .map(|v| ("glass_strength", v))
+                        })
+                        .or_else(|| {
+                            rest[0]
+                                .strip_prefix("glass_live_wallpaper=")
+                                .map(|v| ("glass_live_wallpaper", v))
+                        })
                 } else if rest.len() == 2
-                    && matches!(rest[0].as_str(), "ui_style" | "modern_palette")
+                    && matches!(
+                        rest[0].as_str(),
+                        "ui_style"
+                            | "modern_palette"
+                            | "glass_enabled"
+                            | "glass_strength"
+                            | "glass_live_wallpaper"
+                    )
                 {
                     Some((rest[0].as_str(), rest[1].as_str()))
                 } else {
@@ -5623,21 +7451,48 @@ fn handle_cli_hooks(args: &[String], is_classic: bool) -> Option<i32> {
                                 return Some(cli::REFUSED);
                             }
                         };
-                    let parsed_str = parsed.as_str().unwrap_or("");
                     let wire = format!(
                         "SET {theme_key} {}",
-                        serde_json::to_string(parsed_str).unwrap_or_else(|_| "\"\"".into())
+                        serde_json::to_string(&parsed).unwrap_or_else(|_| "null".into())
                     );
                     match ipc::ask(&sock, &wire, Duration::from_secs(5)) {
                         AskResult::NoServer => {
-                            let wr = if theme_key == "ui_style" {
-                                let style =
-                                    UiStyle::from_str_opt(parsed_str).unwrap_or(UiStyle::Classic);
-                                backends::write_ui_style(style)
-                            } else {
-                                let palette = ModernPaletteId::from_str_opt(parsed_str)
-                                    .unwrap_or(ModernPaletteId::TitaniumNeon);
-                                backends::write_modern_palette(palette)
+                            let wr = match theme_key {
+                                "ui_style" => {
+                                    let style = parsed
+                                        .as_str()
+                                        .and_then(UiStyle::from_str_opt)
+                                        .unwrap_or(UiStyle::Classic);
+                                    backends::write_ui_style(style)
+                                }
+                                "modern_palette" => {
+                                    let palette = parsed
+                                        .as_str()
+                                        .and_then(ModernPaletteId::from_str_opt)
+                                        .unwrap_or(ModernPaletteId::TitaniumNeon);
+                                    backends::write_modern_palette(palette)
+                                }
+                                "glass_enabled" => {
+                                    let mut g = backends::read_glass_config();
+                                    g.glass_enabled = parsed.as_bool().unwrap_or(false);
+                                    backends::write_glass_config(g)
+                                }
+                                "glass_strength" => {
+                                    let mut g = backends::read_glass_config();
+                                    g.glass_strength = parsed
+                                        .as_str()
+                                        .and_then(GlassStrength::from_str_opt)
+                                        .unwrap_or(GlassStrength::Balanced);
+                                    backends::write_glass_config(g)
+                                }
+                                _ => {
+                                    let mut g = backends::read_glass_config();
+                                    g.glass_live_wallpaper = parsed
+                                        .as_str()
+                                        .and_then(GlassLiveMode::from_str_opt)
+                                        .unwrap_or(GlassLiveMode::Live144Hz);
+                                    backends::write_glass_config(g)
+                                }
                             };
                             if let Err(e) = wr {
                                 eprintln!("{app_id}: cannot write {theme_key}: {e}");
@@ -5843,6 +7698,20 @@ pub fn resolve_initial_mode(args: &[String]) -> Result<ViewMode, String> {
     }
 }
 
+/// "Use HDR" is never written from an agent session (`agent_gate`).
+fn hdr_toggle_blocked() -> bool {
+    nfua_common_rs::agent_gate::current_env_is_agent() || !nfua_common_rs::agent_gate::agent_env_keys().is_empty()
+}
+
+/// `(arguments of Settings, the program's command line)`: everything after the first
+/// `--hdr-session-command` belongs to the program.
+fn split_hdr_session(args: &[String]) -> (&[String], Option<&[String]>) {
+    match args.iter().position(|a| a == "--hdr-session-command") {
+        Some(i) => (&args[..i], Some(&args[i + 1..])),
+        None => (args, None),
+    }
+}
+
 pub fn __nfua_applet_main() -> std::process::ExitCode {
     __nfua_orig_main();
     std::process::ExitCode::SUCCESS
@@ -5850,7 +7719,22 @@ pub fn __nfua_applet_main() -> std::process::ExitCode {
 
 fn __nfua_orig_main() {
     let _ = nfua_common_rs::i18n::reload_active_locale();
-    let args: Vec<String> = env::args().skip(1).collect();
+    let all: Vec<String> = env::args().skip(1).collect();
+    // Everything after `--hdr-session-command` is the program's own command line: handled before
+    // any flag of Settings is looked for, so a game's `-h`, `--help` or `--sync-display-xorg` is
+    // never taken as one.
+    let (args, hdr_inner) = split_hdr_session(&all);
+    if let Some(inner) = hdr_inner {
+        // Read-only: what the HDR game session runs, for its launcher. While HDR is off nothing is
+        // probed (no display query, no sysfs read) and there is nothing to run.
+        let cfg = nfua_common_rs::hdr::HdrConfig::load();
+        let v = hdr_page::session_command_json(cfg, inner, |cfg| {
+            hdr_page::HdrProbe::collect_with(&AdvancedDisplayInfo::collect().outputs, cfg)
+        });
+        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+        return;
+    }
+    let args = args.to_vec();
 
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("nfua-settings-rs 1.0.0");
@@ -5861,7 +7745,8 @@ fn __nfua_orig_main() {
             "Usage: nfua-settings-rs [PAGE | --page NAME | --classic-system | --system | \
              --control [SUB] | --control-panel | --mouse[-properties] [--tab buttons|pointers|options|wheel|hardware|esports] \
              [--theme dark|light] | \
-             --project | --apply-display-mode [--dry-run] | --sync-display-xorg [--dry-run] | --list-pages [--json] | --status | --get KEY | --set KEY=VAL | --keys [--json] | \
+             --project | --apply-display-mode [--dry-run] | --sync-display-xorg [--dry-run] | \
+             --hdr-session-command [PROGRAM ARGS...] | --list-pages [--json] | --status | --get KEY | --set KEY=VAL | --keys [--json] | \
              --quit | --standalone | --bench-update | --updates-json | --shot PATH | --version | --help]"
         );
         return;
@@ -5911,7 +7796,7 @@ fn __nfua_orig_main() {
             );
         } else {
             let loc = nfua_common_rs::i18n::current_locale();
-            let also_lbl = if l10n::is_uk(loc) { "також" } else { "also" };
+            let also_lbl = l10n::tr_for(loc, "also");
             for c in &catalog::CATEGORIES {
                 println!("{}", l10n::tr_for(loc, c.title));
                 for p in catalog::pages_in_category(c.id) {
@@ -5981,10 +7866,58 @@ mod audit_tests {
     use std::sync::Mutex;
 
     #[test]
+    fn everything_after_hdr_session_command_belongs_to_the_program() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let args = v(&["--hdr-session-command", "game", "-h", "1440", "--help", "--sync-display-xorg", "-V"]);
+        let (own, inner) = split_hdr_session(&args);
+        assert!(own.is_empty());
+        assert_eq!(inner.unwrap(), &v(&["game", "-h", "1440", "--help", "--sync-display-xorg", "-V"])[..]);
+        let args = v(&["--dry-run", "--hdr-session-command"]);
+        assert_eq!(split_hdr_session(&args), (&args[..1], Some(&[][..])));
+        let args = v(&["--help"]);
+        assert_eq!(split_hdr_session(&args), (&args[..], None));
+        // Handled before any flag of Settings is looked for, and listed in --help.
+        let src = include_str!("lib.rs");
+        let main = src.split("fn __nfua_orig_main() {").nth(1).unwrap();
+        let hdr_at = main.find("if let Some(inner) = hdr_inner").unwrap();
+        for flag in ["\"--version\"", "\"--help\"", "\"--sync-display-xorg\")"] {
+            assert!(main.find(flag).unwrap() > hdr_at, "{flag} is looked for before the HDR command");
+        }
+        assert!(main.contains("--hdr-session-command [PROGRAM ARGS...]"));
+    }
+
+    #[test]
+    fn use_hdr_is_never_written_from_an_agent_session() {
+        let src = include_str!("lib.rs");
+        let body = src.split("if id == \"hdr_toggle\" {").nth(1).unwrap();
+        let gate = body.find("hdr_toggle_blocked()").unwrap();
+        assert!(gate < body.find("save_to(").unwrap(), "gate first, then the write");
+        let f = src.split("fn hdr_toggle_blocked() -> bool {").nth(1).unwrap();
+        assert!(f[..f.find('}').unwrap()].contains("agent_gate::"));
+    }
+
+    #[test]
+    fn number_steppers_use_refresh_stops_only_for_the_live_cap() {
+        assert_eq!(number_step(catalog::LIVE_FPS_CUSTOM_KEY, 144, 1, 1), 160);
+        assert_eq!(number_step(catalog::LIVE_FPS_CUSTOM_KEY, 1024, -1, 1), 1000);
+        assert_eq!(number_step("alttab.fps", 15, 1, 1), 16);
+        assert_eq!(number_step("ac.toast_ms", 5000, -1, 500), 4500);
+    }
+
+    #[test]
+    fn randr_summary_never_invents_a_rate() {
+        assert_eq!(randr_summary_line("DP-0", 1920, 1080, Some(1023.98)), "DP-0: 1920x1080 @ 1024 Hz");
+        assert_eq!(randr_summary_line("DP-0", 1920, 1080, Some(4000.0)), "DP-0: 1920x1080 @ 4000 Hz");
+        assert_eq!(randr_summary_line("DP-0", 1920, 1080, None), "DP-0: 1920x1080");
+        assert!(!DISPLAYS_UNAVAILABLE.contains("Hz"));
+    }
+
+    #[test]
     fn usb_buttons_run_on_release_and_drag_off_cancels() {
         assert!(arms_on_release(usb_topology::REFRESH_HIT));
         assert!(arms_on_release("action:mouse.usb") && arms_on_release("action:lat.usb"));
-        assert!(!arms_on_release("action:mouse.props") && !arms_on_release("live:smooth_gaming"));
+        assert!(arms_on_release("action:mouse.props") && arms_on_release("live:smooth_gaming"));
+        assert!(!arms_on_release("slider:nightlight.strength") && !arms_on_release("search") && !arms_on_release("choice:colour_mode"));
         let hit = |id: &str, x: i32| render::HitRect { id: id.into(), x, y: 0, w: 50, h: 20, cursor: CursorKind::Pointer };
         let hits = vec![hit(usb_topology::REFRESH_HIT, 0), hit("action:mouse.usb", 60)];
         assert!(released_on_armed(usb_topology::REFRESH_HIT, &hits, 10, 10), "release on the same button runs it");
@@ -6008,7 +7941,7 @@ mod audit_tests {
             assert!(arms_on_release(id), "{id}");
         }
         assert!(!arms_on_release("slider:live_gpuclk_floor"), "sliders drag on press");
-        assert!(!arms_on_release("live:gpu_pl_apply"), "the power limit row keeps its behaviour");
+        assert!(arms_on_release("live:gpu_pl_apply"), "universal MouseUp arms power limit buttons too");
     }
 
     #[test]
@@ -6543,7 +8476,8 @@ mod audit_tests {
             "nfua-accounts", "nfua-actioncenter", "nfua-alttab", "nfua-backup", "nfua-bench",
             "nfua-cleanup", "nfua-clipboard", "nfua-copydialog", "nfua-desktop", "nfua-devices",
             "nfua-devmgr", "nfua-eventviewer", "nfua-explorer", "nfua-firewall", "nfua-fontmgr",
-            "nfua-gamemode", "nfua-games", "nfua-import", "nfua-install", "nfua-lockscreen",
+            "nfua-gamemode", "nfua-games", "nfua-import", "nfua-install", "nfua-latency-probe",
+            "nfua-lockscreen",
             "nfua-network", "nfua-notepad", "nfua-overlay", "nfua-paint", "nfua-phonelink",
             "nfua-photoviewer", "nfua-power", "nfua-presets", "nfua-programs", "nfua-project",
             "nfua-resmon", "nfua-restore", "nfua-security", "nfua-settings", "nfua-sharing",
@@ -6744,6 +8678,78 @@ mod audit_tests {
     }
 
     #[test]
+    fn test_glass_settings_toggle_persistence_and_catalog_search() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let _env = TempEnv::new("glasscfg");
+        let hw = HardwareInfo::default();
+
+        let tf = theme::theme_file();
+        fs::write(
+            &tf,
+            r##"{"shell":"dark","apps":"dark","accent":"#0078d7","ui_style":"classic","keep_me":7}"##,
+        )
+        .unwrap();
+
+        // Upgrade over old theme.json defaults glass_enabled = false
+        let def = backends::read_glass_config();
+        assert!(!def.glass_enabled);
+        assert_eq!(def.glass_strength, GlassStrength::Balanced);
+        assert_eq!(def.glass_live_wallpaper, GlassLiveMode::Live144Hz);
+
+        // Toggle ON + Frosted + StaticSnapshot persists atomically & preserves sibling keys
+        let on_cfg = GlassConfig {
+            glass_enabled: true,
+            glass_strength: GlassStrength::Frosted,
+            glass_live_wallpaper: GlassLiveMode::StaticSnapshot,
+        };
+        let items = catalog::build_page_items("colours", &hw);
+        let mut watcher = PageWatcher::new(ViewMode::Page("colours"), &items);
+        assert!(!watcher.poll_changed());
+        backends::write_glass_config(on_cfg).unwrap();
+        assert_eq!(backends::read_glass_config(), on_cfg);
+        assert_eq!(nfua_common_rs::glass::current_config(), on_cfg);
+        assert!(watcher.poll_changed(), "glass change must trigger live theme watcher");
+        let raw = config::read(&tf);
+        assert_eq!(raw.get("glass_enabled"), Some(&json!(true)));
+        assert_eq!(raw.get("glass_strength"), Some(&json!("frosted")));
+        assert_eq!(raw.get("glass_live_wallpaper"), Some(&json!("static_snapshot")));
+        assert_eq!(raw.get("keep_me"), Some(&json!(7)));
+
+        // Search catalog finds Glass Transparency on colours page
+        let hits = catalog::search_catalog("glass transparency", &hw, 20);
+        assert!(
+            hits.iter().any(|h| h.page_id == "colours"),
+            "search for 'glass transparency' must find Colours page"
+        );
+
+        // Render Colours page in EN and UK at 200% scale with glass ON and verify clickable hits exist
+        if let Some(mut text) = TextEngine::new(None) {
+            let mut assets = crate::assets::SettingsAssets::new();
+            let mut surf = ShmSurface::new_offscreen(2260, 1600);
+            for loc in ["en", "uk"] {
+                let view = RenderView {
+                    glass_cfg: on_cfg,
+                    active_locale: loc,
+                    ..test_view(ViewMode::Page("colours"), Box::leak(Box::new(items.clone())))
+                };
+                let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, 2.0);
+                assert!(
+                    lay.hits.iter().any(|h| h.id == "glass_enabled:toggle"),
+                    "missing glass_enabled:toggle hit rect in locale {loc}"
+                );
+                assert!(
+                    lay.hits.iter().any(|h| h.id == "glass_strength:balanced"),
+                    "missing glass_strength:balanced hit rect in locale {loc}"
+                );
+                assert!(
+                    lay.hits.iter().any(|h| h.id == "glass_live:live144hz"),
+                    "missing glass_live:live144hz hit rect in locale {loc}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_modern_palette_roundtrip_preserves_theme_keys_and_triggers_watcher() {
         let _g = ENV_LOCK.lock().unwrap();
         let _env = TempEnv::new("modernpalette");
@@ -6752,7 +8758,7 @@ mod audit_tests {
         let tf = theme::theme_file();
         fs::write(
             &tf,
-            r##"{"shell":"dark","apps":"dark","accent":"#3898ff","ui_style":"modern","modern_colors":{"card":"#1a1b26"},"custom_keep":99}"##,
+            r##"{"shell":"dark","apps":"dark","accent":"#3898ff","ui_style":"modern","active_preset":"sakura-pastel","modern_colors":{"card":"#1a1b26"},"custom_keep":99}"##,
         )
         .unwrap();
 
@@ -6767,7 +8773,8 @@ mod audit_tests {
         let mut watcher = PageWatcher::new(ViewMode::Page("colours"), &items);
         assert!(!watcher.poll_changed());
 
-        // Switch palette -> atomically updates modern_palette while preserving all sibling keys
+        // Switch palette -> atomically updates modern_palette, clears shadowing modern_colors &
+        // active_preset, while preserving shell/apps/accent/ui_style/custom_keep
         backends::write_modern_palette(ModernPaletteId::OledObsidian).unwrap();
         assert_eq!(backends::read_modern_palette(), ModernPaletteId::OledObsidian);
         assert_eq!(
@@ -6782,7 +8789,8 @@ mod audit_tests {
         assert_eq!(raw.get("apps"), Some(&json!("dark")));
         assert_eq!(raw.get("accent"), Some(&json!("#3898ff")));
         assert_eq!(raw.get("ui_style"), Some(&json!("modern")));
-        assert_eq!(raw.get("modern_colors"), Some(&json!({"card": "#1a1b26"})));
+        assert!(raw.get("modern_colors").is_none(), "modern_colors must be cleared on palette switch");
+        assert!(raw.get("active_preset").is_none(), "active_preset must be cleared on palette switch");
         assert_eq!(raw.get("custom_keep"), Some(&json!(99)));
 
         // Switching theme & ui_style must preserve modern_palette
@@ -6796,8 +8804,130 @@ mod audit_tests {
             assert_eq!(backends::read_modern_palette(), pid);
             let snap = config::read(&tf);
             assert_eq!(snap.get("modern_palette"), Some(&json!(pid.as_str())));
-            assert_eq!(snap.get("modern_colors"), Some(&json!({"card": "#1a1b26"})));
+            assert!(snap.get("modern_colors").is_none());
+            assert!(snap.get("active_preset").is_none());
             assert_eq!(snap.get("custom_keep"), Some(&json!(99)));
+        }
+    }
+
+    #[test]
+    fn test_p4_theme_shadowing_livewp_region_snap_and_defaults() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let _env = TempEnv::new("p4-wiring");
+        let hw = HardwareInfo::default();
+
+        // 1. write_shell_theme clears taskbar_bg + taskbar colors.background/colors.text
+        let tf = theme::theme_file();
+        let tb = sysdata::taskbar_cfg_path();
+        fs::write(&tf, r##"{"shell":"dark","apps":"dark","accent":"#0078d7","taskbar_bg":"#112233"}"##).unwrap();
+        backends::write_dotted(&tb, "colors.background", json!("#112233")).unwrap();
+        backends::write_dotted(&tb, "colors.text", json!("#ffffff")).unwrap();
+        backends::write_shell_theme("light", "light", "#e81123").unwrap();
+        assert!(config::read(&tf).get("taskbar_bg").is_none());
+        assert!(backends::read_dotted(&tb, "colors.background").is_none());
+        assert!(backends::read_dotted(&tb, "colors.text").is_none());
+
+        // 2. apply_taskbar_colour clears colors.background, colors.text, and shell taskbar_bg
+        fs::write(&tf, r##"{"shell":"dark","apps":"dark","taskbar_bg":"#223344"}"##).unwrap();
+        backends::write_dotted(&tb, "colors.background", json!("#223344")).unwrap();
+        backends::write_dotted(&tb, "colors.text", json!("#eeeeee")).unwrap();
+        apply_taskbar_colour("#10893e");
+        assert_eq!(backends::read_dotted(&tb, "accent"), Some(json!(true)));
+        assert_eq!(backends::read_dotted(&tb, "colors.accent"), Some(json!("#10893e")));
+        assert!(backends::read_dotted(&tb, "colors.background").is_none());
+        assert!(backends::read_dotted(&tb, "colors.text").is_none());
+        assert!(config::read(&tf).get("taskbar_bg").is_none());
+
+        // 3. apply_frames_colour sets both title_active and title_follow_accent=false
+        let fr = backends::frames_cfg_path();
+        backends::write_dotted(&fr, "title_follow_accent", json!(true)).unwrap();
+        apply_frames_colour("#e81123");
+        assert_eq!(backends::read_dotted(&fr, "title_active"), Some(json!("#e81123")));
+        assert_eq!(backends::read_dotted(&fr, "title_follow_accent"), Some(json!(false)));
+
+        // 4. Live wallpapers synced with all 12 scenes (no starfield, no video:loop.mp4)
+        //    and turning off live wallpaper also clears wallpaper_hue_shift="off"
+        assert_eq!(render::LIVE_WALLPAPER_CHOICES.len(), 13);
+        assert!(!render::LIVE_WALLPAPER_CHOICES.iter().any(|(id, _)| *id == "starfield" || id.starts_with("video:")));
+        for scene in [
+            "off", "hue-shift", "aurora-silk", "polyhedra", "midnight-rain", "sakura-night",
+            "twilight-comets", "cozy-embers", "synthwave-grid", "bioluminescent",
+            "digital-rain", "constellation", "solar-system",
+        ] {
+            assert!(
+                render::LIVE_WALLPAPER_CHOICES.iter().any(|(id, _)| *id == scene),
+                "missing live wallpaper choice {scene}"
+            );
+        }
+        let desk = sysdata::desktop_cfg_path();
+        backends::write_dotted(&desk, "wallpaper_hue_shift", json!("medium")).unwrap();
+        apply_live_wallpaper("cozy-embers");
+        assert_eq!(backends::read_dotted(&desk, "wallpaper.live"), Some(json!("cozy-embers")));
+        apply_live_wallpaper("off");
+        assert_eq!(backends::read_dotted(&desk, "wallpaper.live"), Some(json!("off")));
+        assert_eq!(backends::read_dotted(&desk, "wallpaper_hue_shift"), Some(json!("off")));
+
+        // 5. Region format syncs clock.time & clock.week_start to taskbar/config.json
+        sys_backends::set_region_format("clock", "12").unwrap();
+        assert_eq!(backends::read_dotted(&tb, "clock.time"), Some(json!("%I:%M %p")));
+        sys_backends::set_region_format("clock", "24").unwrap();
+        assert_eq!(backends::read_dotted(&tb, "clock.time"), Some(json!("%H:%M")));
+        sys_backends::set_region_format("week_start", "sunday").unwrap();
+        assert_eq!(backends::read_dotted(&tb, "clock.week_start"), Some(json!(6)));
+        sys_backends::set_region_format("week_start", "monday").unwrap();
+        assert_eq!(backends::read_dotted(&tb, "clock.week_start"), Some(json!(0)));
+
+        // 6. Snap Assist syncs to both alttab/config.json and wm/config.json
+        let snap_item = catalog::build_page_items("multitasking", &hw)
+            .into_iter()
+            .find(|it| it.key == "alttab.snap_assist")
+            .expect("alttab.snap_assist item");
+        let ItemKind::Toggle { binding: snap_binding } = snap_item.kind else {
+            panic!("expected toggle");
+        };
+        let at_path = backends::app_cfg_path("alttab", "config.json");
+        let wm_path = backends::app_cfg_path("wm", "config.json");
+        snap_binding.write(json!(false)).unwrap();
+        assert_eq!(backends::read_dotted(&at_path, "snap_assist"), Some(json!(false)));
+        assert_eq!(backends::read_dotted(&wm_path, "snap_assist"), Some(json!(false)));
+        snap_binding.write(json!(true)).unwrap();
+        assert_eq!(backends::read_dotted(&at_path, "snap_assist"), Some(json!(true)));
+        assert_eq!(backends::read_dotted(&wm_path, "snap_assist"), Some(json!(true)));
+
+        // 7. Verify all aligned defaults + overlay fps choices
+        let check_default = |page: &str, key: &str, want: Value| {
+            let items = catalog::build_page_items(page, &hw);
+            let item = items.iter().find(|it| it.key == key).unwrap_or_else(|| panic!("missing {page}/{key}"));
+            let got = match &item.kind {
+                ItemKind::Toggle { binding }
+                | ItemKind::Choice { binding, .. }
+                | ItemKind::Slider { binding, .. }
+                | ItemKind::Number { binding, .. }
+                | ItemKind::Text { binding, .. } => binding.default_val.clone(),
+                _ => panic!("no binding on {page}/{key}"),
+            };
+            assert_eq!(got, want, "default mismatch for {page}/{key}");
+        };
+        check_default("start", "start.home_max", json!(11));
+        check_default("start", "start.hover_ms", json!(50));
+        check_default("alttab", "alttab.delay", json!(120));
+        check_default("alttab", "alttab.thumb_h", json!(180));
+        check_default("clipboard", "clip.position", json!("tray"));
+        check_default("clipboard", "clip.history_size", json!(25));
+        check_default("clipboard", "clip.pinned_limit", json!(100));
+        check_default("nightlight", "nightlight.strength", json!(50));
+        check_default("nightlight", "nightlight.fade", json!(2000));
+        check_default("gaming-overlay", "gaming.ov.bitrate", json!(50));
+        check_default("gaming-overlay", "gaming.ov.mic", json!(true));
+        check_default("gaming-overlay", "gaming.ov.fps", json!("60"));
+
+        let ov_items = catalog::build_page_items("gaming-overlay", &hw);
+        let fps_item = ov_items.iter().find(|it| it.key == "gaming.ov.fps").unwrap();
+        if let ItemKind::Choice { options, .. } = &fps_item.kind {
+            let keys: Vec<&str> = options.iter().map(|(k, _)| k.as_str()).collect();
+            assert_eq!(keys, vec!["30", "60", "120", "160"]);
+        } else {
+            panic!("expected choice for gaming.ov.fps");
         }
     }
 
@@ -6926,6 +9056,7 @@ mod audit_tests {
             apps_light: false,
             custom_colour_mode: false,
             ui_style: theme::UiStyle::Classic,
+            glass_cfg: GlassConfig::default(),
             modern_palette: ModernPaletteId::from_str_opt("obsidian").unwrap(),
             accent_hex: "#0078d7",
             palette_target: "accent",
@@ -6937,6 +9068,7 @@ mod audit_tests {
             search_hits: &[],
             search_sel: 0,
             hover_id: None,
+            armed_id: None,
             scroll_y: 0,
             sidebar_scroll_y: 0,
             ensure_sidebar_active_visible: false,
@@ -6946,6 +9078,7 @@ mod audit_tests {
             show_update_history: false,
             show_font_details: false,
             status_banner: "",
+            status_banner_kind: None,
             open_dropdown: None,
             dropdown_scroll: 0,
             dropdown_query: "",
@@ -6953,7 +9086,11 @@ mod audit_tests {
             focused_text_key: None,
             focused_text_buf: "",
             focused_text_all: false,
+            focused_text_cursor: 0,
+            focused_text_sel_anchor: None,
             search_all: false,
+            search_cursor: 0,
+            search_sel_anchor: None,
             hw: Box::leak(Box::new(HardwareInfo::default())),
             bench: Box::leak(Box::new(test_bench())),
             drives: &[],
@@ -6966,6 +9103,8 @@ mod audit_tests {
             adv_mode_msg: "",
             adv_sel_scales: Box::leak(Box::new(HashMap::new())),
             monitors: &[],
+            scale_mode: ScaleMode::Native,
+            hdr: None,
             display_secs: None,
             updates: None,
             update_auto: None,
@@ -7014,6 +9153,7 @@ mod audit_tests {
             active_locale: "en",
             a11y_cfg: nfua_common_rs::a11y::A11yConfig::default(),
             a11y_orca_installed: false,
+            a11y_orca_busy: false,
             page_items,
         }
     }
@@ -7041,6 +9181,7 @@ mod audit_tests {
             apps_light: false,
             custom_colour_mode: false,
             ui_style: theme::UiStyle::Classic,
+            glass_cfg: GlassConfig::default(),
             modern_palette: ModernPaletteId::from_str_opt("obsidian").unwrap(),
             accent_hex: "#0078d7",
             palette_target: "accent",
@@ -7052,6 +9193,7 @@ mod audit_tests {
             search_hits: &[],
             search_sel: 0,
             hover_id: None,
+            armed_id: None,
             scroll_y: 0,
             sidebar_scroll_y: 0,
             ensure_sidebar_active_visible: false,
@@ -7061,6 +9203,7 @@ mod audit_tests {
             show_update_history: false,
             show_font_details: false,
             status_banner: "",
+            status_banner_kind: None,
             open_dropdown: None,
             dropdown_scroll: 0,
             dropdown_query: "",
@@ -7068,7 +9211,11 @@ mod audit_tests {
             focused_text_key: None,
             focused_text_buf: "",
             focused_text_all: false,
+            focused_text_cursor: 0,
+            focused_text_sel_anchor: None,
             search_all: false,
+            search_cursor: 0,
+            search_sel_anchor: None,
             hw: &hw,
             bench: &bench,
             drives: &[],
@@ -7081,6 +9228,8 @@ mod audit_tests {
             adv_mode_msg: "",
             adv_sel_scales: &HashMap::new(),
             monitors: &[],
+            scale_mode: ScaleMode::Native,
+            hdr: None,
             display_secs: None,
             updates: None,
             update_auto: None,
@@ -7129,6 +9278,7 @@ mod audit_tests {
             active_locale: "en",
             a11y_cfg: nfua_common_rs::a11y::A11yConfig::default(),
             a11y_orca_installed: false,
+            a11y_orca_busy: false,
             page_items: &[],
         };
         let mut surf = ShmSurface::new_offscreen(1090, 600);
@@ -7567,6 +9717,8 @@ mod audit_tests {
             sidebar_scrollbar: None,
             dropdown: Some(dropdown::geometry(dd, filtered, ui.scroll, pw, ph, scale)),
             lang_scrollbar: None,
+            search_box: None,
+            text_boxes: Vec::new(),
         }
     }
 
@@ -8135,14 +10287,16 @@ mod audit_tests {
             apps_light: false,
             custom_colour_mode: false,
             ui_style: theme::UiStyle::Classic,
+            glass_cfg: GlassConfig::default(),
             modern_palette: ModernPaletteId::from_str_opt("obsidian").unwrap(),
             accent_hex: "#0078d7".into(),
             palette_target: "accent".into(),
+            pending_custom_color: false,
             icon_style: "line".into(),
             home_layout: "stacked".into(),
             show_details: false,
             search_text: String::new(),
-            search_focused: false,
+            search_focused: matches!(mode, ViewMode::Home),
             search_hits: Vec::new(),
             search_sel: 0,
             hover_id: None,
@@ -8156,6 +10310,10 @@ mod audit_tests {
             show_update_history: false,
             show_font_details: false,
             status_banner: String::new(),
+            status_banner_kind: None,
+            status_banner_set_at: None,
+            status_banner_last_seen: String::new(),
+            update_check_pending: false,
             open_dropdown: None,
             dragging_slider: None,
             armed_hit: None,
@@ -8165,7 +10323,20 @@ mod audit_tests {
             focused_text_key: None,
             focused_text_buf: String::new(),
             focused_text_all: false,
+            focused_text_cursor: 0,
+            focused_text_sel_anchor: None,
+            focused_text_dragging: false,
+            focused_text_last_click_at: None,
+            focused_text_last_click_pos: (0, 0),
+            focused_text_last_click_key: None,
+            focused_text_click_count: 0,
             search_all: false,
+            search_cursor: 0,
+            search_sel_anchor: None,
+            search_dragging: false,
+            search_last_click_at: None,
+            search_last_click_pos: (0, 0),
+            search_click_count: 0,
             hw: HardwareInfo::default(),
             hw_loaded: true,
             bench: test_bench(),
@@ -8175,7 +10346,10 @@ mod audit_tests {
             adv_sel_rate: None,
             adv_mode_msg: String::new(),
             adv_sel_scales: HashMap::new(),
+            adv_sel_mixed: None,
             display_pending: None,
+            display_pending_mode: None,
+            hdr_probe: None,
             display_secs: 0,
             gpu_pl_draft: None,
             gpu_clk_draft: None,
@@ -8548,5 +10722,1101 @@ mod audit_tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
-}
 
+    #[test]
+    fn scrolled_sidebar_never_draws_sliced_text_sliver_under_heading() {
+        use nfua_common_rs::text::FontRole;
+        let Some(mut text) = TextEngine::new(None) else { return };
+        let mut assets = SettingsAssets::new();
+        let hw = HardwareInfo::default();
+        let items: &'static [PageItem] =
+            Box::leak(catalog::build_page_items("about", &hw).into_boxed_slice());
+
+        for (scale, w, h) in [(1.0_f32, 1040_u32, 577_u32), (2.0_f32, 2080_u32, 1154_u32)] {
+            let s = |v: i32| ((v as f32) * scale).round() as i32;
+            let nav_w = s(render::NAV_W);
+            let (_, _, clh) = text.line_metrics(15.0, scale, FontRole::UiBold);
+            let ct_y = s(32) + s(10) + s(44) + s(6) + s(36) + s(22);
+            let list_top = ct_y + clh + s(12);
+            let list_bot = (h as i32 - s(4)).max(list_top);
+
+            // Test both auto-reveal of bottom row AND an adversarial mid-row manual scroll offset
+            // that would previously slice 3px of descenders right under list_top!
+            for (manual_scroll, ensure_vis) in [(0, true), (s(27), false), (s(53), false)] {
+                let mut surf = ShmSurface::new_offscreen(w, h);
+                let mut view = test_view(ViewMode::Page("about"), items);
+                view.active_locale = "uk";
+                view.sidebar_scroll_y = manual_scroll;
+                view.ensure_sidebar_active_visible = ensure_vis;
+                let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, scale);
+
+                // Every emitted sidebar page hit must stay strictly within [list_top, list_bot]
+                for hr in &lay.hits {
+                    if hr.id.starts_with("page:") {
+                        assert!(
+                            hr.y >= list_top && hr.y + hr.h <= list_bot,
+                            "sidebar hit {:?} crossed viewport [{list_top}, {list_bot}] @ {scale}x: {hr:?}",
+                            hr.id
+                        );
+                    }
+                }
+                // Check pixel row immediately below list_top in the text column (x = s(52)..nav_w - s(24))
+                // when scrolled mid-row: a skipped clipped row leaves pure pal.nav background (zero 3px slivers!)
+                if manual_scroll == s(27) || manual_scroll == s(53) {
+                    let pal = render::Palette::for_mode(view.apps_light, view.accent_hex);
+                    let pix = surf.pixels();
+                    let stride = w as usize * 4;
+                    let mut stray = 0usize;
+                    for py in list_top..(list_top + s(4)).min(h as i32) {
+                        for px in s(52)..(nav_w - s(24)) {
+                            let off = py as usize * stride + px as usize * 4;
+                            let rgb = (pix[off + 2], pix[off + 1], pix[off]);
+                            if rgb != pal.nav {
+                                stray += 1;
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        stray, 0,
+                        "sliced text sliver ({stray} px) detected under category heading at scroll={manual_scroll} @ {scale}x"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn uk_patch_notes_lang_preview_and_display_link_wrap_cleanly() {
+        use nfua_common_rs::text::FontRole;
+        let Some(mut text) = TextEngine::new(None) else { return };
+        let mut assets = SettingsAssets::new();
+        let hw = HardwareInfo::default();
+
+        // P1 #8: Patch Notes card UK subtitle wraps cleanly so nfuaos.org/patches is never truncated
+        let uk_sub = l10n::tr_for(
+            "uk",
+            "Release highlights, speedups & changelog \u{00B7} nfuaos.org/patches",
+        );
+        for scale in [1.0_f32, 2.0_f32] {
+            let s = |v: i32| ((v as f32) * scale).round() as i32;
+            let card_w = s(680);
+            let cta_w = text.measure_width(l10n::tr_for("uk", "Read notes  \u{2192}"), 13.5, scale, FontRole::UiBold) + s(24);
+            let text_avail = card_w - s(18) - s(32) - s(14) - cta_w - s(16) - s(12);
+            let lines = render::wrap_lines(&mut text, uk_sub, text_avail, 12.5, scale, FontRole::UiRegular, 2);
+            let joined = lines.join(" ");
+            assert!(
+                joined.contains("nfuaos.org/patches"),
+                "UK Patch Notes subtitle lost URL at {scale}x: {lines:?}"
+            );
+        }
+
+        // P1 #9: Live Shell Preview UK header with compact LTR badge never clips mid-word
+        let uk_hdr = l10n::tr_lang_preview_header("uk", "Українська", "Ukrainian");
+        for scale in [1.0_f32, 2.0_f32] {
+            let s = |v: i32| ((v as f32) * scale).round() as i32;
+            let card_w = s(680);
+            let hdr_w = text.measure_width(&uk_hdr, 14.5, scale, FontRole::UiBold);
+            assert!(
+                hdr_w <= card_w - s(28),
+                "UK Live Shell Preview header ({hdr_w}px) exceeds full card width ({}) at {scale}x",
+                card_w - s(28)
+            );
+        }
+
+        // P1 #10: DisplayInfo link summary banner wraps cleanly across 2 lines at 100%
+        let long_link = l10n::format_display_link_line(
+            "en",
+            "HDMI 2.1 FRL",
+            "40.0 Gbps stream (8 bpc RGB, 3840x2160 @ 160 Hz, HDR10 capable)",
+        );
+        let disp_lines = render::wrap_lines(&mut text, &long_link, 500, 13.5, 1.0, FontRole::UiRegular, 2);
+        assert!(disp_lines.len() >= 2 || text.measure_width(&long_link, 13.5, 1.0, FontRole::UiRegular) <= 500);
+        assert!(
+            disp_lines.join(" ").contains("160 Hz"),
+            "wrapped display link summary lost tail: {disp_lines:?}"
+        );
+
+        // Offscreen smoke render of update, language, and display pages in UK at 1x and 2x
+        for page_id in ["update", "language", "display"] {
+            let items: &'static [PageItem] =
+                Box::leak(catalog::build_page_items(page_id, &hw).into_boxed_slice());
+            for (scale, w, h) in [(1.0_f32, 1130_u32, 680_u32), (2.0_f32, 2260_u32, 1360_u32)] {
+                let mut surf = ShmSurface::new_offscreen(w, h);
+                let mut view = test_view(ViewMode::Page(page_id), items);
+                view.active_locale = "uk";
+                let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, scale);
+                assert!(!lay.hits.is_empty(), "{page_id} @ {scale}x produced no hits");
+            }
+        }
+    }
+
+    #[test]
+    fn test_open_dropdown_swallows_outside_and_trigger_clicks() {
+        let mut st = test_app_state(ViewMode::Page("colours"), Vec::new());
+        let mk_dd = || render::OpenDropdown {
+            key: "colour_mode".into(),
+            x: 100,
+            y: 200,
+            w: 240,
+            options: vec![("dark".into(), "Dark".into()), ("light".into(), "Light".into())],
+            current: "dark".into(),
+        };
+        let empty_layout = render::FrameLayout {
+            hits: Vec::new(),
+            sliders: Vec::new(),
+            max_scroll: 0,
+            scrollbar: None,
+            sidebar_max_scroll: 0,
+            sidebar_scroll_applied: 0,
+            sidebar_nav_w: 0,
+            sidebar_scrollbar: None,
+            dropdown: None,
+            lang_scrollbar: None,
+            search_box: None,
+            text_boxes: Vec::new(),
+        };
+
+        // 1. Clicking an unrelated control underneath swallows the click and closes the dropdown.
+        st.open_dropdown = Some(mk_dd());
+        let outside_btn = render::HitRect {
+            id: "toggle:settings.show_details".into(),
+            x: 10,
+            y: 10,
+            w: 80,
+            h: 24,
+            cursor: CursorKind::Pointer,
+        };
+        assert_eq!(
+            handle_open_dropdown_press(&mut st, &empty_layout, Some(&outside_btn), 20, 20),
+            Some(true)
+        );
+        assert!(st.open_dropdown.is_none());
+        assert!(st.armed_hit.is_none());
+
+        // 2. Clicking the dropdown's own trigger toggles it closed instead of reopening.
+        st.open_dropdown = Some(mk_dd());
+        let trigger = render::HitRect {
+            id: "choice:colour_mode".into(),
+            x: 100,
+            y: 168,
+            w: 240,
+            h: 32,
+            cursor: CursorKind::Pointer,
+        };
+        assert_eq!(
+            handle_open_dropdown_press(&mut st, &empty_layout, Some(&trigger), 120, 180),
+            Some(true)
+        );
+        assert!(st.open_dropdown.is_none());
+
+        // 3. Clicking a dd_pick option falls through (returns None) so selection runs.
+        st.open_dropdown = Some(mk_dd());
+        let pick = render::HitRect {
+            id: "dd_pick:colour_mode:light".into(),
+            x: 100,
+            y: 234,
+            w: 240,
+            h: 32,
+            cursor: CursorKind::Pointer,
+        };
+        assert_eq!(
+            handle_open_dropdown_press(&mut st, &empty_layout, Some(&pick), 120, 240),
+            None
+        );
+        assert!(st.open_dropdown.is_some());
+
+        // 4. Clicking empty space closes dropdown and returns Some(true).
+        assert_eq!(handle_open_dropdown_press(&mut st, &empty_layout, None, 5, 5), Some(true));
+        assert!(st.open_dropdown.is_none());
+    }
+
+    #[test]
+    fn test_escape_steps_back_gracefully_without_quitting() {
+        let mut st = test_app_state(ViewMode::Home, Vec::new());
+        st.navigate_to(ViewMode::Page("display"), true);
+        st.navigate_to(ViewMode::Page("mouse"), true);
+        st.open_dropdown = Some(render::OpenDropdown {
+            key: "k".into(),
+            x: 0,
+            y: 0,
+            w: 100,
+            options: vec![("a".into(), "A".into())],
+            current: "a".into(),
+        });
+        st.search_text = "sensitivity".into();
+        st.search_focused = true;
+        st.status_banner = "Saved.".into();
+
+        // Step 1: close open dropdown
+        assert!(handle_escape(&mut st));
+        assert!(st.open_dropdown.is_none());
+        assert_eq!(st.search_text, "sensitivity");
+        assert_eq!(st.mode, ViewMode::Page("mouse"));
+
+        // Step 2: clear non-empty search text
+        assert!(handle_escape(&mut st));
+        assert!(st.search_text.is_empty());
+        assert!(st.search_focused);
+        assert_eq!(st.mode, ViewMode::Page("mouse"));
+
+        // Step 3: blur search_focused (empty search box never kills Settings!)
+        assert!(handle_escape(&mut st));
+        assert!(!st.search_focused);
+        assert_eq!(st.status_banner, "Saved.");
+        assert_eq!(st.mode, ViewMode::Page("mouse"));
+
+        // Step 4: clear status_banner
+        assert!(handle_escape(&mut st));
+        assert!(st.status_banner.is_empty());
+        assert_eq!(st.mode, ViewMode::Page("mouse"));
+
+        // Step 5: go_back() to previous sub-page
+        assert!(handle_escape(&mut st));
+        assert_eq!(st.mode, ViewMode::Page("display"));
+
+        // Step 6: go_back() to Home
+        assert!(handle_escape(&mut st));
+        assert_eq!(st.mode, ViewMode::Home);
+
+        // Step 7: on Home with everything cleared -> clean no-op
+        assert!(!handle_escape(&mut st));
+        assert_eq!(st.mode, ViewMode::Home);
+    }
+
+    #[test]
+    fn test_search_popup_hides_when_unfocused_and_open_search_hit_expands_under() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut assets = SettingsAssets::new();
+        let hw = HardwareInfo::default();
+        let hits = catalog::search_catalog_in("en", "mouse", &hw, 5);
+        assert!(!hits.is_empty());
+
+        let mut surf = ShmSurface::new_offscreen(1130, 680);
+        let unfocused = RenderView {
+            search_text: "mouse",
+            search_focused: false,
+            search_hits: &hits,
+            ..test_view(ViewMode::Home, &[])
+        };
+        let lay_off = render::render_frame(&mut surf, &mut text, &mut assets, &unfocused, 1.0);
+        assert!(
+            !lay_off.hits.iter().any(|h| h.id.starts_with("search_hit:")),
+            "floating search popup must stay hidden when !search_focused"
+        );
+
+        let focused = RenderView {
+            search_text: "mouse",
+            search_focused: true,
+            search_hits: &hits,
+            ..test_view(ViewMode::Home, &[])
+        };
+        let lay_on = render::render_frame(&mut surf, &mut text, &mut assets, &focused, 1.0);
+        assert!(
+            lay_on.hits.iter().any(|h| h.id == "search_hit:0"),
+            "floating search popup must show when search_focused"
+        );
+
+        // Shared open_search_hit expands parent expander (`it.under`) for nested settings.
+        let mut st = test_app_state(ViewMode::Home, Vec::new());
+        let nested_hit = catalog::SearchHit {
+            page_id: "alttab",
+            item_key: Some("alttab.thumb_h"),
+            display: "Picture height".into(),
+            score: 90,
+        };
+        open_search_hit(&mut st, &nested_hit);
+        assert_eq!(st.mode, ViewMode::Page("alttab"));
+        assert!(
+            st.open_expanders.contains("alttab.advanced"),
+            "open_search_hit must auto-expand parent expander 'alttab.advanced'"
+        );
+    }
+
+    #[test]
+    fn test_smooth_gaming_disabled_without_hz_and_classic_system_renders_toast() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut assets = SettingsAssets::new();
+        let hw = HardwareInfo::default();
+        let lat_items: &'static [PageItem] =
+            Box::leak(catalog::build_page_items("gaming-latency", &hw).into_boxed_slice());
+        let mut surf = ShmSurface::new_offscreen(1130, 680);
+
+        let fp_none = framepace::State { hz: None, config: framepace::Config::default() };
+        assert!(fp_none.status_line().contains("Unavailable"));
+        let view_none = RenderView {
+            framepace: Some(&fp_none),
+            ..test_view(ViewMode::Page("gaming-latency"), lat_items)
+        };
+        let lay_none = render::render_frame(&mut surf, &mut text, &mut assets, &view_none, 1.0);
+        assert!(
+            !lay_none.hits.iter().any(|h| h.id == "live:smooth_gaming"),
+            "Smooth Gaming hit rect must be disabled when hz is None"
+        );
+
+        let fp_ok = framepace::State { hz: Some(160), config: framepace::Config::default() };
+        let view_ok = RenderView {
+            framepace: Some(&fp_ok),
+            ..test_view(ViewMode::Page("gaming-latency"), lat_items)
+        };
+        let lay_ok = render::render_frame(&mut surf, &mut text, &mut assets, &view_ok, 1.0);
+        assert!(
+            lay_ok.hits.iter().any(|h| h.id == "live:smooth_gaming"),
+            "Smooth Gaming hit rect must be active when hz is Some"
+        );
+
+        // Classic System renders status toast when status_banner is non-empty.
+        let classic_view = RenderView {
+            status_banner: "Opened Device Manager",
+            ..test_view(ViewMode::ClassicSystem, &[])
+        };
+        let lay_classic = render::render_frame(&mut surf, &mut text, &mut assets, &classic_view, 1.0);
+        assert!(
+            lay_classic.hits.iter().any(|h| h.id == "toast:dismiss"),
+            "render_classic_system must render status toast when status_banner is non-empty"
+        );
+    }
+
+    #[test]
+    fn test_universal_mouseup_arms_controls_and_keeps_immediate_controls() {
+        for armed in [
+            "nav:back",
+            "nav:home",
+            "cat:system",
+            "page:display",
+            "action:about.devmgr",
+            "toggle:tb.locked",
+            "exp:alttab.advanced",
+            "num_dec:clip.history_size",
+            "num_inc:clip.history_size",
+            "live:smooth_gaming",
+            "advdisp:apply_mode",
+            "update:check",
+            "ui_style:modern",
+            "modern_palette:studio",
+            "accent:#0078d7",
+            "livewp:aurora-silk",
+            "livewp_pause_cov",
+            "search_hit:0",
+            "choice:live_xkb_add",
+        ] {
+            assert!(arms_on_release(armed), "{armed} should arm on press and fire on release");
+        }
+        for immediate in [
+            "search",
+            "lang_search",
+            "text:nightlight.lat",
+            "slider:nightlight.strength",
+            "scrollbar:thumb",
+            "scrollbar:track",
+            "sidebar_scrollbar:thumb",
+            "lang_sb",
+            "dd_sb",
+            "dd_search",
+            "dd_body",
+            "choice:colour_mode",
+            "choice:tb.style",
+            "dd_pick:colour_mode:dark",
+            "lang_list_viewport",
+        ] {
+            assert!(!arms_on_release(immediate), "{immediate} must stay immediate on press");
+        }
+    }
+
+    #[test]
+    fn test_search_box_full_keyboard_and_mouse_editing() {
+        let mut st = test_app_state(ViewMode::Home, Vec::new());
+        st.search_focused = true;
+
+        // Typing & cursor tracking
+        st.search_insert_str("display scale");
+        assert_eq!(st.search_text, "display scale");
+        assert_eq!(st.search_cursor, 13);
+        assert_eq!(st.search_sel_range(), None);
+
+        // Left/Right/Home/End + Shift selection
+        st.search_move_left(false);
+        assert_eq!(st.search_cursor, 12);
+        st.search_move_home(false);
+        assert_eq!(st.search_cursor, 0);
+        st.search_move_right(true);
+        st.search_move_right(true);
+        st.search_move_right(true);
+        assert_eq!(st.search_sel_range(), Some((0, 3)));
+        assert_eq!(st.search_selected_text().as_deref(), Some("dis"));
+
+        // Typing replaces active selection
+        st.search_insert_str("DIS");
+        assert_eq!(st.search_text, "DISplay scale");
+        assert_eq!(st.search_cursor, 3);
+        assert_eq!(st.search_sel_range(), None);
+
+        // Shift+End selects to end, Backspace removes highlighted range
+        st.search_move_end(true);
+        assert_eq!(st.search_selected_text().as_deref(), Some("play scale"));
+        st.search_backspace();
+        assert_eq!(st.search_text, "DIS");
+        assert_eq!(st.search_cursor, 3);
+
+        // Delete forward at caret
+        st.search_move_home(false);
+        st.search_delete_forward();
+        assert_eq!(st.search_text, "IS");
+        assert_eq!(st.search_cursor, 0);
+
+        // Ctrl+A selects all, Delete clears it
+        st.search_select_all();
+        assert!(st.search_all);
+        assert_eq!(st.search_sel_range(), Some((0, 2)));
+        st.search_delete_forward();
+        assert!(st.search_text.is_empty());
+        assert_eq!(st.search_cursor, 0);
+
+        // Ukrainian multi-byte UTF-8 cursor & word bounds safety
+        st.search_insert_str("масштаб екрана");
+        assert_eq!(st.search_cursor, 14);
+        assert_eq!(word_bounds_at(&st.search_text, 2), (0, 7));
+        assert_eq!(word_bounds_at(&st.search_text, 9), (8, 14));
+        st.search_move_left(true);
+        st.search_move_left(true);
+        assert_eq!(st.search_selected_text().as_deref(), Some("на"));
+        st.search_backspace();
+        assert_eq!(st.search_text, "масштаб екра");
+
+        // Mouse click placement, drag highlight, release keeps focus, double & triple click
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut assets = SettingsAssets::new();
+        let mut surf = ShmSurface::new_offscreen(1130, 680);
+        st.search_text = "display scale".into();
+        st.search_cursor = 13;
+        st.search_sel_anchor = None;
+        let view = RenderView {
+            search_text: &st.search_text,
+            search_focused: true,
+            search_cursor: st.search_cursor,
+            search_sel_anchor: st.search_sel_anchor,
+            ..test_view(ViewMode::Home, &[])
+        };
+        let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, 1.0);
+        let g = lay.search_box.expect("home search_box geometry");
+        let sh = lay.hits.iter().find(|h| h.id == "search").expect("search hit");
+        let w_dis = text.measure_width("dis", g.font_px, 1.0, FontRole::UiRegular);
+        let w_display = text.measure_width("display", g.font_px, 1.0, FontRole::UiRegular);
+        let t0 = Instant::now();
+
+        // Single click places caret at exact char boundary and starts drag
+        st.handle_search_press(&lay, g.text_x + w_dis, sh.y + sh.h / 2, false, t0, &mut text, 1.0);
+        assert_eq!(st.search_cursor, 3);
+        assert!(st.search_dragging);
+        assert!(st.search_focused);
+
+        // Dragging selects substring "play"
+        assert!(st.handle_search_drag(&lay, g.text_x + w_display, &mut text, 1.0));
+        assert_eq!(st.search_sel_range(), Some((3, 7)));
+        assert_eq!(st.search_selected_text().as_deref(), Some("play"));
+
+        // ButtonRelease ends drag without dismissing search_focused or selection
+        assert!(st.handle_search_release());
+        assert!(!st.search_dragging);
+        assert!(st.search_focused);
+        assert_eq!(st.search_sel_range(), Some((3, 7)));
+
+        // Double click selects word "display", triple click selects all
+        let t1 = t0 + Duration::from_millis(120);
+        st.handle_search_press(&lay, g.text_x + w_dis, sh.y + sh.h / 2, false, t1, &mut text, 1.0);
+        assert_eq!(st.search_selected_text().as_deref(), Some("display"));
+        assert!(!st.search_dragging);
+        let t2 = t1 + Duration::from_millis(120);
+        st.handle_search_press(&lay, g.text_x + w_dis, sh.y + sh.h / 2, false, t2, &mut text, 1.0);
+        assert_eq!(st.search_selected_text().as_deref(), Some("display scale"));
+        assert!(st.search_all);
+
+        // Rendering partial selection highlight paints accent pixels inside search box
+        let sel_view = RenderView {
+            search_text: "display scale",
+            search_focused: true,
+            search_cursor: 7,
+            search_sel_anchor: Some(3),
+            ..test_view(ViewMode::Home, &[])
+        };
+        let _ = render::render_frame(&mut surf, &mut text, &mut assets, &sel_view, 1.0);
+        let pal = render::Palette::for_mode(false, "#0078d7");
+        let sample_x = (g.text_x + (w_dis + w_display) / 2) as u32;
+        let sample_y = (sh.y + 7) as u32;
+        let off = ((sample_y * surf.width() + sample_x) * 4) as usize;
+        let px = (surf.pixels()[off + 2], surf.pixels()[off + 1], surf.pixels()[off]);
+        assert_eq!(px, pal.accent, "selected range must paint clean accent highlight");
+    }
+
+    #[test]
+    fn test_verify_link_calm_plain_english_and_info_stripe() {
+        // EDID verified without live SCDC -> calm Info tone, zero technical scare text
+        let edid_only = adv_display::LinkHealth {
+            badge: "Unverified Link".into(),
+            tone: adv_display::Tone::Warn,
+            summary: "HDMI-A-1 · HDMI 2.1 48G".into(),
+            verified: false,
+            edid_verified: true,
+            permission_denied: false,
+            verify_detail: "Display link verified from monitor EDID (live HDMI cable register telemetry isn't exposed by this GPU driver).".into(),
+            ..Default::default()
+        };
+        let (msg, kind) = format_verify_link_banner(&edid_only);
+        assert_eq!(kind, BannerKind::Info);
+        assert!(msg.contains("Display link verified from monitor EDID"), "{msg}");
+        for forbidden in ["/dev/i2c-", "SCDC register", "GPU I2C bridge", "(Unverified Link)"] {
+            assert!(!msg.contains(forbidden), "forbidden jargon {forbidden:?} in {msg:?}");
+        }
+        assert!(!render::status_is_error(&msg));
+
+        // Genuine permission failure -> Error tone
+        let denied = adv_display::LinkHealth {
+            permission_denied: true,
+            verify_detail: "Permission denied on connector DDC".into(),
+            ..Default::default()
+        };
+        let (err_msg, err_kind) = format_verify_link_banner(&denied);
+        assert_eq!(err_kind, BannerKind::Error);
+        assert!(render::status_is_error(&err_msg));
+
+        // Verify Info toast renders with accent-blue left stripe (not red!)
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut assets = SettingsAssets::new();
+        let items: &'static [PageItem] =
+            Box::leak(catalog::build_page_items("about", &HardwareInfo::default()).into_boxed_slice());
+        let mut surf = ShmSurface::new_offscreen(1090, 600);
+        let view = RenderView {
+            status_banner: &msg,
+            status_banner_kind: Some(BannerKind::Info),
+            ..test_view(ViewMode::Page("about"), items)
+        };
+        let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, 1.0);
+        let toast = lay.hits.iter().find(|h| h.id == "toast:dismiss").expect("toast hit");
+        let pal = render::Palette::for_mode(false, "#0078d7");
+        let off = (((toast.y + toast.h / 2) as u32 * surf.width() + (toast.x + 1) as u32) * 4) as usize;
+        let stripe = (surf.pixels()[off + 2], surf.pixels()[off + 1], surf.pixels()[off]);
+        assert_eq!(stripe, pal.accent, "Info toast stripe must be calm accent-blue, not red");
+        assert_ne!(stripe, pal.err);
+    }
+
+    #[test]
+    fn orca_install_progress_and_results_reach_the_banner() {
+        let mut st = test_app_state(ViewMode::Page("a11y-vision"), Vec::new());
+        let t0 = Instant::now();
+        // In tests the button only dry-runs: no worker, no bus.
+        start_orca_install(&mut st);
+        assert!(st.status_banner.starts_with("Dry-run: would ask the package helper to install orca"), "{}", st.status_banner);
+        assert!(!st.async_data.lock().unwrap().orca_busy);
+        assert_eq!(
+            l10n::translate_backend_message("uk", &st.status_banner),
+            "Пробний запуск: попросив би службу пакунків встановити orca speech-dispatcher espeak-ng at-spi2-core."
+        );
+
+        // Worker progress.
+        st.async_data.lock().unwrap().orca_stage = Some(pkg_install::Stage::Downloading(42.4));
+        assert!(st.poll_async_completions(t0));
+        assert_eq!(st.status_banner, "Downloading the Orca screen reader: 42%");
+        assert_eq!(l10n::translate_backend_message("uk", &st.status_banner), "Завантаження екранного диктора Orca: 42%");
+        assert!(!st.poll_async_completions(t0), "taken once");
+
+        // Success.
+        st.async_data.lock().unwrap().orca_result = Some(Ok(()));
+        assert!(st.poll_async_completions(t0));
+        assert_eq!((st.status_banner.as_str(), st.effective_banner_kind()), ("Orca screen reader installed.", BannerKind::Success));
+
+        // Closed password dialog: the waiting text goes, nothing else is said.
+        st.set_status_at(a11y_page::orca_stage_text(pkg_install::Stage::Authorizing), BannerKind::Info, t0);
+        let dismissed = pkg_install::error_from_reply("io.github.nfuaos.Install1.Error.Dismissed", "dismissed");
+        st.async_data.lock().unwrap().orca_result = Some(Err(dismissed));
+        assert!(st.poll_async_completions(t0));
+        assert!(st.status_banner.is_empty());
+
+        // A real failure stays as an error.
+        let failed = pkg_install::PkgError::new("Busy", "Another installation is running.");
+        st.async_data.lock().unwrap().orca_result = Some(Err(failed));
+        assert!(st.poll_async_completions(t0));
+        assert_eq!(st.effective_banner_kind(), BannerKind::Error);
+        assert_eq!(
+            l10n::translate_backend_message("uk", &st.status_banner),
+            "Не вдалося встановити екранний диктор Orca: Another installation is running."
+        );
+    }
+
+    #[test]
+    fn test_update_recheck_banner_completes_and_autoclears() {
+        let mut st = test_app_state(ViewMode::Page("update"), Vec::new());
+        let t0 = Instant::now();
+
+        // Simulate live update check start (no CLI flags in banner)
+        st.update_check_pending = true;
+        st.set_status_at("Checking for updates…", BannerKind::Info, t0);
+        assert!(!st.status_banner.contains("nfua-install"));
+        assert!(!st.status_banner.contains("--updates"));
+        assert_eq!(st.effective_banner_kind(), BannerKind::Info);
+
+        // Must NOT auto-clear while update_check_pending is still true
+        assert!(!st.tick_status_banner(t0 + Duration::from_secs(10)));
+        assert_eq!(st.status_banner, "Checking for updates…");
+
+        // Background thread completes with 14 pending updates -> banner updates immediately
+        if let Ok(mut g) = st.async_data.lock() {
+            g.update_check_done = Some(14);
+        }
+        let t1 = t0 + Duration::from_secs(2);
+        assert!(st.poll_async_completions(t1));
+        assert!(!st.update_check_pending);
+        assert_eq!(st.status_banner, "14 updates available");
+        assert_eq!(st.effective_banner_kind(), BannerKind::Info);
+        assert_eq!(l10n::translate_backend_message("uk", &st.status_banner), "Доступно 14 оновлень");
+
+        // Auto-clears after 6 seconds
+        assert!(!st.tick_status_banner(t1 + Duration::from_secs(5)));
+        assert_eq!(st.status_banner, "14 updates available");
+        assert!(st.tick_status_banner(t1 + Duration::from_secs(6)));
+        assert!(st.status_banner.is_empty());
+
+        // 0 updates -> "You're up to date" (Success)
+        st.update_check_pending = true;
+        st.set_status_at("Checking for updates…", BannerKind::Info, t1);
+        if let Ok(mut g) = st.async_data.lock() {
+            g.update_check_done = Some(0);
+        }
+        assert!(st.poll_async_completions(t1 + Duration::from_secs(1)));
+        assert_eq!(st.status_banner, "You're up to date");
+        assert_eq!(st.effective_banner_kind(), BannerKind::Success);
+
+        // Genuine error banners NEVER auto-clear after 6 seconds
+        st.set_status_at("Could not connect to update server", BannerKind::Error, t1);
+        assert!(!st.tick_status_banner(t1 + Duration::from_secs(30)));
+        assert!(!st.status_banner.is_empty());
+
+        // Update page catalog subtitles contain zero raw CLI flags
+        let upd_items = catalog::build_page_items("update", &HardwareInfo::default());
+        for it in &upd_items {
+            assert!(!it.desc.contains("nfua-install --updates"), "CLI flag in {}", it.desc);
+            if let ItemKind::Header { desc } = it.kind {
+                assert!(!desc.contains("nfua-install --updates"), "CLI flag in header {desc}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_inline_text_inputs_mouse_caret_drag_selection_and_numpad() {
+        let items: &'static [PageItem] = Box::leak(
+            catalog::build_page_items("language", &HardwareInfo::default()).into_boxed_slice(),
+        );
+        let mut st = test_app_state(ViewMode::Page("language"), items.to_vec());
+        st.focused_text_key = Some("lang_search".into());
+        st.focused_text_buf = "ukrainian kyiv 50.45".into();
+        st.focused_text_cursor = st.focused_text_buf.chars().count();
+
+        // Ctrl+Left word jump & Ctrl+Shift+Left word select
+        st.focused_text_move_word(-1, false);
+        assert_eq!(st.focused_text_cursor, 18); // before "45"
+        st.focused_text_move_word(-1, false);
+        assert_eq!(st.focused_text_cursor, 17); // before "."
+        st.focused_text_move_word(-1, false);
+        assert_eq!(st.focused_text_cursor, 15); // before "50"
+        st.focused_text_move_word(-1, true);
+        assert_eq!(st.focused_text_selected_text().as_deref(), Some("kyiv "));
+
+        // Typing replaces highlighted word and keeps lang_query in sync
+        st.focused_text_insert_str("lviv ");
+        assert_eq!(st.focused_text_buf, "ukrainian lviv 50.45");
+        assert_eq!(st.lang_query, "ukrainian lviv 50.45");
+
+        // Shift+Home / Shift+End / Delete / Backspace
+        st.focused_text_move_home(true);
+        assert_eq!(st.focused_text_selected_text().as_deref(), Some("ukrainian lviv "));
+        st.focused_text_move_end(false);
+        assert_eq!(st.focused_text_sel_range(), None);
+        assert_eq!(st.focused_text_cursor, 20);
+        st.focused_text_backspace_word();
+        assert_eq!(st.focused_text_buf, "ukrainian lviv 50.");
+
+        // NumPad digits + operators via CoreKeymap -> typed_text_char
+        let km = xkb::CoreKeymap::from_parts(
+            80,
+            2,
+            vec![
+                0xff9c, 0xffb1, // 80: KP_End / KP_1
+                0xff99, 0xffb2, // 81: KP_Down / KP_2
+                0xff9f, 0xffae, // 82: KP_Delete / KP_Decimal
+                0xffad, 0,      // 83: KP_Subtract
+            ],
+        );
+        for (kc, state_bits) in [
+            (80, xkb::STATE_MOD2),
+            (81, xkb::STATE_MOD2),
+            (83, xkb::STATE_MOD2),
+            (82, xkb::STATE_MOD2),
+        ] {
+            let ch = typed_text_char(&km, xkb::DEFAULT_LEVEL3_MASK, kc, state_bits, false)
+                .expect("NumPad key must decode to char");
+            st.focused_text_insert_str(ch.encode_utf8(&mut [0; 4]));
+        }
+        assert_eq!(st.focused_text_buf, "ukrainian lviv 50.12-.");
+
+        // Mouse click exact caret placement, click-drag, double-click word, triple-click all on lang_search
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut assets = SettingsAssets::new();
+        let mut surf = ShmSurface::new_offscreen(1130, 680);
+        st.focused_text_buf = "ukrainian lviv".into();
+        st.lang_query = st.focused_text_buf.clone();
+        st.focused_text_cursor = st.focused_text_buf.chars().count();
+        st.focused_text_sel_anchor = None;
+        let view = RenderView {
+            focused_text_key: Some("lang_search"),
+            focused_text_buf: &st.focused_text_buf,
+            focused_text_cursor: st.focused_text_cursor,
+            focused_text_sel_anchor: st.focused_text_sel_anchor,
+            lang_query: &st.lang_query,
+            ..test_view(ViewMode::Page("language"), items)
+        };
+        let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, 1.0);
+        let g = lay.text_box("lang_search").expect("lang_search TextBoxGeom recorded");
+        let lh = lay.hits.iter().find(|h| h.id == "lang_search").expect("lang_search hit");
+        let w_uk = text.measure_width("ukr", g.font_px, 1.0, FontRole::UiRegular);
+        let w_ukrainian = text.measure_width("ukrainian", g.font_px, 1.0, FontRole::UiRegular);
+        let t0 = Instant::now();
+
+        st.handle_focused_text_press(&lay, "lang_search", g.text_x + w_uk, lh.y + lh.h / 2, false, t0, &mut text, 1.0);
+        assert_eq!(st.focused_text_cursor, 3);
+        assert!(st.focused_text_dragging);
+
+        assert!(st.handle_focused_text_drag(&lay, g.text_x + w_ukrainian, &mut text, 1.0));
+        assert_eq!(st.focused_text_selected_text().as_deref(), Some("ainian"));
+
+        assert!(st.handle_focused_text_release());
+        assert!(!st.focused_text_dragging);
+        assert_eq!(st.focused_text_selected_text().as_deref(), Some("ainian"));
+
+        let t1 = t0 + Duration::from_millis(120);
+        st.handle_focused_text_press(&lay, "lang_search", g.text_x + w_uk, lh.y + lh.h / 2, false, t1, &mut text, 1.0);
+        assert_eq!(st.focused_text_selected_text().as_deref(), Some("ukrainian"));
+
+        let t2 = t1 + Duration::from_millis(120);
+        st.handle_focused_text_press(&lay, "lang_search", g.text_x + w_uk, lh.y + lh.h / 2, false, t2, &mut text, 1.0);
+        assert_eq!(st.focused_text_selected_text().as_deref(), Some("ukrainian lviv"));
+        assert!(st.focused_text_all);
+
+        // ItemKind::Text (Night light) also records TextBoxGeom and renders partial selection
+        let nl_items: &'static [PageItem] = Box::leak(
+            catalog::build_page_items("nightlight", &HardwareInfo::default()).into_boxed_slice(),
+        );
+        let mut tall_surf = ShmSurface::new_offscreen(1130, 1400);
+        let nl_view = RenderView {
+            focused_text_key: Some("nightlight.from"),
+            focused_text_buf: "21:00",
+            focused_text_cursor: 5,
+            focused_text_sel_anchor: Some(3),
+            ..test_view(ViewMode::Page("nightlight"), nl_items)
+        };
+        let nl_lay = render::render_frame(&mut tall_surf, &mut text, &mut assets, &nl_view, 1.0);
+        assert!(
+            nl_lay.text_box("nightlight.lat").is_some() && nl_lay.text_box("nightlight.from").is_some(),
+            "ItemKind::Text must record TextBoxGeom"
+        );
+    }
+
+    /// Display page with two monitors of different scale, as `loc` sees it at `scale`.
+    fn render_mixed_display(
+        text: &mut TextEngine,
+        loc: &'static str,
+        mode: ScaleMode,
+        hdr: Option<&'static hdr_page::HdrProbe>,
+        scale: f32,
+    ) -> (render::FrameLayout, i32) {
+        let hw = HardwareInfo { screen_height_px: 2160, ..HardwareInfo::default() };
+        let items: &'static [PageItem] = Box::leak(catalog::build_page_items("display", &hw).into_boxed_slice());
+        let info: &'static AdvancedDisplayInfo = Box::leak(Box::new(AdvancedDisplayInfo {
+            outputs: vec![
+                mk_disp_out("HDMI-0", 3840, 2160, 144.0, true, 0, 0),
+                mk_disp_out("DP-0", 1920, 1080, 60.0, false, 3840, 0),
+            ],
+            backend: "xrandr".into(),
+            ..Default::default()
+        }));
+        let mon = |output: &str, w: u32, h: u32, sc: f64, x: i32, primary: bool| Monitor {
+            output: output.into(),
+            w,
+            h,
+            rate: 60.0,
+            rotation: "normal".into(),
+            primary,
+            scale: sc,
+            rect: display_layout::Rect { x, y: 0, w: w as i32, h: h as i32 },
+        };
+        let monitors: &'static [Monitor] = Box::leak(Box::new([
+            mon("HDMI-0", 3840, 2160, 2.0, 0, true),
+            mon("DP-0", 1920, 1080, 1.0, 3840, false),
+        ]));
+        let view = RenderView {
+            active_locale: loc,
+            adv_display: Some(info),
+            monitors,
+            scale_mode: mode,
+            hdr,
+            ..test_view(ViewMode::Page("display"), items)
+        };
+        let pw = render::sc(1090, scale);
+        let mut surf = ShmSurface::new_offscreen(pw as u32, render::sc(3400, scale) as u32);
+        let mut assets = SettingsAssets::new();
+        (render::render_frame(&mut surf, text, &mut assets, &view, scale), pw)
+    }
+
+    #[test]
+    fn mixed_scales_combo_and_list_fit_en_and_uk_at_every_scale() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let role = nfua_common_rs::text::FontRole::UiRegular;
+        for loc in ["en", "uk"] {
+            for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+                let s = |v: i32| render::sc(v, scale);
+                for mode in [ScaleMode::Native, ScaleMode::Uniform] {
+                    let (lay, pw) = render_mixed_display(&mut text, loc, mode, None, scale);
+                    let tag = format!("{loc} {scale}x {mode:?}");
+                    let combo = lay.hits.iter().find(|h| h.id == "choice:advdisp_mixed").unwrap_or_else(|| panic!("combo {tag}"));
+                    let above = lay.hits.iter().find(|h| h.id == "choice:advdisp_scale").unwrap_or_else(|| panic!("scale {tag}"));
+                    assert!(above.y + above.h <= combo.y, "{tag}: {above:?} overlaps {combo:?}");
+                    assert!(combo.x + combo.w <= pw, "{tag}: past the window edge {combo:?}");
+                    assert!(combo.w >= s(320), "{tag}: never narrower than before");
+                    let in_column = |h: &&render::HitRect| h.x + h.w > combo.x && h.x < combo.x + combo.w;
+                    if let Some(below) = lay.hits.iter().filter(in_column).filter(|h| h.y > combo.y).min_by_key(|h| h.y) {
+                        assert!(combo.y + combo.h <= below.y, "{tag}: {combo:?} overlaps {below:?}");
+                    }
+                    // Both choices fit the closed combo (text inset 10 px, arrow 26 px) and the list.
+                    let dd = mixed_scales_dropdown(loc, mode, combo);
+                    let g = dropdown::geometry(&dd, dd.options.len(), 0, pw, s(3400), scale);
+                    assert_eq!(g.w, combo.w, "{tag}: the list opens as wide as the combo");
+                    for m in [ScaleMode::Native, ScaleMode::Uniform] {
+                        let en = render::mixed_scales_label(m);
+                        let lbl = l10n::tr_for(loc, en);
+                        if loc == "uk" {
+                            assert_ne!(lbl, en, "{en:?} has no Ukrainian");
+                            assert!(dd.options.iter().any(|(_, l)| l == lbl), "{tag}: list shows {lbl:?}");
+                        }
+                        let in_combo = text.measure_width(lbl, 13.5, scale, role);
+                        assert!(in_combo <= combo.w - s(36), "{tag}: {lbl:?} {in_combo} px in a {} px combo", combo.w);
+                        let in_list = text.measure_width(lbl, 14.0, scale, role);
+                        assert!(in_list <= g.row_w - s(20), "{tag}: {lbl:?} {in_list} px in a {} px row", g.row_w);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_scales_combo_opens_its_list() {
+        // Every list combo the mode widget draws is one the click handler opens.
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let (lay, _) = render_mixed_display(&mut text, "uk", ScaleMode::Native, None, 1.0);
+        let combos: Vec<&str> = lay.hits.iter().filter_map(|h| h.id.strip_prefix("choice:advdisp_")).collect();
+        assert!(combos.contains(&"mixed"), "{combos:?}");
+        for c in combos {
+            assert!(ADV_DISPLAY_CHOICES.contains(&format!("advdisp_{c}").as_str()), "choice:advdisp_{c} opens nothing");
+        }
+    }
+
+    fn hdr10_display() -> hdr_page::HdrDisplay {
+        let caps = nfua_common_rs::edid::HdrCaps { eotf_pq: true, metadata_type1: true, ..Default::default() };
+        hdr_page::HdrDisplay { connector: "HDMI-A-1".into(), name: "MON".into(), caps: Some(caps) }
+    }
+
+    #[test]
+    fn use_hdr_has_no_live_switch_without_an_hdr10_display() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        // Stored "on" from another display, the connected one is SDR only.
+        let probe: &'static hdr_page::HdrProbe = Box::leak(Box::new(hdr_page::HdrProbe {
+            config: nfua_common_rs::hdr::HdrConfig { enabled: true, ..Default::default() },
+            displays: vec![hdr_page::HdrDisplay { connector: "DP-1".into(), name: "MON".into(), caps: None }],
+            ..Default::default()
+        }));
+        for loc in ["en", "uk"] {
+            for scale in [1.0_f32, 2.0] {
+                let (lay, _) = render_mixed_display(&mut text, loc, ScaleMode::Native, Some(probe), scale);
+                assert!(lay.hits.iter().all(|h| h.id != "hdr_toggle"), "{loc} {scale}x: a disabled switch takes no click");
+            }
+        }
+        assert_eq!(probe.toggled(), None);
+    }
+
+    #[test]
+    fn unreported_brightness_has_no_live_slider() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let hw = HardwareInfo { screen_height_px: 2160, ..HardwareInfo::default() };
+        let items: &'static [PageItem] = Box::leak(catalog::build_page_items("display", &hw).into_boxed_slice());
+        let mut assets = SettingsAssets::new();
+        let cases = [
+            (sys_backends::BrightnessState { label: "Monitor brightness not reported (DDC/CI or backlight)".into(), ..Default::default() }, false),
+            (sys_backends::BrightnessState { ddc_bus: Some("6".into()), label: "External monitor (DDC/CI bus 6)".into(), ..Default::default() }, true),
+            (sys_backends::BrightnessState { level: Some(40), ddc_bus: Some("6".into()), label: "External monitor (40%, DDC/CI bus 6)".into(), ..Default::default() }, true),
+        ];
+        for (br, slider) in cases {
+            let br: &'static sys_backends::BrightnessState = Box::leak(Box::new(br));
+            let view = RenderView { brightness: Some(br), ..test_view(ViewMode::Page("display"), items) };
+            let mut surf = ShmSurface::new_offscreen(1090, 3400);
+            let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, 1.0);
+            let has = lay.sliders.iter().any(|t| t.key == "live_disp_brightness");
+            assert_eq!(has, slider, "{}", br.label);
+        }
+    }
+
+    #[test]
+    fn link_badge_reads_in_ukrainian() {
+        let l = l10n::format_display_link_line("uk", "Uncompressed", "HDMI 2.1 FRL");
+        assert!(l.starts_with("Канал: Без стиснення · "), "{l}");
+        assert!(l10n::format_display_link_line("en", "Uncompressed", "x").starts_with("Link: Uncompressed · "));
+    }
+
+    #[test]
+    fn use_hdr_toggle_hit_covers_its_label_in_en_and_uk() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let role = nfua_common_rs::text::FontRole::UiRegular;
+        for enabled in [false, true] {
+            let probe: &'static hdr_page::HdrProbe = Box::leak(Box::new(hdr_page::HdrProbe {
+                config: nfua_common_rs::hdr::HdrConfig { enabled, ..Default::default() },
+                displays: vec![hdr10_display()],
+                ..Default::default()
+            }));
+            for loc in ["en", "uk"] {
+                for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+                    let s = |v: i32| render::sc(v, scale);
+                    let (lay, pw) = render_mixed_display(&mut text, loc, ScaleMode::Native, Some(probe), scale);
+                    let tag = format!("{loc} {scale}x on={enabled}");
+                    let hit = lay.hits.iter().find(|h| h.id == "hdr_toggle").unwrap_or_else(|| panic!("toggle {tag}"));
+                    let state = l10n::on_off(loc, enabled);
+                    if loc == "uk" {
+                        assert_ne!(state, if enabled { "On" } else { "Off" }, "{tag}");
+                    }
+                    let need = s(44) + s(12) + text.measure_width(state, 14.5, scale, role);
+                    assert!(hit.w >= need, "{tag}: hit {} px < switch + {state:?} {need} px", hit.w);
+                    assert!(hit.x + hit.w <= pw, "{tag}: {hit:?}");
+                    let label = l10n::tr_for(loc, "Use HDR");
+                    assert!(text.measure_width(label, 15.0, scale, role) <= pw - hit.x, "{tag}: {label:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn live_wallpaper_fps_box_holds_2000_in_en_and_uk() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let role = nfua_common_rs::text::FontRole::UiRegular;
+        let items: &'static [PageItem] =
+            Box::leak(catalog::build_page_items("background", &HardwareInfo::default()).into_boxed_slice());
+        let mut assets = SettingsAssets::new();
+        for loc in ["en", "uk"] {
+            for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+                let s = |v: i32| render::sc(v, scale);
+                let pw = s(1090);
+                let view = RenderView { active_locale: loc, ..test_view(ViewMode::Page("background"), items) };
+                let mut surf = ShmSurface::new_offscreen(pw as u32, s(6000) as u32);
+                let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, scale);
+                let tag = format!("{loc} {scale}x");
+                let id = |p: &str| format!("{p}:{}", catalog::LIVE_FPS_CUSTOM_KEY);
+                let dec = lay.hits.iter().find(|h| h.id == id("num_dec")).unwrap_or_else(|| panic!("- {tag}"));
+                let inc = lay.hits.iter().find(|h| h.id == id("num_inc")).unwrap_or_else(|| panic!("+ {tag}"));
+                let box_w = inc.x - (dec.x + dec.w) - 2 * s(4);
+                let widest = text.measure_width(&catalog::LIVE_FPS_MAX.to_string(), 14.0, scale, role);
+                assert!(widest + 2 * s(4) <= box_w, "{tag}: 2000 is {widest} px in a {box_w} px box");
+                let sfx = l10n::tr_dyn_for(loc, "fps");
+                let sfx_x = inc.x + inc.w + s(8);
+                assert!(sfx_x + text.measure_width(&sfx, 14.0, scale, role) <= pw, "{tag}: {sfx:?} past the edge");
+            }
+        }
+    }
+
+    #[test]
+    fn test_settings_live_scale_change_2_0_to_1_0_to_1_5_to_2_0() {
+        use nfua_common_rs::monitor_scale::{WindowScale, WindowScaleValue};
+
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut assets = SettingsAssets::new();
+        let items: &'static [PageItem] =
+            Box::leak(catalog::build_page_items("colours", &HardwareInfo::default()).into_boxed_slice());
+
+        // Simulate AppState scroll + page preservation across 2.0 -> 1.0 -> 1.5 -> 2.0 live transitions.
+        let mut ws = WindowScale::detached(42, 2.0);
+        let mut scroll_y = 240i32; // 120 lpx at 2.0
+        let mut sidebar_scroll_y = 120i32; // 60 lpx at 2.0
+        let steps: &[(u16, u32, u32, f32)] = &[
+            (100, 1, 1, 1.0),
+            (150, 2, 2, 1.5),
+            (200, 3, 0, 2.0),
+        ];
+
+        // Initial render at 2.0
+        {
+            let w = (FIRST_W as f32 * 2.0).round() as u32;
+            let h = (FIRST_H as f32 * 2.0).round() as u32;
+            let mut surf = ShmSurface::new_offscreen(w, h);
+            let mut view = test_view(ViewMode::Page("colours"), items);
+            view.scroll_y = scroll_y;
+            view.sidebar_scroll_y = sidebar_scroll_y;
+            let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, 2.0);
+            assert!(!lay.hits.is_empty(), "initial 2.0x render must produce interactive hits");
+            assert!(lay.max_scroll > 0, "colours page must scroll cleanly at 2.0x");
+        }
+
+        for &(pct, gen, mon, expected) in steps {
+            let ch = ws
+                .apply(WindowScaleValue { pct, gen, monitor: mon })
+                .expect("scale step must produce ScaleChange");
+            assert!((ch.new - expected).abs() < 0.001);
+            scroll_y = monitor_scale::convert_len(scroll_y, ch.old, ch.new).max(0);
+            sidebar_scroll_y = monitor_scale::convert_len(sidebar_scroll_y, ch.old, ch.new).max(0);
+            assets.clear_icons();
+
+            let w = (FIRST_W as f32 * ch.new).round() as u32;
+            let h = (FIRST_H as f32 * ch.new).round() as u32;
+            let mut surf = ShmSurface::new_offscreen(w, h);
+            let mut view = test_view(ViewMode::Page("colours"), items);
+            view.scroll_y = scroll_y;
+            view.sidebar_scroll_y = sidebar_scroll_y;
+            let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, ch.new);
+            assert!(!lay.hits.is_empty(), "scale {expected}x must produce hits");
+            assert!(lay.max_scroll > 0, "scale {expected}x must compute scrollbar bounds");
+            // Every visible interactive hit must stay within window width (zero horizontal clipping).
+            for hit in &lay.hits {
+                assert!(
+                    hit.x >= 0 && hit.x + hit.w <= w as i32 + 1,
+                    "scale {expected}x hit {:?} clipped outside {w}px width",
+                    hit
+                );
+            }
+        }
+        // Round-trip 2.0 -> 1.0 -> 1.5 -> 2.0 preserves scroll offsets without drift!
+        assert!((scroll_y - 240).abs() <= 2, "scroll_y drifted: {scroll_y}");
+        assert!((sidebar_scroll_y - 120).abs() <= 2, "sidebar_scroll_y drifted: {sidebar_scroll_y}");
+
+        // Also assert run_gui event loop wires WindowScale::attach + on_event + on_scale_change.
+        let src = include_str!("lib.rs");
+        assert!(src.contains("WindowScale::guess(&conn, screen_num, saved_centre)"));
+        assert!(src.contains("WindowScale::attach(&conn, root, win, scale)"));
+        assert!(src.contains("if let Some(ch) = win_scale.on_event(&conn, &ev)"));
+        assert!(src.contains("state.on_scale_change(ch)"));
+    }
+}

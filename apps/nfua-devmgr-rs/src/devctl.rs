@@ -1,7 +1,7 @@
 //! Enable / Disable safety assessment & D-Bus helper client matching `nfua-devmgr/devctl.py`
 //! and `service/devservice.py`.
 //!
-//! Strictly read-only inside automation sessions (`CLAUDE*` / `ANTIGRAVITY*`) and test harnesses.
+//! Strictly read-only inside automation sessions (agent-session env, see `agent_gate`) and test harnesses.
 //! Never touches sysfs bind/unbind or udev rules directly: all changes go strictly through the
 //! polkit-gated system D-Bus helper `io.github.nfuaos.DevMgr1`.
 
@@ -166,9 +166,11 @@ pub fn is_automation_session() -> bool {
     if paths::in_automation() {
         return true;
     }
-    env::vars().any(|(k, v)| {
-        !v.is_empty() && (k.starts_with("CLAUDE") || k.starts_with("ANTIGRAVITY"))
-    })
+    nfua_common_rs::agent_gate::current_env_is_agent()
+        || env::vars_os().any(|(k, v)| {
+            !v.is_empty()
+                && nfua_common_rs::agent_gate::is_family_env_key(k.as_encoded_bytes())
+        })
 }
 
 /// Returns `None` when the window may request a change, or `Some(reason)` when gated read-only.

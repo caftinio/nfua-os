@@ -519,8 +519,7 @@ mod tests {
 
     #[test]
     fn test_dpms_off_reads_brightness_and_kbd_backlight_enumeration() {
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = env::var_os("NFUA_OSD_SYSFS");
         let dir = env::temp_dir().join(format!("nfua-osd-bl-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);

@@ -278,6 +278,10 @@ pub fn check_firewall(p: &Probe) -> Tile {
         .unwrap_or("")
         .to_string();
     let enabled = d.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+    let read_error = d
+        .get("read_error")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
     let mut rows: Vec<(String, String)> = Vec::new();
     rows.push((
         "Firewall".into(),
@@ -292,9 +296,14 @@ pub fn check_firewall(p: &Probe) -> Tile {
         "Starts with the PC".into(),
         if enabled { "Yes" } else { "No" }.into(),
     ));
+    let mut has_public_up = false;
     if let Some(nets) = d.get("networks").and_then(Value::as_array) {
         for n in nets {
             let cat = n.get("category").and_then(Value::as_str).unwrap_or("");
+            let st = n.get("state").and_then(Value::as_str).unwrap_or("up");
+            if cat == "public" && st.eq_ignore_ascii_case("up") {
+                has_public_up = true;
+            }
             let name = n
                 .get("name")
                 .or_else(|| n.get("device"))
@@ -316,23 +325,106 @@ pub fn check_firewall(p: &Probe) -> Tile {
         .and_then(|v| v.get("incoming"))
         .and_then(Value::as_str)
         .unwrap_or("")
-        .to_string();
+        .to_ascii_lowercase();
     if !inc.is_empty() {
         let inc_txt = match inc.as_str() {
-            "deny" => "Blocked unless allowed",
+            "deny" | "drop" => "Blocked unless allowed",
             "reject" => "Refused unless allowed",
-            "allow" => "Allowed",
+            "allow" | "accept" => "Allowed",
             other => other,
         };
         rows.push(("Incoming connections".into(), inc_txt.to_string()));
     }
+    let mut block_all_public = false;
     if let Some(bl) = d.get("block_all").and_then(Value::as_object) {
+        block_all_public = bl.get("public").and_then(Value::as_bool).unwrap_or(false);
         for k in ["private", "public"] {
             if bl.get(k).and_then(Value::as_bool).unwrap_or(false) {
                 rows.push((format!("Block everything ({k})"), "On".into()));
             }
         }
     }
+    let app_guard_error: Option<String> = d
+        .get("app_guard")
+        .or_else(|| d.get("appguard"))
+        .and_then(Value::as_object)
+        .and_then(|ag| {
+            let err = ag
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(e) = err {
+                return Some(e.to_string());
+            }
+            let ag_enabled = ag.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+            let ag_loaded = ag.get("loaded").and_then(Value::as_bool).unwrap_or(true);
+            let ag_apps = ag.get("apps").and_then(Value::as_u64).unwrap_or(0);
+            let deny_mode = ag
+                .get("mode")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.eq_ignore_ascii_case("deny"));
+            if ag_enabled && !ag_loaded && (ag_apps > 0 || deny_mode) {
+                Some("App Guard rules are not loaded in the kernel".to_string())
+            } else {
+                None
+            }
+        });
+    if let Some(ref ag_err) = app_guard_error {
+        rows.push(("App Guard".into(), format!("Not enforcing ({ag_err})")));
+    }
+
+    let ks_degraded = d.get("kill_switch").and_then(Value::as_object).is_some_and(|ks| {
+        let degraded_flag = ks.get("degraded").and_then(Value::as_bool).unwrap_or(false);
+        let configured = ks.get("configured").and_then(Value::as_bool).unwrap_or(false);
+        let active = ks.get("active").and_then(Value::as_bool).unwrap_or(false);
+        degraded_flag || (configured && !active) || (active && status != "active")
+    });
+    if ks_degraded {
+        rows.push(("VPN Kill Switch".into(), "Configured, not enforcing".into()));
+    }
+
+    // Check active smbd/sshd exposure on Public interfaces.
+    let mut public_exposed: Vec<&'static str> = Vec::new();
+    if has_public_up {
+        let smbd_on = p.systemd_active("smbd.service", false) == "active";
+        let sshd_on = p.systemd_active("ssh.service", false) == "active"
+            || p.systemd_active("sshd.service", false) == "active";
+        let open_by_default = status != "active" || matches!(inc.as_str(), "allow" | "accept");
+        let inbound_allows_public = |port_needle: &str, name_needles: &[&str]| -> bool {
+            if block_all_public {
+                return false;
+            }
+            d.get("inbound")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .any(|r| {
+                    let en = r.get("enabled").and_then(Value::as_str).unwrap_or("");
+                    let act = r.get("action").and_then(Value::as_str).unwrap_or("");
+                    let st = r.get("status").and_then(Value::as_str).unwrap_or("");
+                    let prof = r.get("profile").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+                    let lp = r.get("local_port").and_then(Value::as_str).unwrap_or("");
+                    let nm = r.get("name").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+                    en.eq_ignore_ascii_case("yes")
+                        && act.eq_ignore_ascii_case("allow")
+                        && matches!(st, "active" | "")
+                        && (prof.contains("public") || prof.contains("any") || prof.contains("all"))
+                        && (lp.split(',').any(|tok| tok.trim() == port_needle)
+                            || name_needles.iter().any(|k| nm.contains(k)))
+                })
+        };
+        if smbd_on && (open_by_default || inbound_allows_public("445", &["file and printer sharing", "samba", "smb"])) {
+            public_exposed.push("File Sharing (smbd)");
+        }
+        if sshd_on && (open_by_default || inbound_allows_public("22", &["ssh", "openssh"])) {
+            public_exposed.push("SSH (sshd)");
+        }
+        if !public_exposed.is_empty() {
+            rows.push(("Public exposure".into(), public_exposed.join(", ")));
+        }
+    }
+
     let src = "nfua-firewall --list --json";
     let more = vec![Action::new(
         "Allow an app through the firewall",
@@ -340,8 +432,29 @@ pub fn check_firewall(p: &Probe) -> Tile {
         &["--page", "apps"],
     )];
 
+    // Check read_error / unreachable Firewall1 BEFORE ever trusting status == "active".
+    if let Some(err) = read_error {
+        let reason = d
+            .get("note")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(err);
+        rows.push(("Why".into(), reason.to_string()));
+        return make_tile(
+            "firewall",
+            UNKNOWN,
+            "Could not read whether the firewall is on",
+            rows,
+            Some(Action::new("NFUA Firewall", "nfua-firewall", &[])),
+            vec![],
+            "",
+            src,
+            None,
+        );
+    }
+
     if status == "active" {
-        if inc == "allow" {
+        if matches!(inc.as_str(), "allow" | "accept") {
             return make_tile(
                 "firewall",
                 WARN,
@@ -350,6 +463,45 @@ pub fn check_firewall(p: &Probe) -> Tile {
                 Some(fix_on),
                 more,
                 "Programs from other computers can connect to this PC unless a rule blocks them.",
+                src,
+                None,
+            );
+        }
+        if ks_degraded {
+            return make_tile(
+                "firewall",
+                WARN,
+                "VPN Kill Switch is not enforcing",
+                rows,
+                Some(Action::new("NFUA Firewall", "nfua-firewall", &[])),
+                more,
+                "VPN Kill Switch is configured, but its blocking rule is not active in the firewall.",
+                src,
+                None,
+            );
+        }
+        if let Some(ref ag_err) = app_guard_error {
+            return make_tile(
+                "firewall",
+                WARN,
+                "App Guard is not enforcing",
+                rows,
+                Some(Action::new("NFUA Firewall", "nfua-firewall", &["--page", "apps"])),
+                more,
+                format!("App Guard reported a problem: {ag_err}"),
+                src,
+                None,
+            );
+        }
+        if !public_exposed.is_empty() {
+            return make_tile(
+                "firewall",
+                WARN,
+                format!("{} exposed on Public network", public_exposed.join(" & ")),
+                rows,
+                Some(Action::new("NFUA Firewall", "nfua-firewall", &["--page", "apps"])),
+                more,
+                "Network services are allowed inbound while connected to a Public network.",
                 src,
                 None,
             );
@@ -1033,8 +1185,10 @@ pub fn check_encryption(p: &Probe) -> Tile {
             None => "Cannot tell",
         };
         rows.push((label.into(), txt.into()));
-        if enc == Some(false) {
-            plain.push("swap".into());
+        match enc {
+            Some(false) => plain.push("swap".into()),
+            None => unknown.push("swap".into()),
+            Some(true) => {}
         }
     }
 
@@ -1063,6 +1217,20 @@ pub fn check_encryption(p: &Probe) -> Tile {
             "On a personal desktop, disk encryption is optional. Full-disk encryption is chosen when NFUA OS is installed; an installed system is not encrypted in place.",
             "lsblk, /proc/self/mounts, /proc/swaps",
             Some("optional"),
+        );
+    }
+    if plain.iter().any(|x| x == "swap") {
+        let lower_list = plain.join(", ").to_lowercase();
+        return make_tile(
+            "encryption",
+            WARN,
+            format!("System drive is encrypted, but {lower_list} is not"),
+            rows,
+            None,
+            more,
+            "Memory pages swapped to an unencrypted swap device or file can be read without the disk password.",
+            "lsblk, /proc/self/mounts, /proc/swaps",
+            None,
         );
     }
     if !plain.is_empty() {
@@ -1228,6 +1396,17 @@ pub fn check_secureboot(p: &Probe) -> Tile {
         );
     }
     match sb {
+        Some(v) if v != 0 && setup == Some(1) => make_tile(
+            "secureboot",
+            WARN,
+            "Setup mode is active (no platform key)",
+            rows,
+            None,
+            more,
+            "Firmware reports Secure Boot enabled while in Setup Mode; enroll a platform key in UEFI settings to enforce signatures.",
+            source,
+            None,
+        ),
         Some(v) if v != 0 => make_tile(
             "secureboot",
             GOOD,
@@ -1404,6 +1583,19 @@ pub fn check_account(p: &Probe) -> Tile {
             None,
         );
     }
+    if !others.is_empty() {
+        return make_tile(
+            "account",
+            WARN,
+            format!("{} without a password", plural(others.len(), "account", None)),
+            rows,
+            Some(accounts),
+            vec![],
+            "",
+            src,
+            None,
+        );
+    }
     if !auto_user.is_empty() {
         return make_tile(
             "account",
@@ -1417,19 +1609,6 @@ pub fn check_account(p: &Probe) -> Tile {
             ),
             src,
             Some("optional"),
-        );
-    }
-    if !others.is_empty() {
-        return make_tile(
-            "account",
-            WARN,
-            format!("{} without a password", plural(others.len(), "account", None)),
-            rows,
-            Some(accounts),
-            vec![],
-            "",
-            src,
-            None,
         );
     }
     make_tile(
@@ -2345,5 +2524,128 @@ mod tests {
         for (k, v) in VULN_NAMES {
             assert!(v.chars().count() <= 24, "{k} display name too long for the key column");
         }
+    }
+
+    #[test]
+    fn test_firewall_check_accept_read_error_degraded_ks_and_public_exposure() {
+        let root = std::env::temp_dir().join(format!("nfua-sec-fw-fx2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let mk = |name: &str, body: &str| {
+            let p = bin.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+        };
+        mk("systemctl", "echo inactive");
+        let mut env = HashMap::new();
+        env.insert("PATH".into(), format!("{}:/usr/bin:/bin", bin.display()));
+        let p = Probe::from_env(env);
+
+        // 1. DEFAULT_INPUT_POLICY="ACCEPT" emitted as "accept" MUST produce WARN, never GOOD.
+        mk("nfua-firewall", r#"echo '{"status":"active","enabled":true,"defaults":{"incoming":"accept"},"networks":[]}'"#);
+        let t_acc = check_firewall(&p);
+        assert_eq!(t_acc.state, WARN);
+        assert!(t_acc.status.contains("incoming connections are allowed"));
+
+        // 2. read_error present even with status=="active" MUST produce UNKNOWN, never GOOD.
+        mk("nfua-firewall", r#"echo '{"status":"active","enabled":true,"defaults":{"incoming":"drop"},"read_error":"NotInstalled","note":"helper down","networks":[]}'"#);
+        let t_err = check_firewall(&p);
+        assert_eq!(t_err.state, UNKNOWN);
+
+        // 3. Degraded VPN Kill Switch MUST produce WARN.
+        mk("nfua-firewall", r#"echo '{"status":"active","enabled":true,"defaults":{"incoming":"drop"},"kill_switch":{"active":false,"configured":true,"degraded":true},"networks":[]}'"#);
+        let t_ks = check_firewall(&p);
+        assert_eq!(t_ks.state, WARN);
+        assert!(t_ks.status.contains("Kill Switch"));
+
+        // 4. Active smbd with Public inbound allow rule MUST produce WARN.
+        mk("systemctl", r#"if [ "$2" = "smbd.service" ]; then echo active; else echo inactive; fi"#);
+        mk("nfua-firewall", r#"echo '{"status":"active","enabled":true,"defaults":{"incoming":"drop"},"networks":[{"name":"wlan0","state":"up","category":"public"}],"inbound":[{"name":"File and Printer Sharing","enabled":"Yes","action":"Allow","status":"active","profile":"Public","local_port":"445"}]}'"#);
+        let t_smb = check_firewall(&p);
+        assert_eq!(t_smb.state, WARN);
+        assert!(t_smb.status.contains("smbd"));
+
+        // 5. Degraded App Guard error MUST produce WARN.
+        mk("systemctl", "echo inactive");
+        mk("nfua-firewall", r#"echo '{"status":"active","enabled":true,"defaults":{"incoming":"drop"},"app_guard":{"enabled":true,"loaded":false,"error":"BPF map load failed"},"networks":[]}'"#);
+        let t_ag = check_firewall(&p);
+        assert_eq!(t_ag.state, WARN);
+        assert!(t_ag.status.contains("App Guard"));
+
+        // 6. Healthy active firewall with drop default -> GOOD.
+        mk("nfua-firewall", r#"echo '{"status":"active","enabled":true,"defaults":{"incoming":"drop"},"networks":[{"name":"wlan0","state":"up","category":"public"}],"inbound":[]}'"#);
+        assert_eq!(check_firewall(&p).state, GOOD);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_p2_13_secure_boot_setup_mode_and_unencrypted_swap_warn() {
+        let root = std::env::temp_dir().join(format!("nfua-sec-p213-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let efivars = root.join("sys/firmware/efi/efivars");
+        std::fs::create_dir_all(&efivars).unwrap();
+        // SecureBoot=1 AND SetupMode=1 firmware quirk MUST produce WARN, never GOOD.
+        std::fs::write(efivars.join("SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"), [0, 0, 0, 0, 1]).unwrap();
+        std::fs::write(efivars.join("SetupMode-8be4df61-93ca-11d2-aa0d-00e098032b8c"), [0, 0, 0, 0, 1]).unwrap();
+
+        // Encrypted root + unencrypted swap partition MUST produce WARN.
+        let proc_dir = root.join("proc");
+        let proc_self = proc_dir.join("self");
+        std::fs::create_dir_all(&proc_self).unwrap();
+        std::fs::write(proc_self.join("mounts"), "/dev/mapper/cryptroot / ext4 rw 0 0\n").unwrap();
+        std::fs::write(proc_dir.join("swaps"), "Filename\tType\tSize\tUsed\tPriority\n/dev/nvme0n1p3\tpartition\t8388604\t0\t-2\n").unwrap();
+
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let lsblk = bin.join("lsblk");
+        std::fs::write(
+            &lsblk,
+            "#!/bin/sh\nif echo \"$*\" | grep -q cryptroot; then echo '{\"blockdevices\":[{\"name\":\"cryptroot\",\"type\":\"crypt\",\"fstype\":\"ext4\"}]}'; else echo '{\"blockdevices\":[{\"name\":\"nvme0n1p3\",\"type\":\"part\",\"fstype\":\"swap\"}]}'; fi\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&lsblk, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut env = HashMap::new();
+        env.insert("PATH".into(), format!("{}:/usr/bin:/bin", bin.display()));
+        env.insert("NFUA_SYSROOT".into(), root.to_string_lossy().into_owned());
+        let p = Probe::from_env(env);
+
+        let sb_tile = check_secureboot(&p);
+        assert_eq!(sb_tile.state, WARN, "SetupMode=1 with SecureBoot=1 must be WARN: {:?}", sb_tile.status);
+
+        let enc_tile = check_encryption(&p);
+        assert_eq!(enc_tile.state, WARN, "Encrypted root with plain swap must be WARN: {:?}", enc_tile.status);
+        assert!(enc_tile.status.contains("swap"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_check_account_warns_other_passwordless_even_with_autologin() {
+        let root = std::env::temp_dir().join(format!("nfua-sec-acct-p116-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake_cli = bin.join("nfua-accounts");
+        std::fs::write(
+            &fake_cli,
+            "#!/bin/sh\necho '{\"me\":\"me\",\"users\":[{\"name\":\"me\",\"is_current_user\":true,\"password_mode\":0,\"locked\":false,\"autologin\":true},{\"name\":\"guest2\",\"is_current_user\":false,\"password_mode\":2,\"locked\":false,\"autologin\":false}],\"autologin\":{\"effective_user\":\"me\"}}'\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut env = HashMap::new();
+        env.insert("PATH".into(), format!("{}:/usr/bin:/bin", bin.display()));
+        let p = Probe::from_env(env);
+        let tile = check_account(&p);
+        assert_eq!(tile.state, WARN, "other passwordless account must not be hidden by autologin");
+        assert!(tile.status.contains("without a password"), "{}", tile.status);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

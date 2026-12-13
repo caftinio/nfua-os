@@ -19,12 +19,13 @@ mod vdf;
 mod webapi;
 
 use std::env;
+use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use nfua_common_rs::{cli, i18n, ipc};
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::store::{PickCandidate, Settings, APP, VERSION};
 use crate::ui::RunOptions;
@@ -450,6 +451,44 @@ impl Drop for RealSteam {
     }
 }
 
+/// Ask a running Steam client to exit cleanly (`steam -shutdown`) and wait up to
+/// [`recipes::SHUTDOWN_WAIT`] for it to close before editing `localconfig.vdf`.
+/// Returns `Ok(true)` if Steam was shut down, `Ok(false)` if it was not running.
+pub(crate) fn shutdown_steam_and_wait_with(ctl: &mut dyn recipes::SteamControl) -> Result<bool, String> {
+    if !ctl.running() {
+        return Ok(false);
+    }
+    ctl.request_shutdown()?;
+    let poll = std::time::Duration::from_millis(250);
+    let mut waited = std::time::Duration::ZERO;
+    while ctl.running() && waited < recipes::SHUTDOWN_WAIT {
+        ctl.sleep(poll);
+        waited += poll;
+    }
+    if ctl.running() {
+        return Err(
+            "Steam did not close in time. Close Steam manually and try again.".into(),
+        );
+    }
+    Ok(true)
+}
+
+/// Real-system wrapper around [`shutdown_steam_and_wait_with`] using [`RealSteam`].
+pub(crate) fn shutdown_steam_and_wait() -> Result<bool, String> {
+    if let Some(why) = library::automation_gate() {
+        return Err(why);
+    }
+    if !library::steam_running() {
+        return Ok(false);
+    }
+    if env::var("NFUA_GAMES_DRYRUN").is_ok_and(|v| !v.is_empty())
+        || env::var("NFUA_GAMES_FENCE").is_ok_and(|v| !v.is_empty())
+    {
+        return Err("Steam shutdown skipped in dry-run mode.".into());
+    }
+    shutdown_steam_and_wait_with(&mut RealSteam::default())
+}
+
 /// The play flow of a Steam game whose per-game compatibility mapping is required (Overwatch):
 /// `None` for every other game. `dry_run` (or an automation session) only plans: it never asks
 /// Steam to exit and never writes.
@@ -507,6 +546,66 @@ fn prebake_for_run(gid: Option<&str>, steam_app: Option<&str>, cmd: &[String]) -
     Some(recipes::run_prebake(&t, library::automation_gate().is_some()))
 }
 
+fn record_running_session(
+    path: &Path,
+    gid: &str,
+    pid: u32,
+    preset_session: Option<&str>,
+    preset: Option<&str>,
+) {
+    let mut map = fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    let mut entry = serde_json::Map::new();
+    entry.insert("pid".into(), json!(pid));
+    entry.insert("started".into(), json!(store::now_unix()));
+    if let Some(sid) = preset_session {
+        entry.insert("preset_session".into(), json!(sid));
+    }
+    if let Some(pr) = preset {
+        entry.insert("preset".into(), json!(pr));
+    }
+    map.insert(gid.to_string(), Value::Object(entry));
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(body) = serde_json::to_string_pretty(&Value::Object(map)) {
+        let tmp = path.with_extension(format!("json.{pid}.tmp"));
+        if fs::write(&tmp, &body).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        } else {
+            let _ = fs::write(path, body);
+        }
+    }
+}
+
+fn clear_running_session(path: &Path, gid: &str, pid: u32) {
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(&text) else {
+        return;
+    };
+    let matches_pid = map
+        .get(gid)
+        .and_then(|v| v.get("pid"))
+        .and_then(Value::as_u64)
+        .is_some_and(|p| p == u64::from(pid));
+    if matches_pid {
+        map.remove(gid);
+        if let Ok(body) = serde_json::to_string_pretty(&Value::Object(map)) {
+            let tmp = path.with_extension(format!("json.{pid}.tmp"));
+            if fs::write(&tmp, &body).is_ok() {
+                let _ = fs::rename(&tmp, path);
+            } else {
+                let _ = fs::write(path, body);
+            }
+        }
+    }
+}
+
 fn cmd_run(args: &[String]) -> i32 {
     let (explicit_gid, cmd) = match parse_run_args(args) {
         Ok(v) => v,
@@ -531,9 +630,16 @@ fn cmd_run(args: &[String]) -> i32 {
         ..Default::default()
     };
 
+    let mut active_preset_sid: Option<String> = None;
+    let mut active_preset_name: Option<String> = None;
+    let session_key = gid
+        .clone()
+        .unwrap_or_else(|| format!("pid:{}", std::process::id()));
+    let track_session = library::automation_gate().is_none();
+
     // Every chosen setting is applied before the game starts; a step that fails is said
     // plainly (stderr + launch-status.json, shown in the Game panel) but never blocks the game.
-    if library::automation_gate().is_none() {
+    if track_session {
         // Per-game recipes first (Overwatch: GE-Proton + DirectX 12 in Settings_v0.ini).
         let prebake = prebake_for_run(gid.as_deref(), steam_app.as_deref(), &cmd);
         if let Some(r) = prebake.as_ref() {
@@ -581,6 +687,10 @@ fn cmd_run(args: &[String]) -> i32 {
             );
             run_argv = argv;
             after = aft;
+            if let Some((_, ref s, _)) = after.preset {
+                active_preset_sid = Some(s.clone());
+                active_preset_name = plan.preset.clone();
+            }
             status.warnings.extend(warns);
             status.applied = plan.items.clone();
             if let Some(r) = prebake.as_ref() {
@@ -593,6 +703,18 @@ fn cmd_run(args: &[String]) -> i32 {
                 let _ = enforce::save_status(g, &status);
             }
         }
+    }
+
+    let run_path = store::running_path();
+    let my_pid = std::process::id();
+    if track_session {
+        record_running_session(
+            &run_path,
+            &session_key,
+            my_pid,
+            active_preset_sid.as_deref(),
+            active_preset_name.as_deref(),
+        );
     }
 
     let mut child_cmd = std::process::Command::new(&run_argv[0]);
@@ -628,6 +750,9 @@ fn cmd_run(args: &[String]) -> i32 {
     };
 
     let restore_warn = after.run();
+    if track_session {
+        clear_running_session(&run_path, &session_key, my_pid);
+    }
     if !restore_warn.is_empty() {
         for w in &restore_warn {
             eprintln!("{APP}: warning: {w}");
@@ -1053,9 +1178,12 @@ fn cmd_fix(args: &[String]) -> i32 {
     let res = match op {
         "--look" => setup::fix_look(g),
         "--add" => match args.get(2) {
-            Some(tag) => setup::fix_add(g, tag),
+            Some(tag) => {
+                let allow_dll = args.iter().any(|a| a == "--allow-dll-overrides");
+                setup::fix_add_with_opt_in(g, tag, allow_dll)
+            }
             None => {
-                eprintln!("{APP}: --fix GAME --add TAG");
+                eprintln!("{APP}: --fix GAME --add TAG [--allow-dll-overrides]");
                 return cli::USAGE;
             }
         },
@@ -1524,6 +1652,28 @@ mod tests {
 
         g.launch_options = "-fullscreen".into();
         assert_eq!(library::compose_launch_option(Some(&g)), "nfua-games --run %command% -fullscreen");
+        // Shell metacharacters without %command% must be shell-quoted, never interpolated raw.
+        g.launch_options = "$(id); touch /tmp/pwn".into();
+        let quoted = library::compose_launch_option(Some(&g));
+        assert!(quoted.contains("'$(id);'"), "must quote command substitution: {quoted}");
+        // Raw newlines/CR/NUL in LaunchOptions are rejected cleanly.
+        g.launch_options = "-windowed\nrm -rf /".into();
+        assert_eq!(library::compose_launch_option(Some(&g)), "nfua-games --run %command%");
+        g.launch_options = "-windowed\rfoo".into();
+        assert_eq!(library::compose_launch_option(Some(&g)), "nfua-games --run %command%");
+
+        // Active session tracking in running.json records & clears entries by PID.
+        let rdir = env::temp_dir().join(format!("nfua-games-run-track-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&rdir);
+        let rfile = rdir.join("running.json");
+        record_running_session(&rfile, "steam:42", 99999, Some("games-99999"), Some("gaming"));
+        let txt = fs::read_to_string(&rfile).unwrap();
+        assert!(txt.contains("games-99999") && txt.contains("steam:42"));
+        clear_running_session(&rfile, "steam:42", 11111); // wrong pid leaves entry intact
+        assert!(fs::read_to_string(&rfile).unwrap().contains("steam:42"));
+        clear_running_session(&rfile, "steam:42", 99999);
+        assert!(!fs::read_to_string(&rfile).unwrap().contains("steam:42"));
+        let _ = fs::remove_dir_all(&rdir);
     }
 
     #[test]
@@ -1792,5 +1942,36 @@ mod tests {
         );
         assert_eq!(argv, game);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_shutdown_steam_and_wait_handles_running_and_timeout() {
+        struct MockSteam {
+            ticks_left: usize,
+            requested: bool,
+        }
+        impl recipes::SteamControl for MockSteam {
+            fn running(&mut self) -> bool {
+                self.ticks_left > 0
+            }
+            fn request_shutdown(&mut self) -> Result<(), String> {
+                self.requested = true;
+                Ok(())
+            }
+            fn sleep(&mut self, _d: std::time::Duration) {
+                self.ticks_left = self.ticks_left.saturating_sub(1);
+            }
+        }
+        let mut idle = MockSteam { ticks_left: 0, requested: false };
+        assert_eq!(shutdown_steam_and_wait_with(&mut idle), Ok(false));
+        assert!(!idle.requested);
+
+        let mut closing = MockSteam { ticks_left: 3, requested: false };
+        assert_eq!(shutdown_steam_and_wait_with(&mut closing), Ok(true));
+        assert!(closing.requested);
+
+        let mut stuck = MockSteam { ticks_left: 999, requested: false };
+        assert!(shutdown_steam_and_wait_with(&mut stuck).is_err());
+        assert!(stuck.requested);
     }
 }

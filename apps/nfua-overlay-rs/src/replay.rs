@@ -516,12 +516,26 @@ impl RecorderProcess {
             }));
         }
         if let Some(err) = child.stderr.take() {
+            const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
             let sh = Arc::clone(&shared);
-            let mut log = OpenOptions::new().append(true).open(log_path).ok();
+            let log_path_t = log_path.to_path_buf();
+            let mut log = OpenOptions::new().append(true).open(&log_path_t).ok();
+            let mut written: u64 = fs::metadata(&log_path_t).map(|m| m.len()).unwrap_or(0);
             readers.push(thread::spawn(move || {
                 for line in BufReader::new(err).lines().map_while(Result::ok) {
-                    if let Some(ref mut f) = log {
-                        let _ = writeln!(f, "{line}");
+                    if log.is_some() {
+                        let add = (line.len() as u64).saturating_add(1);
+                        if written.saturating_add(add) > MAX_LOG_BYTES {
+                            let prev = log_path_t.with_extension("log.1");
+                            let _ = fs::rename(&log_path_t, &prev);
+                            log = File::create(&log_path_t).ok();
+                            written = 0;
+                        }
+                        if let Some(ref mut f2) = log {
+                            if writeln!(f2, "{line}").is_ok() {
+                                written = written.saturating_add(add);
+                            }
+                        }
                     }
                     let t = line.trim();
                     if t.is_empty() {

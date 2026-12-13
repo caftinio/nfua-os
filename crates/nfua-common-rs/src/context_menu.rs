@@ -19,8 +19,10 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
+use crate::glass::{self, GlassConfig};
 use crate::icon_loader::{blit_rgba_to_bgra, IconLoader};
 use crate::modern_ui::{self, ModernTokens};
+use crate::monitor_scale;
 use crate::shm_surface::{
     self, create_popup_window, PhysicalKeys, ShmSurface, XK_DOWN, XK_ESCAPE, XK_LEFT, XK_RETURN,
     XK_RIGHT, XK_UP,
@@ -209,6 +211,61 @@ pub fn render_menu_into(
     render_menu_into_themed(surf, text, icons, items, geom, hovered, scale, None);
 }
 
+/// Pre-rendered uncomposited glass card backdrop for a popup menu (including optional outer
+/// Gaussian shadow pad). Cached once before `map_window` so hover repaints are `<0.05 ms`.
+#[derive(Debug, Clone)]
+pub struct MenuGlassBackdrop {
+    pub width: u32,
+    pub height: u32,
+    pub card_ox: i32,
+    pub card_oy: i32,
+    pub bgra: Vec<u8>,
+}
+
+/// Build a cached [`MenuGlassBackdrop`] from a pre-captured root backdrop.
+#[allow(clippy::too_many_arguments)]
+pub fn build_menu_glass_backdrop(
+    cap: &glass::BackdropCapture,
+    card_ox: i32,
+    card_oy: i32,
+    geom: &MenuGeometry,
+    scale: f32,
+    light_override: Option<bool>,
+    glass_cfg: GlassConfig,
+) -> Option<MenuGlassBackdrop> {
+    if !glass_cfg.glass_enabled || cap.width == 0 || cap.height == 0 {
+        return None;
+    }
+    let th = theme::current_theme();
+    let light = light_override.unwrap_or(th.shell_mode == ThemeMode::Light);
+    let modern = theme::ui_style().is_modern();
+    let corner_r = glass::popup_corner_radius(modern, geom.width as i32, geom.height as i32, scale);
+    let mut tmp = ShmSurface::new_offscreen(cap.width, cap.height);
+    if !glass::render_glass_backdrop_into(
+        &mut tmp,
+        &cap.bgra,
+        cap.width,
+        cap.height,
+        card_ox,
+        card_oy,
+        geom.width as i32,
+        geom.height as i32,
+        corner_r,
+        scale,
+        light,
+        glass_cfg.glass_strength,
+    ) {
+        return None;
+    }
+    Some(MenuGlassBackdrop {
+        width: cap.width,
+        height: cap.height,
+        card_ox,
+        card_oy,
+        bgra: tmp.pixels().to_vec(),
+    })
+}
+
 /// Render a menu with explicit Light/Dark override (`Some(true)` = Light, `Some(false)` = Dark).
 #[allow(clippy::too_many_arguments)]
 pub fn render_menu_into_themed(
@@ -221,13 +278,41 @@ pub fn render_menu_into_themed(
     scale: f32,
     light_override: Option<bool>,
 ) {
+    render_menu_into_glass(surf, text, icons, items, geom, hovered, scale, light_override, None);
+}
+
+/// Render a menu into `surf`, optionally compositing over a pre-rendered [`MenuGlassBackdrop`].
+#[allow(clippy::too_many_arguments)]
+pub fn render_menu_into_glass(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    items: &[MenuItem],
+    geom: &MenuGeometry,
+    hovered: Option<usize>,
+    scale: f32,
+    light_override: Option<bool>,
+    glass_bg: Option<&MenuGlassBackdrop>,
+) {
     let s = |v: i32| ((v as f32) * scale).round() as i32;
-    let pw = surf.width() as i32;
-    let ph = surf.height() as i32;
     let th = theme::current_theme();
     let light = light_override.unwrap_or(th.shell_mode == ThemeMode::Light);
     let modern = theme::ui_style().is_modern();
     let tok = ModernTokens::from_mode_accent(light, &th.accent);
+
+    let (ox, oy, pw, ph, use_glass) = match glass_bg {
+        Some(gb) if gb.width == surf.width() && gb.height == surf.height() => {
+            let need = (gb.width as usize) * (gb.height as usize) * 4;
+            if gb.bgra.len() >= need {
+                surf.pixels_mut()[..need].copy_from_slice(&gb.bgra[..need]);
+                (gb.card_ox, gb.card_oy, geom.width as i32, geom.height as i32, true)
+            } else {
+                (0, 0, surf.width() as i32, surf.height() as i32, false)
+            }
+        }
+        _ => (0, 0, surf.width() as i32, surf.height() as i32, false),
+    };
+
     let bg = if modern {
         tok.card
     } else if light {
@@ -256,29 +341,41 @@ pub fn render_menu_into_themed(
     } else {
         (65, 65, 65)
     };
-    let fg = if modern {
+    let fg = if use_glass {
+        if light { (14, 16, 20) } else { (255, 255, 255) }
+    } else if modern {
         tok.text
     } else if light {
         (0, 0, 0)
     } else {
         (255, 255, 255)
     };
-    let dim = if modern {
+    let dim = if use_glass {
+        if light { (72, 78, 90) } else { (194, 202, 216) }
+    } else if modern {
         tok.muted
     } else if light {
         (110, 110, 110)
     } else {
         (152, 152, 152)
     };
-    let danger_col = if modern { tok.danger } else { (232, 72, 72) };
-
-    surf.clear(bg);
-    if modern {
-        let r = ModernTokens::radius_px(tok.r_window, pw, ph, scale);
-        modern_ui::fill_rounded_rect(surf, 0, 0, pw, ph, r, bg);
-        modern_ui::stroke_rounded_rect(surf, 0, 0, pw, ph, r, s(1).max(1), border);
+    let danger_col = if use_glass {
+        if light { (196, 36, 44) } else { (255, 110, 110) }
+    } else if modern {
+        tok.danger
     } else {
-        surf.stroke_rect(0, 0, pw, ph, s(1).max(1), border);
+        (232, 72, 72)
+    };
+
+    if !use_glass {
+        surf.clear(bg);
+        if modern {
+            let r = ModernTokens::radius_px(tok.r_window, pw, ph, scale);
+            modern_ui::fill_rounded_rect(surf, 0, 0, pw, ph, r, bg);
+            modern_ui::stroke_rounded_rect(surf, 0, 0, pw, ph, r, s(1).max(1), border);
+        } else {
+            surf.stroke_rect(0, 0, pw, ph, s(1).max(1), border);
+        }
     }
     let _ = ThemeTarget::Shell;
 
@@ -286,11 +383,17 @@ pub fn render_menu_into_themed(
     let sw_u = surf.width();
     let sh_u = surf.height();
 
-    for (idx, (it, &(ry, rh))) in items.iter().zip(geom.row_rects.iter()).enumerate() {
+    for (idx, (it, &(ry0, rh))) in items.iter().zip(geom.row_rects.iter()).enumerate() {
+        let ry = oy + ry0;
         match it {
             MenuItem::Separator => {
-                let inset = if modern { s(10) } else { s(2) };
-                surf.fill_rect(inset, ry + rh / 2, pw - inset * 2, s(1).max(1), sep);
+                let inset = if modern || use_glass { s(10) } else { s(2) };
+                if use_glass {
+                    let scol = if light { (20, 26, 36, 34) } else { (255, 255, 255, 42) };
+                    glass::blend_rect_rgba(surf, ox + inset, ry + rh / 2, pw - inset * 2, s(1).max(1), scol);
+                } else {
+                    surf.fill_rect(ox + inset, ry + rh / 2, pw - inset * 2, s(1).max(1), sep);
+                }
             }
             MenuItem::Action {
                 label,
@@ -303,13 +406,24 @@ pub fn render_menu_into_themed(
             } => {
                 let is_hov = hovered == Some(idx) && *enabled;
                 if is_hov {
-                    if modern {
-                        let hx = s(5);
+                    if use_glass {
+                        let hx = ox + if modern { s(5) } else { s(3) };
+                        let hw = (pw - if modern { s(10) } else { s(6) }).max(1);
+                        let hh = (rh - s(2)).max(1);
+                        let hcol = glass::glass_hover_pill_rgba(light, tok.accent);
+                        let hr = if modern {
+                            ModernTokens::radius_px(8, hw, hh, scale)
+                        } else {
+                            0
+                        };
+                        glass::blend_rounded_rect_rgba(surf, hx, ry + s(1), hw, hh, hr, hcol);
+                    } else if modern {
+                        let hx = ox + s(5);
                         let hw = (pw - s(10)).max(1);
                         let hr = ModernTokens::radius_px(8, hw, rh - s(2), scale);
                         modern_ui::fill_rounded_rect(surf, hx, ry + s(1), hw, rh - s(2), hr, hover_bg);
                     } else {
-                        surf.fill_rect(s(2), ry + s(1), pw - s(4), rh - s(2), hover_bg);
+                        surf.fill_rect(ox + s(2), ry + s(1), pw - s(4), rh - s(2), hover_bg);
                     }
                 }
                 let col = if !*enabled {
@@ -322,11 +436,11 @@ pub fn render_menu_into_themed(
 
                 match mark {
                     MenuMark::Check => {
-                        draw_checkmark(surf, s(14), ry + rh / 2, scale, col);
+                        draw_checkmark(surf, ox + s(14), ry + rh / 2, scale, col);
                     }
                     MenuMark::Radio => {
                         let r = s(3).max(2);
-                        surf.fill_rect(s(14) - r / 2, ry + rh / 2 - r / 2, r + 1, r + 1, col);
+                        surf.fill_rect(ox + s(14) - r / 2, ry + rh / 2 - r / 2, r + 1, r + 1, col);
                     }
                     MenuMark::None => {
                         if let Some(ic) = icon.as_deref() {
@@ -335,7 +449,7 @@ pub fn render_menu_into_themed(
                                     surf.pixels_mut(),
                                     sw_u,
                                     sh_u,
-                                    s(10),
+                                    ox + s(10),
                                     ry + (rh - ico_sz) / 2,
                                     pix,
                                 );
@@ -350,14 +464,14 @@ pub fn render_menu_into_themed(
                     .map(|sc| text.measure_width(sc, 11.0, scale, FontRole::UiRegular))
                     .unwrap_or(0);
                 let max_x = if sc_w > 0 {
-                    pw - s(14) - sc_w - s(16)
+                    ox + pw - s(14) - sc_w - s(16)
                 } else {
-                    pw - s(14)
+                    ox + pw - s(14)
                 };
-                let el = text.elide_right(label, (max_x - s(32)).max(24), 12.0, scale, FontRole::UiRegular);
+                let el = text.elide_right(label, (max_x - (ox + s(32))).max(24), 12.0, scale, FontRole::UiRegular);
                 surf.draw_text(
                     text,
-                    s(32),
+                    ox + s(32),
                     ry + (rh - lh) / 2 + a,
                     max_x,
                     &el,
@@ -371,9 +485,9 @@ pub fn render_menu_into_themed(
                     let (sa, _, slh) = text.line_metrics(11.0, scale, FontRole::UiRegular);
                     surf.draw_text(
                         text,
-                        pw - s(14) - sc_w,
+                        ox + pw - s(14) - sc_w,
                         ry + (rh - slh) / 2 + sa,
-                        pw - s(8),
+                        ox + pw - s(8),
                         sc,
                         11.0,
                         scale,
@@ -385,13 +499,24 @@ pub fn render_menu_into_themed(
             MenuItem::Submenu { label, icon, .. } => {
                 let is_hov = hovered == Some(idx);
                 if is_hov {
-                    if modern {
-                        let hx = s(5);
+                    if use_glass {
+                        let hx = ox + if modern { s(5) } else { s(3) };
+                        let hw = (pw - if modern { s(10) } else { s(6) }).max(1);
+                        let hh = (rh - s(2)).max(1);
+                        let hcol = glass::glass_hover_pill_rgba(light, tok.accent);
+                        let hr = if modern {
+                            ModernTokens::radius_px(8, hw, hh, scale)
+                        } else {
+                            0
+                        };
+                        glass::blend_rounded_rect_rgba(surf, hx, ry + s(1), hw, hh, hr, hcol);
+                    } else if modern {
+                        let hx = ox + s(5);
                         let hw = (pw - s(10)).max(1);
                         let hr = ModernTokens::radius_px(8, hw, rh - s(2), scale);
                         modern_ui::fill_rounded_rect(surf, hx, ry + s(1), hw, rh - s(2), hr, hover_bg);
                     } else {
-                        surf.fill_rect(s(2), ry + s(1), pw - s(4), rh - s(2), hover_bg);
+                        surf.fill_rect(ox + s(2), ry + s(1), pw - s(4), rh - s(2), hover_bg);
                     }
                 }
                 if let Some(ic) = icon.as_deref() {
@@ -400,7 +525,7 @@ pub fn render_menu_into_themed(
                             surf.pixels_mut(),
                             sw_u,
                             sh_u,
-                            s(10),
+                            ox + s(10),
                             ry + (rh - ico_sz) / 2,
                             pix,
                         );
@@ -410,16 +535,16 @@ pub fn render_menu_into_themed(
                 let el = text.elide_right(label, (pw - s(60)).max(24), 12.0, scale, FontRole::UiRegular);
                 surf.draw_text(
                     text,
-                    s(32),
+                    ox + s(32),
                     ry + (rh - lh) / 2 + a,
-                    pw - s(24),
+                    ox + pw - s(24),
                     &el,
                     12.0,
                     scale,
                     FontRole::UiRegular,
                     fg,
                 );
-                draw_right_tri(surf, pw - s(14), ry + rh / 2, scale, fg);
+                draw_right_tri(surf, ox + pw - s(14), ry + rh / 2, scale, fg);
             }
         }
     }
@@ -476,6 +601,7 @@ struct PopupMenuGuard<'a> {
     win: Window,
     gc: u32,
     surf: ShmSurface,
+    glass_bg: Option<MenuGlassBackdrop>,
 }
 
 impl Drop for PopupMenuGuard<'_> {
@@ -530,26 +656,17 @@ pub const MENU_OPEN_RELEASE_GUARD: Duration = Duration::from_millis(160);
 /// counts as a deliberate drag onto a row (hand jitter during a click never does).
 pub const MENU_DRAG_THRESHOLD: i32 = 10;
 
-/// Mouse-up activation for popup menus, as on a standard desktop:
-/// * press on a row only arms it; the row activates on the release of that same button
-///   while the pointer is still over an enabled row (drag off + release = no action);
-/// * press-drag-release also works: a menu opened by a held press (menubar title or
-///   right-click) activates the row where that held button is released, once the pointer
-///   has been deliberately dragged (at least [`MENU_DRAG_THRESHOLD`] logical px from where the
-///   menu opened) onto a row and at least [`MENU_OPEN_RELEASE_GUARD`] after the menu opened;
-/// * the release of the opening click itself never activates or closes the menu, even when a
-///   row sits right under the pointer and the hand jitters a pixel or two before letting go;
+/// Strict Mouse-Down → Mouse-Up activation for popup menus:
+/// * a press (`on_press`) on an enabled `Action` row arms that button; the row activates ONLY on
+///   the release (`on_release`) of that same button while the pointer is still over an enabled row
+///   (dragging off and releasing cancels with no action);
+/// * the release of the click that opened the menu (even if held and dragged onto a row such as
+///   `Open`) NEVER activates a row or closes the menu — an item always requires its own fresh
+///   Mouse-Down → Mouse-Up click after the menu opens;
 /// * a press outside the menu dismisses at once.
 #[derive(Debug, Clone, Default)]
 pub struct MenuClickState {
     armed_button: Option<u8>,
-    dragged_onto_item: bool,
-    /// Root pointer position when the menu opened (`None`: unknown, only the time guard applies).
-    open_at: Option<(i32, i32)>,
-    /// [`MENU_DRAG_THRESHOLD`] in physical px.
-    drag_threshold: i32,
-    /// The held pointer has travelled at least `drag_threshold` from `open_at`.
-    travelled: bool,
 }
 
 impl MenuClickState {
@@ -558,9 +675,8 @@ impl MenuClickState {
     }
 
     /// A menu that opened with the pointer at root (`rx`, `ry`), on a display at `scale`.
-    pub fn opened_at(rx: i32, ry: i32, scale: f32) -> Self {
-        let drag_threshold = ((MENU_DRAG_THRESHOLD as f32) * scale).round().max(1.0) as i32;
-        Self { open_at: Some((rx, ry)), drag_threshold, ..Self::default() }
+    pub fn opened_at(_rx: i32, _ry: i32, _scale: f32) -> Self {
+        Self::default()
     }
 
     /// The button armed by a press on a row, if any.
@@ -568,22 +684,8 @@ impl MenuClickState {
         self.armed_button
     }
 
-    /// Pointer motion to root (`rx`, `ry`) `since_open` after the menu mapped; `buttons_held` =
-    /// any mouse button is down (press-drag in progress).
-    pub fn on_motion(&mut self, hit: MenuHit, buttons_held: bool, (rx, ry): (i32, i32), since_open: Duration) {
-        if !buttons_held {
-            return;
-        }
-        if !self.travelled {
-            self.travelled = match self.open_at {
-                Some((ox, oy)) => (rx - ox).abs().max((ry - oy).abs()) >= self.drag_threshold,
-                None => true,
-            };
-        }
-        if hit == MenuHit::Action && self.travelled && since_open >= MENU_OPEN_RELEASE_GUARD {
-            self.dragged_onto_item = true;
-        }
-    }
+    /// Pointer motion while the menu is open (hover never arms an unpressed item).
+    pub fn on_motion(&mut self, _hit: MenuHit, _buttons_held: bool, _pos: (i32, i32), _since_open: Duration) {}
 
     pub fn on_press(&mut self, button: u8, hit: MenuHit) -> MenuClickStep {
         match hit {
@@ -603,26 +705,20 @@ impl MenuClickState {
     }
 
     /// `since_open` = time since the menu was mapped.
-    pub fn on_release(&mut self, button: u8, hit: MenuHit, since_open: Duration) -> MenuClickStep {
-        if let Some(armed) = self.armed_button {
-            if armed != button {
-                return MenuClickStep::Stay;
-            }
-            self.armed_button = None;
-            self.dragged_onto_item = false;
-            return match hit {
-                MenuHit::Action => MenuClickStep::Activate,
-                MenuHit::Outside => MenuClickStep::Dismiss,
-                MenuHit::Submenu | MenuHit::Inert => MenuClickStep::Stay,
-            };
+    pub fn on_release(&mut self, button: u8, hit: MenuHit, _since_open: Duration) -> MenuClickStep {
+        let Some(armed) = self.armed_button else {
+            // Unarmed release (trailing half of the click that opened the menu, even after dragging):
+            // NEVER activates an item or closes the menu!
+            return MenuClickStep::Stay;
+        };
+        if armed != button {
+            return MenuClickStep::Stay;
         }
-        // Not armed: the release of the press that opened the menu (or of a press that only
-        // opened a submenu / hit a separator).
-        let dragged = std::mem::take(&mut self.dragged_onto_item) && since_open >= MENU_OPEN_RELEASE_GUARD;
+        self.armed_button = None;
         match hit {
-            MenuHit::Action if dragged => MenuClickStep::Activate,
-            MenuHit::Outside if dragged => MenuClickStep::Dismiss,
-            _ => MenuClickStep::Stay,
+            MenuHit::Action => MenuClickStep::Activate,
+            MenuHit::Outside => MenuClickStep::Dismiss,
+            MenuHit::Submenu | MenuHit::Inert => MenuClickStep::Stay,
         }
     }
 }
@@ -751,6 +847,9 @@ fn swallow_button_release_collecting(
     let deadline = Instant::now() + timeout;
     let fd = conn.stream().as_raw_fd();
     loop {
+        if crate::lockwatch::has_live_lock_marker() {
+            return false;
+        }
         match conn.poll_for_event() {
             Ok(Some(ev)) => {
                 if is_release_of(&ev, button) {
@@ -920,20 +1019,23 @@ pub fn show_popup_with_tick(
 
 /// Default period of `PopupHostEvent::Tick` callbacks.
 pub const POPUP_TICK_DEFAULT: Duration = Duration::from_millis(100);
-/// Longest single `poll(2)` wait of the popup loop (bounds `max_wait` checks).
-const POPUP_MAX_POLL_MS: i32 = 100;
+/// Longest single `ppoll(2)` wait of the popup loop (bounds `max_wait` checks).
+const POPUP_MAX_POLL: Duration = Duration::from_millis(100);
+/// Shortest tick period (1 kHz): a garbage refresh rate never makes a popup spin faster.
+pub const POPUP_MIN_TICK: Duration = Duration::from_millis(1);
 
-/// When the modal popup loop delivers `PopupHostEvent::Tick` and how long it may sleep in `poll(2)`.
+/// When the modal popup loop delivers `PopupHostEvent::Tick` and how long it may sleep in `ppoll(2)`.
 #[derive(Debug, Clone, Copy)]
 pub struct PopupTicker {
     interval: Option<Duration>,
+    /// Scheduled time of the last tick (advanced by whole intervals, so ticks do not drift).
     last: Instant,
 }
 
 impl PopupTicker {
-    /// `interval`: tick period (clamped to 1..=1000 ms), `None` for no ticks at all.
+    /// `interval`: tick period (clamped to [`POPUP_MIN_TICK`] ..= 1 s), `None` for no ticks at all.
     pub fn new(interval: Option<Duration>, now: Instant) -> Self {
-        let interval = interval.map(|d| d.clamp(Duration::from_millis(1), Duration::from_millis(1000)));
+        let interval = interval.map(|d| d.clamp(POPUP_MIN_TICK, Duration::from_secs(1)));
         Self { interval, last: now }
     }
 
@@ -941,28 +1043,30 @@ impl PopupTicker {
         self.interval
     }
 
-    /// `poll(2)` timeout in ms at `now`: until the next tick (at most 100 ms), never past `deadline`.
-    /// `0` means a tick (or the deadline) is already due.
-    pub fn wait_ms(&self, now: Instant, deadline: Option<Instant>) -> i32 {
-        let mut wait = Duration::from_millis(POPUP_MAX_POLL_MS as u64);
+    /// `ppoll(2)` timeout at `now` (nanosecond exact): until the next tick (at most 100 ms), never
+    /// past `deadline`. Zero means a tick (or the deadline) is already due.
+    pub fn wait(&self, now: Instant, deadline: Option<Instant>) -> Duration {
+        let mut wait = POPUP_MAX_POLL;
         if let Some(iv) = self.interval {
             wait = wait.min(iv.saturating_sub(now.saturating_duration_since(self.last)));
         }
         if let Some(d) = deadline {
             wait = wait.min(d.saturating_duration_since(now));
         }
-        if wait.is_zero() {
-            0
-        } else {
-            (wait.as_micros().div_ceil(1000) as i32).clamp(1, POPUP_MAX_POLL_MS)
-        }
+        wait
     }
 
-    /// Calls `on_tick` once when a tick is due at `now`. Returns whether it fired.
+    /// Calls `on_tick` once when a tick is due at `now`. Returns whether it fired. The next tick
+    /// is scheduled one interval after this one was due (not after `now`), so late wake-ups do
+    /// not stretch the rate; after a stall of over two intervals it restarts from `now`.
     pub fn fire_if_due(&mut self, now: Instant, on_tick: impl FnOnce()) -> bool {
         match self.interval {
             Some(iv) if now.saturating_duration_since(self.last) >= iv => {
-                self.last = now;
+                self.last = if now.saturating_duration_since(self.last) > iv.saturating_mul(2) {
+                    now
+                } else {
+                    self.last + iv
+                };
                 on_tick();
                 true
             }
@@ -971,19 +1075,18 @@ impl PopupTicker {
     }
 }
 
-/// Sleeps in `poll(2)` on `fd` until it is readable or the ticker's timeout passes, then fires
+/// Sleeps in `ppoll(2)` on `fd` until it is readable or the ticker's timeout passes, then fires
 /// a due tick. Returns whether `fd` became readable.
 pub fn poll_fd_then_tick(fd: i32, ticker: &mut PopupTicker, deadline: Option<Instant>, on_tick: impl FnOnce()) -> bool {
-    let wait_ms = ticker.wait_ms(Instant::now(), deadline);
+    let wait = ticker.wait(Instant::now(), deadline);
     let mut readable = false;
-    if wait_ms > 0 {
+    if !wait.is_zero() {
         let mut pfd = libc::pollfd {
             fd,
             events: libc::POLLIN,
             revents: 0,
         };
-        // SAFETY: one valid pollfd for the duration of the call.
-        let n = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+        let n = crate::display_hz::ppoll_ns(std::slice::from_mut(&mut pfd), Some(wait)).unwrap_or(0);
         readable = n > 0 && (pfd.revents & libc::POLLIN) != 0;
     }
     ticker.fire_if_due(Instant::now(), on_tick);
@@ -1125,7 +1228,7 @@ fn menubar_menu_loop<'a>(
     current_menu_idx: usize,
     tick: Option<Duration>,
 ) -> MenuOutcome {
-    if items.is_empty() {
+    if items.is_empty() || crate::lockwatch::is_session_locked() {
         return MenuOutcome::Closed;
     }
     let screen = &conn.setup().roots[screen_num];
@@ -1134,17 +1237,49 @@ fn menubar_menu_loop<'a>(
     let scr_h = screen.height_in_pixels as i32;
     let pkeys = PhysicalKeys::from_connection(conn);
 
+    // Per-monitor DPI: honor `_NFUA_MONITOR_SCALES` at the anchor monitor when published.
+    let scale = monitor_scale::resolve_surface_scale(conn, screen_num, (root_x, root_y), scale);
     let geom = measure_menu(items, text, scale);
     let mx = root_x.min(scr_w - geom.width as i32 - 4).max(2);
     let my = root_y.min(scr_h - geom.height as i32 - 4).max(2);
 
+    let glass_cfg = glass::current_config();
+    let glass_allowed = glass::should_refresh_glass(
+        glass_cfg.glass_enabled,
+        glass::is_fullscreen_active(conn, screen.root),
+    );
+    let modern_style = theme::ui_style().is_modern();
+    let shadow_pad = glass::shadow_pad_px(scale, modern_style, glass_allowed);
+    let (wx, wy, win_w, win_h, glass_bg) = if glass_allowed {
+        let pr = glass::compute_padded_window_rect(
+            mx,
+            my,
+            geom.width,
+            geom.height,
+            scr_w,
+            scr_h,
+            shadow_pad,
+        );
+        if let Some(cap) = glass::capture_backdrop_before_map(conn, screen_num, pr.win_x, pr.win_y, pr.win_w, pr.win_h) {
+            if let Some(gb) = build_menu_glass_backdrop(&cap, pr.card_ox, pr.card_oy, &geom, scale, light_override, glass_cfg) {
+                (pr.win_x, pr.win_y, pr.win_w, pr.win_h, Some(gb))
+            } else {
+                (mx, my, geom.width, geom.height, None)
+            }
+        } else {
+            (mx, my, geom.width, geom.height, None)
+        }
+    } else {
+        (mx, my, geom.width, geom.height, None)
+    };
+
     let Ok((win, gc)) = create_popup_window(
         conn,
         screen_num,
-        mx as i16,
-        my as i16,
-        geom.width as u16,
-        geom.height as u16,
+        wx as i16,
+        wy as i16,
+        win_w as u16,
+        win_h as u16,
         EventMask::EXPOSURE
             | EventMask::KEY_PRESS
             | EventMask::BUTTON_PRESS
@@ -1155,30 +1290,41 @@ fn menubar_menu_loop<'a>(
     };
     let _ = conn.change_window_attributes(win, &x11rb::protocol::xproto::ChangeWindowAttributesAux::new().save_under(1));
     let mut surf = ShmSurface::new(conn);
-    surf.ensure_size(conn, geom.width, geom.height);
+    surf.ensure_size(conn, win_w, win_h);
     let mut popup = PopupMenuGuard {
         conn,
         win,
         gc,
         surf,
+        glass_bg,
     };
 
     let mut hovered: Option<usize> = None;
-    render_menu_into_themed(&mut popup.surf, text, icons, items, &geom, hovered, scale, light_override);
-    let shape_r = if theme::ui_style().is_modern() {
+    render_menu_into_glass(
+        &mut popup.surf,
+        text,
+        icons,
+        items,
+        &geom,
+        hovered,
+        scale,
+        light_override,
+        popup.glass_bg.as_ref(),
+    );
+    let shape_r = if popup.glass_bg.is_none() && theme::ui_style().is_modern() {
         let tok = ModernTokens::current(ThemeTarget::Shell);
         ModernTokens::radius_px(tok.r_window, geom.width as i32, geom.height as i32, scale)
     } else {
         0
     };
-    window_geom::apply_rounded_window_shape(conn, popup.win, geom.width, geom.height, shape_r);
+    window_geom::apply_rounded_window_shape(conn, popup.win, win_w, win_h, shape_r);
     let _ = conn.configure_window(
         popup.win,
         &ConfigureWindowAux::new()
-            .x(mx)
-            .y(my)
-            .width(geom.width)
-            .height(geom.height)
+            .x(wx)
+            .y(wy)
+            .width(win_w)
+            .height(win_h)
             .stack_mode(StackMode::ABOVE),
     );
     let _ = conn.map_window(popup.win);
@@ -1189,7 +1335,17 @@ fn menubar_menu_loop<'a>(
     // to survive right-click release / parent grab handoff races so Esc never goes dead.
     let mut _kbd_grab = None;
     let mut _ptr_grab = None;
-    for attempt in 0..5 {
+    for attempt in 0..15 {
+        if crate::lockwatch::has_live_lock_marker() {
+            drop(_ptr_grab);
+            drop(_kbd_grab);
+            drop(popup);
+            if let Some(cb) = on_host_event.as_deref_mut() {
+                cb(PopupHostEvent::Expose, text, icons);
+            }
+            shm_surface::trim_heap();
+            return MenuOutcome::Closed;
+        }
         if _kbd_grab.is_none() {
             _kbd_grab = KeyboardGrabGuard::acquire(conn, popup.win, true).ok().flatten();
         }
@@ -1206,8 +1362,8 @@ fn menubar_menu_loop<'a>(
         if _kbd_grab.is_some() && _ptr_grab.is_some() {
             break;
         }
-        if attempt < 4 {
-            std::thread::sleep(Duration::from_millis(10));
+        if attempt < 14 {
+            std::thread::sleep(Duration::from_millis(15));
         }
     }
     if _ptr_grab.is_none() {
@@ -1276,13 +1432,35 @@ fn menubar_menu_loop<'a>(
         let sy = (my + geom.row_rects[parent_idx].0)
             .min(scr_h - sg.height as i32 - 4)
             .max(2);
+        let (swx, swy, sww, swh, sub_glass_bg) = if glass_allowed {
+            let pr = glass::compute_padded_window_rect(
+                sx,
+                sy,
+                sg.width,
+                sg.height,
+                scr_w,
+                scr_h,
+                shadow_pad,
+            );
+            if let Some(cap) = glass::capture_backdrop_before_map(conn, screen_num, pr.win_x, pr.win_y, pr.win_w, pr.win_h) {
+                if let Some(gb) = build_menu_glass_backdrop(&cap, pr.card_ox, pr.card_oy, &sg, scale, light_override, glass_cfg) {
+                    (pr.win_x, pr.win_y, pr.win_w, pr.win_h, Some(gb))
+                } else {
+                    (sx, sy, sg.width, sg.height, None)
+                }
+            } else {
+                (sx, sy, sg.width, sg.height, None)
+            }
+        } else {
+            (sx, sy, sg.width, sg.height, None)
+        };
         if let Ok((swin, sgc)) = create_popup_window(
             conn,
             screen_num,
-            sx as i16,
-            sy as i16,
-            sg.width as u16,
-            sg.height as u16,
+            swx as i16,
+            swy as i16,
+            sww as u16,
+            swh as u16,
             EventMask::EXPOSURE,
         ) {
             let _ = conn.change_window_attributes(
@@ -1294,21 +1472,32 @@ fn menubar_menu_loop<'a>(
                 &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
             );
             let mut ssurf = ShmSurface::new(conn);
-            ssurf.ensure_size(conn, sg.width, sg.height);
+            ssurf.ensure_size(conn, sww, swh);
             let mut sp = PopupMenuGuard {
                 conn,
                 win: swin,
                 gc: sgc,
                 surf: ssurf,
+                glass_bg: sub_glass_bg,
             };
-            render_menu_into_themed(&mut sp.surf, text, icons, sub_items, &sg, init_hov, scale, light_override);
-            let sub_shape_r = if theme::ui_style().is_modern() {
+            render_menu_into_glass(
+                &mut sp.surf,
+                text,
+                icons,
+                sub_items,
+                &sg,
+                init_hov,
+                scale,
+                light_override,
+                sp.glass_bg.as_ref(),
+            );
+            let sub_shape_r = if sp.glass_bg.is_none() && theme::ui_style().is_modern() {
                 let tok = ModernTokens::current(ThemeTarget::Shell);
                 ModernTokens::radius_px(tok.r_window, sg.width as i32, sg.height as i32, scale)
             } else {
                 0
             };
-            window_geom::apply_rounded_window_shape(conn, sp.win, sg.width, sg.height, sub_shape_r);
+            window_geom::apply_rounded_window_shape(conn, sp.win, sww, swh, sub_shape_r);
             let _ = conn.map_window(sp.win);
             let _ = sp.surf.present(conn, sp.win, sp.gc, depth);
             let _ = conn.sync();
@@ -1331,8 +1520,20 @@ fn menubar_menu_loop<'a>(
         .and_then(|c| c.reply().ok())
         .map_or((root_x, root_y), |p| (i32::from(p.root_x), i32::from(p.root_y)));
     let mut click = MenuClickState::opened_at(open_rx, open_ry, scale);
+    let mut last_lock_check = Instant::now();
 
     'modal: loop {
+        if crate::lockwatch::has_live_lock_marker()
+            || (last_lock_check.elapsed() >= Duration::from_millis(80) && {
+                last_lock_check = Instant::now();
+                crate::lockwatch::is_session_locked()
+            })
+        {
+            result = None;
+            switch_to = None;
+            pending_release = None;
+            break 'modal;
+        }
         if let Some(limit) = max_wait {
             if started.elapsed() >= limit {
                 break;
@@ -1398,7 +1599,17 @@ fn menubar_menu_loop<'a>(
                             let nh = hit_row(ry - sy, sgeom).filter(|&i| sitems[i].is_selectable());
                             if nh != *shov {
                                 *shov = nh;
-                                render_menu_into_themed(&mut sp.surf, text, icons, sitems, sgeom, *shov, scale, light_override);
+                                render_menu_into_glass(
+                                    &mut sp.surf,
+                                    text,
+                                    icons,
+                                    sitems,
+                                    sgeom,
+                                    *shov,
+                                    scale,
+                                    light_override,
+                                    sp.glass_bg.as_ref(),
+                                );
                                 let _ = sp.surf.present(conn, sp.win, sp.gc, depth);
                                 let _ = conn.flush();
                             }
@@ -1423,7 +1634,17 @@ fn menubar_menu_loop<'a>(
                         } else if let Some((ref mut sp, _, ref sitems, ref sgeom, _, _, ref mut shov)) = sub_popup {
                             if shov.is_some() {
                                 *shov = None;
-                                render_menu_into_themed(&mut sp.surf, text, icons, sitems, sgeom, None, scale, light_override);
+                                render_menu_into_glass(
+                                    &mut sp.surf,
+                                    text,
+                                    icons,
+                                    sitems,
+                                    sgeom,
+                                    None,
+                                    scale,
+                                    light_override,
+                                    sp.glass_bg.as_ref(),
+                                );
                                 let _ = sp.surf.present(conn, sp.win, sp.gc, depth);
                                 let _ = conn.flush();
                             }
@@ -1493,7 +1714,17 @@ fn menubar_menu_loop<'a>(
                                 let idx = (start + step) % sitems.len();
                                 if sitems[idx].is_selectable() {
                                     *shov = Some(idx);
-                                    render_menu_into_themed(&mut sp.surf, text, icons, sitems, sgeom, *shov, scale, light_override);
+                                    render_menu_into_glass(
+                                    &mut sp.surf,
+                                    text,
+                                    icons,
+                                    sitems,
+                                    sgeom,
+                                    *shov,
+                                    scale,
+                                    light_override,
+                                    sp.glass_bg.as_ref(),
+                                );
                                     let _ = sp.surf.present(conn, sp.win, sp.gc, depth);
                                     let _ = conn.flush();
                                     break;
@@ -1517,7 +1748,17 @@ fn menubar_menu_loop<'a>(
                                 let idx = (start + sitems.len() - step) % sitems.len();
                                 if sitems[idx].is_selectable() {
                                     *shov = Some(idx);
-                                    render_menu_into_themed(&mut sp.surf, text, icons, sitems, sgeom, *shov, scale, light_override);
+                                    render_menu_into_glass(
+                                    &mut sp.surf,
+                                    text,
+                                    icons,
+                                    sitems,
+                                    sgeom,
+                                    *shov,
+                                    scale,
+                                    light_override,
+                                    sp.glass_bg.as_ref(),
+                                );
                                     let _ = sp.surf.present(conn, sp.win, sp.gc, depth);
                                     let _ = conn.flush();
                                     break;
@@ -1588,13 +1829,33 @@ fn menubar_menu_loop<'a>(
             }
         }
         if need_repaint {
-            render_menu_into_themed(&mut popup.surf, text, icons, items, &geom, hovered, scale, light_override);
+            render_menu_into_glass(
+                &mut popup.surf,
+                text,
+                icons,
+                items,
+                &geom,
+                hovered,
+                scale,
+                light_override,
+                popup.glass_bg.as_ref(),
+            );
             let _ = popup.surf.present(conn, popup.win, popup.gc, depth);
             let _ = conn.flush();
         }
         if need_sub_repaint {
             if let Some((ref mut sp, _, ref sitems, ref sgeom, _, _, shov)) = sub_popup {
-                render_menu_into_themed(&mut sp.surf, text, icons, sitems, sgeom, shov, scale, light_override);
+                render_menu_into_glass(
+                    &mut sp.surf,
+                    text,
+                    icons,
+                    sitems,
+                    sgeom,
+                    shov,
+                    scale,
+                    light_override,
+                    sp.glass_bg.as_ref(),
+                );
                 let _ = sp.surf.present(conn, sp.win, sp.gc, depth);
                 let _ = conn.flush();
             }
@@ -1724,18 +1985,18 @@ mod tests {
     }
 
     #[test]
-    fn test_press_drag_release_activates() {
+    fn test_opening_drag_release_never_activates_without_fresh_press() {
+        // Right-clicking and dragging onto a row (e.g. `Open`) then releasing MUST NOT activate!
         let mut c = MenuClickState::opened_at(100, 100, 1.0);
         c.on_motion(MenuHit::Action, true, (100, 140), LATE);
+        assert_eq!(c.on_release(3, MenuHit::Action, LATE), MenuClickStep::Stay);
+        assert_eq!(c.on_release(1, MenuHit::Action, LATE), MenuClickStep::Stay);
+        // Dragging onto a row then outside while still holding the opening click also keeps menu open.
+        c.on_motion(MenuHit::Action, true, (100, 140), LATE);
+        assert_eq!(c.on_release(1, MenuHit::Outside, LATE), MenuClickStep::Stay);
+        // Only a fresh Mouse-Down -> Mouse-Up on a row activates!
+        assert_eq!(c.on_press(1, MenuHit::Action), MenuClickStep::Stay);
         assert_eq!(c.on_release(1, MenuHit::Action, LATE), MenuClickStep::Activate);
-        // Drag onto a row, then off the menu and release: close without a pick (after the guard).
-        c.on_motion(MenuHit::Action, true, (100, 140), LATE);
-        assert_eq!(c.on_release(1, MenuHit::Outside, LATE), MenuClickStep::Dismiss);
-        // Any release before the guard is the opening click's: never activates or closes.
-        c.on_motion(MenuHit::Action, true, (100, 140), LATE);
-        assert_eq!(c.on_release(1, MenuHit::Outside, EARLY), MenuClickStep::Stay);
-        c.on_motion(MenuHit::Action, true, (100, 140), LATE);
-        assert_eq!(c.on_release(1, MenuHit::Action, EARLY), MenuClickStep::Stay);
     }
 
     /// Right-click on a bottom taskbar: the menu opens upward with its last row
@@ -1778,23 +2039,15 @@ mod tests {
     }
 
     #[test]
-    fn test_deliberate_press_hold_drag_onto_row_activates() {
+    fn test_deliberate_opening_drag_onto_row_still_requires_fresh_click() {
         let (x, y) = TASKBAR_CLICK;
         let mut c = MenuClickState::opened_at(x, y, 1.0);
-        // Jitter, then a real drag up the menu after the guard, released on a row.
         c.on_motion(MenuHit::Action, true, (x + 1, y), ms(50));
-        c.on_motion(MenuHit::Action, true, (x + 2, y - 12), ms(180));
-        assert_eq!(c.on_release(3, MenuHit::Action, ms(260)), MenuClickStep::Activate);
-        // A drag that travelled early (fast flick up) arms once the pointer is on a row after
-        // the guard, even if it ends back near where it started.
-        let mut f = MenuClickState::opened_at(x, y, 1.0);
-        f.on_motion(MenuHit::Inert, true, (x, y - 30), ms(60));
-        f.on_motion(MenuHit::Action, true, (x, y - 4), ms(170));
-        assert_eq!(f.on_release(3, MenuHit::Action, ms(220)), MenuClickStep::Activate);
-        // Travel before the guard alone is not enough: released early, the menu stays.
-        let mut e = MenuClickState::opened_at(x, y, 1.0);
-        e.on_motion(MenuHit::Action, true, (x, y - 40), ms(90));
-        assert_eq!(e.on_release(3, MenuHit::Action, ms(120)), MenuClickStep::Stay);
+        c.on_motion(MenuHit::Action, true, (x + 2, y - 40), ms(260));
+        assert_eq!(c.on_release(3, MenuHit::Action, ms(300)), MenuClickStep::Stay);
+        // A genuine press-then-release on the row activates it.
+        assert_eq!(c.on_press(1, MenuHit::Action), MenuClickStep::Stay);
+        assert_eq!(c.on_release(1, MenuHit::Action, ms(400)), MenuClickStep::Activate);
     }
 
     #[test]
@@ -1870,19 +2123,55 @@ mod tests {
     #[test]
     fn test_ticker_wait_and_no_tick_mode() {
         let t0 = Instant::now();
-        let t = PopupTicker::new(Some(Duration::from_millis(16)), t0);
-        assert_eq!(t.wait_ms(t0, None), 16);
-        assert_eq!(t.wait_ms(t0 + Duration::from_millis(10), None), 6);
-        assert_eq!(t.wait_ms(t0 + Duration::from_millis(20), None), 0, "overdue tick: no sleep");
-        assert_eq!(t.wait_ms(t0, Some(t0 + Duration::from_millis(5))), 5, "deadline wins");
+        let ms = Duration::from_millis;
+        let t = PopupTicker::new(Some(ms(16)), t0);
+        assert_eq!(t.wait(t0, None), ms(16));
+        assert_eq!(t.wait(t0 + ms(10), None), ms(6));
+        assert_eq!(t.wait(t0 + ms(20), None), Duration::ZERO, "overdue tick: no sleep");
+        assert_eq!(t.wait(t0, Some(t0 + ms(5))), ms(5), "deadline wins");
+        // Nanosecond waits: a 540 Hz frame is not rounded to a whole millisecond.
+        let fast = PopupTicker::new(Some(Duration::from_nanos(1_851_852)), t0);
+        assert_eq!(fast.wait(t0 + Duration::from_nanos(500_000), None), Duration::from_nanos(1_351_852));
         // Default ticks stay 100 ms; no ticks still wakes for max_wait checks.
         let d = PopupTicker::new(Some(POPUP_TICK_DEFAULT), t0);
-        assert_eq!(d.wait_ms(t0, None), 100);
+        assert_eq!(d.wait(t0, None), ms(100));
         let mut off = PopupTicker::new(None, t0);
-        assert_eq!(off.wait_ms(t0, None), 100);
+        assert_eq!(off.wait(t0, None), ms(100));
         assert!(!off.fire_if_due(t0 + Duration::from_secs(5), || panic!("no ticks without interval")));
-        // Silly intervals are clamped instead of spinning.
-        assert_eq!(PopupTicker::new(Some(Duration::ZERO), t0).interval(), Some(Duration::from_millis(1)));
+        // Silly intervals are clamped instead of spinning: 1 ms (1 kHz) .. 1 s.
+        assert_eq!(POPUP_MIN_TICK, ms(1));
+        for garbage in [Duration::ZERO, Duration::from_nanos(1), Duration::from_micros(10), Duration::from_nanos(250_000), Duration::from_nanos(999_999)] {
+            assert_eq!(PopupTicker::new(Some(garbage), t0).interval(), Some(POPUP_MIN_TICK), "{garbage:?}");
+        }
+        assert_eq!(PopupTicker::new(Some(ms(1)), t0).interval(), Some(ms(1)), "1000 Hz ticks are kept");
+        assert_eq!(PopupTicker::new(Some(Duration::from_secs(9)), t0).interval(), Some(Duration::from_secs(1)));
+        // A garbage interval cannot fire faster than the floor.
+        let mut spin = PopupTicker::new(Some(Duration::from_nanos(10)), t0);
+        let mut n = 0;
+        for k in 0..1000u64 {
+            spin.fire_if_due(t0 + Duration::from_micros(k), || n += 1);
+        }
+        assert!(n <= 1, "{n} ticks in 1 ms");
+    }
+
+    #[test]
+    fn test_ticker_schedule_does_not_drift() {
+        let t0 = Instant::now();
+        let iv = Duration::from_nanos(1_851_852);
+        let mut t = PopupTicker::new(Some(iv), t0);
+        let mut fired = 0u32;
+        // Every wake-up lands 40 µs late; the schedule still advances by whole intervals.
+        for k in 1..=1000u32 {
+            let now = t0 + iv * k + Duration::from_micros(40);
+            assert!(t.fire_if_due(now, || fired += 1), "tick {k}");
+        }
+        assert_eq!(fired, 1000);
+        assert_eq!(t.last, t0 + iv * 1000, "no accumulated wake-up lateness");
+        // A stall of more than two intervals restarts from now instead of bursting catch-up ticks.
+        let stalled = t0 + iv * 1000 + iv * 5;
+        assert!(t.fire_if_due(stalled, || {}));
+        assert_eq!(t.last, stalled);
+        assert!(!t.fire_if_due(stalled + iv / 2, || panic!("no burst after a stall")));
     }
 
     #[test]

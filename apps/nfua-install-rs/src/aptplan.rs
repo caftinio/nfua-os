@@ -5,13 +5,13 @@
 //! - Never allows `dist-upgrade`, `--allow-change-held-packages`, `--allow-remove-essential`,
 //!   `--allow-unauthenticated`, `--force-yes`, `do-release-upgrade`, or `--allow-insecure-repositories`.
 //! - Hard-blocks removal of `SESSION_CRITICAL` packages.
-//! - Refuses live mutations in automation sessions (`CLAUDE*` / agent markers).
+//! - Refuses live mutations in automation sessions (agent-session markers, see `agent_gate`).
 //! - **R39 fix:** Preserves EVERY indented continuation line of APT 3.0 `solver3` errors
 //!   (`E: Unable to satisfy dependencies. Reached two conflicting assignments:`) instead of
 //!   truncating to 1 line, AND detects stale-cache `solver3` failures to automatically trigger
 //!   one `apt-get update` refresh retry before reporting failure.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::process::{Command, Stdio};
 
@@ -57,6 +57,19 @@ pub const SESSION_CRITICAL: &[&str] = &[
     "bash",
     "coreutils",
     "login",
+    "nfua-shell-rs",
+    "nfua-release",
+    "nfua-keyring",
+    "btrfs-progs",
+    "cryptsetup",
+    "cryptsetup-initramfs",
+    "initramfs-tools",
+    "shim-signed",
+    "grub-efi-amd64-signed",
+    "grub-efi-amd64-bin",
+    "grub-pc",
+    "grub-pc-bin",
+    "grub2-common",
 ];
 
 pub const REAL_OPTIONS: &[&str] = &[
@@ -130,6 +143,13 @@ pub fn valid_package(name: &str) -> bool {
     true
 }
 
+/// Validate a Debian package version string (matching `nfua-helperd` `packages::check_version`).
+pub fn valid_version(v: &str) -> bool {
+    (1..=128).contains(&v.len())
+        && v.as_bytes()[0].is_ascii_alphanumeric()
+        && v.bytes().all(|b| b.is_ascii_alphanumeric() || b".+~:-".contains(&b))
+}
+
 /// Return any names (stripping `:arch`) that are on `SESSION_CRITICAL`.
 pub fn critical_packages<'a, I: IntoIterator<Item = &'a str>>(names: I) -> Vec<String> {
     let mut hit = Vec::new();
@@ -150,7 +170,8 @@ pub fn is_automation_session() -> bool {
             continue;
         }
         let up = k.to_string_lossy().to_ascii_uppercase();
-        if up.starts_with("CLAUDE")
+        if nfua_common_rs::agent_gate::is_agent_env_key(up.as_bytes())
+            || nfua_common_rs::agent_gate::is_agent_env_pair(k.as_encoded_bytes(), v.as_encoded_bytes())
             || up == "NFUA_AUTOMATION"
             || up == "NFUA_TEST_NO_ROOT"
             || up == "NFUA_HARNESS"
@@ -173,6 +194,8 @@ pub fn automation_refusal() -> Option<&'static str> {
 pub struct PlanRequest {
     pub op: String,
     pub packages: Vec<String>,
+    /// Optional structured version pins (`package -> version`) for install/reinstall/update/change.
+    pub versions: BTreeMap<String, String>,
     pub remove: Vec<String>,
     pub deb: Option<String>,
     pub deb_sha256: Option<String>,
@@ -231,6 +254,10 @@ pub struct AptPlan {
     /// broken, the lists just predate what is installed or published. Shown as a calm
     /// "out of date" hint, and fixed by the next `apt-get update`.
     pub stale_cache: bool,
+    /// True when an `update-all` plan was safely promoted to `full-upgrade` so held-back NVIDIA
+    /// kernel/driver modules stay in lockstep with a kernel upgrade (and every removal is a
+    /// strictly allowlisted superseded versioned module/firmware package).
+    pub nvidia_safe_promoted: bool,
 }
 
 impl AptPlan {
@@ -285,6 +312,7 @@ impl AptPlan {
             "retried_after_refresh": self.retried_after_refresh,
             "needs_i386": self.needs_i386,
             "stale_cache": self.stale_cache,
+            "nvidia_safe_promoted": self.nvidia_safe_promoted,
             "red": red,
             "counts": {
                 "upgraded": self.counts.upgraded,
@@ -336,10 +364,32 @@ pub fn build_command(req: &PlanRequest, simulate: bool) -> Result<Vec<String>, S
         }
         _ => {}
     }
+    if !req.versions.is_empty() {
+        if !matches!(req.op.as_str(), "install" | "reinstall" | "update" | "change") {
+            return Err(format!("versions cannot be used with operation {:?}", req.op));
+        }
+        for (pkg, ver) in &req.versions {
+            if !valid_package(pkg) {
+                return Err(format!("invalid package name {pkg:?}"));
+            }
+            if !valid_version(ver) {
+                return Err(format!("invalid package version {ver:?}"));
+            }
+            if !req.packages.contains(pkg) {
+                return Err(format!("version pin for unlisted package {pkg:?}"));
+            }
+        }
+    }
+    let pkg_arg = |p: &String| -> String {
+        match req.versions.get(p) {
+            Some(ver) => format!("{p}={ver}"),
+            None => p.clone(),
+        }
+    };
     match req.op.as_str() {
         "install" => {
             argv.push("install".to_string());
-            argv.extend(req.packages.iter().cloned());
+            argv.extend(req.packages.iter().map(pkg_arg));
         }
         "remove" => {
             argv.push("remove".to_string());
@@ -352,16 +402,16 @@ pub fn build_command(req: &PlanRequest, simulate: bool) -> Result<Vec<String>, S
         "update" => {
             argv.push("install".to_string());
             argv.push("--only-upgrade".to_string());
-            argv.extend(req.packages.iter().cloned());
+            argv.extend(req.packages.iter().map(pkg_arg));
         }
         "reinstall" => {
             argv.push("install".to_string());
             argv.push("--reinstall".to_string());
-            argv.extend(req.packages.iter().cloned());
+            argv.extend(req.packages.iter().map(pkg_arg));
         }
         "change" => {
             argv.push("install".to_string());
-            argv.extend(req.packages.iter().cloned());
+            argv.extend(req.packages.iter().map(pkg_arg));
             for r in &req.remove {
                 argv.push(format!("{r}-"));
             }
@@ -734,8 +784,177 @@ pub fn red_lines(plan: &AptPlan) -> Vec<(String, String, String)> {
     out
 }
 
-/// Run read-only `apt-get -s` simulation safely (zero root privileges, `LC_ALL=C.UTF-8`).
-pub fn simulate(req: &PlanRequest) -> AptPlan {
+/// Strip an optional `:arch` suffix from a Debian package name.
+fn strip_arch(name: &str) -> &str {
+    name.split(':').next().unwrap_or(name)
+}
+
+/// True when `s` contains a `-`-delimited version token starting with an ASCII digit and
+/// containing a dot followed by a digit (e.g. kernel ABI `7.0.0` or driver version `595.99.02`).
+fn has_dotted_version_segment(s: &str) -> bool {
+    s.split('-').any(|tok| {
+        let b = tok.as_bytes();
+        if b.is_empty() || !b[0].is_ascii_digit() {
+            return false;
+        }
+        b.windows(2).any(|w| w[0] == b'.' && w[1].is_ascii_digit())
+    })
+}
+
+/// True for NVIDIA kernel module / driver packages that APT may hold back under
+/// `upgrade --with-new-pkgs` when a new kernel or driver version supersedes an older module.
+pub fn is_nvidia_driver_or_module_pkg(name: &str) -> bool {
+    let base = strip_arch(name);
+    base.starts_with("linux-modules-nvidia-")
+        || base.starts_with("linux-objects-nvidia-")
+        || base.starts_with("linux-signatures-nvidia-")
+        || base.starts_with("nvidia-driver-")
+        || base.starts_with("nvidia-kernel-")
+        || base.starts_with("nvidia-dkms-")
+        || base.starts_with("nvidia-firmware-")
+}
+
+/// Strictly allowlist ONLY superseded versioned NVIDIA kernel module / objects / signatures /
+/// firmware packages for automatic `full-upgrade` replacement (e.g.
+/// `linux-modules-nvidia-595-open-7.0.0-43-generic`, `nvidia-firmware-595-595.99.02`).
+/// Unversioned metapackages (e.g. `linux-modules-nvidia-595-open-generic`), driver packages,
+/// userspace libraries, kernels, and desktop/user apps are strictly rejected.
+pub fn is_safe_nvidia_replacement_removal(name: &str) -> bool {
+    let base = strip_arch(name);
+    let rest = base
+        .strip_prefix("linux-modules-nvidia-")
+        .or_else(|| base.strip_prefix("linux-objects-nvidia-"))
+        .or_else(|| base.strip_prefix("linux-signatures-nvidia-"))
+        .or_else(|| base.strip_prefix("nvidia-firmware-"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    has_dotted_version_segment(rest)
+}
+
+/// True when an `upgrade --with-new-pkgs` simulation held back at least one NVIDIA kernel/driver
+/// package, warranting a read-only `full-upgrade` safety probe.
+pub fn should_probe_nvidia_full_upgrade(upgrade_plan: &AptPlan) -> bool {
+    upgrade_plan.ok
+        && upgrade_plan
+            .kept_back
+            .iter()
+            .any(|p| is_nvidia_driver_or_module_pkg(p))
+}
+
+/// Return any packages in `full_plan.remove` that are NOT strictly allowlisted superseded NVIDIA
+/// module/firmware replacements (or that appear on `SESSION_CRITICAL`).
+pub fn unsafe_nvidia_promotion_removals(full_plan: &AptPlan) -> Vec<String> {
+    full_plan
+        .remove
+        .iter()
+        .filter(|e| {
+            !is_safe_nvidia_replacement_removal(&e.name)
+                || !critical_packages([e.name.as_str()]).is_empty()
+        })
+        .map(|e| e.name.clone())
+        .collect()
+}
+
+/// Verify every strict safety invariant before promoting `update-all` to `full-upgrade`:
+/// 1. `upgrade_plan` succeeded and kept back at least one NVIDIA driver/module package.
+/// 2. `full_plan` succeeded with zero downgrades, zero held changes, zero essential removals.
+/// 3. Every removal in `full_plan` is strictly a superseded versioned NVIDIA module/firmware
+///    package (and never session-critical, desktop, user app, or metapackage).
+/// 4. Any removed `linux-modules-nvidia-*` / `linux-objects-nvidia-*` / `linux-signatures-nvidia-*`
+///    is paired with a replacement `linux-modules-nvidia-*` in `install`/`upgrade`, and any
+///    removed `nvidia-firmware-*` is paired with a replacement NVIDIA driver/firmware package.
+/// 5. `full_plan` actually unblocks at least one previously kept-back NVIDIA package and
+///    increases total waiting updates.
+pub fn can_safely_promote_nvidia_full_upgrade(upgrade_plan: &AptPlan, full_plan: &AptPlan) -> bool {
+    if !should_probe_nvidia_full_upgrade(upgrade_plan) || !full_plan.ok {
+        return false;
+    }
+    if !full_plan.downgrade.is_empty()
+        || !full_plan.held_changed.is_empty()
+        || !full_plan.essential_removed.is_empty()
+    {
+        return false;
+    }
+    if !unsafe_nvidia_promotion_removals(full_plan).is_empty() {
+        return false;
+    }
+
+    let incoming: HashSet<&str> = full_plan
+        .install
+        .iter()
+        .chain(&full_plan.upgrade)
+        .map(|e| strip_arch(&e.name))
+        .collect();
+
+    let removes_lrm = full_plan.remove.iter().any(|e| {
+        let b = strip_arch(&e.name);
+        b.starts_with("linux-modules-nvidia-")
+            || b.starts_with("linux-objects-nvidia-")
+            || b.starts_with("linux-signatures-nvidia-")
+    });
+    if removes_lrm && !incoming.iter().any(|b| b.starts_with("linux-modules-nvidia-")) {
+        return false;
+    }
+
+    let removes_fw = full_plan
+        .remove
+        .iter()
+        .any(|e| strip_arch(&e.name).starts_with("nvidia-firmware-"));
+    if removes_fw && !incoming.iter().any(|b| is_nvidia_driver_or_module_pkg(b)) {
+        return false;
+    }
+
+    let unblocks_nvidia = upgrade_plan
+        .kept_back
+        .iter()
+        .filter(|p| is_nvidia_driver_or_module_pkg(p))
+        .any(|p| incoming.contains(strip_arch(p)));
+
+    unblocks_nvidia && full_plan.updates_waiting() > upgrade_plan.updates_waiting()
+}
+
+/// Resolve an `update-all` plan: if NVIDIA kernel/driver packages were kept back by
+/// `upgrade --with-new-pkgs`, probe `sim_full_upgrade` and promote to `full-upgrade` ONLY when
+/// every safety invariant in [`can_safely_promote_nvidia_full_upgrade`] passes. Otherwise keep
+/// the safe `upgrade --with-new-pkgs` plan untouched (recording a safety warning if blocked).
+pub fn resolve_update_all_plan<FSim>(mut upgrade_plan: AptPlan, sim_full_upgrade: FSim) -> AptPlan
+where
+    FSim: FnOnce() -> AptPlan,
+{
+    if !should_probe_nvidia_full_upgrade(&upgrade_plan) {
+        return upgrade_plan;
+    }
+    let mut full_plan = sim_full_upgrade();
+    if can_safely_promote_nvidia_full_upgrade(&upgrade_plan, &full_plan) {
+        let full_req = PlanRequest {
+            op: "full-upgrade".to_string(),
+            accept_remove: full_plan.remove.iter().map(|e| e.name.clone()).collect(),
+            ..Default::default()
+        };
+        full_plan.op = "full-upgrade".to_string();
+        full_plan.packages.clear();
+        full_plan.command = build_command(&full_req, false).unwrap_or_default();
+        full_plan.nvidia_safe_promoted = true;
+        return full_plan;
+    }
+    let bad_rm = unsafe_nvidia_promotion_removals(&full_plan);
+    if !bad_rm.is_empty() {
+        upgrade_plan.warnings.push(format!(
+            "NVIDIA driver packages were kept back; automatic full-upgrade was blocked for safety because it would remove: {}",
+            bad_rm.join(", ")
+        ));
+    } else if !full_plan.downgrade.is_empty() {
+        upgrade_plan.warnings.push(
+            "NVIDIA driver packages were kept back; automatic full-upgrade was blocked for safety because it would downgrade packages."
+                .to_string(),
+        );
+    }
+    upgrade_plan
+}
+
+/// Run a single read-only `apt-get -s` simulation safely (zero root privileges, `LC_ALL=C.UTF-8`).
+fn simulate_raw(req: &PlanRequest) -> AptPlan {
     let argv = match build_command(req, true) {
         Ok(a) => a,
         Err(e) => {
@@ -782,6 +1001,24 @@ pub fn simulate(req: &PlanRequest) -> AptPlan {
     plan.op = req.op.clone();
     plan.packages = req.packages.clone();
     plan.command = real_cmd;
+    plan
+}
+
+/// Run read-only `apt-get -s` simulation safely (zero root privileges, `LC_ALL=C.UTF-8`).
+/// For `update-all`, automatically checks whether held-back NVIDIA kernel/driver packages can
+/// be safely promoted to `full-upgrade` (only allowing superseded versioned NVIDIA module /
+/// firmware replacements; never removing unrelated packages).
+pub fn simulate(req: &PlanRequest) -> AptPlan {
+    let plan = simulate_raw(req);
+    if req.op == "update-all" {
+        return resolve_update_all_plan(plan, || {
+            let full_req = PlanRequest {
+                op: "full-upgrade".to_string(),
+                ..Default::default()
+            };
+            simulate_raw(&full_req)
+        });
+    }
     plan
 }
 

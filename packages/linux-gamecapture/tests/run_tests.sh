@@ -34,8 +34,15 @@ gcc -std=c11 -Wall -Wextra -I"${REPO_DIR}/src" \
 gcc -std=c11 -Wall -Wextra -I"${REPO_DIR}/src" -I/usr/include/obs \
     $(pkg-config --cflags libobs) \
     "${REPO_DIR}/tests/test_plugin_load.c" \
-    $(pkg-config --libs libobs) \
+    $(pkg-config --libs libobs) -lxcb \
     -o "${BIN_DIR}/test_plugin_load"
+
+gcc -std=c11 -Wall -Wextra -I"${REPO_DIR}/src" \
+    "${REPO_DIR}/tests/test_x11_watch.c" \
+    "${REPO_DIR}/src/proc_info.c" \
+    "${REPO_DIR}/src/x11_watch.c" \
+    -lX11 -lxcb -lXrandr -pthread \
+    -o "${BIN_DIR}/test_x11_watch"
 
 gcc -std=c11 -Wall -Wextra -I"${REPO_DIR}/src" \
     "${REPO_DIR}/tests/test_vklayer.c" \
@@ -102,6 +109,9 @@ echo "test_security --uid-dir: PASSED"
 echo "==> Running client SO_PEERCRED tests"
 "${BIN_DIR}/test_security" --client-peercred "${BIN_DIR}/libmock_privs.so"
 
+echo "==> Running sandboxed-client abstract socket + SO_PEERCRED tests"
+"${BIN_DIR}/test_security" --client-abstract "${BIN_DIR}/libmock_privs.so"
+
 echo "==> Starting private Xvfb on display >= :100"
 for d in $(seq 100 120); do
     if [ ! -e "/tmp/.X${d}-lock" ] && [ ! -e "/tmp/.X11-unix/X${d}" ]; then
@@ -122,7 +132,10 @@ if [ -z "${TEST_DISPLAY}" ]; then
     exit 1
 fi
 
-echo "==> Running OBS plugin load, 0600 socket, and 64-client cap test on ${TEST_DISPLAY}"
+echo "==> Running X11 window list (minimized / Iconic game window) test on ${TEST_DISPLAY}"
+DISPLAY="${TEST_DISPLAY}" "${BIN_DIR}/test_x11_watch"
+
+echo "==> Running OBS plugin load, 0600 socket, abstract socket, and 64-client cap test on ${TEST_DISPLAY}"
 XDG_RUNTIME_DIR="${TEST_RUNTIME_DIR}" DISPLAY="${TEST_DISPLAY}" "${BIN_DIR}/test_plugin_load" \
     "${BUILD_DIR}/linux-gamecapture.so" "${REPO_DIR}/data"
 

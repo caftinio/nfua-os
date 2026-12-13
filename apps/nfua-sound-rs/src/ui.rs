@@ -311,6 +311,13 @@ pub(crate) fn tr_sound<'a>(s: &'a str) -> Cow<'a, str> {
     if !is_uk() {
         return Cow::Borrowed(s);
     }
+    // The microphone filter's own capture device.
+    if let Some(m) = [crate::micfx::Mode::Gate, crate::micfx::Mode::Suppression]
+        .into_iter()
+        .find(|m| m.device_description() == s)
+    {
+        return Cow::Borrowed(m.device_label("uk"));
+    }
     match s {
         "Sound" => Cow::Borrowed("Звук"),
         "Sound — Audio Center" => Cow::Borrowed("Звук — Аудіоцентр"),
@@ -534,64 +541,159 @@ pub(crate) fn tr_sound<'a>(s: &'a str) -> Cow<'a, str> {
     }
 }
 
-pub(crate) fn tr_props_title(dev_title: &str) -> String {
-    let dt = tr_sound(dev_title);
-    if is_uk() {
-        format!("Властивості: {dt}")
+#[inline]
+pub(crate) fn tr_tpl(en: &'static str, uk_fallback: &'static str) -> &'static str {
+    let translated = i18n::tr(en);
+    if translated == en && i18n::current_locale() == "uk" {
+        uk_fallback
     } else {
-        format!("{dt} Properties")
+        translated
     }
 }
 
-pub(crate) fn tr_action_err(what: &str, err: &str) -> String {
+pub(crate) fn tr_props_title(dev_title: &str) -> String {
+    let dt = tr_sound(dev_title);
+    tr_tpl("{0} Properties", "Властивості: {0}").replace("{0}", &dt)
+}
+
+/// Ukrainian for the reasons the sound helpers give (the server's own text in brackets stays).
+pub(crate) fn tr_err_detail(err: &str) -> Cow<'_, str> {
     if !is_uk() {
-        return format!("Could not {what}: {err}");
+        return Cow::Borrowed(err);
     }
-    let w = match what {
-        "change connector" => "змінити роз’єм",
-        "switch profile" => "перемкнути профіль",
-        "set the default device" => "встановити типовий пристрій",
-        "change volume" => "змінити гучність",
-        "toggle mute" => "перемкнути звук",
-        "stop listening" => "зупинити прослуховування",
-        "listen to device" => "увімкнути прослуховування пристрою",
-        "change app volume" => "змінити гучність програми",
-        "toggle app mute" => "перемкнути звук програми",
-        "change the output of the app" => "змінити вивід програми",
-        "change card profile" => "змінити профіль карти",
-        "enable the device" => "увімкнути пристрій",
-        "disable the device" => "вимкнути пристрій",
-        "change it" => "змінити параметр",
-        other => other,
-    };
-    format!("Не вдалося {w}: {err}")
+    const EXACT: &[(&str, &str)] = &[
+        ("pactl is not installed", "pactl не встановлено"),
+        ("no such stream", "такого потоку немає"),
+        ("a disabled device cannot be the default", "вимкнений пристрій не може бути типовим"),
+        ("only a recording device can be listened to", "прослуховувати можна лише пристрій запису"),
+        (
+            "Read-only in automation session: WirePlumber config not modified.",
+            "Автоматизований сеанс лише для читання: конфігурацію WirePlumber не змінено.",
+        ),
+    ];
+    const WRAPPED: &[(&str, &str)] = &[
+        ("the sound server does not answer (", "звуковий сервер не відповідає ("),
+        ("the sound server refused it (", "звуковий сервер відхилив запит ("),
+    ];
+    if let Some((_, uk)) = EXACT.iter().find(|(en, _)| *en == err) {
+        return Cow::Borrowed(uk);
+    }
+    for (en, uk) in WRAPPED {
+        if let Some(rest) = err.strip_prefix(en) {
+            return Cow::Owned(format!("{uk}{rest}"));
+        }
+    }
+    Cow::Borrowed(err)
+}
+
+pub(crate) fn tr_action_err(what: &str, err: &str) -> String {
+    let err = tr_err_detail(err);
+    let err = err.as_ref();
+    match what {
+        "change connector" => tr_tpl(
+            "Could not change connector: {0}",
+            "Не вдалося змінити роз\u{2019}єм: {0}",
+        )
+        .replace("{0}", err),
+        "switch profile" => tr_tpl(
+            "Could not switch profile: {0}",
+            "Не вдалося перемкнути профіль: {0}",
+        )
+        .replace("{0}", err),
+        "set the default device" => tr_tpl(
+            "Could not set the default device: {0}",
+            "Не вдалося встановити типовий пристрій: {0}",
+        )
+        .replace("{0}", err),
+        "change volume" => tr_tpl(
+            "Could not change volume: {0}",
+            "Не вдалося змінити гучність: {0}",
+        )
+        .replace("{0}", err),
+        "toggle mute" => tr_tpl(
+            "Could not toggle mute: {0}",
+            "Не вдалося перемкнути звук: {0}",
+        )
+        .replace("{0}", err),
+        "stop listening" => tr_tpl(
+            "Could not stop listening: {0}",
+            "Не вдалося зупинити прослуховування: {0}",
+        )
+        .replace("{0}", err),
+        "listen to device" => tr_tpl(
+            "Could not listen to device: {0}",
+            "Не вдалося увімкнути прослуховування пристрою: {0}",
+        )
+        .replace("{0}", err),
+        "change app volume" => tr_tpl(
+            "Could not change app volume: {0}",
+            "Не вдалося змінити гучність програми: {0}",
+        )
+        .replace("{0}", err),
+        "toggle app mute" => tr_tpl(
+            "Could not toggle app mute: {0}",
+            "Не вдалося перемкнути звук програми: {0}",
+        )
+        .replace("{0}", err),
+        "change the output of the app" => tr_tpl(
+            "Could not change the output of the app: {0}",
+            "Не вдалося змінити вивід програми: {0}",
+        )
+        .replace("{0}", err),
+        "change card profile" => tr_tpl(
+            "Could not change card profile: {0}",
+            "Не вдалося змінити профіль карти: {0}",
+        )
+        .replace("{0}", err),
+        "enable the device" => tr_tpl(
+            "Could not enable the device: {0}",
+            "Не вдалося увімкнути пристрій: {0}",
+        )
+        .replace("{0}", err),
+        "disable the device" => tr_tpl(
+            "Could not disable the device: {0}",
+            "Не вдалося вимкнути пристрій: {0}",
+        )
+        .replace("{0}", err),
+        "change it" => tr_tpl(
+            "Could not change it: {0}",
+            "Не вдалося змінити параметр: {0}",
+        )
+        .replace("{0}", err),
+        other => tr_tpl("Could not {0}: {1}", "Не вдалося {0}: {1}")
+            .replace("{0}", other)
+            .replace("{1}", err),
+    }
 }
 
 fn tr_format_text(spec: &str) -> String {
     let eng = pa::format_text(spec);
-    if !is_uk() {
+    if i18n::current_locale() == "en" {
         return eng;
     }
     if eng == "unknown" {
-        return "невідомо".into();
+        return tr_tpl("unknown", "невідомо").into();
     }
+    let ch_unit = format!(" {}, ", tr_tpl("channel", "кан."));
+    let bit_unit = format!(" {}, ", tr_tpl("bit", "біт"));
+    let hz_unit = format!(" {}", tr_tpl("Hz", "Гц"));
     if let Some((main_part, tail)) = eng.split_once(" (") {
         let q = tail.trim_end_matches(')');
         let q_tr = match q {
-            "CD Quality" => "Якість CD",
-            "DVD Quality" => "Якість DVD",
-            "Studio Quality" => "Студійна якість",
+            "CD Quality" => tr_tpl("CD Quality", "Якість CD"),
+            "DVD Quality" => tr_tpl("DVD Quality", "Якість DVD"),
+            "Studio Quality" => tr_tpl("Studio Quality", "Студійна якість"),
             other => other,
         };
         let m_tr = main_part
-            .replace(" channel, ", " кан., ")
-            .replace(" bit, ", " біт, ")
-            .replace(" Hz", " Гц");
+            .replace(" channel, ", &ch_unit)
+            .replace(" bit, ", &bit_unit)
+            .replace(" Hz", &hz_unit);
         return format!("{m_tr} ({q_tr})");
     }
-    eng.replace(" channel, ", " кан., ")
-        .replace(" bit, ", " біт, ")
-        .replace(" Hz", " Гц")
+    eng.replace(" channel, ", &ch_unit)
+        .replace(" bit, ", &bit_unit)
+        .replace(" Hz", &hz_unit)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1798,16 +1900,12 @@ pub fn render_main_dialog(
 
             // Sub-header: section title + filter chips
             let sub_h = s(24, scale);
-            let sec_label = if is_uk() {
-                if dir == Direction::Playback {
-                    format!("Пристрої відтворення ({})", devs.len())
-                } else {
-                    format!("Пристрої запису ({})", devs.len())
-                }
-            } else if dir == Direction::Playback {
-                format!("Playback Devices ({})", devs.len())
+            let sec_label = if dir == Direction::Playback {
+                tr_tpl("Playback Devices ({0})", "Пристрої відтворення ({0})")
+                    .replace("{0}", &devs.len().to_string())
             } else {
-                format!("Recording Devices ({})", devs.len())
+                tr_tpl("Recording Devices ({0})", "Пристрої запису ({0})")
+                    .replace("{0}", &devs.len().to_string())
             };
 
             // Right-aligned filter chips
@@ -1889,11 +1987,11 @@ pub fn render_main_dialog(
                 let er = HitRect::new(body_x, ey, content_w, empty_h);
                 draw_surface_card(surf, er, pal.card, pal.border, px1, pal, scale);
                 let msg = if let Some(ref err) = state.error {
-                    if is_uk() {
-                        format!("Звуковий сервер не відповідає.\n{err}")
-                    } else {
-                        format!("The sound server does not answer.\n{err}")
-                    }
+                    tr_tpl(
+                        "The sound server does not answer.\n{0}",
+                        "Звуковий сервер не відповідає.\n{0}",
+                    )
+                    .replace("{0}", err)
                 } else if snap.is_some() {
                     tr_sound("No audio devices match the current filters.").into_owned()
                 } else {
@@ -2392,11 +2490,8 @@ pub fn render_main_dialog(
             let idle = snap.map(Snapshot::idle_routes).unwrap_or_default();
             let cards = streams.len() + idle.len();
             let sub_h = s(24, scale);
-            let sec_label = if is_uk() {
-                format!("Активні аудіопотоки ({})", streams.len())
-            } else {
-                format!("Active Audio Streams ({})", streams.len())
-            };
+            let sec_label = tr_tpl("Active Audio Streams ({0})", "Активні аудіопотоки ({0})")
+                .replace("{0}", &streams.len().to_string());
             let (_, _, _) = text.line_metrics(11.5, scale, FontRole::UiBold);
             let (asc_s, desc_s, _) = text.line_metrics(10.5, scale, FontRole::UiRegular);
             let hint = tr_sound("Per-app volume and mute; output choices are remembered");
@@ -2621,10 +2716,8 @@ pub fn render_main_dialog(
                         si.media_name.clone()
                     } else if !si.binary.is_empty() && si.binary != title {
                         si.binary.clone()
-                    } else if is_uk() {
-                        format!("Потік #{}", si.index)
                     } else {
-                        format!("Stream #{}", si.index)
+                        tr_tpl("Stream #{0}", "Потік #{0}").replace("{0}", &si.index.to_string())
                     };
                     let sub_el = elide_text(text, &media_sub, mid_w, 10.5, scale, FontRole::UiRegular);
                     let (asc_sub, _, _) = text.line_metrics(10.5, scale, FontRole::UiRegular);
@@ -2865,11 +2958,11 @@ pub fn render_main_dialog(
         MainTab::Profiles => {
             let cards_count = snap.map(|sn| sn.card_order.len()).unwrap_or(0);
             let sub_h = s(24, scale);
-            let sec_label = if is_uk() {
-                format!("Аудіоапаратура та профілі ({cards_count})")
-            } else {
-                format!("Audio Hardware & Profiles ({cards_count})")
-            };
+            let sec_label = tr_tpl(
+                "Audio Hardware & Profiles ({0})",
+                "Аудіоапаратура та профілі ({0})",
+            )
+            .replace("{0}", &cards_count.to_string());
             let (asc_s, desc_s, _) = text.line_metrics(10.5, scale, FontRole::UiRegular);
             let hint = tr_sound("Click any profile pill to switch immediately");
             let hw = text.measure_width(&hint, 10.5, scale, FontRole::UiRegular);
@@ -2917,11 +3010,7 @@ pub fn render_main_dialog(
                         let lbl = if p.name == card.active_profile {
                             format!("\u{2713} {}", p.description)
                         } else if !p.available {
-                            if is_uk() {
-                                format!("{} (недоступ.)", p.description)
-                            } else {
-                                format!("{} (unavail.)", p.description)
-                            }
+                            tr_tpl("{0} (unavail.)", "{0} (недоступ.)").replace("{0}", &p.description)
                         } else {
                             p.description.clone()
                         };
@@ -3127,11 +3216,8 @@ pub fn render_main_dialog(
                             let lbl = if is_active {
                                 format!("\u{2713} {}", prof.description)
                             } else if !prof.available {
-                                if is_uk() {
-                                    format!("{} (недоступ.)", prof.description)
-                                } else {
-                                    format!("{} (unavail.)", prof.description)
-                                }
+                                tr_tpl("{0} (unavail.)", "{0} (недоступ.)")
+                                    .replace("{0}", &prof.description)
                             } else {
                                 prof.description.clone()
                             };
@@ -3732,24 +3818,36 @@ pub fn render_main_dialog(
         let outs = sn.playback.iter().filter(|d| !d.disabled).count();
         let ins = sn.recording.iter().filter(|d| !d.disabled).count();
         let apps = sn.sink_inputs.len();
-        if is_uk() {
-            if state.tab.direction().is_some() {
-                format!("{srv_cow} \u{00b7} {outs} вих. \u{00b7} {ins} вх.")
-            } else {
-                let ow = uk_plural(outs, "вивід", "виводи", "виводів");
-                let iw = uk_plural(ins, "вхід", "входи", "входів");
-                let aw = uk_plural(apps, "потік", "потоки", "потоків");
-                format!("{srv_cow} \u{00b7} {outs} {ow} \u{00b7} {ins} {iw} \u{00b7} {apps} {aw}")
-            }
-        } else if state.tab.direction().is_some() {
-            format!("{srv_cow} \u{00b7} {outs} out \u{00b7} {ins} in")
-        } else {
-            format!(
-                "{srv_cow} \u{00b7} {outs} output{} \u{00b7} {ins} input{} \u{00b7} {apps} stream{}",
-                if outs == 1 { "" } else { "s" },
-                if ins == 1 { "" } else { "s" },
-                if apps == 1 { "" } else { "s" },
+        if state.tab.direction().is_some() {
+            tr_tpl(
+                "{0} \u{00b7} {1} out \u{00b7} {2} in",
+                "{0} \u{00b7} {1} вих. \u{00b7} {2} вх.",
             )
+            .replace("{0}", &srv_cow)
+            .replace("{1}", &outs.to_string())
+            .replace("{2}", &ins.to_string())
+        } else if is_uk() {
+            let ow = uk_plural(outs, "вивід", "виводи", "виводів");
+            let iw = uk_plural(ins, "вхід", "входи", "входів");
+            let aw = uk_plural(apps, "потік", "потоки", "потоків");
+            format!("{srv_cow} \u{00b7} {outs} {ow} \u{00b7} {ins} {iw} \u{00b7} {apps} {aw}")
+        } else {
+            let out_s = if outs == 1 {
+                tr_tpl("1 output", "1 вивід").to_string()
+            } else {
+                tr_tpl("{0} outputs", "{0} виводів").replace("{0}", &outs.to_string())
+            };
+            let in_s = if ins == 1 {
+                tr_tpl("1 input", "1 вхід").to_string()
+            } else {
+                tr_tpl("{0} inputs", "{0} входів").replace("{0}", &ins.to_string())
+            };
+            let app_s = if apps == 1 {
+                tr_tpl("1 stream", "1 потік").to_string()
+            } else {
+                tr_tpl("{0} streams", "{0} потоків").replace("{0}", &apps.to_string())
+            };
+            format!("{srv_cow} \u{00b7} {out_s} \u{00b7} {in_s} \u{00b7} {app_s}")
         }
     } else {
         tr_sound("Connecting...").into_owned()
@@ -4514,11 +4612,13 @@ pub fn render_props_dialog(
                 })
                 .unwrap_or_else(|| "unknown".to_string());
             let st_tr = tr_sound(&st_raw);
-            let info = if is_uk() {
-                format!("Формат пристрою: {dev_spec}\nТиповий на сервері: {srv_spec}\nСтан потоку: {st_tr}")
-            } else {
-                format!("Device format: {dev_spec}\nServer default: {srv_spec}\nStream state: {st_tr}")
-            };
+            let info = tr_tpl(
+                "Device format: {0}\nServer default: {1}\nStream state: {2}",
+                "Формат пристрою: {0}\nТиповий на сервері: {1}\nСтан потоку: {2}",
+            )
+            .replace("{0}", dev_spec)
+            .replace("{1}", srv_spec)
+            .replace("{2}", &st_tr);
             draw_wrapped(
                 surf,
                 text,

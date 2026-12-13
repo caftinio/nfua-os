@@ -54,9 +54,18 @@ pub struct Warning {
     pub devices: Vec<NvidiaDevice>,
 }
 
-/// True only on the NVIDIA live ISO (a non-empty `remove-nvidia.list`).
+/// Parse the NVIDIA removal package list (`remove-nvidia.list`) below `live`, returning `Some(pkgs)`
+/// only when it exists and contains at least one valid package name (rejecting empty, whitespace-only,
+/// and comment-only files). Shared by both the live warning and the installer's GPU driver step.
+pub fn nvidia_removal_packages(live: &Path) -> Option<Vec<String>> {
+    let text = std::fs::read_to_string(live.join(NVIDIA_LIST)).ok()?;
+    let pkgs = crate::postinstall::parse_package_list(&text);
+    (!pkgs.is_empty()).then_some(pkgs)
+}
+
+/// True only on the NVIDIA live ISO (`remove-nvidia.list` contains at least one package name).
 pub fn is_nvidia_iso(live: &Path) -> bool {
-    std::fs::metadata(live.join(NVIDIA_LIST)).is_ok_and(|m| m.len() > 0)
+    nvidia_removal_packages(live).is_some()
 }
 
 /// True when `nfua.freegpu` is a word of the kernel command line text.
@@ -178,6 +187,10 @@ mod tests {
     fn standard_iso_never_warns() {
         let f = fake(false, NORMAL);
         assert!(unbound_nvidia(&f.src).is_empty());
+        assert_eq!(check(&f.src), None);
+        // whitespace-only or comment-only list must NOT count as NVIDIA ISO
+        fs::write(f.src.live.join(NVIDIA_LIST), "   \n# comment only\n\t\n").unwrap();
+        assert!(!is_nvidia_iso(&f.src.live));
         assert_eq!(check(&f.src), None);
         // no list at all: the same
         fs::remove_file(f.src.live.join(NVIDIA_LIST)).unwrap();

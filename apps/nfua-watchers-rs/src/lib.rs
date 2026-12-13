@@ -442,11 +442,12 @@ where
 }
 
 // ---------------------------------------------------------------------------
-// Automation (CLAUDE* / NFUA_AUTOMATION) write gate for IPC peers
+// Automation (agent-session env / NFUA_AUTOMATION) write gate for IPC peers
 // ---------------------------------------------------------------------------
 
 /// True if a `NUL`-separated environment block marks an automation session
-/// (`CLAUDE*` or `NFUA_AUTOMATION` set non-empty) without `NFUA_ALLOW_AUTOMATION_WRITE=1`.
+/// (agent-session prefixes, see `agent_gate`, or `NFUA_AUTOMATION` set non-empty) without
+/// `NFUA_ALLOW_AUTOMATION_WRITE=1`.
 pub fn environ_is_automation(environ: &[u8]) -> bool {
     let mut marked = false;
     for entry in environ.split(|&b| b == 0) {
@@ -457,7 +458,7 @@ pub fn environ_is_automation(environ: &[u8]) -> bool {
         if k == b"NFUA_ALLOW_AUTOMATION_WRITE" && v == b"1" {
             return false;
         }
-        if !v.is_empty() && (k.starts_with(b"CLAUDE") || k == b"NFUA_AUTOMATION") {
+        if (!v.is_empty() && k == b"NFUA_AUTOMATION") || nfua_common_rs::agent_gate::is_agent_env_pair(k, v) {
             marked = true;
         }
     }
@@ -674,7 +675,17 @@ pub fn proc_argv_basename_is(pid: u32, expected: &str, max_args: usize) -> bool 
 }
 
 /// Find an executable program on `PATH` (or `~/.local/bin` outside hidden tests).
+/// Empty `PATH` entries are skipped so `""` / leading / trailing / double `:` never resolve `"."`.
 pub fn which_exe(name: &str) -> Option<PathBuf> {
+    let path_var = env::var("PATH").ok();
+    which_exe_in_path(name, path_var.as_deref(), !in_hidden_test())
+}
+
+pub(crate) fn which_exe_in_path(
+    name: &str,
+    path_var: Option<&str>,
+    check_local_bin: bool,
+) -> Option<PathBuf> {
     if name.is_empty() {
         return None;
     }
@@ -685,15 +696,18 @@ pub fn which_exe(name: &str) -> Option<PathBuf> {
         }
         return None;
     }
-    if let Ok(path_var) = env::var("PATH") {
-        for dir in path_var.split(':') {
-            let p = Path::new(if dir.is_empty() { "." } else { dir }).join(name);
+    if let Some(pv) = path_var {
+        for dir in pv.split(':') {
+            if dir.is_empty() {
+                continue;
+            }
+            let p = Path::new(dir).join(name);
             if is_executable_file(&p) {
                 return Some(p);
             }
         }
     }
-    if !in_hidden_test() {
+    if check_local_bin {
         let local = nfua_common_rs::paths::home_dir()
             .join(".local")
             .join("bin")
@@ -1458,6 +1472,40 @@ mod tests {
         assert!(iso.contains(".123456"));
         let stem = format_local_stem_ts(1_700_000_000_000_042);
         assert!(stem.ends_with("-000042"));
+    }
+
+    #[test]
+    fn test_which_exe_skips_empty_path_segments() {
+        let tmp = env::temp_dir().join(format!("nfua-which-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let bin_name = format!("nfua-which-probe-{}", std::process::id());
+        let good_dir = tmp.join("good");
+        fs::create_dir_all(&good_dir).unwrap();
+        let good_exe = good_dir.join(&bin_name);
+        fs::write(&good_exe, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&good_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Empty PATH or empty segments must never resolve "." (even if a file exists in cwd)
+        let cwd_probe = env::current_dir().ok().map(|d| d.join(&bin_name));
+        let empty_only = which_exe_in_path(&bin_name, Some(":::"), false);
+        assert!(
+            empty_only.is_none(),
+            "empty PATH segments must not resolve '.' (cwd={cwd_probe:?})"
+        );
+        assert_eq!(
+            which_exe_in_path(&bin_name, Some(""), false),
+            None
+        );
+
+        // Leading/double/trailing empty segments are skipped while valid directory still resolves
+        let mixed = format!("::{}::", good_dir.display());
+        assert_eq!(
+            which_exe_in_path(&bin_name, Some(&mixed), false),
+            Some(good_exe.clone())
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
 

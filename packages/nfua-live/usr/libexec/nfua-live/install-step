@@ -2,16 +2,16 @@
 # Installer steps nfua-setup runs on the live system side with the target mounted at $2
 # (/tmp/nfua-setup-root-*), in this order: espcheck, clock, bootpkg, removelive, gpudriver, defaults, finish.
 #   espcheck    right after mount (nothing copied yet): when the target EFI partition holds the
-#               boot folder EFI/ubuntu of another installed system, warn (that system then boots
-#               through our GRUB menu and takes the folder back at its next GRUB update) and let the
-#               user continue (default) or stop; a copy of the folder goes to the target first
-#   clock       after nfua-setup wrote the hardware clock (UTC): when this computer has another system that keeps the
-#               hardware clock in local time (an os-prober entry of type chain / efi: a system that
-#               starts through its own boot manager, or that boot manager's file on the target EFI
-#               partition; other Linux systems and macOS keep it in UTC), the installed system reads
-#               it as local time too (/etc/adjtime LOCAL, what `timedatectl set-local-rtc 1` writes),
-#               and the clock is rewritten in local time when this live session's time is network
-#               synchronized; otherwise nothing changes (UTC). Record /var/lib/nfua-install/clock.record
+#               boot folder EFI/ubuntu of another installed system, warn (unless already confirmed
+#               before partitioning via NFUA_ESP_PRECHECKED=1) and back up the folder to the target
+#   clock       when this computer has another system that keeps the hardware clock in local time
+#               (an os-prober entry of type chain / efi: a system that starts through its own boot
+#               manager, or that boot manager's file on the target EFI partition; other Linux
+#               systems and macOS keep it in UTC), the installed system reads it as local time too
+#               (/etc/adjtime LOCAL, what `timedatectl set-local-rtc 1` writes), and the clock is
+#               rewritten in local time only when this live session's time is network synchronized
+#               (offline dual-boot leaves the RTC untouched); when no local-RTC system is found,
+#               the hardware clock is written in UTC. Record /var/lib/nfua-install/clock.record
 #   bootpkg     BIOS machines: the BIOS GRUB package from the ISO's pool replaces the EFI one
 #   removelive  remove exactly the live-only packages and files (lists made at build time)
 #   gpudriver   NVIDIA ISO only (it carries remove-nvidia.list, made at build time by hook 77):
@@ -35,6 +35,8 @@
 #               fallback path EFI/BOOT (only when free or ours) and the firmware entry named
 #               "NFUA OS" (only entries on the target EFI partition are replaced)
 set -eu
+export LC_ALL=C.UTF-8 LANG=C.UTF-8
+unset LANGUAGE
 step="${1:-}"
 root="${2:-}"
 # the sysfs root; the fast suite points it at a fake tree (README 6, installer tests)
@@ -57,7 +59,7 @@ hwbin="${NFUA_INSTALL_HWSETUP_BIN:-/usr/bin/nfua-hwsetup}"
 proc="${NFUA_INSTALL_PROC:-/proc}"
 # the initramfs drop-in of the installed system (README 6, "Installed initramfs")
 modconf=etc/initramfs-tools/conf.d/nfua-modules.conf
-in_target() { chroot "$root" env DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 "$@"; }
+in_target() { chroot "$root" env DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 LANG=C.UTF-8 LANGUAGE= "$@"; }
 # packages dpkg lists as installed in the target (read from its status file, no chroot)
 installed() {
     awk 'BEGIN { RS = ""; FS = "\n" }
@@ -211,6 +213,9 @@ clock)
         [ -z "$bm" ] || found="its boot manager on this EFI partition (${bm#"$root/boot/efi"})"
     fi
     if [ -z "$found" ]; then
+        if ! hwclock --systohc --utc >> "$log" 2>&1; then
+            warn "clock: the hardware clock could not be written (it keeps its time; the first network time sync corrects the system time)"
+        fi
         note "clock: no other system that keeps the hardware clock in local time: the clock stays in UTC"
         printf 'rtc utc\n' > "$rec"
         exit 0
@@ -228,9 +233,8 @@ clock)
     mv -f "$adj.nfua-new" "$adj"
     note "clock: another system keeps the hardware clock in local time ($found): NFUA OS reads it as local time too (/etc/adjtime LOCAL; 'timedatectl set-local-rtc 0' switches it back to UTC)"
     { echo "rtc local"; echo "found $found"; } > "$rec"
-    # the clock itself: nfua-setup wrote this session's time to the hardware clock in UTC. A network
-    # synchronized time is written again in local time; an unsynchronized one came from the
-    # clock as the other system left it (local time), which the UTC write did not change
+    # only rewrite the hardware clock in local time when network-synchronized; when offline, leave
+    # the hardware clock untouched so the other OS's local time is never shifted
     synced="$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)"
     if [ "$synced" = yes ]; then
         if hwclock --systohc --localtime --noadjfile >> "$log" 2>&1; then
@@ -255,9 +259,12 @@ espcheck)
     fi
     part="$(findmnt -no SOURCE "$esp" 2>/dev/null || true)"
     [ "$other" = unknown ] && where="its partition could not be found out" || where="on $other"
-    echo "install-step: the EFI partition ${part:-$esp} holds another system's EFI/ubuntu ($where): warning shown"
-    title="This EFI partition is shared with another system"
-    text="NFUA OS is about to use the EFI partition ${part:-mounted at /boot/efi}. It already holds the boot folder EFI/ubuntu of another system on this computer ($where).
+    if [ "${NFUA_ESP_PRECHECKED:-0}" = "1" ]; then
+        echo "install-step: the EFI partition ${part:-$esp} holds another system's EFI/ubuntu ($where): already confirmed before partitioning; backing up only"
+    else
+        echo "install-step: the EFI partition ${part:-$esp} holds another system's EFI/ubuntu ($where): warning shown"
+        title="This EFI partition is shared with another system"
+        text="NFUA OS is about to use the EFI partition ${part:-mounted at /boot/efi}. It already holds the boot folder EFI/ubuntu of another system on this computer ($where).
 
 Several systems use this same folder name, so NFUA OS's boot files will replace that system's:
 - That system will then start through NFUA OS's boot menu (it is listed there).
@@ -265,13 +272,21 @@ Several systems use this same folder name, so NFUA OS's boot files will replace 
 Nothing on that system's own partition is changed. A copy of its boot folder is kept in /var/backups/nfua-install on NFUA OS.
 
 To keep the two systems apart, stop here and install again with \"Manual partitioning\", giving NFUA OS an EFI partition of its own (or a disk of its own with \"Erase disk\"). The partitions made so far stay; Manual partitioning can remove them."
-    rc=0
-    "$dialog" "$title" "$text" || rc=$?
-    if [ "$rc" -eq 3 ]; then
-        echo "install-step: installation stopped at the user's choice: the EFI partition ${part:-$esp} is shared with another system ($where). Nothing was written to it. Install again with Manual partitioning and an EFI partition of its own." >&2
-        exit 1
+        rc=0
+        "$dialog" "$title" "$text" || rc=$?
+        if [ "$rc" -eq 3 ]; then
+            echo "install-step: installation stopped at the user's choice: the EFI partition ${part:-$esp} is shared with another system ($where). Nothing was written to it. Install again with Manual partitioning and an EFI partition of its own." >&2
+            exit 1
+        fi
+        if [ "$rc" -ne 0 ]; then
+            if [ "${NFUA_CONTINUE_ON_SHARED_ESP:-0}" = "1" ]; then
+                echo "install-step: the warning could not be shown (exit $rc): NFUA_CONTINUE_ON_SHARED_ESP=1 set, continuing" >&2
+            else
+                echo "install-step: the warning could not be shown (exit $rc) and NFUA_CONTINUE_ON_SHARED_ESP is not 1: stopping" >&2
+                exit 1
+            fi
+        fi
     fi
-    [ "$rc" -eq 0 ] || echo "install-step: the warning could not be shown (exit $rc): continuing" >&2
     # keep that system's boot folder as it was (grub-install replaces it in the bootloader step)
     bak="$root/var/backups/nfua-install/EFI-ubuntu-before-install"
     if mkdir -p "$bak" && cp -r "$ub/." "$bak/"; then
@@ -282,19 +297,49 @@ To keep the two systems apart, stop here and install again with \"Manual partiti
     ;;
 bootpkg)
     [ -d "$sys/firmware/efi" ] && exit 0
+    pool=""
+    for d in /cdrom/pool /run/live/medium/pool /run/initramfs/live/pool; do
+        [ -d "$d" ] || continue
+        for deb in "$d"/*.deb; do
+            if [ -f "$deb" ]; then
+                pool="$d"
+                break 2
+            fi
+        done
+    done
+    if [ -z "$pool" ]; then
+        echo "install-step: bootpkg: no .deb files found in /cdrom/pool, /run/live/medium/pool, or /run/initramfs/live/pool" >&2
+        exit 1
+    fi
     mkdir -p "$root/var/cache/nfua-pool"
-    cp /cdrom/pool/*.deb "$root/var/cache/nfua-pool/"
+    cp "$pool"/*.deb "$root/var/cache/nfua-pool/"
     # local .deb files: apt 3 refuses them with --no-download; their dependencies are installed
     in_target sh -c 'apt-get install -y /var/cache/nfua-pool/*.deb'
     rm -rf -- "$root/var/cache/nfua-pool"
     ;;
 removelive)
-    pkgs="$(cat "$live/remove-packages.list")"
-    # shellcheck disable=SC2086
-    in_target apt-get purge -y --no-download $pkgs
-    while IFS= read -r f; do
-        case "$f" in /*) rm -rf -- "${root:?}$f" ;; esac
-    done < "$live/remove-files.list"
+    have="$(installed)"
+    pkgs=""
+    if [ -f "$live/remove-packages.list" ]; then
+        while IFS= read -r line; do
+            line="${line%%#*}"
+            for tok in $line; do
+                tok="${tok%:amd64}"
+                [ -n "$tok" ] || continue
+                printf '%s\n' "$have" | grep -qxF -- "$tok" && pkgs="$pkgs $tok"
+            done
+        done < "$live/remove-packages.list"
+    fi
+    pkgs="${pkgs# }"
+    if [ -n "$pkgs" ]; then
+        # shellcheck disable=SC2086
+        in_target apt-get purge -y --no-download $pkgs
+    fi
+    if [ -f "$live/remove-files.list" ]; then
+        while IFS= read -r f; do
+            case "$f" in /*) rm -rf -- "${root:?}$f" ;; esac
+        done < "$live/remove-files.list"
+    fi
     ;;
 gpudriver|gpudriver-plan)
     log="$root/var/log/nfua-install.log"
@@ -439,7 +484,12 @@ defaults)
     #   installed to), the language and time zone nfua-setup wrote into the target
     ram="$(awk '$1 == "MemTotal:" && $3 == "kB" { printf "%.0f", $2 * 1024 }' "$proc/meminfo" 2>/dev/null || true)"
     case "$ram" in ""|*[!0-9]*) ram="" ;; esac
-    loc="$(sed -nE 's/^LANG="?([^"]*)"?[[:space:]]*$/\1/p' "$root/etc/default/locale" 2>/dev/null | tail -n 1 || true)"
+    loc=""
+    for lf in "$root/etc/locale.conf" "$root/etc/default/locale"; do
+        [ -r "$lf" ] || continue
+        loc="$(sed -nE 's/^LANG="?([^"]*)"?[[:space:]]*$/\1/p' "$lf" 2>/dev/null | tail -n 1 || true)"
+        [ -n "$loc" ] && break
+    done
     case "$loc" in ""|*[!A-Za-z0-9_.@-]*) loc="" ;; esac
     tz="$(readlink "$root/etc/localtime" 2>/dev/null | sed -nE 's#^.*/zoneinfo/##p' || true)"
     [ -n "$tz" ] || tz="$(head -n 1 "$root/etc/timezone" 2>/dev/null || true)"

@@ -1,4 +1,5 @@
-//! Localization helpers (`uk` + `en` + NFUA OS 12-language catalog delegation) for `nfua-tasksched-rs`.
+//! Localization helpers (all NFUA OS languages via `nfua_common_rs::i18n` catalog + local `uk` fallback)
+//! for `nfua-tasksched-rs`.
 //!
 //! Only rendered UI display strings are localized here; backend unit/cron configs, D-Bus/IPC
 //! actions, `--json` schemas, and CLI `--list` / `--keys` data stay canonical.
@@ -12,6 +13,10 @@ pub fn reload() {
 
 pub fn locale() -> &'static str {
     nfua_common_rs::i18n::current_locale()
+}
+
+pub fn is_en() -> bool {
+    locale() == "en"
 }
 
 pub fn is_uk() -> bool {
@@ -32,7 +37,7 @@ pub fn tr(key: &'static str) -> &'static str {
 }
 
 pub fn tr_dyn_or(text: &str) -> Cow<'_, str> {
-    if locale() == "en" {
+    if is_en() {
         return Cow::Borrowed(text);
     }
     let cat = nfua_common_rs::i18n::tr_dyn(text);
@@ -45,6 +50,30 @@ pub fn tr_dyn_or(text: &str) -> Cow<'_, str> {
         }
     }
     Cow::Borrowed(text)
+}
+
+fn fmt_tpl(tpl: &str, args: &[&str]) -> String {
+    let mut out = String::with_capacity(tpl.len() + args.iter().map(|s| s.len()).sum::<usize>());
+    let bytes = tpl.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_digit()
+            && bytes[i + 2] == b'}'
+        {
+            let idx = (bytes[i + 1] - b'0') as usize;
+            if let Some(val) = args.get(idx) {
+                out.push_str(val);
+                i += 3;
+                continue;
+            }
+        }
+        let ch = tpl[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn uk_plural(n: i64, one: &'static str, few: &'static str, many: &'static str) -> &'static str {
@@ -73,9 +102,11 @@ fn uk_fallback(key: &str) -> Option<&'static str> {
         "System Timers" => "Системні таймери",
         "Cron" => "Cron",
         "At Login" => "Під час входу",
+        "Active" => "Активні",
         "Active only" => "Лише активні",
         "Disabled only" => "Лише вимкнені",
         "Failed only" => "Лише з помилкою",
+        "Filter: {0}" => "Фільтр: {0}",
 
         // Table & Empty states
         "Task" => "Завдання",
@@ -417,59 +448,279 @@ fn uk_fallback(key: &str) -> Option<&'static str> {
         }
         "not a cron task" => "це не завдання cron",
         "All files|*" => "Усі файли|*",
+
+        // Days, Months, Units & Folders
+        "Monday" => "Понеділок",
+        "Tuesday" => "Вівторок",
+        "Wednesday" => "Середа",
+        "Thursday" => "Четвер",
+        "Friday" => "П’ятниця",
+        "Saturday" => "Субота",
+        "Sunday" => "Неділя",
+        "Mon" => "Пн",
+        "Tue" => "Вт",
+        "Wed" => "Ср",
+        "Thu" => "Чт",
+        "Fri" => "Пт",
+        "Sat" => "Сб",
+        "Sun" => "Нд",
+        "January" => "Січень",
+        "February" => "Лютий",
+        "March" => "Березень",
+        "April" => "Квітень",
+        "May" => "Травень",
+        "June" => "Червень",
+        "July" => "Липень",
+        "August" => "Серпень",
+        "September" => "Вересень",
+        "October" => "Жовтень",
+        "November" => "Листопад",
+        "December" => "Грудень",
+        "every month" => "кожного місяця",
+        "day" => "день",
+        "days" => "днів",
+        "hour" => "година",
+        "hours" => "годин",
+        "minute" => "хвилина",
+        "minutes" => "хвилин",
+        "second" => "секунда",
+        "Task Scheduler Library" => "Бібліотека планувальника завдань",
+        "Task Scheduler (Local)" => "Планувальник завдань (локальний)",
+        "NFUA shell" => "Оболонка NFUA",
+        "User timers" => "Таймери користувача",
+        "System timers" => "Системні таймери",
+        "At log on" => "Під час входу",
+        "user" => "користувач",
+        "system" => "система",
+        "other" => "невідомо",
+
+        // History Levels, Categories & Ops
+        "Error" => "Помилка",
+        "Warning" => "Попередження",
+        "Information" => "Інформація",
+        "Task Started" => "Завдання запущено",
+        "Task completed" => "Завдання завершено",
+        "Task failed" => "Помилка завдання",
+        "Action start failed" => "Не вдалося запустити дію",
+        "Action completed" => "Дію завершено",
+        "Action completed with an error" => "Дію завершено з помилкою",
+        "Action failed to start" => "Дія не запустилася",
+        "Output" => "Вивід",
+        "Info" => "Інфо",
+        "The journal could not be read: {0}" => "Не вдалося прочитати журнал: {0}",
+
+        // Summary & Status Templates
+        "{0} Active" => "{0} активних",
+        "{0} Disabled" => "{0} вимкнених",
+        "{0} Failed" => "{0} з помилкою",
+        "{0} of {1} tasks" => "{0} з {1} завдань",
+        "{0} read warning(s)" => "{0} попереджень читання",
+        "Last 24h: {0} runs ({1} ok · {2} running · {3} stopped · {4} failed)  ·  Refreshed {5}" => {
+            "За 24 год: {0} запусків ({1} успішно · {2} виконується · {3} зупинено · {4} помилок)  ·  Оновлено {5}"
+        }
+        "in <1m" => "<1 хв",
+        "in {0}d {1}h" => "за {0}д {1}г",
+        "in {0}d" => "за {0}д",
+        "in {0}h {1}m" => "за {0}г {1}хв",
+        "in {0}h" => "за {0}г",
+        "in {0}m" => "за {0} хв",
+        "{0} events" => "{0} подій",
+        "{0} events recorded" => "{0} записаних подій",
+        "Exit {0}" => "Код {0}",
+
+        // Result Templates
+        "The operation completed successfully. (0x0)" => "Операцію успішно завершено. (0x0)",
+        "The task is currently running. (0x41301)" => "Завдання зараз виконується. (0x41301)",
+        "The task has not yet run. (0x41303)" => "Завдання ще не запускалося. (0x41303)",
+        "No end recorded" => "Завершення не зафіксовано",
+        "The task was terminated: it ran longer than allowed. (0x41306)" => {
+            "Завдання перервано: воно виконувалося довше дозволеного часу. (0x41306)"
+        }
+        "The task was started too often. (0x800710E0)" => {
+            "Завдання запускалося надто часто. (0x800710E0)"
+        }
+        "The task was ended by a signal{0}. (0x41306)" => {
+            "Завдання завершено сигналом{0}. (0x41306)"
+        }
+        "The task's conditions were not met ({0}). (0x8004131F)" => {
+            "Умови запуску завдання не виконано ({0}). (0x8004131F)"
+        }
+        "Exit code {0}" => "Код виходу {0}",
+        "Failed ({0}). (0x1)" => "Помилка ({0}). (0x1)",
+
+        // Schedule Clause Templates
+        "Multiple triggers defined" => "Задано кілька тригерів",
+        "After the task first runs: {0}" => "Після першого запуску завдання: {0}",
+        "After triggered, repeat indefinitely." => "Після спрацювання повторювати безстроково.",
+        "After triggered, repeat every {0} indefinitely." => {
+            "Після спрацювання повторювати кожні {0} безстроково."
+        }
+        "after triggered, repeat every {0} indefinitely." => "повторювати кожні {0} безстроково.",
+        "After triggered, repeat every {0} for a duration of {1}." => {
+            "Після спрацювання повторювати кожні {0} протягом {1}."
+        }
+        "After each run, repeat {0} after it ended, indefinitely." => {
+            "Після кожного запуску повторювати через {0} після завершення, безстроково."
+        }
+        "after each run, repeat {0} after it ended, indefinitely." => {
+            "повторювати через {0} після завершення, безстроково."
+        }
+        "At system startup" => "Під час запуску системи",
+        "At system startup (delay {0})" => "Під час запуску системи (затримка {0})",
+        "At log on (delay {0})" => "Під час входу (затримка {0})",
+        "At log on of {0} (delay {1})" => "Під час входу користувача {0} (затримка {1})",
+        "At log on of {0}" => "Під час входу користувача {0}",
+        "At task creation/modification" => "Під час створення або зміни завдання",
+        "At task creation/modification (delay {0})" => {
+            "Під час створення або зміни завдання (затримка {0})"
+        }
+        "On a schedule: {0}" => "За розкладом: {0}",
+        "Every minute" => "Щохвилини",
+        "Every {0} minutes" => "Кожні {0} хв",
+        "Every {0} hours" => "Кожні {0} год",
+        "Every hour at {0} minutes past{1}" => "Щогодини на {0}-й хвилині{1}",
+        "At {0} every day{1}" => "О {0} щодня{1}",
+        "At {0} every {1} of every week{2}" => "О {0} щотижня ({1}){2}",
+        "At {0} every day of {1}{2}" => "О {0} щодня {1}{2}",
+        "At {0} on the last day of {1}{2}" => "О {0} в останній день {1}{2}",
+        "At {0} on day {1} of {2}{3}" => "О {0} {1}-го числа ({2}){3}",
+        "At {0} on {1}" => "О {0}, {1}",
+
+        // Dialogs, Titles, Warnings & Errors
+        "Exported task files:\n{0}" => "Експортовані файли завдання:\n{0}",
+        "{0}\n\nNothing else was changed." => "{0}\n\nБільше нічого не змінено.",
+        "The unit file of {0} was not found." => "Файл юніта для «{0}» не знайдено.",
+        "The unit file could not be opened: {0}" => "Не вдалося відкрити файл юніта: {0}",
+        "NFUA Startup could not be started: {0}" => "Не вдалося запустити Автозапуск NFUA: {0}",
+        "Tasks created here are user timers named {0}*; changes are logged to {1}." => {
+            "Створені тут завдання є користувацькими таймерами з назвою {0}*; зміни записуються до {1}."
+        }
+        "This task was not created in Task Scheduler: these pages are read-only." => {
+            "Це завдання створено не в Планувальнику завдань: ці вкладки доступні лише для читання."
+        }
+        "Use NFUA Startup to change login programs." => {
+            "Щоб змінювати програми входу, скористайтеся Автозапуском NFUA."
+        }
+        "Use Edit in the Inspector to modify this cron line." => {
+            "Натисніть «Змінити» в інспекторі, щоб відредагувати цей рядок cron."
+        }
+        "Use Edit in the Inspector to override triggers or command via a drop-in." => {
+            "Натисніть «Змінити» в інспекторі, щоб перевизначити тригери або команду через drop-in."
+        }
+        "This cron file is read-only." => "Цей файл cron доступний лише для читання.",
+        "System tasks require confirmation and polkit authentication." => {
+            "Системні завдання вимагають підтвердження й автентифікації polkit."
+        }
+        "Are you sure you want to delete this task?\n\nLine {0} of your crontab is removed; a copy of the crontab is kept first." => {
+            "Ви справді хочете видалити це завдання?\n\nРядок {0} вашого crontab буде видалено; перед цим буде збережено копію crontab."
+        }
+        "Are you sure you want to delete this task?\n\n{0} is moved to {1} (its service file stays)." => {
+            "Ви справді хочете видалити це завдання?\n\n{0} буде переміщено до {1} (його файл служби залишиться)."
+        }
+        "Are you sure you want to delete this task?\n\n{0} comes from a package: it is masked (systemd refuses to start it) until you unmask it." => {
+            "Ви справді хочете видалити це завдання?\n\n{0} походить із пакета: юніт буде замасковано (systemd відмовлятиметься його запускати), доки ви його не розмаскуєте."
+        }
+        "Run {0}?" => "Запустити «{0}»?",
+        "Stop {0}?" => "Зупинити «{0}»?",
+        "Enable {0}?" => "Увімкнути «{0}»?",
+        "Disable {0}?" => "Вимкнути «{0}»?",
+        "Delete {0}?" => "Видалити «{0}»?",
+        "Edit {0}?" => "Змінити «{0}»?",
+        "Revert {0} to the unit file's default schedule?" => {
+            "Повернути початковий розклад файлу юніта для «{0}»?"
+        }
+        "Warning: this changes a system file." => "Попередження: це змінює системний файл.",
+        "{0}\n\nThis is a line in system file {1}: cron runs it as {2}." => {
+            "{0}\n\nЦе рядок системного файлу {1}: cron запускає його від імені {2}."
+        }
+        "The file belongs to package {0}: on the next update dpkg will ask whether to keep the modified file or take the package version." => {
+            "Файл належить пакету {0}: під час наступного оновлення dpkg запитає, чи зберегти змінений файл, чи взяти версію з пакета."
+        }
+        "The entire file is copied to {0} first. systemd will ask for your password (polkit)." => {
+            "Весь файл спершу копіюється в {0}. systemd попросить ваш пароль (polkit)."
+        }
+        "Warning: this changes a system task." => "Попередження: це змінює системне завдання.",
+        "starts the task now as the system runs it (usually as root)." => {
+            "запускає завдання зараз так, як його виконує система (зазвичай від root)."
+        }
+        "stops the running task." => "зупиняє запущене завдання.",
+        "allows the task to run on its schedule again." => {
+            "знову дозволяє запуск завдання за розкладом."
+        }
+        "stops it from running on schedule (until re-enabled)." => {
+            "зупиняє запуск за розкладом (до повторного увімкнення)."
+        }
+        "deletes {0} (a copy is kept in {1}; restoring requires root)." => {
+            "видаляє {0} (копія зберігається в {1}; відновлення потребує прав root)."
+        }
+        "masks the timer: the package file stays, and systemd refuses to start it until unmasked (undo: Enable after `systemctl unmask {0}`)." => {
+            "маскує таймер: файл пакета залишається, а systemd відмовляється його запускати до розмаскування (скасувати: Увімкнути після `systemctl unmask {0}`)."
+        }
+        "writes a drop-in in /etc/systemd/system/{0}.d/{1}: the original unit file is untouched, removing the drop-in reverts everything." => {
+            "записує drop-in у /etc/systemd/system/{0}.d/{1}: початковий файл юніта не змінюється, видалення drop-in поверне все назад."
+        }
+        "removes the drop-in configuration created by this app." => {
+            "видаляє drop-in конфігурації, створені цією програмою."
+        }
+        "{0}\n\nThis is a system task: this action {1} systemd will ask for your password (polkit)." => {
+            "{0}\n\nЦе системне завдання: ця дія {1} systemd попросить ваш пароль (polkit)."
+        }
+        "{0}\n\nThis is a system task from package {1}: this action {2} systemd will ask for your password (polkit)." => {
+            "{0}\n\nЦе системне завдання з пакета {1}: ця дія {2} systemd попросить ваш пароль (polkit)."
+        }
+        "Warning: this task belongs to the NFUA shell." => {
+            "Попередження: це завдання належить оболонці NFUA."
+        }
+        "{0}\n\nIt runs one of the shell's own programs ({1}); without it the shell may not work properly." => {
+            "{0}\n\nВоно запускає одну з власних програм оболонки ({1}); без нього оболонка може працювати неналежно."
+        }
+        "{0} — Properties" => "{0} — Властивості",
+        "Edit {0}" => "Редагування: {0}",
+        "User account: {0} (runs when logged on)" => {
+            "Користувач: {0} (виконується після входу в систему)"
+        }
+        "Schedule: {0}" => "Розклад: {0}",
+        "[cwd: {0}]" => "[тека: {0}]",
+        "Writes a drop-in to {0} (original unit {1} is untouched)." => {
+            "Записує drop-in до {0} (початковий юніт {1} залишається без змін)."
+        }
+        "System timers require polkit authentication." => {
+            "Системні таймери вимагають автентифікації polkit."
+        }
+        "your crontab" => "вашого crontab",
+        "Updates line {0} of {1} (backed up first)." => {
+            "Оновлює рядок {0} з {1} (перед цим створюється копія)."
+        }
+        "System cron edits require polkit authentication." => {
+            "Редагування системного cron вимагає автентифікації polkit."
+        }
+        "The arguments cannot be read: {0}" => "Не вдалося розібрати аргументи: {0}",
+        "Unknown trigger {0}" => "Невідомий тригер {0}",
+        "Not a schedule line: {0}" => "Некоректний рядок розкладу: {0}",
+        "Not a time span: {0}" => "Некоректний інтервал часу: {0}",
+        "Unknown schedule {0}" => "Невідомий розклад {0}",
+        "Not a cron schedule: {0}" => "Некоректний розклад cron: {0}",
+        "Not a user name: {0}" => "Некоректне ім’я користувача: {0}",
+        "This service runs {0} commands: change them in its unit file." => {
+            "Ця служба запускає {0} команд: змініть їх у її файлі юніта."
+        }
         _ => return None,
     })
 }
 
 pub fn day_name(idx: usize) -> &'static str {
-    const UK_DAYS: [&str; 7] = [
-        "Понеділок",
-        "Вівторок",
-        "Середа",
-        "Четвер",
-        "П’ятниця",
-        "Субота",
-        "Неділя",
-    ];
     let en = crate::sched::DAYS.get(idx).copied().unwrap_or("");
-    if is_uk() {
-        UK_DAYS.get(idx).copied().unwrap_or(en)
-    } else {
-        tr(en)
-    }
+    tr(en)
 }
 
 pub fn day_abbr(idx: usize) -> &'static str {
-    const UK_ABBR: [&str; 7] = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Нд"];
     let en = crate::sched::DAY_ABBR.get(idx).copied().unwrap_or("");
-    if is_uk() {
-        UK_ABBR.get(idx).copied().unwrap_or(en)
-    } else {
-        tr(en)
-    }
+    tr(en)
 }
 
 pub fn month_name(idx: usize) -> &'static str {
-    const UK_MONTHS: [&str; 12] = [
-        "Січень",
-        "Лютий",
-        "Березень",
-        "Квітень",
-        "Травень",
-        "Червень",
-        "Липень",
-        "Серпень",
-        "Вересень",
-        "Жовтень",
-        "Листопад",
-        "Грудень",
-    ];
     let en = crate::sched::MONTHS.get(idx).copied().unwrap_or("");
-    if is_uk() {
-        UK_MONTHS.get(idx).copied().unwrap_or(en)
-    } else {
-        tr(en)
-    }
+    tr(en)
 }
 
 pub fn folder_label(folder: &str) -> String {
@@ -477,20 +728,7 @@ pub fn folder_label(folder: &str) -> String {
         "" | "Task Scheduler Library" => "Task Scheduler Library",
         other => other,
     };
-    if is_uk() {
-        match f {
-            "Task Scheduler Library" => "Бібліотека планувальника завдань".to_string(),
-            "Task Scheduler (Local)" => "Планувальник завдань (локальний)".to_string(),
-            "NFUA shell" => "Оболонка NFUA".to_string(),
-            "User timers" => "Таймери користувача".to_string(),
-            "System timers" => "Системні таймери".to_string(),
-            "Cron" => "Cron".to_string(),
-            "At log on" => "Під час входу".to_string(),
-            other => tr_dyn_or(other).into_owned(),
-        }
-    } else {
-        tr_dyn_or(f).into_owned()
-    }
+    tr_dyn_or(f).into_owned()
 }
 
 pub fn location_label(loc: &str) -> String {
@@ -505,18 +743,10 @@ pub fn location_label(loc: &str) -> String {
 }
 
 pub fn scope_label(scope: &str) -> &'static str {
-    if is_uk() {
-        match scope {
-            "user" => "користувач",
-            "system" => "система",
-            _ => "невідомо",
-        }
-    } else {
-        match scope {
-            "user" => "user",
-            "system" => "system",
-            _ => "other",
-        }
+    match scope {
+        "user" => tr("user"),
+        "system" => tr("system"),
+        _ => tr("other"),
     }
 }
 
@@ -529,11 +759,12 @@ pub fn format_summary_pill(kind: &str, count: usize) -> String {
         };
         format!("{count} {lbl}")
     } else {
-        match kind {
-            "active" => format!("{count} {}", tr("Active")),
-            "disabled" => format!("{count} {}", tr("Disabled")),
-            _ => format!("{count} {}", tr("Failed")),
-        }
+        let tpl = match kind {
+            "active" => tr("{0} Active"),
+            "disabled" => tr("{0} Disabled"),
+            _ => tr("{0} Failed"),
+        };
+        tpl.replace("{0}", &count.to_string())
     }
 }
 
@@ -544,7 +775,7 @@ pub fn format_tasks_count(vis: usize, total: usize) -> String {
         let noun = uk_plural(total as i64, "завдання", "завдання", "завдань");
         format!("{vs} з {ts} {noun}")
     } else {
-        format!("{vs} of {ts} tasks")
+        fmt_tpl(tr("{0} of {1} tasks"), &[&vs, &ts])
     }
 }
 
@@ -558,7 +789,7 @@ pub fn format_read_warnings(n: usize) -> String {
         );
         format!("{n} {noun}")
     } else {
-        format!("{n} read warning(s)")
+        tr("{0} read warning(s)").replace("{0}", &n.to_string())
     }
 }
 
@@ -582,8 +813,9 @@ pub fn format_overview_status(
             "За 24 год: {t} {runs_noun} ({o} успішно · {r} виконується · {s} зупинено · {f} {fail_noun})  ·  Оновлено {time_str}"
         )
     } else {
-        format!(
-            "Last 24h: {t} runs ({o} ok · {r} running · {s} stopped · {f} failed)  ·  Refreshed {time_str}"
+        fmt_tpl(
+            tr("Last 24h: {0} runs ({1} ok · {2} running · {3} stopped · {4} failed)  ·  Refreshed {5}"),
+            &[&t, &o, &r, &s, &f, time_str],
         )
     }
 }
@@ -598,7 +830,7 @@ pub fn format_relative_next(next_run: Option<f64>) -> Option<String> {
         return Some(crate::sched::format_datetime(Some(ts)));
     }
     if diff < 60.0 {
-        return Some(if is_uk() { "<1 хв".to_string() } else { "in <1m".to_string() });
+        return Some(tr("in <1m").to_string());
     }
     let total_mins = (diff / 60.0).floor() as i64;
     let days = total_mins / (60 * 24);
@@ -607,36 +839,26 @@ pub fn format_relative_next(next_run: Option<f64>) -> Option<String> {
     if days > 30 {
         return Some(crate::sched::format_date(ts));
     }
-    if is_uk() {
-        if days > 0 {
-            if hours > 0 {
-                Some(format!("за {days}д {hours}г"))
-            } else {
-                Some(format!("за {days}д"))
-            }
-        } else if hours > 0 {
-            if mins > 0 {
-                Some(format!("за {hours}г {mins}хв"))
-            } else {
-                Some(format!("за {hours}г"))
-            }
-        } else {
-            Some(format!("за {mins} хв"))
-        }
-    } else if days > 0 {
+    if days > 0 {
         if hours > 0 {
-            Some(format!("in {days}d {hours}h"))
+            Some(fmt_tpl(
+                tr("in {0}d {1}h"),
+                &[&days.to_string(), &hours.to_string()],
+            ))
         } else {
-            Some(format!("in {days}d"))
+            Some(tr("in {0}d").replace("{0}", &days.to_string()))
         }
     } else if hours > 0 {
         if mins > 0 {
-            Some(format!("in {hours}h {mins}m"))
+            Some(fmt_tpl(
+                tr("in {0}h {1}m"),
+                &[&hours.to_string(), &mins.to_string()],
+            ))
         } else {
-            Some(format!("in {hours}h"))
+            Some(tr("in {0}h").replace("{0}", &hours.to_string()))
         }
     } else {
-        Some(format!("in {mins}m"))
+        Some(tr("in {0}m").replace("{0}", &mins.to_string()))
     }
 }
 
@@ -646,7 +868,7 @@ pub fn format_events_count(n: usize) -> String {
         let noun = uk_plural(n as i64, "подія", "події", "подій");
         format!("{ns} {noun}")
     } else {
-        format!("{ns} events")
+        tr("{0} events").replace("{0}", &ns)
     }
 }
 
@@ -656,120 +878,74 @@ pub fn format_events_recorded(n: usize) -> String {
         let noun = uk_plural(n as i64, "записана подія", "записані події", "записаних подій");
         format!("{ns} {noun}")
     } else {
-        format!("{ns} events recorded")
+        tr("{0} events recorded").replace("{0}", &ns)
     }
 }
 
 pub fn history_level_tr(level: &str) -> Cow<'_, str> {
-    if !is_uk() {
-        return tr_dyn_or(level);
-    }
-    match level {
-        "Error" => Cow::Borrowed("Помилка"),
-        "Warning" => Cow::Borrowed("Попередження"),
-        "Information" => Cow::Borrowed("Інформація"),
-        other => tr_dyn_or(other),
-    }
+    tr_dyn_or(level)
 }
 
 pub fn history_category_tr(cat: &str) -> Cow<'_, str> {
-    if !is_uk() {
-        return tr_dyn_or(cat);
-    }
-    match cat {
-        "Trigger" => Cow::Borrowed("Тригер"),
-        "Task Started" => Cow::Borrowed("Завдання запущено"),
-        "Task completed" => Cow::Borrowed("Завдання завершено"),
-        "Task failed" => Cow::Borrowed("Помилка завдання"),
-        "Action start failed" => Cow::Borrowed("Не вдалося запустити дію"),
-        "Action completed" => Cow::Borrowed("Дію завершено"),
-        "Action completed with an error" => Cow::Borrowed("Дію завершено з помилкою"),
-        "Action failed to start" => Cow::Borrowed("Дія не запустилася"),
-        "Output" => Cow::Borrowed("Вивід"),
-        other => tr_dyn_or(other),
-    }
+    tr_dyn_or(cat)
 }
 
 pub fn history_op_tr(op: &str) -> Cow<'_, str> {
-    if !is_uk() {
-        return tr_dyn_or(op);
-    }
-    match op {
-        "Info" => Cow::Borrowed("Інфо"),
-        other => tr_dyn_or(other),
-    }
+    tr_dyn_or(op)
 }
 
 pub fn history_message_tr(msg: &str) -> String {
-    if !is_uk() {
+    if is_en() {
         return msg.to_string();
     }
     if let Some(rest) = msg.strip_prefix("The journal could not be read: ") {
-        return format!("Не вдалося прочитати журнал: {rest}");
+        return tr("The journal could not be read: {0}").replace("{0}", rest);
     }
     msg.to_string()
 }
 
 pub fn format_exit_short(code: i32) -> String {
-    if is_uk() {
-        format!("Код {code}")
-    } else {
-        format!("Exit {code}")
-    }
+    tr("Exit {0}").replace("{0}", &code.to_string())
 }
 
 pub fn translate_result(res: &str) -> String {
-    if !is_uk() || res.is_empty() {
+    if is_en() || res.is_empty() {
         return res.to_string();
     }
-    if res == model::HRESULT_OK {
-        return "Операцію успішно завершено. (0x0)".to_string();
-    }
-    if res == model::HRESULT_RUNNING {
-        return "Завдання зараз виконується. (0x41301)".to_string();
-    }
-    if res == model::HRESULT_NEVER {
-        return "Завдання ще не запускалося. (0x41303)".to_string();
-    }
-    if res == "No end recorded" {
-        return "Завершення не зафіксовано".to_string();
-    }
-    if res == "The task was terminated: it ran longer than allowed. (0x41306)" {
-        return "Завдання перервано: воно виконувалося довше дозволеного часу. (0x41306)".to_string();
-    }
-    if res == "The task was started too often. (0x800710E0)" {
-        return "Завдання запускалося надто часто. (0x800710E0)".to_string();
+    let exact = tr_dyn_or(res);
+    if exact.as_ref() != res {
+        return exact.into_owned();
     }
     if let Some(rest) = res.strip_prefix("The task was ended by a signal") {
         let trimmed = rest.trim_end_matches(". (0x41306)");
-        return format!("Завдання завершено сигналом{trimmed}. (0x41306)");
+        return tr("The task was ended by a signal{0}. (0x41306)").replace("{0}", trimmed);
     }
     if let Some(inner) = res
         .strip_prefix("The task's conditions were not met (")
         .and_then(|s| s.strip_suffix("). (0x8004131F)"))
     {
-        return format!("Умови запуску завдання не виконано ({inner}). (0x8004131F)");
+        return tr("The task's conditions were not met ({0}). (0x8004131F)").replace("{0}", inner);
     }
     if let Some(rest) = res.strip_prefix("Exit code ") {
-        return format!("Код виходу {rest}");
+        return tr("Exit code {0}").replace("{0}", rest);
     }
     if let Some(inner) = res
         .strip_prefix("Failed (")
         .and_then(|s| s.strip_suffix("). (0x1)"))
     {
-        return format!("Помилка ({inner}). (0x1)");
+        return tr("Failed ({0}). (0x1)").replace("{0}", inner);
     }
     res.to_string()
 }
 
 pub fn translate_sched_text(s: &str) -> String {
-    if !is_uk() || s.is_empty() {
+    if is_en() || s.is_empty() {
         return s.to_string();
     }
     if s == "Multiple triggers defined" {
-        return "Задано кілька тригерів".to_string();
+        return tr("Multiple triggers defined").to_string();
     }
-    // Split chained triggers if joined with " · " or " and "
+    // Split chained triggers if joined with " · "
     if s.contains(" · ") {
         return s
             .split(" · ")
@@ -783,19 +959,43 @@ pub fn translate_sched_text(s: &str) -> String {
     translate_sched_clause(s)
 }
 
-fn translate_span_words_uk(text: &str) -> String {
+fn translate_span_words(text: &str, accusative_uk: bool) -> String {
     let tokens: Vec<&str> = text.split_whitespace().collect();
     let mut out = Vec::new();
     let mut i = 0;
     while i < tokens.len() {
         if i + 1 < tokens.len() {
             if let Ok(n) = tokens[i].parse::<i64>() {
-                let unit = match tokens[i + 1] {
-                    "day" | "days" => Some(uk_plural(n, "день", "дні", "днів")),
-                    "hour" | "hours" => Some(uk_plural(n, "година", "години", "годин")),
-                    "minute" | "minutes" => Some(uk_plural(n, "хвилина", "хвилини", "хвилин")),
-                    "second" | "seconds" => Some(uk_plural(n, "секунда", "секунди", "секунд")),
-                    _ => None,
+                let unit = if is_uk() {
+                    if accusative_uk {
+                        match tokens[i + 1] {
+                            "day" | "days" => Some(uk_plural(n, "день", "дні", "днів")),
+                            "hour" | "hours" => Some(uk_plural(n, "годину", "години", "годин")),
+                            "minute" | "minutes" => Some(uk_plural(n, "хвилину", "хвилини", "хвилин")),
+                            "second" | "seconds" => Some(uk_plural(n, "секунду", "секунди", "секунд")),
+                            _ => None,
+                        }
+                    } else {
+                        match tokens[i + 1] {
+                            "day" | "days" => Some(uk_plural(n, "день", "дні", "днів")),
+                            "hour" | "hours" => Some(uk_plural(n, "година", "години", "годин")),
+                            "minute" | "minutes" => Some(uk_plural(n, "хвилина", "хвилини", "хвилин")),
+                            "second" | "seconds" => Some(uk_plural(n, "секунда", "секунди", "секунд")),
+                            _ => None,
+                        }
+                    }
+                } else {
+                    match tokens[i + 1] {
+                        "day" => Some(tr("day")),
+                        "days" => Some(tr("days")),
+                        "hour" => Some(tr("hour")),
+                        "hours" => Some(tr("hours")),
+                        "minute" => Some(tr("minute")),
+                        "minutes" => Some(tr("minutes")),
+                        "second" => Some(tr("second")),
+                        "seconds" => Some(tr("seconds")),
+                        _ => None,
+                    }
                 };
                 if let Some(u) = unit {
                     out.push(format!("{n} {u}"));
@@ -810,109 +1010,94 @@ fn translate_span_words_uk(text: &str) -> String {
     out.join(" ")
 }
 
-fn translate_span_words_acc_uk(text: &str) -> String {
-    let tokens: Vec<&str> = text.split_whitespace().collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < tokens.len() {
-        if i + 1 < tokens.len() {
-            if let Ok(n) = tokens[i].parse::<i64>() {
-                let unit = match tokens[i + 1] {
-                    "day" | "days" => Some(uk_plural(n, "день", "дні", "днів")),
-                    "hour" | "hours" => Some(uk_plural(n, "годину", "години", "годин")),
-                    "minute" | "minutes" => Some(uk_plural(n, "хвилину", "хвилини", "хвилин")),
-                    "second" | "seconds" => Some(uk_plural(n, "секунду", "секунди", "секунд")),
-                    _ => None,
-                };
-                if let Some(u) = unit {
-                    out.push(format!("{n} {u}"));
-                    i += 2;
-                    continue;
-                }
-            }
-        }
-        out.push(tokens[i].to_string());
-        i += 1;
+fn translate_days_str(days: &str) -> String {
+    if is_uk() {
+        return days
+            .split(", ")
+            .map(|d| match d.trim() {
+                "Monday" => "понеділок",
+                "Tuesday" => "вівторок",
+                "Wednesday" => "середу",
+                "Thursday" => "четвер",
+                "Friday" => "п’ятницю",
+                "Saturday" => "суботу",
+                "Sunday" => "неділю",
+                other => other,
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
     }
-    out.join(" ")
-}
-
-fn translate_days_str_uk(days: &str) -> String {
     days.split(", ")
-        .map(|d| match d.trim() {
-            "Monday" => "понеділок",
-            "Tuesday" => "вівторок",
-            "Wednesday" => "середу",
-            "Thursday" => "четвер",
-            "Friday" => "п’ятницю",
-            "Saturday" => "суботу",
-            "Sunday" => "неділю",
-            other => other,
-        })
+        .map(|d| tr_dyn_or(d.trim()).into_owned())
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-fn translate_months_str_gen_uk(months: &str) -> String {
+fn translate_months_str(months: &str) -> String {
     if months == "every month" {
-        return "кожного місяця".to_string();
+        return tr("every month").to_string();
+    }
+    if is_uk() {
+        return months
+            .split(", ")
+            .map(|m| match m.trim() {
+                "January" => "січня",
+                "February" => "лютого",
+                "March" => "березня",
+                "April" => "квітня",
+                "May" => "травня",
+                "June" => "червня",
+                "July" => "липня",
+                "August" => "серпня",
+                "September" => "вересня",
+                "October" => "жовтня",
+                "November" => "листопада",
+                "December" => "грудня",
+                other => other,
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
     }
     months
         .split(", ")
-        .map(|m| match m.trim() {
-            "January" => "січня",
-            "February" => "лютого",
-            "March" => "березня",
-            "April" => "квітня",
-            "May" => "травня",
-            "June" => "червня",
-            "July" => "липня",
-            "August" => "серпня",
-            "September" => "вересня",
-            "October" => "жовтня",
-            "November" => "листопада",
-            "December" => "грудня",
-            other => other,
-        })
+        .map(|m| tr_dyn_or(m.trim()).into_owned())
         .collect::<Vec<_>>()
         .join(", ")
 }
 
 fn translate_sched_clause(s: &str) -> String {
     if let Some(rest) = s.strip_prefix("After the task first runs: ") {
-        let capitalized_or_same = translate_sched_clause(rest);
-        return format!("Після першого запуску завдання: {capitalized_or_same}");
+        let inner = translate_sched_clause(rest);
+        return tr("After the task first runs: {0}").replace("{0}", &inner);
     }
     if s == "After triggered, repeat every " {
-        return "Після спрацювання повторювати безстроково.".to_string();
+        return tr("After triggered, repeat indefinitely.").to_string();
     }
     if let Some(inner) = s
         .strip_prefix("After triggered, repeat every ")
         .and_then(|r| r.strip_suffix(" indefinitely."))
     {
-        return format!(
-            "Після спрацювання повторювати кожні {} безстроково.",
-            translate_span_words_acc_uk(inner)
-        );
+        return tr("After triggered, repeat every {0} indefinitely.")
+            .replace("{0}", &translate_span_words(inner, true));
     }
     if let Some(inner) = s
         .strip_prefix("after triggered, repeat every ")
         .and_then(|r| r.strip_suffix(" indefinitely."))
     {
-        return format!(
-            "повторювати кожні {} безстроково.",
-            translate_span_words_acc_uk(inner)
-        );
+        return tr("after triggered, repeat every {0} indefinitely.")
+            .replace("{0}", &translate_span_words(inner, true));
     }
     if let Some(inner) = s
         .strip_prefix("After triggered, repeat every ")
         .and_then(|r| r.strip_suffix('.'))
     {
         if let Some((step, dur)) = inner.split_once(" for a duration of ") {
-            return format!(
-                "Після спрацювання повторювати кожні {} протягом {}.",
-                translate_span_words_acc_uk(step),
-                translate_span_words_acc_uk(dur)
+            return fmt_tpl(
+                tr("After triggered, repeat every {0} for a duration of {1}."),
+                &[
+                    &translate_span_words(step, true),
+                    &translate_span_words(dur, true),
+                ],
             );
         }
     }
@@ -920,111 +1105,116 @@ fn translate_sched_clause(s: &str) -> String {
         .strip_prefix("After each run, repeat ")
         .and_then(|r| r.strip_suffix(" after it ended, indefinitely."))
     {
-        return format!(
-            "Після кожного запуску повторювати через {} після завершення, безстроково.",
-            translate_span_words_acc_uk(inner)
-        );
+        return tr("After each run, repeat {0} after it ended, indefinitely.")
+            .replace("{0}", &translate_span_words(inner, true));
     }
     if let Some(inner) = s
         .strip_prefix("after each run, repeat ")
         .and_then(|r| r.strip_suffix(" after it ended, indefinitely."))
     {
-        return format!(
-            "повторювати через {} після завершення, безстроково.",
-            translate_span_words_acc_uk(inner)
-        );
+        return tr("after each run, repeat {0} after it ended, indefinitely.")
+            .replace("{0}", &translate_span_words(inner, true));
     }
     if s == "At system startup" {
-        return "Під час запуску системи".to_string();
+        return tr("At system startup").to_string();
     }
     if let Some(rest) = s.strip_prefix("At system startup (delay ") {
         if let Some(d) = rest.strip_suffix(')') {
-            return format!("Під час запуску системи (затримка {})", translate_span_words_uk(d));
+            return tr("At system startup (delay {0})")
+                .replace("{0}", &translate_span_words(d, false));
         }
     }
     if s == "At log on" {
-        return "Під час входу".to_string();
+        return tr("At log on").to_string();
     }
     if let Some(rest) = s.strip_prefix("At log on (delay ") {
         if let Some(d) = rest.strip_suffix(')') {
-            return format!("Під час входу (затримка {})", translate_span_words_uk(d));
+            return tr("At log on (delay {0})").replace("{0}", &translate_span_words(d, false));
         }
     }
     if let Some(rest) = s.strip_prefix("At log on of ") {
         if let Some((user, d)) = rest.split_once(" (delay ") {
             let d = d.trim_end_matches(')');
-            return format!("Під час входу користувача {user} (затримка {})", translate_span_words_uk(d));
+            return fmt_tpl(
+                tr("At log on of {0} (delay {1})"),
+                &[user, &translate_span_words(d, false)],
+            );
         }
-        return format!("Під час входу користувача {rest}");
+        return tr("At log on of {0}").replace("{0}", rest);
     }
     if s == "At task creation/modification" {
-        return "Під час створення або зміни завдання".to_string();
+        return tr("At task creation/modification").to_string();
     }
     if let Some(rest) = s.strip_prefix("At task creation/modification (delay ") {
         if let Some(d) = rest.strip_suffix(')') {
-            return format!(
-                "Під час створення або зміни завдання (затримка {})",
-                translate_span_words_uk(d)
-            );
+            return tr("At task creation/modification (delay {0})")
+                .replace("{0}", &translate_span_words(d, false));
         }
     }
     if let Some(raw) = s.strip_prefix("On a schedule: ") {
-        return format!("За розкладом: {raw}");
+        return tr("On a schedule: {0}").replace("{0}", raw);
     }
     if s == "Every minute" {
-        return "Щохвилини".to_string();
+        return tr("Every minute").to_string();
     }
     if s == "Every hour" {
-        return "Щогодини".to_string();
+        return tr("Every hour").to_string();
     }
     if let Some(rest) = s.strip_prefix("Every ") {
         if let Some(mins) = rest.strip_suffix(" minutes") {
-            return format!("Кожні {mins} хв");
+            return tr("Every {0} minutes").replace("{0}", mins);
         }
         if let Some(hrs) = rest.strip_suffix(" hours") {
-            return format!("Кожні {hrs} год");
+            return tr("Every {0} hours").replace("{0}", hrs);
         }
         if let Some((mv, tail)) = rest
             .strip_prefix("hour at ")
             .and_then(|r| r.split_once(" minutes past"))
         {
-            return format!("Щогодини на {mv}-й хвилині{tail}");
+            return fmt_tpl(tr("Every hour at {0} minutes past{1}"), &[mv, tail]);
         }
     }
     if let Some(rest) = s.strip_prefix("At ") {
         if let Some((clock, tail_part)) = rest.split_once(" every day") {
-            return format!("О {clock} щодня{tail_part}");
+            return fmt_tpl(tr("At {0} every day{1}"), &[clock, tail_part]);
         }
         if let Some((clock, right)) = rest.split_once(" every ") {
             if let Some((days, tail)) = right.split_once(" of every week") {
-                return format!("О {clock} щотижня ({}){tail}", translate_days_str_uk(days));
+                return fmt_tpl(
+                    tr("At {0} every {1} of every week{2}"),
+                    &[clock, &translate_days_str(days), tail],
+                );
             }
             if let Some((_days, months)) = right.split_once(" of ") {
                 let (m_str, tz) = split_tz_tail(months);
-                return format!(
-                    "О {clock} щодня {}{tz}",
-                    translate_months_str_gen_uk(m_str.strip_prefix("day ").unwrap_or(m_str))
+                return fmt_tpl(
+                    tr("At {0} every day of {1}{2}"),
+                    &[
+                        clock,
+                        &translate_months_str(m_str.strip_prefix("day ").unwrap_or(m_str)),
+                        tz,
+                    ],
                 );
             }
         }
         if let Some((clock, right)) = rest.split_once(" on the last day of ") {
             let (m_str, tz) = split_tz_tail(right);
-            return format!(
-                "О {clock} в останній день {}{tz}",
-                translate_months_str_gen_uk(m_str)
+            return fmt_tpl(
+                tr("At {0} on the last day of {1}{2}"),
+                &[clock, &translate_months_str(m_str), tz],
             );
         }
         if let Some((clock, right)) = rest.split_once(" on day ") {
             if let Some((days, months)) = right.split_once(" of ") {
                 let (m_str, tz) = split_tz_tail(months);
-                return format!(
-                    "О {clock} {days}-го числа ({}){tz}",
-                    translate_months_str_gen_uk(m_str)
+                return fmt_tpl(
+                    tr("At {0} on day {1} of {2}{3}"),
+                    &[clock, days, &translate_months_str(m_str), tz],
                 );
             }
         }
         if let Some((clock, date)) = rest.split_once(" on ") {
-            return format!("О {clock}, {date}");
+            return fmt_tpl(tr("At {0} on {1}"), &[clock, date]);
         }
     }
     s.to_string()
@@ -1040,158 +1230,93 @@ fn split_tz_tail(s: &str) -> (&str, &str) {
 }
 
 pub fn format_exported_files(names: &[String]) -> String {
-    if is_uk() {
-        format!("Експортовані файли завдання:\n{}", names.join("\n"))
-    } else {
-        format!("Exported task files:\n{}", names.join("\n"))
-    }
+    tr("Exported task files:\n{0}").replace("{0}", &names.join("\n"))
 }
 
 pub fn format_nothing_else_changed(err: &str) -> String {
     let e_tr = translate_error(err);
-    if is_uk() {
-        format!("{e_tr}\n\nБільше нічого не змінено.")
-    } else {
-        format!("{e_tr}\n\nNothing else was changed.")
-    }
+    tr("{0}\n\nNothing else was changed.").replace("{0}", &e_tr)
 }
 
 pub fn format_unit_not_found(name: &str) -> String {
-    if is_uk() {
-        format!("Файл юніта для «{name}» не знайдено.")
-    } else {
-        format!("The unit file of {name} was not found.")
-    }
+    tr("The unit file of {0} was not found.").replace("{0}", name)
 }
 
 pub fn format_unit_open_err(e: &std::io::Error) -> String {
-    if is_uk() {
-        format!("Не вдалося відкрити файл юніта: {e}")
-    } else {
-        format!("The unit file could not be opened: {e}")
-    }
+    tr("The unit file could not be opened: {0}").replace("{0}", &e.to_string())
 }
 
 pub fn format_autoruns_start_err(e: &std::io::Error) -> String {
-    if is_uk() {
-        format!("Не вдалося запустити Автозапуск NFUA: {e}")
-    } else {
-        format!("NFUA Startup could not be started: {e}")
-    }
+    tr("NFUA Startup could not be started: {0}").replace("{0}", &e.to_string())
 }
 
 pub fn format_about_footer(prefix: &str, log_path: &std::path::Path) -> String {
-    if is_uk() {
-        format!(
-            "Створені тут завдання є користувацькими таймерами з назвою {prefix}*; зміни записуються до {}.",
-            log_path.display()
-        )
-    } else {
-        format!(
-            "Tasks created here are user timers named {prefix}*; changes are logged to {}.",
-            log_path.display()
-        )
-    }
+    fmt_tpl(
+        tr("Tasks created here are user timers named {0}*; changes are logged to {1}."),
+        &[prefix, &log_path.display().to_string()],
+    )
 }
 
 pub fn readonly_props_reason(task: &Task) -> String {
-    if !is_uk() {
-        let mut r = "This task was not created in Task Scheduler: these pages are read-only. ".to_string();
-        if task.kind == "logon" {
-            r.push_str("Use NFUA Startup to change login programs.");
-        } else if task.has_op("change") && task.kind == "cron" {
-            r.push_str("Use Edit in the Inspector to modify this cron line.");
-        } else if task.has_op("change") {
-            r.push_str("Use Edit in the Inspector to override triggers or command via a drop-in.");
-        } else {
-            r.push_str("This cron file is read-only.");
-        }
-        if task.admin {
-            r.push_str(" System tasks require confirmation and polkit authentication.");
-        }
-        return r;
-    }
-
-    let mut r = "Це завдання створено не в Планувальнику завдань: ці вкладки доступні лише для читання. ".to_string();
+    let mut parts = vec![tr(
+        "This task was not created in Task Scheduler: these pages are read-only.",
+    )];
     if task.kind == "logon" {
-        r.push_str("Щоб змінювати програми входу, скористайтеся Автозапуском NFUA.");
+        parts.push(tr("Use NFUA Startup to change login programs."));
     } else if task.has_op("change") && task.kind == "cron" {
-        r.push_str("Натисніть «Змінити» в інспекторі, щоб відредагувати цей рядок cron.");
+        parts.push(tr("Use Edit in the Inspector to modify this cron line."));
     } else if task.has_op("change") {
-        r.push_str("Натисніть «Змінити» в інспекторі, щоб перевизначити тригери або команду через drop-in.");
+        parts.push(tr(
+            "Use Edit in the Inspector to override triggers or command via a drop-in.",
+        ));
     } else {
-        r.push_str("Цей файл cron доступний лише для читання.");
+        parts.push(tr("This cron file is read-only."));
     }
     if task.admin {
-        r.push_str(" Системні завдання вимагають підтвердження й автентифікації polkit.");
+        parts.push(tr(
+            "System tasks require confirmation and polkit authentication.",
+        ));
     }
-    r
+    parts.join(" ")
 }
 
 pub fn delete_question(t: &Task) -> String {
-    if !is_uk() {
-        if t.kind == "cron" {
-            let line = t.cron.as_ref().map(|c| c.line).unwrap_or(0);
-            return format!(
-                "Are you sure you want to delete this task?\n\nLine {line} of your crontab is removed; a copy of the crontab is kept first."
-            );
-        }
-        if t.owned {
-            return "Are you sure you want to delete this task?".to_string();
-        }
-        let ud = model::unit_dir();
-        if std::path::Path::new(&t.fragment).parent() == Some(ud.as_path()) {
-            return format!(
-                "Are you sure you want to delete this task?\n\n{} is moved to {} (its service file stays).",
-                t.unit,
-                model::app_data().join("deleted").display()
-            );
-        }
-        return format!(
-            "Are you sure you want to delete this task?\n\n{} comes from a package: it is masked (systemd refuses to start it) until you unmask it.",
-            t.unit
-        );
-    }
-
     if t.kind == "cron" {
         let line = t.cron.as_ref().map(|c| c.line).unwrap_or(0);
-        return format!(
-            "Ви справді хочете видалити це завдання?\n\nРядок {line} вашого crontab буде видалено; перед цим буде збережено копію crontab."
-        );
+        return tr(
+            "Are you sure you want to delete this task?\n\nLine {0} of your crontab is removed; a copy of the crontab is kept first.",
+        )
+        .replace("{0}", &line.to_string());
     }
     if t.owned {
-        return "Ви справді хочете видалити це завдання?".to_string();
+        return tr("Are you sure you want to delete this task?").to_string();
     }
     let ud = model::unit_dir();
     if std::path::Path::new(&t.fragment).parent() == Some(ud.as_path()) {
-        return format!(
-            "Ви справді хочете видалити це завдання?\n\n{} буде переміщено до {} (його файл служби залишиться).",
-            t.unit,
-            model::app_data().join("deleted").display()
+        return fmt_tpl(
+            tr("Are you sure you want to delete this task?\n\n{0} is moved to {1} (its service file stays)."),
+            &[&t.unit, &model::app_data().join("deleted").display().to_string()],
         );
     }
-    format!(
-        "Ви справді хочете видалити це завдання?\n\n{} походить із пакета: юніт буде замасковано (systemd відмовлятиметься його запускати), доки ви його не розмаскуєте.",
-        t.unit
-    )
+    tr("Are you sure you want to delete this task?\n\n{0} comes from a package: it is masked (systemd refuses to start it) until you unmask it.")
+        .replace("{0}", &t.unit)
 }
 
 pub fn warning_tr(task: &Task, op: &str, tools: &Tools) -> Option<DangerWarning> {
     let orig = model::warning(task, op, tools)?;
-    if !is_uk() {
+    if is_en() {
         return Some(orig);
     }
-    let verb = match op {
-        "run" => "Запустити",
-        "end" => "Зупинити",
-        "enable" => "Увімкнути",
-        "disable" => "Вимкнути",
-        "delete" => "Видалити",
-        "change" => "Змінити",
-        "revert" => "Повернути початковий розклад файлу юніта для",
+    let q = match op {
+        "run" => tr("Run {0}?").replace("{0}", &task.name),
+        "end" => tr("Stop {0}?").replace("{0}", &task.name),
+        "enable" => tr("Enable {0}?").replace("{0}", &task.name),
+        "disable" => tr("Disable {0}?").replace("{0}", &task.name),
+        "delete" => tr("Delete {0}?").replace("{0}", &task.name),
+        "change" => tr("Edit {0}?").replace("{0}", &task.name),
+        "revert" => tr("Revert {0} to the unit file's default schedule?").replace("{0}", &task.name),
         _ => return Some(orig),
     };
-    let q = format!("{verb} «{}»?", task.name);
     if task.kind == "cron" && task.admin {
         let etc = task.cron.as_ref().map(|c| c.etc.as_str()).unwrap_or("");
         let user = task
@@ -1200,47 +1325,50 @@ pub fn warning_tr(task: &Task, op: &str, tools: &Tools) -> Option<DangerWarning>
             .and_then(|c| c.user.as_deref())
             .unwrap_or("root");
         let pkg = model::package_of(tools, etc);
-        let mut text = format!("{q}\n\nЦе рядок системного файлу {etc}: cron запускає його від імені {user}.");
+        let mut text = fmt_tpl(
+            tr("{0}\n\nThis is a line in system file {1}: cron runs it as {2}."),
+            &[&q, etc, user],
+        );
         if !pkg.is_empty() {
-            text.push_str(&format!(
-                " Файл належить пакету {pkg}: під час наступного оновлення dpkg запитає, чи зберегти змінений файл, чи взяти версію з пакета."
-            ));
+            text.push(' ');
+            text.push_str(
+                &tr("The file belongs to package {0}: on the next update dpkg will ask whether to keep the modified file or take the package version.")
+                    .replace("{0}", &pkg),
+            );
         }
-        text.push_str(&format!(
-            "\n\nВесь файл спершу копіюється в {}. systemd попросить ваш пароль (polkit).",
-            model::app_data().join("backups").display()
-        ));
+        text.push_str("\n\n");
+        text.push_str(
+            &tr("The entire file is copied to {0} first. systemd will ask for your password (polkit).")
+                .replace("{0}", &model::app_data().join("backups").display().to_string()),
+        );
         return Some(DangerWarning {
-            head: "Попередження: це змінює системний файл.".to_string(),
+            head: tr("Warning: this changes a system file.").to_string(),
             text,
         });
     }
     if task.kind == "timer" && task.admin {
         let what = match op {
-            "run" => "запускає завдання зараз так, як його виконує система (зазвичай від root).".to_string(),
-            "end" => "зупиняє запущене завдання.".to_string(),
-            "enable" => "знову дозволяє запуск завдання за розкладом.".to_string(),
-            "disable" => "зупиняє запуск за розкладом (до повторного увімкнення).".to_string(),
+            "run" => tr("starts the task now as the system runs it (usually as root).").to_string(),
+            "end" => tr("stops the running task.").to_string(),
+            "enable" => tr("allows the task to run on its schedule again.").to_string(),
+            "disable" => tr("stops it from running on schedule (until re-enabled).").to_string(),
             "delete" => {
                 let real = model::etc_path(&task.fragment);
                 if real.starts_with("/etc/systemd/system/") {
-                    format!(
-                        "видаляє {real} (копія зберігається в {}; відновлення потребує прав root).",
-                        model::app_data().join("deleted").display()
+                    fmt_tpl(
+                        tr("deletes {0} (a copy is kept in {1}; restoring requires root)."),
+                        &[&real, &model::app_data().join("deleted").display().to_string()],
                     )
                 } else {
-                    format!(
-                        "маскує таймер: файл пакета залишається, а systemd відмовляється його запускати до розмаскування (скасувати: Увімкнути після `systemctl unmask {}`).",
-                        task.unit
-                    )
+                    tr("masks the timer: the package file stays, and systemd refuses to start it until unmasked (undo: Enable after `systemctl unmask {0}`).")
+                        .replace("{0}", &task.unit)
                 }
             }
-            "change" => format!(
-                "записує drop-in у /etc/systemd/system/{}.d/{}: початковий файл юніта не змінюється, видалення drop-in поверне все назад.",
-                task.unit,
-                model::DROPIN
+            "change" => fmt_tpl(
+                tr("writes a drop-in in /etc/systemd/system/{0}.d/{1}: the original unit file is untouched, removing the drop-in reverts everything."),
+                &[&task.unit, model::DROPIN],
             ),
-            "revert" => "видаляє drop-in конфігурації, створені цією програмою.".to_string(),
+            "revert" => tr("removes the drop-in configuration created by this app.").to_string(),
             _ => String::new(),
         };
         let pkg = if task.fragment.starts_with("/usr/") || task.fragment.starts_with("/lib/") {
@@ -1248,16 +1376,19 @@ pub fn warning_tr(task: &Task, op: &str, tools: &Tools) -> Option<DangerWarning>
         } else {
             String::new()
         };
-        let of_pkg = if pkg.is_empty() {
-            String::new()
+        let text = if pkg.is_empty() {
+            fmt_tpl(
+                tr("{0}\n\nThis is a system task: this action {1} systemd will ask for your password (polkit)."),
+                &[&q, &what],
+            )
         } else {
-            format!(" з пакета {pkg}")
+            fmt_tpl(
+                tr("{0}\n\nThis is a system task from package {1}: this action {2} systemd will ask for your password (polkit)."),
+                &[&q, &pkg, &what],
+            )
         };
-        let text = format!(
-            "{q}\n\nЦе системне завдання{of_pkg}: ця дія {what} systemd попросить ваш пароль (polkit)."
-        );
         return Some(DangerWarning {
-            head: "Попередження: це змінює системне завдання.".to_string(),
+            head: tr("Warning: this changes a system task.").to_string(),
             text,
         });
     }
@@ -1268,9 +1399,10 @@ pub fn warning_tr(task: &Task, op: &str, tools: &Tools) -> Option<DangerWarning>
             .map(crate::units::action_text)
             .unwrap_or_else(|| task.unit.clone());
         return Some(DangerWarning {
-            head: "Попередження: це завдання належить оболонці NFUA.".to_string(),
-            text: format!(
-                "{q}\n\nВоно запускає одну з власних програм оболонки ({prog}); без нього оболонка може працювати неналежно."
+            head: tr("Warning: this task belongs to the NFUA shell.").to_string(),
+            text: fmt_tpl(
+                tr("{0}\n\nIt runs one of the shell's own programs ({1}); without it the shell may not work properly."),
+                &[&q, &prog],
             ),
         });
     }
@@ -1278,118 +1410,87 @@ pub fn warning_tr(task: &Task, op: &str, tools: &Tools) -> Option<DangerWarning>
 }
 
 pub fn format_props_title(name: &str) -> String {
-    if is_uk() {
-        format!("{name} — Властивості")
-    } else {
-        format!("{name} — Properties")
-    }
+    tr("{0} — Properties").replace("{0}", name)
 }
 
 pub fn format_edit_title(name: &str) -> String {
-    if is_uk() {
-        format!("Редагування: {name}")
-    } else {
-        format!("Edit {name}")
-    }
+    tr("Edit {0}").replace("{0}", name)
 }
 
 pub fn format_user_account(user: &str) -> String {
-    if is_uk() {
-        format!("Користувач: {user} (виконується після входу в систему)")
-    } else {
-        format!("User account: {user} (runs when logged on)")
-    }
+    tr("User account: {0} (runs when logged on)").replace("{0}", user)
 }
 
 pub fn format_schedule_preview(text: &str) -> String {
-    if is_uk() {
-        format!("Розклад: {text}")
-    } else {
-        format!("Schedule: {text}")
-    }
+    tr("Schedule: {0}").replace("{0}", text)
 }
 
 pub fn format_cwd_tag(start_in: &str) -> String {
-    if is_uk() {
-        format!("  [тека: {start_in}]")
-    } else {
-        format!("  [cwd: {start_in}]")
-    }
+    format!("  {}", tr("[cwd: {0}]").replace("{0}", start_in))
 }
 
 pub fn format_timer_dropin_note(where_path: &str, orig_unit: &str, is_system: bool) -> String {
-    if is_uk() {
-        let mut note = format!(
-            "Записує drop-in до {where_path} (початковий юніт {orig_unit} залишається без змін)."
-        );
-        if is_system {
-            note.push_str(" Системні таймери вимагають автентифікації polkit.");
-        }
-        note
-    } else {
-        let mut note = format!(
-            "Writes a drop-in to {where_path} (original unit {orig_unit} is untouched)."
-        );
-        if is_system {
-            note.push_str(" System timers require polkit authentication.");
-        }
-        note
+    let mut note = fmt_tpl(
+        tr("Writes a drop-in to {0} (original unit {1} is untouched)."),
+        &[where_path, orig_unit],
+    );
+    if is_system {
+        note.push(' ');
+        note.push_str(tr("System timers require polkit authentication."));
     }
+    note
 }
 
 pub fn format_cron_edit_note(line: usize, system: bool, etc: &str) -> String {
-    if is_uk() {
-        let where_str = if system { etc } else { "вашого crontab" };
-        let mut note = format!("Оновлює рядок {line} з {where_str} (перед цим створюється копія).");
-        if system {
-            note.push_str(" Редагування системного cron вимагає автентифікації polkit.");
-        }
-        note
-    } else {
-        let where_str = if system { etc } else { "your crontab" };
-        let mut note = format!("Updates line {line} of {where_str} (backed up first).");
-        if system {
-            note.push_str(" System cron edits require polkit authentication.");
-        }
-        note
+    let where_str = if system { etc } else { tr("your crontab") };
+    let mut note = fmt_tpl(
+        tr("Updates line {0} of {1} (backed up first)."),
+        &[&line.to_string(), where_str],
+    );
+    if system {
+        note.push(' ');
+        note.push_str(tr("System cron edits require polkit authentication."));
     }
+    note
 }
 
 pub fn translate_error(err: &str) -> String {
-    if !is_uk() {
+    if is_en() {
         return err.to_string();
     }
-    if let Some(uk) = uk_fallback(err) {
-        return uk.to_string();
+    let exact = tr_dyn_or(err);
+    if exact.as_ref() != err {
+        return exact.into_owned();
     }
     if err == "the action needs a program" {
-        return "Для дії потрібно вказати програму.".to_string();
+        return tr("The action needs a program.").to_string();
     }
     if let Some(rest) = err.strip_prefix("the arguments cannot be read: ") {
-        return format!("Не вдалося розібрати аргументи: {rest}");
+        return tr("The arguments cannot be read: {0}").replace("{0}", rest);
     }
     if let Some(rest) = err.strip_prefix("Unknown trigger ") {
-        return format!("Невідомий тригер {rest}");
+        return tr("Unknown trigger {0}").replace("{0}", rest);
     }
     if let Some(rest) = err.strip_prefix("Not a schedule line: ") {
-        return format!("Некоректний рядок розкладу: {rest}");
+        return tr("Not a schedule line: {0}").replace("{0}", rest);
     }
     if let Some(rest) = err.strip_prefix("Not a time span: ") {
-        return format!("Некоректний інтервал часу: {rest}");
+        return tr("Not a time span: {0}").replace("{0}", rest);
     }
     if let Some(rest) = err.strip_prefix("Unknown schedule ") {
-        return format!("Невідомий розклад {rest}");
+        return tr("Unknown schedule {0}").replace("{0}", rest);
     }
     if let Some(rest) = err.strip_prefix("Not a cron schedule: ") {
-        return format!("Некоректний розклад cron: {rest}");
+        return tr("Not a cron schedule: {0}").replace("{0}", rest);
     }
     if let Some(rest) = err.strip_prefix("Not a user name: ") {
-        return format!("Некоректне ім’я користувача: {rest}");
+        return tr("Not a user name: {0}").replace("{0}", rest);
     }
-    if err.starts_with("This service runs ") && err.contains(" commands:") {
-        return err
-            .replace("This service runs ", "Ця служба запускає ")
-            .replace(" commands: change them in its unit file.", " команд: змініть їх у її файлі юніта.");
+    if let Some(rest) = err.strip_prefix("This service runs ") {
+        if let Some(count) = rest.strip_suffix(" commands: change them in its unit file.") {
+            return tr("This service runs {0} commands: change them in its unit file.")
+                .replace("{0}", count);
+        }
     }
     err.to_string()
 }

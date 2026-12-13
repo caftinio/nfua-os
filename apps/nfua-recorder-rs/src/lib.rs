@@ -15,6 +15,7 @@ use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -26,6 +27,7 @@ use nfua_common_rs::config;
 use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconPixmap;
 use nfua_common_rs::inotify::FileWatcher;
+use nfua_common_rs::lockwatch;
 use nfua_common_rs::modern_ui::{
     fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
 };
@@ -79,16 +81,60 @@ extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
 }
 
+/// Minimum free disk space required before and during recording (1 GiB).
+pub const MIN_FREE_DISK_BYTES: u64 = 1024 * 1024 * 1024;
+
 fn install_signals() {
     unsafe {
-        libc::signal(
-            libc::SIGTERM,
-            on_signal as *const () as usize as libc::sighandler_t,
-        );
-        libc::signal(
-            libc::SIGINT,
-            on_signal as *const () as usize as libc::sighandler_t,
-        );
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_signal as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+    }
+}
+
+fn free_disk_bytes(dir: &Path) -> Option<u64> {
+    let mut probe = dir;
+    while !probe.exists() {
+        probe = probe.parent()?;
+    }
+    let c_path = CString::new(probe.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut st) };
+    if rc != 0 {
+        return None;
+    }
+    let frag = if st.f_frsize > 0 { st.f_frsize } else { st.f_bsize };
+    Some((st.f_bavail as u64).saturating_mul(frag as u64))
+}
+
+fn check_free_space_bytes(dir: &Path, min_bytes: u64) -> Result<(), String> {
+    let Some(free) = free_disk_bytes(dir) else {
+        return Ok(());
+    };
+    if free < min_bytes {
+        let free_mb = free / (1024 * 1024);
+        let need_gb = min_bytes.div_ceil(MIN_FREE_DISK_BYTES);
+        return Err(format!(
+            "Not enough free disk space ({free_mb} MiB available; at least {need_gb} GiB required)"
+        ));
+    }
+    Ok(())
+}
+
+fn attach_pdeathsig(cmd: &mut Command) {
+    let parent_pid = std::process::id() as libc::pid_t;
+    // SAFETY: prctl(PR_SET_PDEATHSIG, SIGTERM) and getppid() are async-signal-safe in the forked child.
+    unsafe {
+        cmd.pre_exec(move || {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            if libc::getppid() != parent_pid {
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
     }
 }
 
@@ -528,35 +574,35 @@ fn spawn_capture_child() -> Result<Child, String> {
         }
     }
     if let Some(parec) = find_command("parec") {
-        return Command::new(parec)
-            .args([
-                "--format=s16le",
-                &format!("--rate={SAMPLE_RATE}"),
-                "--channels=1",
-                "--raw",
-                "--latency-msec=20",
-                &format!("--client-name={APP_NAME}"),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("parec failed: {e}"));
+        let mut cmd = Command::new(parec);
+        cmd.args([
+            "--format=s16le",
+            &format!("--rate={SAMPLE_RATE}"),
+            "--channels=1",
+            "--raw",
+            "--latency-msec=20",
+            &format!("--client-name={APP_NAME}"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        attach_pdeathsig(&mut cmd);
+        return cmd.spawn().map_err(|e| format!("parec failed: {e}"));
     }
     if let Some(pw) = find_command("pw-record") {
-        return Command::new(pw)
-            .args([
-                "--format=s16",
-                &format!("--rate={SAMPLE_RATE}"),
-                "--channels=1",
-                "--raw",
-                "-",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("pw-record failed: {e}"));
+        let mut cmd = Command::new(pw);
+        cmd.args([
+            "--format=s16",
+            &format!("--rate={SAMPLE_RATE}"),
+            "--channels=1",
+            "--raw",
+            "-",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        attach_pdeathsig(&mut cmd);
+        return cmd.spawn().map_err(|e| format!("pw-record failed: {e}"));
     }
     Err(i18n::tr("No audio recorder found (install parec or pw-record)").to_string())
 }
@@ -671,6 +717,7 @@ fn pick_folder_blocking(current_dir: &Path) -> Option<PathBuf> {
 enum BgEvent {
     RecordingFinished(Result<PathBuf, String>),
     FolderPicked(Option<PathBuf>),
+    StatusNotice(String),
 }
 
 struct ActiveCapture {
@@ -689,8 +736,12 @@ impl ActiveCapture {
         tx: mpsc::Sender<BgEvent>,
         wake: Arc<WakePipe>,
     ) -> Result<Self, String> {
+        if !paths::in_test() && lockwatch::is_session_locked() {
+            return Err("Cannot start recording while the screen is locked".to_string());
+        }
         ensure_private_dir(&save_dir).map_err(|e| save_folder_error(&e))?;
         validate_save_dir(&save_dir)?;
+        check_free_space_bytes(&save_dir, MIN_FREE_DISK_BYTES)?;
         // Name the file after the moment recording STARTED (not when it was stopped)
         let stem = local_recording_stem();
         let child = spawn_capture_child()?;
@@ -699,12 +750,27 @@ impl ActiveCapture {
 
     fn start_with_child(
         save_dir: PathBuf,
-        mut child: Child,
+        child: Child,
         stem: String,
         tx: mpsc::Sender<BgEvent>,
         wake: Arc<WakePipe>,
     ) -> Result<Self, String> {
+        Self::start_with_child_and_min_free(save_dir, child, stem, tx, wake, MIN_FREE_DISK_BYTES)
+    }
+
+    fn start_with_child_and_min_free(
+        save_dir: PathBuf,
+        mut child: Child,
+        stem: String,
+        tx: mpsc::Sender<BgEvent>,
+        wake: Arc<WakePipe>,
+        min_free_bytes: u64,
+    ) -> Result<Self, String> {
         if let Err(e) = validate_save_dir(&save_dir) {
+            terminate_and_reap_child(&mut child);
+            return Err(e);
+        }
+        if let Err(e) = check_free_space_bytes(&save_dir, min_free_bytes) {
             terminate_and_reap_child(&mut child);
             return Err(e);
         }
@@ -757,11 +823,31 @@ impl ActiveCapture {
                 let mut aligned_scratch = Vec::with_capacity(CHUNK_BYTES + 2);
                 let mut total_pcm: u64 = 0;
                 let mut write_err: Option<String> = None;
+                let mut notice: Option<String> = None;
                 let mut last_wake = Instant::now();
+                let mut last_disk_check = Instant::now();
+                let mut last_lock_check = Instant::now();
 
                 loop {
                     if stop_t.load(Ordering::Acquire) {
                         break;
+                    }
+                    if last_lock_check.elapsed() >= Duration::from_millis(500) {
+                        last_lock_check = Instant::now();
+                        if !paths::in_test() && lockwatch::is_session_locked() {
+                            notice = Some("Recording stopped (screen locked)".to_string());
+                            break;
+                        }
+                    }
+                    if last_disk_check.elapsed() >= Duration::from_secs(2) {
+                        last_disk_check = Instant::now();
+                        if let Err(low_err) = check_free_space_bytes(&save_dir, min_free_bytes) {
+                            notice = Some(format!("Stopped: {low_err}"));
+                            if total_pcm == 0 {
+                                write_err = Some(low_err);
+                            }
+                            break;
+                        }
                     }
                     match stdout.read(&mut buf) {
                         Ok(0) => break,
@@ -852,6 +938,9 @@ impl ActiveCapture {
 
                 if finish_res.is_err() {
                     let _ = fs::remove_file(&tmp_path);
+                }
+                if let Some(msg) = notice {
+                    let _ = tx.send(BgEvent::StatusNotice(msg));
                 }
                 let _ = tx.send(BgEvent::RecordingFinished(finish_res));
                 wake.wake();
@@ -2173,6 +2262,11 @@ fn run_gui(theme_override: Option<bool>, cfg_file: &Path) -> i32 {
                     }
                     need_redraw = true;
                 }
+                BgEvent::StatusNotice(msg) => {
+                    st.status_kind = StatusKind::Error;
+                    st.status_text = msg;
+                    need_redraw = true;
+                }
                 BgEvent::FolderPicked(opt_dir) => {
                     st.picking_folder = false;
                     if let Some(dir) = opt_dir {
@@ -2337,6 +2431,11 @@ fn run_gui(theme_override: Option<bool>, cfg_file: &Path) -> i32 {
         last_frame_t = now;
 
         if let Some(ref cap) = capture {
+            if !paths::in_test() && lockwatch::is_session_locked() {
+                st.status_kind = StatusKind::Saving;
+                st.status_text = "Stopping (screen locked)…".to_string();
+                cap.request_stop();
+            }
             let pcm_elapsed = cap.elapsed_seconds();
             let wall_elapsed = rec_start_t.elapsed().as_secs_f64();
             // Use audio sample clock once samples arrive, wall clock during initial startup
@@ -2393,6 +2492,10 @@ fn run_gui(theme_override: Option<bool>, cfg_file: &Path) -> i32 {
             }
         }
 
+        if !running || STOP.load(Ordering::SeqCst) {
+            break;
+        }
+
         // 5. Present updated frame (or dirty Expose rects)
         if need_redraw {
             render_ui(&mut surf, &mut text_engine, &mut st, &pal, scale);
@@ -2403,6 +2506,10 @@ fn run_gui(theme_override: Option<bool>, cfg_file: &Path) -> i32 {
                 let _ = surf.present_rect(&conn, zwin.window, zwin.gc, zwin.depth, rx, ry, rw, rh);
             }
             let _ = conn.flush();
+        }
+
+        if !running || STOP.load(Ordering::SeqCst) {
+            break;
         }
 
         // 6. Sleep on X11 FD + wake pipe + inotify (no timeout at all when idle with inotify,
@@ -3041,7 +3148,7 @@ mod tests {
         match rx.recv_timeout(Duration::from_secs(2)).expect("finish event") {
             BgEvent::RecordingFinished(Err(e)) => assert_eq!(e, NO_AUDIO_MSG),
             BgEvent::RecordingFinished(Ok(p)) => panic!("silent child saved {}", p.display()),
-            BgEvent::FolderPicked(_) => panic!("wrong event"),
+            BgEvent::FolderPicked(_) | BgEvent::StatusNotice(_) => panic!("wrong event"),
         }
         let leftovers = fs::read_dir(&dir).expect("list dir").count();
         assert_eq!(leftovers, 0, "failed capture leaves no temp file");
@@ -3100,7 +3207,7 @@ mod tests {
         assert_eq!(i18n::tr("Voice Recorder"), "Диктофон");
         assert_eq!(i18n::tr("Play"), "Відтворити");
         assert_eq!(i18n::tr("Open"), "Відкрити");
-        assert_eq!(i18n::tr("Change folder…"), "Змінити папку…");
+        assert_eq!(i18n::tr("Change folder…"), "Змінити теку…");
         assert_eq!(i18n::tr("Saving…"), "Збереження…");
         assert_eq!(i18n::tr("Saved"), "Збережено");
         assert_eq!(i18n::tr(NO_AUDIO_MSG), "Немає звуку — перевірте мікрофон і звуковий сервер");
@@ -3154,6 +3261,36 @@ mod tests {
         let args: Vec<_> = cmd.get_args().map(|s| s.to_string_lossy().into_owned()).collect();
         assert_eq!(args, vec!["--", "-evil-flag.wav"]);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_disk_space_guard_refuses_low_space_before_recording() {
+        let dir = unique_test_dir("diskguard");
+        ensure_private_dir(&dir).unwrap();
+        assert!(check_free_space_bytes(&dir, u64::MAX).is_err());
+        assert!(check_free_space_bytes(&dir, 1).is_ok());
+
+        let (tx, _rx) = mpsc::channel();
+        let wake = Arc::new(WakePipe::new().unwrap());
+        let child = Command::new("/bin/sh")
+            .args(["-c", "sleep 2"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let err = ActiveCapture::start_with_child_and_min_free(
+            dir.clone(),
+            child,
+            "lowspace".into(),
+            tx,
+            wake,
+            u64::MAX,
+        )
+        .err()
+        .expect("must reject recording when free space < threshold");
+        assert!(err.contains("free disk space"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

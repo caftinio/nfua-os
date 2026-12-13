@@ -346,6 +346,27 @@ plans only) writes a fixed preset for desktop / laptop on AC or a laptop on batt
 `nfua-helperd --cpu-boot-apply` (no file = the balanced preset), so processors without an NVIDIA card
 keep their policy too. `GetInfo` `clocks` also gains `form_factor`.
 
+## New services (no old helper)
+
+### Memory1
+
+`io.github.nfuaos.Memory1` (`--service memory`), for Task Manager's "Free RAM". Its bus, activation and
+polkit files are in `data/memory/`.
+
+| Method | Signature | Access |
+|---|---|---|
+| `GetInfo` | `-> s` | open: `version`, `available_kb`, `cooldown_secs` |
+| `ReclaimMemory` | `-> s` | `memory.reclaim` (automation gate, prompt, audit log) |
+
+`ReclaimMemory` reads `MemAvailable`, calls `sync()`, writes `3` to `/proc/sys/vm/drop_caches` and `1`
+to `/proc/sys/vm/compact_memory` (a kernel without it is noted once and skipped), reads `MemAvailable`
+again and answers `{"before_kb", "after_kb", "freed_kb", "compacted", "compact_skipped"}` (`freed_kb`
+never below 0). While a game runs (`/run/nfua-sched-pub/state` has `mode=esports`, a non-empty
+`game_pids=`, or `games=` above 0), compaction is left out, `compact_skipped` is `true` and a `status`
+text says why. One request runs at a time: another one, while the first is open (prompt included), gets
+`Busy` at once. A request within 10 s after the last one finished is refused with `Busy` too. Both
+refusals come before the prompt. No signals.
+
 ## Not part of this binary
 
 These modes of the old helpers have no bus interface. The old package's helper (or a later wave) must stay

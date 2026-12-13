@@ -638,7 +638,7 @@ pub fn format_listing_text() -> String {
 }
 
 /// Environment for a hosted child snap-in: preserves ALL automation/agent safety gate
-/// variables (`CLAUDE*`, `ANTIGRAVITY_*`, `NFUA_AUTOMATION*`), strips activation/systemd noise,
+/// variables (agent-session env, `NFUA_AUTOMATION*`), strips activation/systemd noise,
 /// and marks `NFUA_COMPMGMT_HOSTED=1`.
 pub fn hosted_env() -> HashMap<String, String> {
     let mut env_map: HashMap<String, String> = env::vars().collect();

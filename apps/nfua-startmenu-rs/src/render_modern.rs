@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use nfua_common_rs::config;
+use nfua_common_rs::glass::{self, PopupGlassCache};
 use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::modern_ui::{mix_rgb, ModernPaletteId, ModernTokens};
 use nfua_common_rs::scrollbar::VScrollbar;
@@ -15,7 +16,7 @@ use nfua_common_rs::theme::{self, ThemeMode, UiStyle};
 use serde_json::{Map, Value};
 
 use crate::catalog::{
-    ordered_all_categories, ordered_folder_apps, DesktopApp, IconCache, NfuaOsLink, RecentFile, recent_file_icon,
+    ordered_all_categories, ordered_folder_apps, DesktopApp, IconCache, NfuaOsLink, RecentFile,
     Rgb, SearchHit, NFUA_OS_LINKS,
 };
 use crate::gfx::{
@@ -344,6 +345,7 @@ pub fn paint_modern(
     );
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn paint_modern_with_tokens(
     surface: &mut ShmSurface,
@@ -379,6 +381,81 @@ pub fn paint_modern_with_tokens(
     hit_boxes: &mut Vec<HitBox>,
     search_metrics: &mut SearchTextMetrics,
     out_scrollbar: &mut Option<VScrollbar>,
+) {
+    paint_modern_with_glass(
+        surface,
+        engine,
+        icons,
+        cfg,
+        theme_mode,
+        ui_style,
+        accent,
+        tokens,
+        scale,
+        page,
+        search_query,
+        search_cursor,
+        search_sel,
+        search_hits,
+        tiles,
+        recent_files,
+        recent_apps,
+        all_apps,
+        expanded_category,
+        open_folder_id,
+        renaming_folder,
+        folder_rename_buf,
+        scroll_offset,
+        selected_idx,
+        hover_idx,
+        pressed_idx,
+        power_flyout_open,
+        active_tooltip,
+        drag_vis,
+        dragging_scrollbar,
+        hit_boxes,
+        search_metrics,
+        out_scrollbar,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_modern_with_glass(
+    surface: &mut ShmSurface,
+    engine: &mut Option<TextEngine>,
+    icons: &mut IconCache,
+    cfg: &MenuSettings,
+    theme_mode: ThemeMode,
+    ui_style: UiStyle,
+    accent: Rgb,
+    tokens: Option<&ModernTokens>,
+    scale: f32,
+    page: PageMode,
+    search_query: &str,
+    search_cursor: usize,
+    search_sel: Option<(usize, usize)>,
+    search_hits: &[SearchHit],
+    tiles: &[ModernTileEntry],
+    recent_files: &[RecentFile],
+    recent_apps: &[DesktopApp],
+    all_apps: &[DesktopApp],
+    expanded_category: Option<&str>,
+    open_folder_id: Option<&str>,
+    renaming_folder: bool,
+    folder_rename_buf: &str,
+    scroll_offset: usize,
+    selected_idx: Option<usize>,
+    hover_idx: Option<usize>,
+    pressed_idx: Option<usize>,
+    power_flyout_open: bool,
+    active_tooltip: Option<(usize, &str)>,
+    drag_vis: &ModernDragVisual,
+    dragging_scrollbar: bool,
+    hit_boxes: &mut Vec<HitBox>,
+    search_metrics: &mut SearchTextMetrics,
+    out_scrollbar: &mut Option<VScrollbar>,
+    glass_bg: Option<&PopupGlassCache>,
 ) {
     let is_c6 = ui_style.is_modern();
     let owned_tok;
@@ -424,8 +501,11 @@ pub fn paint_modern_with_tokens(
     let apps_by_id: HashMap<&str, &DesktopApp> =
         all_apps.iter().map(|a| (a.id.as_str(), a)).collect();
 
-    // 1. Card background
-    surface.clear(pal.bg);
+    // 1. Card background (Tier 1 blurred glass when enabled, else solid)
+    let use_glass = glass_bg.is_some_and(|g| g.blit_into(surface));
+    if !use_glass {
+        surface.clear(pal.bg);
+    }
 
     let pad = p(spec.pad);
     let footer_h = p(spec.footer_h);
@@ -954,8 +1034,8 @@ pub fn paint_modern_with_tokens(
                             break;
                         }
                         let hb_idx = hit_boxes.len();
-                        if pressed_idx == Some(hb_idx)
-                            && hover_idx == Some(hb_idx)
+                        let is_rec_sel = selected_idx == Some(hb_idx) && open_folder_id.is_none();
+                        if ((pressed_idx == Some(hb_idx) && hover_idx == Some(hb_idx)) || is_rec_sel)
                             && open_folder_id.is_none()
                         {
                             draw_rounded_rect(
@@ -984,7 +1064,7 @@ pub fn paint_modern_with_tokens(
                             RecEntry::File(f) => {
                                 let p_str = f.path.to_string_lossy().to_string();
                                 (
-                                    recent_file_icon(&f.path),
+                                    f.kind.icon_name(),
                                     f.title.as_str(),
                                     f.subtitle.as_str(),
                                     p_str.clone(),
@@ -1588,8 +1668,30 @@ pub fn paint_modern_with_tokens(
     }
 
     // 5. Footer Bar (exact `modern_view.py` footer: avatar + username left, 5 vector icon buttons right!)
-    surface.fill_rect(0, body_bottom, w, 1, pal.sep);
-    surface.fill_rect(0, body_bottom + 1, w, footer_h, pal.footer_bg);
+    if use_glass {
+        let sep_col = if pal.dark { (255, 255, 255, 36) } else { (20, 26, 36, 36) };
+        let ft_tint = if pal.dark { (8, 12, 20, 74) } else { (255, 255, 255, 92) };
+        glass::blend_rect_rgba(surface, 0, body_bottom, w, 1, sep_col);
+        glass::blend_rect_rgba(surface, 0, body_bottom + 1, w, footer_h, ft_tint);
+    } else {
+        surface.fill_rect(0, body_bottom, w, 1, pal.sep);
+        surface.fill_rect(0, body_bottom + 1, w, footer_h, pal.footer_bg);
+    }
+
+    // Precompute right-aligned footer buttons start X so long usernames NEVER overlap them!
+    let btn_sz = p((spec.footer_h - 10).min(36));
+    let btn_y = body_bottom + 1 + (footer_h - btn_sz) / 2;
+    let btn_gap = p(6);
+    let glyph_px = p(18);
+    let footer_btns = [
+        (ModernGlyph::Pc, i18n::tr("My PC"), HitAction::RightItem("My PC".into())),
+        (ModernGlyph::Downloads, i18n::t(MsgKey::Downloads), HitAction::RightItem("Downloads".into())),
+        (ModernGlyph::Documents, i18n::t(MsgKey::Documents), HitAction::RightItem("Documents".into())),
+        (ModernGlyph::Settings, i18n::t(MsgKey::Settings), HitAction::RightItem("Settings".into())),
+        (ModernGlyph::Power, i18n::t(MsgKey::Power), HitAction::PowerMenu),
+    ];
+    let total_btns_w = (footer_btns.len() as i32) * btn_sz + ((footer_btns.len() as i32 - 1) * btn_gap);
+    let mut bx = w - pad - total_btns_w;
 
     let user_raw = display_user_raw();
     let av = p(28);
@@ -1598,8 +1700,9 @@ pub fn paint_modern_with_tokens(
         .map(|e| e.measure_width(&user_raw, spec.font_px as f32, scale, FontRole::UiRegular))
         .unwrap_or(p(60));
     let acc_h = p(36).min(footer_h - p(8));
-    let acc_w = p(6) + av + p(8) + user_tw + p(10);
     let acc_x = pad;
+    let max_acc_w = (bx - p(8) - acc_x).max(p(6) + av + p(6));
+    let acc_w = (p(6) + av + p(8) + user_tw + p(10)).min(max_acc_w);
     let acc_y = body_bottom + 1 + (footer_h - acc_h) / 2;
     let acc_idx = hit_boxes.len();
     if pressed_idx == Some(acc_idx) && hover_idx == Some(acc_idx) && open_folder_id.is_none() {
@@ -1644,19 +1747,6 @@ pub fn paint_modern_with_tokens(
     );
 
     // Five footer shortcut buttons (right-aligned, transparent bg, tile_hover on hover)
-    let btn_sz = p((spec.footer_h - 10).min(36));
-    let btn_y = body_bottom + 1 + (footer_h - btn_sz) / 2;
-    let btn_gap = p(6);
-    let glyph_px = p(18);
-    let footer_btns = [
-        (ModernGlyph::Pc, i18n::tr("My PC"), HitAction::RightItem("My PC".into())),
-        (ModernGlyph::Downloads, i18n::t(MsgKey::Downloads), HitAction::RightItem("Downloads".into())),
-        (ModernGlyph::Documents, i18n::t(MsgKey::Documents), HitAction::RightItem("Documents".into())),
-        (ModernGlyph::Settings, i18n::t(MsgKey::Settings), HitAction::RightItem("Settings".into())),
-        (ModernGlyph::Power, i18n::t(MsgKey::Power), HitAction::PowerMenu),
-    ];
-    let total_btns_w = (footer_btns.len() as i32) * btn_sz + ((footer_btns.len() as i32 - 1) * btn_gap);
-    let mut bx = w - pad - total_btns_w;
     for (glyph, tip_label, act) in footer_btns {
         let hb_idx = hit_boxes.len();
         let is_power_hot = matches!(act, HitAction::PowerMenu) && power_flyout_open;
@@ -1967,8 +2057,9 @@ pub fn paint_modern_with_tokens(
     }
 
     // 7. Clean outer corner masking (matches X11 SHAPE 14 lpx corners in --shot PNGs too),
-    // subtle top specular highlight, and crisp 1px rounded outer border!
-    if is_c6 && cr_px > 0.5 {
+    // subtle top specular highlight, and crisp 1px rounded outer border (skipped when glass
+    // is active so PopupGlassCache's single G2 Fresnel rim & smooth AA corners shine cleanly!).
+    if !use_glass && is_c6 && cr_px > 0.5 {
         let outer = if pal.dark {
             mix_rgb(pal.bg, (0, 0, 0), 0.55)
         } else {
@@ -2007,15 +2098,17 @@ pub fn paint_modern_with_tokens(
             }
         }
     }
-    if let Some(spec_col) = pal.top_specular {
-        let inset = cr_px.ceil() as i32;
-        let line_w = (w - inset * 2).max(0);
-        let top_y = bw.round().max(1.0) as i32;
-        if line_w > 0 {
-            surface.fill_rect(inset, top_y, line_w, 1, spec_col);
+    if !use_glass {
+        if let Some(spec_col) = pal.top_specular {
+            let inset = cr_px.ceil() as i32;
+            let line_w = (w - inset * 2).max(0);
+            let top_y = bw.round().max(1.0) as i32;
+            if line_w > 0 {
+                surface.fill_rect(inset, top_y, line_w, 1, spec_col);
+            }
         }
+        draw_rounded_border_only(surface, 0, 0, w, h, cr_px, pal.border, bw);
     }
-    draw_rounded_border_only(surface, 0, 0, w, h, cr_px, pal.border, bw);
 }
 
 #[allow(clippy::too_many_arguments)]

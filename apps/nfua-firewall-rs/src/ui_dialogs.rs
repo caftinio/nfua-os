@@ -245,6 +245,7 @@ pub fn show_message_dialog(
     draw(&mut surf, w, h, hover, &mut ok_rect);
     let _ = conn.map_window(win.window);
     let _ = conn.flush();
+    let mut pressed_ok = false;
 
     while let Ok(ev) = conn.wait_for_event() {
         if is_close_event(&ev, win.window, wm_proto, wm_del) {
@@ -273,8 +274,12 @@ pub fn show_message_dialog(
                 );
                 draw(&mut surf, w, h, hover, &mut ok_rect);
             }
+            Event::ButtonPress(b) if b.event == win.window && b.detail == 1 => {
+                pressed_ok = ok_rect.contains(b.event_x as i32, b.event_y as i32);
+            }
             Event::ButtonRelease(b) if b.event == win.window && b.detail == 1 => {
-                if ok_rect.contains(b.event_x as i32, b.event_y as i32) {
+                let was = std::mem::take(&mut pressed_ok);
+                if was && ok_rect.contains(b.event_x as i32, b.event_y as i32) {
                     break;
                 }
             }
@@ -324,6 +329,7 @@ pub fn show_text_view_dialog(
     let mut copy_rect = UiRect::default();
     let mut close_rect = UiRect::default();
     let mut copied = false;
+    let mut pressed_btn: Option<u8> = None;
 
     let mut draw = |surf: &mut ShmSurface,
                     w: i32,
@@ -528,14 +534,31 @@ pub fn show_text_view_dialog(
                         &mut close_rect,
                         copied,
                     );
+                } else if b.detail == 1 {
+                    let (mx, my) = (b.event_x as i32, b.event_y as i32);
+                    pressed_btn = if close_rect.contains(mx, my) {
+                        Some(1)
+                    } else if copy_rect.contains(mx, my) {
+                        Some(2)
+                    } else {
+                        None
+                    };
                 }
             }
             Event::ButtonRelease(b) if b.event == win.window && b.detail == 1 => {
+                let was = pressed_btn.take();
                 let (mx, my) = (b.event_x as i32, b.event_y as i32);
-                if close_rect.contains(mx, my) {
+                let now = if close_rect.contains(mx, my) {
+                    Some(1)
+                } else if copy_rect.contains(mx, my) {
+                    Some(2)
+                } else {
+                    None
+                };
+                if was == Some(1) && now == Some(1) {
                     break;
                 }
-                if copy_rect.contains(mx, my) {
+                if was == Some(2) && now == Some(2) {
                     clipboard.set_text(conn, parent, content.to_string());
                     copied = true;
                     draw(
@@ -830,6 +853,7 @@ pub fn show_network_category_dialog(
     );
     let _ = conn.map_window(win.window);
     let _ = conn.flush();
+    let mut pressed_cat: Option<u8> = None;
 
     while let Ok(ev) = conn.wait_for_event() {
         if is_close_event(&ev, win.window, wm_proto, wm_del) {
@@ -893,40 +917,71 @@ pub fn show_network_category_dialog(
                     &mut cancel_r,
                 );
             }
-            Event::ButtonRelease(b) if b.event == win.window && b.detail == 1 => {
+            Event::ButtonPress(b) if b.event == win.window && b.detail == 1 => {
                 let (mx, my) = (b.event_x as i32, b.event_y as i32);
-                if cancel_r.contains(mx, my) {
-                    break;
-                }
-                if can_edit && priv_r.contains(mx, my) {
-                    chosen_private = true;
-                    draw(
-                        &mut surf,
-                        w,
-                        h,
-                        chosen_private,
-                        hover,
-                        &mut priv_r,
-                        &mut pub_r,
-                        &mut ok_r,
-                        &mut cancel_r,
-                    );
+                pressed_cat = if cancel_r.contains(mx, my) {
+                    Some(1)
+                } else if can_edit && priv_r.contains(mx, my) {
+                    Some(2)
                 } else if can_edit && pub_r.contains(mx, my) {
-                    chosen_private = false;
-                    draw(
-                        &mut surf,
-                        w,
-                        h,
-                        chosen_private,
-                        hover,
-                        &mut priv_r,
-                        &mut pub_r,
-                        &mut ok_r,
-                        &mut cancel_r,
-                    );
+                    Some(3)
                 } else if can_edit && ok_r.contains(mx, my) {
-                    accepted = true;
-                    break;
+                    Some(4)
+                } else {
+                    None
+                };
+            }
+            Event::ButtonRelease(b) if b.event == win.window && b.detail == 1 => {
+                let was = pressed_cat.take();
+                let (mx, my) = (b.event_x as i32, b.event_y as i32);
+                let now = if cancel_r.contains(mx, my) {
+                    Some(1)
+                } else if can_edit && priv_r.contains(mx, my) {
+                    Some(2)
+                } else if can_edit && pub_r.contains(mx, my) {
+                    Some(3)
+                } else if can_edit && ok_r.contains(mx, my) {
+                    Some(4)
+                } else {
+                    None
+                };
+                if was.is_some() && was == now {
+                    match now {
+                        Some(1) => break,
+                        Some(2) => {
+                            chosen_private = true;
+                            draw(
+                                &mut surf,
+                                w,
+                                h,
+                                chosen_private,
+                                hover,
+                                &mut priv_r,
+                                &mut pub_r,
+                                &mut ok_r,
+                                &mut cancel_r,
+                            );
+                        }
+                        Some(3) => {
+                            chosen_private = false;
+                            draw(
+                                &mut surf,
+                                w,
+                                h,
+                                chosen_private,
+                                hover,
+                                &mut priv_r,
+                                &mut pub_r,
+                                &mut ok_r,
+                                &mut cancel_r,
+                            );
+                        }
+                        Some(4) => {
+                            accepted = true;
+                            break;
+                        }
+                        _ => {}
+                    }
                 }
             }
             Event::KeyPress(k) if k.event == win.window => {
@@ -1037,7 +1092,10 @@ pub fn show_turn_on_dialog(
             cy,
             inner_w,
             body_clip,
-            i18n::tr("Selected rules are added first, then ufw is enabled (one administrator prompt). Loopback, outgoing connections, and replies are always allowed."),
+            crate::tr_tpl(
+                "Selected rules are added first, then the firewall is turned on (one administrator prompt). Loopback, outgoing connections, and replies are always allowed.",
+                "Спочатку додаються вибрані правила, а потім вмикається брандмауер (один запит адміністратора). Локальна петля (loopback), вихідні з’єднання та відповіді дозволені завжди.",
+            ),
             12.0,
             scale,
             FontRole::UiRegular,
@@ -1196,6 +1254,7 @@ pub fn show_turn_on_dialog(
     );
     let _ = conn.map_window(win.window);
     let _ = conn.flush();
+    let mut pressed_turnon: Option<String> = None;
 
     while let Ok(ev) = conn.wait_for_event() {
         if is_close_event(&ev, win.window, wm_proto, wm_del) {
@@ -1271,34 +1330,60 @@ pub fn show_turn_on_dialog(
                         &mut ok_r,
                         &mut cancel_r,
                     );
+                } else if b.detail == 1 {
+                    let (mx, my) = (b.event_x as i32, b.event_y as i32);
+                    pressed_turnon = if cancel_r.contains(mx, my) {
+                        Some("__cancel__".to_string())
+                    } else if can_edit && ok_r.contains(mx, my) {
+                        Some("__ok__".to_string())
+                    } else {
+                        item_rects
+                            .iter()
+                            .find(|(r, _)| r.contains(mx, my))
+                            .map(|(_, k)| k.clone())
+                    };
                 }
             }
             Event::ButtonRelease(b) if b.event == win.window && b.detail == 1 => {
+                let was = pressed_turnon.take();
                 let (mx, my) = (b.event_x as i32, b.event_y as i32);
-                if cancel_r.contains(mx, my) {
-                    break;
-                }
-                if can_edit && ok_r.contains(mx, my) {
-                    accepted = true;
-                    break;
-                }
-                if let Some((_, key)) = item_rects.iter().find(|(r, _)| r.contains(mx, my)).cloned() {
-                    if chosen.contains(&key) {
-                        chosen.remove(&key);
-                    } else {
-                        chosen.insert(key);
+                let now = if cancel_r.contains(mx, my) {
+                    Some("__cancel__".to_string())
+                } else if can_edit && ok_r.contains(mx, my) {
+                    Some("__ok__".to_string())
+                } else {
+                    item_rects
+                        .iter()
+                        .find(|(r, _)| r.contains(mx, my))
+                        .map(|(_, k)| k.clone())
+                };
+                if was.is_some() && was == now {
+                    match now.as_deref() {
+                        Some("__cancel__") => break,
+                        Some("__ok__") => {
+                            accepted = true;
+                            break;
+                        }
+                        Some(key) => {
+                            if chosen.contains(key) {
+                                chosen.remove(key);
+                            } else {
+                                chosen.insert(key.to_string());
+                            }
+                            draw(
+                                &mut surf,
+                                w,
+                                h,
+                                &mut scroll_y,
+                                &chosen,
+                                hover,
+                                &mut item_rects,
+                                &mut ok_r,
+                                &mut cancel_r,
+                            );
+                        }
+                        None => {}
                     }
-                    draw(
-                        &mut surf,
-                        w,
-                        h,
-                        &mut scroll_y,
-                        &chosen,
-                        hover,
-                        &mut item_rects,
-                        &mut ok_r,
-                        &mut cancel_r,
-                    );
                 }
             }
             Event::KeyPress(k) if k.event == win.window => {
@@ -1529,7 +1614,7 @@ pub fn show_fw_properties_dialog(
             c3_r.x + cpad,
             c3_r.y + px(12, scale),
             body_clip,
-            i18n::tr("Logging Level (ufw logging)"),
+            crate::tr_tpl("Logging Level", "Рівень журналювання"),
             13.0,
             scale,
             FontRole::UiBold,
@@ -1624,6 +1709,7 @@ pub fn show_fw_properties_dialog(
     draw(&mut surf, w, h, &res, hover, &mut rects);
     let _ = conn.map_window(win.window);
     let _ = conn.flush();
+    let mut pressed_prop: Option<&'static str> = None;
 
     while let Ok(ev) = conn.wait_for_event() {
         if is_close_event(&ev, win.window, wm_proto, wm_del) {
@@ -1653,10 +1739,24 @@ pub fn show_fw_properties_dialog(
                 );
                 draw(&mut surf, w, h, &res, hover, &mut rects);
             }
-            Event::ButtonRelease(b) if b.event == win.window && b.detail == 1 => {
+            Event::ButtonPress(b) if b.event == win.window && b.detail == 1 => {
                 let (mx, my) = (b.event_x as i32, b.event_y as i32);
-                if let Some((_, tag)) = rects.iter().rev().find(|(r, _)| r.contains(mx, my)) {
-                    match *tag {
+                pressed_prop = rects
+                    .iter()
+                    .rev()
+                    .find(|(r, _)| r.contains(mx, my))
+                    .map(|(_, tag)| *tag);
+            }
+            Event::ButtonRelease(b) if b.event == win.window && b.detail == 1 => {
+                let was = pressed_prop.take();
+                let (mx, my) = (b.event_x as i32, b.event_y as i32);
+                let now = rects
+                    .iter()
+                    .rev()
+                    .find(|(r, _)| r.contains(mx, my))
+                    .map(|(_, tag)| *tag);
+                if let Some(tag) = now.filter(|t| was == Some(*t)) {
+                    match tag {
                         "cancel" => break,
                         "ok" => {
                             accepted = true;
@@ -2488,6 +2588,7 @@ pub fn show_rule_editor_dialog(
         err_msg.clear();
         true
     };
+    let mut pressed_rule: Option<&'static str> = None;
 
     while let Ok(ev) = conn.wait_for_event() {
         if is_close_event(&ev, win.window, wm_proto, wm_del) {
@@ -2569,10 +2670,24 @@ pub fn show_rule_editor_dialog(
                     &mut rects,
                 );
             }
-            Event::ButtonRelease(b) if b.event == win.window && b.detail == 1 => {
+            Event::ButtonPress(b) if b.event == win.window && b.detail == 1 => {
                 let (mx, my) = (b.event_x as i32, b.event_y as i32);
-                if let Some((_, tag)) = rects.iter().rev().find(|(r, _)| r.contains(mx, my)) {
-                    match *tag {
+                pressed_rule = rects
+                    .iter()
+                    .rev()
+                    .find(|(r, _)| r.contains(mx, my))
+                    .map(|(_, tag)| *tag);
+            }
+            Event::ButtonRelease(b) if b.event == win.window && b.detail == 1 => {
+                let was = pressed_rule.take();
+                let (mx, my) = (b.event_x as i32, b.event_y as i32);
+                let now = rects
+                    .iter()
+                    .rev()
+                    .find(|(r, _)| r.contains(mx, my))
+                    .map(|(_, tag)| *tag);
+                if let Some(tag) = now.filter(|t| was == Some(*t)) {
+                    match tag {
                         "cancel" => break,
                         "ok" => {
                             if try_accept(&name, &ports, &remote_addrs, prof_priv, prof_pub, &mut err_msg) {
@@ -2723,7 +2838,7 @@ pub fn show_rule_editor_dialog(
     }))
 }
 
-fn browse_for_program() -> Option<String> {
+pub(crate) fn browse_for_program() -> Option<String> {
     let title = i18n::tr("Browse for an app");
     let all_filter = format!("{}|*", i18n::tr("All files"));
     if let Ok(out) = Command::new("nfua-filedialog")
@@ -3076,7 +3191,10 @@ pub fn show_add_app_dialog(
 
         draw_text_elided_cy_clipped(
             surf, text, pad + cpad, py, px(20, scale), (card_w - cpad * 2).max(80),
-            body_clip, i18n::tr("ufw filters by port: running apps have their listening ports filled in automatically."),
+            body_clip, crate::tr_tpl(
+                "The firewall filters by port: running apps have their listening ports filled in automatically.",
+                "Брандмауер фільтрує за портом: для запущених програм порти прослуховування підставляються автоматично.",
+            ),
             11.0, scale, FontRole::UiRegular, pal.tok.muted,
         );
         cy += c2_h + px(8, scale);
@@ -3158,7 +3276,11 @@ pub fn show_add_app_dialog(
             return false;
         }
         if ports_str.trim().is_empty() {
-            *err_msg = i18n::tr("Which ports does it use? ufw allows ports, not programs.").into();
+            *err_msg = crate::tr_tpl(
+                "Which ports does it use? The firewall allows ports, not programs.",
+                "Які порти вона використовує? Брандмауер дозволяє порти, а не програми.",
+            )
+            .into();
             return false;
         }
         if let Err(e) = check_ports(ports_str) {
@@ -3372,9 +3494,270 @@ pub fn show_add_app_dialog(
     Some(obj)
 }
 
+/// Width of an option's text left of its switch: never below 40 logical px, scaled.
+fn option_text_width(switch_x: i32, text_x: i32, scale: f32) -> i32 {
+    (switch_x - text_x - px(10, scale)).max(px(40, scale))
+}
+
+/// One App Guard option: (key, en, uk, en detail, uk detail, value, risky).
+type GuardOptRow = (&'static str, &'static str, &'static str, &'static str, &'static str, bool, bool);
+
+fn appguard_option_rows(status: &crate::live::AppGuardStatus) -> Vec<GuardOptRow> {
+    vec![
+        ("enabled", "App rules (App Guard)", "Правила програм (App Guard)",
+         "Per-app rules in the kernel. Off removes every app rule from the kernel.",
+         "Правила для програм у ядрі. Вимкнення прибирає всі правила програм з ядра.", status.enabled, true),
+        ("mode", "Deny by default", "Типово заборонено",
+         "Only apps with an Allow rule reach the internet.",
+         "До інтернету виходять лише програми з правилом «Дозволити».", status.mode == "deny", true),
+        ("hardened", "Hardened identity", "Посилена ідентифікація",
+         "A program is recognised by the file it started from; renaming its process does not help it.",
+         "Програму розпізнає файл, з якого її запущено; перейменування процесу не допоможе.", status.hardened, false),
+        ("fail", "Only warn if the rules cannot load", "Лише попередити, якщо правила не завантажаться",
+         "Off (safe): the network stays closed except basics until the rules load.",
+         "Вимкнено (безпечно): мережа закрита, окрім основного, доки правила не завантажаться.", status.fail == "alert", true),
+        ("udp_bytes", "Count UDP bytes", "Рахувати байти UDP",
+         "Adds a small cost to every packet. Keep off for gaming.",
+         "Трохи сповільнює обробку кожного пакета. Для ігор залиште вимкненим.", status.udp_bytes, false),
+        ("reverse_dns", "Look up host names", "Шукати імена вузлів",
+         "Asks DNS for the names of remote addresses in Live Connections.",
+         "Запитує в DNS імена віддалених адрес у «Активних з'єднаннях».", status.reverse_dns, false),
+        ("alerts", "Notify on blocked attempts", "Сповіщати про заблоковані спроби",
+         "At most one notification per app per second.",
+         "Не частіше одного сповіщення на програму за секунду.", status.alerts, false),
+    ]
+}
+
+/// Logical size of the App Guard options dialog: at least 600 px wide, wide enough that every
+/// option title (12.5 pt bold) and detail (11 pt) fits on one line beside its switch, and tall
+/// enough for every row above the button strip.
+/// `measure` gives physical px; the chrome around the text mirrors the drawing code.
+fn appguard_dialog_size(
+    opts: &[GuardOptRow],
+    uk: bool,
+    scale: f32,
+    measure: &mut dyn FnMut(&str, f32, FontRole) -> i32,
+) -> (i32, i32) {
+    let widest = opts
+        .iter()
+        .map(|o| {
+            let (title, detail) = if uk { (o.2, o.4) } else { (o.1, o.3) };
+            measure(title, 12.5, FontRole::UiBold).max(measure(detail, 11.0, FontRole::UiRegular))
+        })
+        .max()
+        .unwrap_or(0);
+    // Dialog padding, row padding on both sides, the switch and the gap before it.
+    let chrome = px(16, scale) * 2 + px(14, scale) * 2 + px(44, scale) + px(10, scale);
+    // 2 px headroom so rounding at fractional scales never costs the last pixel.
+    let need = ((widest + chrome) as f32 / scale).ceil() as i32 + 2;
+    // Rows are laid out in physical px (`px(58) + px(6)` each), which rounds up at 125 %.
+    let rows = opts.len() as i32;
+    let h_phys = px(16, scale) + rows * (px(58, scale) + px(6, scale)) + px(54, scale);
+    (need.max(600), (h_phys as f32 / scale).ceil() as i32 + 2)
+}
+
+/// App Guard options: on/off, allow- or deny-by-default, hardened identity, what boot does when
+/// the rules cannot load, UDP byte counters, reverse DNS, notifications. Returns only the
+/// options that changed (`SetAppGuardOptions` keys).
+#[allow(clippy::too_many_arguments)]
+pub fn show_appguard_options_dialog(
+    conn: &RustConnection,
+    screen_num: usize,
+    parent: Window,
+    text: &mut TextEngine,
+    icons: &mut FirewallIcons,
+    status: &crate::live::AppGuardStatus,
+    gate: Option<&str>,
+    scale: f32,
+    pal: &Palette,
+    repaint_parent: &mut dyn FnMut(),
+) -> Option<Value> {
+    use crate::tr_tpl;
+    let mut opts = appguard_option_rows(status);
+    let uk = i18n::current_locale() == "uk";
+    let (dlg_w, dlg_h) = appguard_dialog_size(&opts, uk, scale, &mut |t, pt, role| text.measure_width(t, pt, scale, role));
+    let Ok((win, cw, ch, wm_proto, wm_del)) =
+        create_modal(conn, screen_num, parent, tr_tpl("App Guard options", "Параметри App Guard"), dlg_w, dlg_h, scale)
+    else {
+        return None;
+    };
+    let mut surf = ShmSurface::new(conn);
+    let mut cursors = CursorManager::new(conn, screen_num, scale);
+    let initial: Vec<bool> = opts.iter().map(|o| o.5).collect();
+    let can_edit = gate.is_none();
+    let mut w = cw as i32;
+    let mut h = ch as i32;
+    let mut hover = (-1, -1);
+    let mut accepted = false;
+    let mut rects: Vec<(UiRect, usize)> = Vec::new();
+    const OK: usize = 1000;
+    const CANCEL: usize = 1001;
+
+    let mut draw = |surf: &mut ShmSurface, w: i32, h: i32, opts: &[(&str, &str, &str, &str, &str, bool, bool)], hover: (i32, i32), rects: &mut Vec<(UiRect, usize)>| {
+        surf.ensure_size(conn, w as u32, h as u32);
+        surf.clear(pal.dialog);
+        rects.clear();
+        let pad = px(16, scale);
+        let strip_h = px(54, scale);
+        let line_t = px(1, scale).max(1);
+        let body_clip = UiRect::new(0, 0, w, (h - strip_h).max(0));
+        let row_h = px(58, scale);
+        let sw_w = px(44, scale);
+        let sw_h = px(22, scale);
+        let mut cy = pad;
+        for (i, o) in opts.iter().enumerate() {
+            let r = UiRect::new(pad, cy, (w - pad * 2).max(0), row_h);
+            crate::ui_draw::fill_rect_clipped(surf, r, body_clip, pal.tok.card);
+            crate::ui_draw::fill_rect_clipped(surf, UiRect::new(r.x, r.bottom() - line_t, r.w, line_t), body_clip, pal.tok.border);
+            if o.6 {
+                // Risky switches carry a red edge.
+                crate::ui_draw::fill_rect_clipped(surf, UiRect::new(r.x, r.y, px(3, scale).max(2), r.h), body_clip, pal.tok.danger);
+            }
+            let tx = r.x + px(14, scale);
+            let sw_r = UiRect::new(r.right() - px(14, scale) - sw_w, r.y + (row_h - sw_h) / 2, sw_w, sw_h);
+            let tw = option_text_width(sw_r.x, tx, scale);
+            draw_text_elided_cy_clipped(surf, text, tx, r.y + px(6, scale), px(22, scale), tw, body_clip, if uk { o.2 } else { o.1 }, 12.5, scale, FontRole::UiBold, pal.tok.text);
+            draw_text_elided_cy_clipped(surf, text, tx, r.y + px(28, scale), px(22, scale), tw, body_clip, if uk { o.4 } else { o.3 }, 11.0, scale, FontRole::UiRegular, pal.tok.muted);
+            let en = can_edit && (i == 0 || opts[0].5);
+            draw_toggle_modern_clipped(surf, sw_r, body_clip, o.5, en, en && sw_r.contains(hover.0, hover.1), false, &pal.tok);
+            if en {
+                rects.push((sw_r.intersect(body_clip), i));
+            }
+            cy += row_h + px(6, scale);
+        }
+        surf.fill_rect(0, h - strip_h, w, strip_h, pal.dialog_strip);
+        surf.fill_rect(0, h - strip_h, w, line_t, pal.dialog_strip_line);
+        let bh = px(30, scale);
+        let by = h - strip_h + (strip_h - bh) / 2;
+        let cancel_lbl = i18n::tr("Cancel");
+        let save_lbl = i18n::tr("Save Changes");
+        let cwid = button_width(text, cancel_lbl, false, scale);
+        let ow = button_width(text, save_lbl, true, scale);
+        let cancel_r = UiRect::new(w - pad - cwid, by, cwid, bh);
+        let ok_r = UiRect::new(cancel_r.x - px(8, scale) - ow, by, ow, bh);
+        draw_button(surf, text, icons, ok_r, save_lbl, Some("shield_uac"), can_edit, can_edit && ok_r.contains(hover.0, hover.1), true, scale, pal);
+        draw_button(surf, text, icons, cancel_r, cancel_lbl, None, true, cancel_r.contains(hover.0, hover.1), false, scale, pal);
+        if can_edit {
+            rects.push((ok_r, OK));
+        }
+        rects.push((cancel_r, CANCEL));
+        let _ = surf.present(conn, win.window, win.gc, win.depth);
+    };
+
+    draw(&mut surf, w, h, &opts, hover, &mut rects);
+    let _ = conn.map_window(win.window);
+    let _ = conn.flush();
+    let mut pressed: Option<usize> = None;
+    while let Ok(ev) = conn.wait_for_event() {
+        if is_close_event(&ev, win.window, wm_proto, wm_del) {
+            break;
+        }
+        match ev {
+            Event::Expose(e) if e.window == parent => repaint_parent(),
+            Event::Expose(e) if e.window == win.window && e.count == 0 => draw(&mut surf, w, h, &opts, hover, &mut rects),
+            Event::ConfigureNotify(c) if c.window == win.window => {
+                w = c.width as i32;
+                h = c.height as i32;
+                draw(&mut surf, w, h, &opts, hover, &mut rects);
+            }
+            Event::MotionNotify(m) if m.event == win.window => {
+                hover = (m.event_x as i32, m.event_y as i32);
+                let ptr = rects.iter().any(|(r, _)| r.contains(hover.0, hover.1));
+                cursors.set(conn, win.window, if ptr { CursorKind::Pointer } else { CursorKind::Arrow });
+                draw(&mut surf, w, h, &opts, hover, &mut rects);
+            }
+            Event::ButtonPress(b) if b.event == win.window && b.detail == 1 => {
+                pressed = rects.iter().rev().find(|(r, _)| r.contains(b.event_x as i32, b.event_y as i32)).map(|(_, t)| *t);
+            }
+            Event::ButtonRelease(b) if b.event == win.window && b.detail == 1 => {
+                let was = pressed.take();
+                let now = rects.iter().rev().find(|(r, _)| r.contains(b.event_x as i32, b.event_y as i32)).map(|(_, t)| *t);
+                match now.filter(|t| was == Some(*t)) {
+                    Some(CANCEL) => break,
+                    Some(OK) => {
+                        accepted = true;
+                        break;
+                    }
+                    Some(i) if i < opts.len() => {
+                        opts[i].5 = !opts[i].5;
+                        draw(&mut surf, w, h, &opts, hover, &mut rects);
+                    }
+                    _ => {}
+                }
+            }
+            Event::KeyPress(k) if k.event == win.window && keycode_keysym(conn, k.detail) == 0xff1b => break,
+            _ => {}
+        }
+    }
+    cursors.release(conn);
+    surf.release(conn);
+    let _ = conn.destroy_window(win.window);
+    let _ = conn.flush();
+    repaint_parent();
+    if !accepted {
+        return None;
+    }
+    let mut out = serde_json::Map::new();
+    for (i, o) in opts.iter().enumerate() {
+        if o.5 == initial[i] {
+            continue;
+        }
+        let v = match o.0 {
+            "mode" => json!(if o.5 { "deny" } else { "allow" }),
+            "fail" => json!(if o.5 { "alert" } else { "lockdown" }),
+            _ => json!(o.5),
+        };
+        out.insert(o.0.into(), v);
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appguard_options_fit_on_one_line_in_both_languages_at_every_scale() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let opts = appguard_option_rows(&crate::live::AppGuardStatus::default());
+        for uk in [false, true] {
+            for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+                let mut m = |t: &str, pt: f32, role: FontRole| text.measure_width(t, pt, scale, role);
+                let (lw, lh) = appguard_dialog_size(&opts, uk, scale, &mut m);
+                assert!(lw >= 600, "{uk} {scale}");
+                // The row geometry of the drawing code, in physical px.
+                let (w, h) = (px(lw, scale), px(lh, scale));
+                let pad = px(16, scale);
+                let row_w = w - pad * 2;
+                let tx = pad + px(14, scale);
+                let sw_x = pad + row_w - px(14, scale) - px(44, scale);
+                let tw = option_text_width(sw_x, tx, scale);
+                for o in &opts {
+                    let (title, detail) = if uk { (o.2, o.4) } else { (o.1, o.3) };
+                    let t = m(title, 12.5, FontRole::UiBold);
+                    let d = m(detail, 11.0, FontRole::UiRegular);
+                    assert!(t <= tw && d <= tw, "{uk} {scale}: {title} {t} / {detail} {d} > {tw}");
+                    // The text ends before the switch.
+                    assert!(tx + t.max(d) < sw_x, "{uk} {scale}: {title}");
+                }
+                // Every row and the button strip fit in the height.
+                let rows_end = pad + opts.len() as i32 * (px(58, scale) + px(6, scale));
+                assert!(rows_end <= h - px(54, scale), "{uk} {scale}: {rows_end} > {}", h - px(54, scale));
+            }
+        }
+    }
+
+    #[test]
+    fn option_text_minimum_scales_with_the_ui() {
+        // Plenty of room: the room itself.
+        assert_eq!(option_text_width(500, 100, 2.0), 500 - 100 - 20);
+        // No room: 40 logical px at every scale, rounded (never truncated).
+        for (scale, want) in [(1.0f32, 40), (1.25, 50), (1.5, 60), (1.75, 70), (2.0, 80)] {
+            assert_eq!(option_text_width(0, 100, scale), want, "{scale}");
+        }
+    }
 
     #[test]
     fn test_rule_editor_preserves_remote_ports_local_addresses_interface_and_desc() {

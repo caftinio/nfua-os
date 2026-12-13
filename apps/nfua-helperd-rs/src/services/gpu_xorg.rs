@@ -109,6 +109,11 @@ pub(super) struct XSpec {
     pub allow_gsync_compatible: Option<bool>,
 }
 
+/// Corrupt-input ceiling for a refresh rate, never a product cap. Same value as the desktop's
+/// `display_hz::MAX_SANE_HZ`; the root helper keeps its own copy so it does not link the X11
+/// client library.
+const MAX_SANE_HZ: f64 = 100_000.0;
+
 /// `1..=32` characters of `[A-Za-z0-9_.-]`: nothing that could end a quoted Xorg value or a token.
 pub(super) fn valid_output(s: &str) -> bool {
     (1..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
@@ -158,8 +163,8 @@ pub(super) fn parse_spec(text: &str) -> Result<XSpec> {
         if !(640..=15360).contains(&m.width) || !(480..=8640).contains(&m.height) {
             return Err(HelperError::invalid(format!("{o}: {}x{} is outside 640x480 to 15360x8640", m.width, m.height)));
         }
-        if !m.rate.is_finite() || !(24.0..=1000.0).contains(&m.rate) {
-            return Err(HelperError::invalid(format!("{o}: the refresh rate must be 24 to 1000 Hz")));
+        if !m.rate.is_finite() || !(24.0..=MAX_SANE_HZ).contains(&m.rate) {
+            return Err(HelperError::invalid(format!("{o}: the refresh rate must be 24 to 100000 Hz")));
         }
         if !(-32768..=32768).contains(&m.x) || !(-32768..=32768).contains(&m.y) {
             return Err(HelperError::invalid(format!("{o}: the position is outside -32768 to 32768")));
@@ -232,7 +237,7 @@ pub(super) fn render(spec: &XSpec, driver: Driver, gsync_off: bool) -> String {
             })
             .collect();
         t.push_str("Section \"OutputClass\"\n    Identifier \"nfua-display-init\"\n    MatchDriver \"nvidia-drm\"\n");
-        t.push_str(&format!("    Option \"MetaModes\" \"{}\"\n", tokens.join(", ")));
+        t.push_str(&format!("    Option \"MetaModes\" \"{}; nvidia-auto-select\"\n", tokens.join(", ")));
         if spec.monitors.len() > 1 {
             // The first output of this list is the primary one.
             let mut order: Vec<&str> = spec.monitors.iter().filter(|m| m.primary).map(|m| m.output.as_str()).collect();
@@ -307,9 +312,116 @@ impl Gpu {
         }
     }
 
+    /// Validate requested outputs & `WxH` modes against connected `/sys/class/drm/card*-*/status`
+    /// and `/modes` whenever `/sys/class/drm` exposes connector status files.
+    fn validate_drm_spec(&self, spec: &XSpec) -> Result<()> {
+        let drm_dir = self.cfg.path("/sys/class/drm");
+        let Ok(entries) = std::fs::read_dir(&drm_dir) else {
+            return Ok(());
+        };
+        struct DrmConnector {
+            conn: String,
+            modes: Vec<String>,
+        }
+        let mut has_connectors = false;
+        let mut connected: Vec<DrmConnector> = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some((card, conn)) = name.split_once('-') else { continue };
+            if !card.starts_with("card") || !card[4..].bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let status_path = entry.path().join("status");
+            let Ok(status) = std::fs::read_to_string(&status_path) else { continue };
+            has_connectors = true;
+            if !status.trim().eq_ignore_ascii_case("connected") {
+                continue;
+            }
+            let modes = std::fs::read_to_string(entry.path().join("modes"))
+                .unwrap_or_default()
+                .lines()
+                .map(|l| l.trim().trim_end_matches(['i', 'p']).to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            connected.push(DrmConnector { conn: conn.to_string(), modes });
+        }
+        if !has_connectors {
+            return Ok(());
+        }
+        if connected.is_empty() {
+            return Err(HelperError::invalid("no connected display found in /sys/class/drm"));
+        }
+        let driver = self.xorg_driver(spec);
+        let strip_dash = |s: &str| s.chars().filter(|c| *c != '-').collect::<String>();
+        let connector_family = |s: &str| -> &'static str {
+            let u = s.to_ascii_uppercase();
+            if u.starts_with("EDP") {
+                "EDP"
+            } else if u.starts_with("HDMI") {
+                "HDMI"
+            } else if u.starts_with("DP") || u.starts_with("DISPLAYPORT") || u.starts_with("USB-C") {
+                "DP"
+            } else if u.starts_with("DVI-D") {
+                "DVI-D"
+            } else if u.starts_with("DVI-I") {
+                "DVI-I"
+            } else if u.starts_with("DVI") {
+                "DVI"
+            } else if u.starts_with("VGA") {
+                "VGA"
+            } else {
+                "OTHER"
+            }
+        };
+        let exact_match = |conn: &str, out: &str| -> bool {
+            if conn.eq_ignore_ascii_case(out) || strip_dash(conn).eq_ignore_ascii_case(&strip_dash(out)) {
+                return true;
+            }
+            if let Some(rest) = conn.strip_prefix("HDMI-A-") {
+                if out.eq_ignore_ascii_case(&format!("HDMI-{rest}"))
+                    || out.eq_ignore_ascii_case(&format!("HDMI{rest}"))
+                {
+                    return true;
+                }
+            }
+            false
+        };
+        for m in &spec.monitors {
+            let want_mode = format!("{}x{}", m.width, m.height);
+            let mut matched: Vec<&DrmConnector> = connected
+                .iter()
+                .filter(|c| exact_match(&c.conn, &m.output))
+                .collect();
+            // Proprietary NVIDIA X driver names outputs 0-based (HDMI-0, DP-2) while nvidia-drm
+            // exposes 1-based DRM connectors (HDMI-A-1, DP-1); match by connector family in that case.
+            if matched.is_empty() && driver == Driver::Nvidia {
+                let fam = connector_family(&m.output);
+                if fam != "OTHER" {
+                    matched = connected
+                        .iter()
+                        .filter(|c| connector_family(&c.conn) == fam)
+                        .collect();
+                }
+            }
+            if matched.is_empty() {
+                return Err(HelperError::invalid(format!(
+                    "{}: output is not connected in /sys/class/drm", m.output
+                )));
+            }
+            let any_mode_list = matched.iter().any(|c| !c.modes.is_empty());
+            if any_mode_list && !matched.iter().any(|c| c.modes.iter().any(|md| md == &want_mode)) {
+                return Err(HelperError::invalid(format!(
+                    "{}: mode {want_mode} is not supported by connected display", m.output
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Also checked before the password prompt: a foreign file is never asked about.
     pub(super) fn xorg_check(&self, spec_json: &str) -> Result<XSpec> {
         let spec = parse_spec(spec_json)?;
+        self.validate_drm_spec(&spec)?;
         self.xorg_current()?;
         Ok(spec)
     }
@@ -375,7 +487,7 @@ mod tests {
         let t = r.read(XORG_FILE);
         assert!(t.starts_with(XORG_HEADER), "{t}");
         assert!(t.contains("Section \"OutputClass\"\n    Identifier \"nfua-display-init\"\n    MatchDriver \"nvidia-drm\"\n"));
-        assert!(t.contains("    Option \"MetaModes\" \"HDMI-0: 3840x2160_144 +0+0\"\n"), "{t}");
+        assert!(t.contains("    Option \"MetaModes\" \"HDMI-0: 3840x2160_144 +0+0; nvidia-auto-select\"\n"), "{t}");
         assert!(!t.contains("nvidiaXineramaInfoOrder"));
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(r.path(XORG_FILE)).unwrap().permissions().mode() & 0o777, 0o644);
@@ -393,7 +505,7 @@ mod tests {
         bench(&r).json("ApplyDisplayXorg", &(spec,));
         let t = r.read(XORG_FILE);
         assert!(t.contains(
-            "Option \"MetaModes\" \"DP-2: 1920x1080_60 -1920+540, HDMI-0: 3840x2160_160 +0+0, DP-4: 2560x1440_60 +3840+0 {Rotation=left}\""
+            "Option \"MetaModes\" \"DP-2: 1920x1080_60 -1920+540, HDMI-0: 3840x2160_160 +0+0, DP-4: 2560x1440_60 +3840+0 {Rotation=left}; nvidia-auto-select\""
         ), "{t}");
         assert!(t.contains("Option \"nvidiaXineramaInfoOrder\" \"HDMI-0, DP-2, DP-4\""), "{t}");
     }
@@ -405,7 +517,7 @@ mod tests {
         r.write(NO_GSYNC, NO_GSYNC_TEXT);
         let v = bench(&r).json("ApplyDisplayXorg", &(one("nvidia"),));
         assert_eq!((&v["gsync_compatible_off"], &v["gsync_blocked_elsewhere"]), (&json!(true), &json!(true)));
-        assert!(r.read(XORG_FILE).contains("\"HDMI-0: 3840x2160_144 +0+0 {AllowGSYNCCompatible=Off}\""));
+        assert!(r.read(XORG_FILE).contains("\"HDMI-0: 3840x2160_144 +0+0 {AllowGSYNCCompatible=Off}; nvidia-auto-select\""));
         assert_eq!(r.read(NO_GSYNC), NO_GSYNC_TEXT, "the other snippet is never touched");
         let on = r#"{"allow_gsync_compatible":true,"monitors":[{"output":"HDMI-0","width":3840,"height":2160,"rate":144,"x":0,"y":0,"driver":"nvidia"}]}"#;
         bench(&r).json("ApplyDisplayXorg", &(on,));
@@ -417,6 +529,26 @@ mod tests {
         let v = bench(&r).json("ApplyDisplayXorg", &(off,));
         assert_eq!((&v["gsync_compatible_off"], &v["gsync_blocked_elsewhere"]), (&json!(true), &json!(false)));
         assert!(blocks_gsync("Option \"MetaModes\" \"X: a { AllowGSYNCCompatible = off }\""));
+    }
+
+    #[test]
+    fn rates_far_above_a_thousand_hz_are_saved() {
+        let r = temp_root("xorg-fast");
+        for (rate, want) in [
+            ("1000.5", "1920x1080_1001"),
+            ("1024", "1920x1080_1024"),
+            ("4000", "1920x1080_4000"),
+            ("100000", "1920x1080_100000"),
+        ] {
+            let spec = format!(r#"[{{"output":"DP-0","width":1920,"height":1080,"rate":{rate},"x":0,"y":0,"driver":"nvidia"}}]"#);
+            let v = bench(&r).json("ApplyDisplayXorg", &(spec,));
+            assert_eq!(v["driver"], json!("nvidia"));
+            let t = r.read(XORG_FILE);
+            assert!(t.contains(&format!("\"DP-0: {want} +0+0; nvidia-auto-select\"")), "{t}");
+        }
+        let amd = r#"[{"output":"DisplayPort-0","width":1920,"height":1080,"rate":4000,"x":0,"y":0,"driver":"amd"}]"#;
+        bench(&r).json("ApplyDisplayXorg", &(amd,));
+        assert!(r.read(XORG_FILE).contains("# DisplayPort-0: 1920x1080 at 4000 Hz"));
     }
 
     #[test]
@@ -473,7 +605,8 @@ mod tests {
             m("\"HDMI-0\"", 1920, 479, "60", 0),
             m("\"HDMI-0\"", 1920, 8641, "60", 0),
             m("\"HDMI-0\"", 1920, 1080, "23.9", 0),
-            m("\"HDMI-0\"", 1920, 1080, "1000.5", 0),
+            m("\"HDMI-0\"", 1920, 1080, "100000.5", 0),
+            m("\"HDMI-0\"", 1920, 1080, "1e9", 0),
             m("\"HDMI-0\"", 1920, 1080, "\"60\"", 0),
             m("\"HDMI-0\"", 1920, 1080, "60", 32769),
             m("\"HDMI-0\"", 1920, 1080, "60", -32769),
@@ -539,5 +672,44 @@ mod tests {
             assert_eq!(b.error("ClearDisplayXorg", &()), kind);
             assert!(r.path(XORG_FILE).exists());
         }
+    }
+
+    #[test]
+    fn drm_validation_rejects_disconnected_outputs_and_unsupported_modes() {
+        let r = temp_root("xorg-drm-val");
+        r.write("/sys/class/drm/card0-eDP-1/status", "connected\n");
+        r.write("/sys/class/drm/card0-eDP-1/modes", "1920x1200\n1920x1080\n");
+        r.write("/sys/class/drm/card0-HDMI-A-1/status", "disconnected\n");
+        r.write("/sys/class/drm/card0-HDMI-A-1/modes", "");
+        let b = bench(&r);
+
+        // Supported connected output & mode passes and uses dedicated display-xorg polkit action.
+        let ok_spec = r#"[{"output":"eDP-1","width":1920,"height":1200,"rate":60,"x":0,"y":0,"driver":"intel"}]"#;
+        let v = b.json("ApplyDisplayXorg", &(ok_spec,));
+        assert_eq!(v["driver"], json!("intel"));
+        assert_eq!(
+            b.auth.asked.lock().unwrap().last().map(|a| a.0.as_str()),
+            Some(DISPLAY_XORG_ACTION)
+        );
+
+        // Unsupported mode on connected output is rejected before Polkit prompt.
+        let asked_before = b.auth.asked.lock().unwrap().len();
+        let bad_mode = r#"[{"output":"eDP-1","width":3840,"height":2160,"rate":60,"x":0,"y":0,"driver":"intel"}]"#;
+        assert_eq!(b.error("ApplyDisplayXorg", &(bad_mode,)), "Invalid");
+        // Disconnected output is rejected before Polkit prompt.
+        let disconnected = r#"[{"output":"HDMI-1","width":1920,"height":1080,"rate":60,"x":0,"y":0,"driver":"intel"}]"#;
+        assert_eq!(b.error("ApplyDisplayXorg", &(disconnected,)), "Invalid");
+        assert_eq!(b.auth.asked.lock().unwrap().len(), asked_before);
+
+        // NVIDIA 0-based output (HDMI-0) validates against connected DRM HDMI-A-1 modes.
+        let r_nv = temp_root("xorg-drm-nv");
+        r_nv.write("/sys/class/drm/card0-HDMI-A-1/status", "connected\n");
+        r_nv.write("/sys/class/drm/card0-HDMI-A-1/modes", "3840x2160\n2560x1440\n");
+        let b_nv = bench(&r_nv);
+        assert_eq!(b_nv.json("ApplyDisplayXorg", &(one("nvidia"),))["written"], json!(true));
+        let bad_nv_mode = r#"[{"output":"HDMI-0","width":7680,"height":4320,"rate":60,"x":0,"y":0,"driver":"nvidia"}]"#;
+        assert_eq!(b_nv.error("ApplyDisplayXorg", &(bad_nv_mode,)), "Invalid");
+        let missing_dp = r#"[{"output":"DP-0","width":3840,"height":2160,"rate":60,"x":0,"y":0,"driver":"nvidia"}]"#;
+        assert_eq!(b_nv.error("ApplyDisplayXorg", &(missing_dp,)), "Invalid");
     }
 }

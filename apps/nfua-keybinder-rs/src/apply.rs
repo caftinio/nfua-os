@@ -75,11 +75,9 @@ pub fn ensure_backup() -> Result<String, String> {
     let dir = store::subfolder("backups");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let p = dir.join(format!("{}.json", store::now_stamp()));
-    let tmp = dir.join(format!("{}.json.tmp", store::now_stamp()));
     let snap = snapshot("backup")?;
     let body = serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?;
-    fs::write(&tmp, body).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, &p).map_err(|e| e.to_string())?;
+    store::durable_write(&p, &body).map_err(|e| e.to_string())?;
     if let Ok(mut guard) = backup_slot().lock() {
         *guard = Some(p.clone());
     }
@@ -501,14 +499,24 @@ fn do_op(op: &Value) -> Result<Value, String> {
                 }
             }
             store::write_remaps(&after)?;
+            // Clearing every remap is the recovery path (a text console, an X server that is
+            // gone or wedged): the files are what the next sign-in loads, so they are cleared
+            // even when the live keyboard map cannot be reloaded. The step says so instead of
+            // rolling back and leaving the remaps (and their sign-in entry) in place.
+            let x_optional = after.is_empty()
+                && out.get(X_OPTIONAL).and_then(Value::as_bool).unwrap_or(false);
             if !after.is_empty()
                 || env::var("DISPLAY")
                     .map(|s| !s.is_empty())
                     .unwrap_or(false)
             {
                 if let Err(err) = xkbapply::apply(None, Some(&after)) {
-                    let _ = store::write_remaps(&before);
-                    return Err(err);
+                    if x_optional {
+                        out.insert(X_ERROR.into(), json!(err));
+                    } else {
+                        let _ = store::write_remaps(&before);
+                        return Err(err);
+                    }
                 }
             }
         }
@@ -640,7 +648,25 @@ pub fn undo(entry_id: Option<u64>) -> Result<Value, ApplyError> {
     journal::add(entry).map_err(ApplyError::Other)
 }
 
+/// Op flag: clearing the remaps may skip the live reload when X cannot be reached.
+pub const X_OPTIONAL: &str = "x_optional";
+/// Set on a done remaps op when the live reload failed: why.
+pub const X_ERROR: &str = "x_error";
+
 pub fn reset_remaps() -> Result<Value, ApplyError> {
     let empty = BTreeMap::new();
-    run(&remap_ops(&empty), "reset the key remaps", "red", true)
+    let mut ops = remap_ops(&empty);
+    if let Some(o) = ops.get_mut(0).and_then(Value::as_object_mut) {
+        o.insert(X_OPTIONAL.into(), json!(true));
+    }
+    run(&ops, "reset the key remaps", "red", true)
+}
+
+/// Why the live keyboard map was not reloaded by a done journal entry, if it was not.
+pub fn x_reload_error(entry: &Value) -> Option<String> {
+    entry
+        .get("ops")?
+        .as_array()?
+        .iter()
+        .find_map(|o| o.get(X_ERROR).and_then(Value::as_str).map(String::from))
 }

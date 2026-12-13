@@ -1292,13 +1292,14 @@ pub fn snapshot_identities(list: &[u32]) -> HashMap<u32, u64> {
     snapshot_identities_in(&proc_root(), list)
 }
 
-/// True when running inside an AI automation session (`NFUA_AUTOMATION`, `ANTIGRAVITY_*`, `CLAUDE*`).
+/// True when running inside an automation session (`NFUA_AUTOMATION`, agent-session env prefixes,
+/// see `agent_gate`).
 /// Never signal processes or trigger destructive host actions when active.
 pub fn automation_blocked() -> bool {
     if paths::in_automation() {
         return true;
     }
-    env::vars().any(|(k, v)| !v.is_empty() && k.starts_with("CLAUDE"))
+    nfua_common_rs::agent_gate::current_env_is_agent()
 }
 
 pub fn automation_label() -> &'static str {

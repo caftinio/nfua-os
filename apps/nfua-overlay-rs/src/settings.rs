@@ -33,7 +33,7 @@ pub const HOTKEY_ACTIONS: &[&str] = &[
 
 pub fn hotkey_default(action: &str) -> &'static str {
     match action {
-        "panel" => "Alt+Z",
+        "panel" => "Alt+Shift+Z",
         "save_replay" => "Alt+F10",
         "replay" => "Alt+Shift+F10",
         "record" => "Alt+F9",
@@ -224,7 +224,7 @@ pub fn key_table() -> KeyTable {
     );
     t.insert(
         "fps",
-        KeySpec::word("60", &["30", "60", "120"], "frames per second captured"),
+        KeySpec::word("60", &["30", "60", "120", "160"], "frames per second captured"),
     );
     t.insert(
         "resolution",
@@ -525,7 +525,10 @@ impl OverlaySettings {
 
     pub fn from_path(path: &Path) -> Self {
         let keys = key_table();
-        let stored = config::read(path);
+        let mut stored = config::read(path);
+        if let Some(n) = stored.get("fps").and_then(Value::as_i64) {
+            stored.insert("fps".to_string(), Value::String(n.to_string()));
+        }
         let mut eff = keys.effective(&stored);
         let replay = ReplayConfig::resolve(&stored, &eff);
         replay.write_into(&mut eff);
@@ -537,7 +540,7 @@ impl OverlaySettings {
         };
         let int_of = |k: &str, d: i64| eff.get(k).and_then(Value::as_i64).unwrap_or(d);
         let bool_of = |k: &str, d: bool| eff.get(k).and_then(Value::as_bool).unwrap_or(d);
-        let fps_val = str_of("fps", "60").parse::<i64>().unwrap_or(60).clamp(30, 120);
+        let fps_val = str_of("fps", "60").parse::<i64>().unwrap_or(60).clamp(30, 160);
 
         Self {
             backend: str_of("backend", "auto"),
@@ -832,13 +835,13 @@ fn in_agent_env() -> bool {
     if paths::in_automation() {
         return true;
     }
-    env::vars().any(|(k, v)| !v.is_empty() && k.starts_with("CLAUDE"))
+    nfua_common_rs::agent_gate::current_env_is_agent()
 }
 
 /// Read-only gate reason matching `nfua_overlay/gate.py`:
 /// - `--dry-run` is always interactive (never invokes real capture).
 /// - `$NFUA_OVERLAY_READONLY=1` forces read-only mode.
-/// - Agent sessions (`CLAUDE*`, `ANTIGRAVITY_*`, `NFUA_AUTOMATION`) are gated read-only
+/// - Agent sessions (agent-session env prefixes, see `agent_gate`; `NFUA_AUTOMATION`) are gated read-only
 ///   UNLESS running an explicit stand-in recorder (`$NFUA_OVERLAY_RECORDER` / `$NFUA_OVERLAY_GSR`)
 ///   on a private hidden test display (`:100+`), so tests never record `:0`.
 pub fn readonly_reason(dry_run: bool) -> Option<String> {
@@ -1067,5 +1070,50 @@ pub fn format_length_text(sec: i64) -> String {
         format!("{} {min_unit}", sec / 60)
     } else {
         format!("{} {min_unit} {} {s_unit}", sec / 60, sec % 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load_json(body: &str) -> OverlaySettings {
+        let dir = env::temp_dir().join(format!(
+            "nfua-overlay-fps-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let p = dir.join("settings.json");
+        fs::write(&p, body).unwrap();
+        let cfg = OverlaySettings::from_path(&p);
+        let _ = fs::remove_dir_all(&dir);
+        cfg
+    }
+
+    #[test]
+    fn test_fps_supports_160_and_numeric_json_values() {
+        let table = key_table();
+        assert_eq!(table.get("fps").unwrap().effective(Some(&serde_json::json!("160"))), serde_json::json!("160"));
+
+        let s160 = load_json(r#"{"fps": "160"}"#);
+        assert_eq!(s160.fps, 160);
+
+        let n160 = load_json(r#"{"fps": 160}"#);
+        assert_eq!(n160.fps, 160);
+        assert_eq!(n160.replay.fps, 160);
+
+        let n120 = load_json(r#"{"fps": 120}"#);
+        assert_eq!(n120.fps, 120);
+        assert_eq!(n120.replay.fps, 120);
+
+        let n30 = load_json(r#"{"fps": 30}"#);
+        assert_eq!(n30.fps, 30);
+
+        let invalid = load_json(r#"{"fps": 999}"#);
+        assert_eq!(invalid.fps, 60);
     }
 }

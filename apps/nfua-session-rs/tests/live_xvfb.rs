@@ -302,12 +302,12 @@ fn xsettings_live_reload_and_replace() {
         ("Gtk/CursorThemeSize", SettingValue::Int(64)),
         ("Gtk/FontName", text("Test Sans 11")),
         ("Gdk/WindowScalingFactor", SettingValue::Int(2)),
-        ("Gtk/EnableAnimations", SettingValue::Int(1)),
+        ("Gtk/EnableAnimations", SettingValue::Int(0)),
         ("Test/Color", SettingValue::Color([0xffff, 0, 0x8080, 0xffff])),
     ] {
         assert_eq!(*value(&list, name), want, "{name}");
     }
-    let want = "*customization:\t-color\nXft.dpi:\t96\nXft.antialias:\t0\nXft.hinting:\t1\n\
+    let want = "*customization:\t-color\nXft.dpi:\t192\nXft.antialias:\t0\nXft.hinting:\t1\n\
                 Xft.hintstyle:\thintfull\nXft.rgba:\tnone\nXcursor.theme:\ttest-pointer\nXcursor.size:\t64\n";
     wait_for("RESOURCE_MANAGER", || (b.resources() == want).then_some(()));
     wait_for("the socket", || (b.status()["running"] == json!(true)).then_some(()));
@@ -342,11 +342,11 @@ fn xsettings_live_reload_and_replace() {
     b.ok(&["--reload-xsettings"]);
     assert_eq!(*value(&b.xsettings().unwrap().2, "Xft/DPI"), SettingValue::Int(120 * 1024));
     // Settings through the socket.
-    b.ok(&["--set", "animations", "off"]);
+    b.ok(&["--set", "animations", "on"]);
     wait_for("--set", || {
-        (*value(&b.xsettings()?.2, "Gtk/EnableAnimations") == SettingValue::Int(0)).then_some(())
+        (*value(&b.xsettings()?.2, "Gtk/EnableAnimations") == SettingValue::Int(1)).then_some(())
     });
-    assert_eq!(b.ok(&["--get", "animations"]), "false");
+    assert_eq!(b.ok(&["--get", "animations"]), "true");
 
     // A second manager is refused, --replace takes over and the first one leaves cleanly.
     let refused = b.run(&["--xsettings-only"]);
@@ -364,6 +364,28 @@ fn xsettings_live_reload_and_replace() {
     assert_eq!(second.exit_code(), 0);
     assert!(b.xsettings().is_none());
     assert!(!b.root.join("run/nfua-sessiond.sock").exists());
+}
+
+/// A brand-new account (no `fonts.json`, no `fonts.conf`, nothing in the X resources) gets sharp
+/// text: `Xft.antialias: 0` with full hinting, both in XSETTINGS and in `RESOURCE_MANAGER`.
+#[test]
+fn a_brand_new_home_publishes_antialiasing_off() {
+    let b = Box_::new("fresh");
+    assert!(!b.root.join("home/.config/nfua/shell/fonts.json").exists());
+    assert!(!b.root.join("home/.config/fontconfig").exists());
+    let _d = b.daemon(&["--xsettings-only"]);
+    let (_, _, list) = wait_for("the selection", || b.xsettings());
+    assert_eq!(*value(&list, "Xft/Antialias"), SettingValue::Int(0));
+    assert_eq!(*value(&list, "Xft/HintStyle"), text("hintfull"));
+    assert_eq!(*value(&list, "Xft/RGBA"), text("none"));
+    let res = wait_for("RESOURCE_MANAGER", || {
+        let r = b.resources();
+        r.contains("Xft.antialias:").then_some(r)
+    });
+    assert!(res.contains("Xft.antialias:\t0\n"), "{res}");
+    assert!(res.contains("Xft.hintstyle:\thintfull\n"), "{res}");
+    assert!(!res.contains("hintslight"), "{res}");
+    b.ok(&["--logout"]);
 }
 
 #[test]
@@ -392,21 +414,34 @@ fn session_services_autostart_and_clean_logout() {
     );
     let mut d = b.daemon(&["--start"]);
     wait_for("autostart", || (b.count("stubborn user") == 1).then_some(()));
+    // Foreground services come back after any end, an exit code 0 too. An essential one (the
+    // taskbar) never gives up, it only slows down; the others stop after the crash limit.
     let st = wait_for("the crash limit", || {
         let st = b.status();
-        (st["session"]["services"][2]["state"] == json!("failed")).then_some(st)
+        let list = st["session"]["services"].as_array()?.clone();
+        let state = |n: &str| list.iter().find(|s| s["name"] == n).map(|s| s["state"].clone());
+        (b.count("taskbar --daemon") == 3
+            && state("nfua-taskbar") == Some(json!("backoff"))
+            && state("nfua-osd") == Some(json!("failed")))
+        .then_some(st)
     });
     assert_eq!(b.out()[0], "wm yes NFUA");
     assert_eq!(b.count("taskbar --daemon"), 3);
-    assert_eq!((b.count("desktop"), b.count("osd")), (1, 1));
+    assert_eq!((b.count("desktop"), b.count("osd")), (1, 3));
     assert_eq!(b.count("stubborn sys") + b.count("stubborn hidden"), 0);
 
     let services = st["session"]["services"].as_array().unwrap();
     let state = |n: &str| services.iter().find(|s| s["name"] == n).unwrap()["state"].as_str().unwrap();
     assert_eq!(state("window-manager"), "running");
     assert_eq!(state("nfua-desktop"), "running");
-    assert_eq!(state("nfua-osd"), "stopped");
     assert_eq!(state("nfua-cad"), "missing");
+    let restart = |n: &str| services.iter().find(|s| s["name"] == n).unwrap()["restart"].as_str().unwrap();
+    assert_eq!((restart("window-manager"), restart("nfua-power")), ("always", "on-failure"));
+
+    // A service that gave up can be started again by hand.
+    assert!(b.ok(&["--restart-service", "nfua-osd"]).contains("nfua-osd"));
+    wait_for("osd by hand", || (b.count("osd") == 4).then_some(()));
+    assert_eq!(b.run(&["--restart-service", "nfua-desktop"]).status.code(), Some(1), "running");
     assert_eq!(st["session"]["phase"], "up");
     let why = |id: &str| {
         let list = st["session"]["autostart"].as_array().unwrap();
@@ -424,7 +459,12 @@ fn session_services_autostart_and_clean_logout() {
     b.ok(&["--logout"]);
     assert_eq!(d.exit_code(), 0);
     assert!(pids.iter().all(|p| !alive(*p)), "children are left over");
-    assert_eq!((b.count("end-nfua-desktop"), b.count("end-nfua-wm")), (1, 0));
+    // The stubborn one is killed after the timeout; the window manager is still asked politely,
+    // after everything else is gone.
+    assert_eq!((b.count("end-nfua-desktop"), b.count("end-nfua-wm")), (1, 1));
+    let out = b.out();
+    let pos = |l: &str| out.iter().position(|x| x == l).unwrap();
+    assert!(pos("end-nfua-desktop") < pos("end-nfua-wm"));
     assert!(!b.root.join("run/nfua-sessiond.sock").exists());
     assert!(!b.root.join("run/nfua-sessiond.power").exists());
 }
@@ -566,6 +606,35 @@ fn hotkeys_run_with_every_lock_state_and_respect_the_session_lock() {
     assert_eq!(d.exit_code(), 0);
 }
 
+/// A hotkey file cut off by a power cut (plus garbage) must never start a session with zero keys:
+/// it is kept as hotkeys.json.bad and every default key works at once.
+#[test]
+fn a_truncated_hotkey_file_at_sign_in_brings_back_every_default_key() {
+    let b = Box_::new("trunc");
+    b.script("nfua-run", "echo nfua-run $* >> \"$OUT\"");
+    b.config("nfua/session/config.json", &json!({"wm_wait_ms": 0}));
+    let file = b.root.join("home/.config/nfua/session/hotkeys.json");
+    let good = serde_json::to_vec_pretty(&nfua_session_rs::hotkeys::default_hotkeys()).unwrap();
+    let mut broken = good[..180].to_vec();
+    broken.extend((0..64u8).map(|i| i.wrapping_mul(37) | 0x80));
+    fs::write(&file, &broken).unwrap();
+
+    let mut d = b.daemon(&["--start"]);
+    let n = nfua_session_rs::hotkeys::default_hotkeys().len();
+    let st = wait_for("the default hotkeys", || {
+        let st = b.status();
+        (st["hotkeys"]["total"] == json!(n)).then_some(st)
+    });
+    assert!(st["hotkeys"]["grabbed"].as_u64().unwrap() > 30, "{}", st["hotkeys"]);
+    assert_eq!(fs::read(file.with_file_name("hotkeys.json.bad")).unwrap(), broken, "the broken file is kept");
+    let restored: Vec<nfua_session_rs::hotkeys::Hotkey> = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(restored.len(), n, "a working file is back in place");
+    b.press(&[SUPER, 0x72]);
+    wait_for("Win+R", || (b.count("nfua-run") == 1).then_some(()));
+    b.ok(&["--logout"]);
+    assert_eq!(d.exit_code(), 0);
+}
+
 #[test]
 fn raw_hotkeys_work_over_a_keyboard_grab_and_fire_once() {
     use x11rb::protocol::xproto::{GrabMode, GrabStatus};
@@ -696,7 +765,10 @@ fn snip_hotkey_fires_on_first_press_while_a_popup_holds_the_keyboard() {
 fn key_repeat_follows_the_settings_and_zero_leaves_it_alone() {
     use x11rb::protocol::xkb;
     let b = Box_::new("repeat");
-    b.config("nfua/session/config.json", &json!({"autostart": false}));
+    b.config(
+        "nfua/session/config.json",
+        &json!({"autostart": false, "key_repeat_delay": 0, "key_repeat_rate": 0}),
+    );
     let (probe, _) = x11rb::connect(Some(&b.display)).unwrap();
     xkb::use_extension(&probe, 1, 0).unwrap().reply().unwrap();
     let now = || {
@@ -706,7 +778,7 @@ fn key_repeat_follows_the_settings_and_zero_leaves_it_alone() {
     let before = now();
     let _d = b.daemon(&["--start"]);
     wait_for("the daemon", || b.run(&["--status"]).status.success().then_some(()));
-    assert_eq!(now(), before, "untouched by default");
+    assert_eq!(now(), before, "zero leaves it untouched");
     b.ok(&["--set", "key_repeat_delay", "250"]);
     wait_for("the delay", || (now() == (250, before.1)).then_some(()));
     b.ok(&["--set", "key_repeat_rate", "40"]);
@@ -1082,4 +1154,77 @@ fn keyboard_layouts_are_migrated_set_and_switched_on_release() {
     fs::remove_file(b.root.join("home/.config/nfua/session/keyboard.json")).unwrap();
     b.ok(&["--logout"]);
     assert_eq!(d.exit_code(), 0);
+}
+
+/// Another program holds one lock-state variant of a raw hotkey: the other variants stay ours,
+/// the raw path keeps working over a game's keyboard grab, and the held variant is taken over
+/// by itself once the other program lets it go.
+#[test]
+fn a_partial_grab_conflict_keeps_raw_keys_and_is_retried() {
+    use x11rb::protocol::xproto::{GrabMode, GrabStatus};
+    const F9: u32 = 0xffc6;
+    let b = Box_::new("partial");
+    b.script("app", "echo app $* >> \"$OUT\"");
+    b.config("nfua/session/config.json", &json!({"wm_wait_ms": 0}));
+    b.config("nfua/session/hotkeys.json", &json!([{"accel": "F9", "command": "app nine", "raw": true}]));
+    // Another client takes plain F9 (no lock keys) before the session starts.
+    let (other, _) = x11rb::connect(Some(&b.display)).unwrap();
+    other
+        .grab_key(false, b.xroot(), 0u16.into(), b.keycode(F9), GrabMode::ASYNC, GrabMode::ASYNC)
+        .unwrap()
+        .check()
+        .unwrap();
+    let mut d = b.daemon(&["--start"]);
+    let st = wait_for("the partial conflict", || {
+        let st = b.status();
+        (st["hotkeys"]["total"] == json!(1)).then_some(st)
+    });
+    assert_eq!(st["hotkeys"]["grabbed"], json!(0), "{}", st["hotkeys"]);
+    assert_eq!(st["hotkeys"]["failed"][0]["partial"], json!(true), "{}", st["hotkeys"]);
+    assert_eq!(st["hotkeys"]["retrying"], json!(true));
+    assert_eq!(st["hotkeys"]["raw"], json!(true), "raw keys stay on");
+
+    // A game holds the whole keyboard: the raw path still fires, once per press.
+    let g = b.conn.grab_keyboard(false, b.xroot(), 0u32, GrabMode::ASYNC, GrabMode::ASYNC);
+    assert_eq!(g.unwrap().reply().unwrap().status, GrabStatus::SUCCESS);
+    b.press(&[F9]);
+    wait_for("F9 over the game", || (b.count("app nine") == 1).then_some(()));
+    b.conn.ungrab_keyboard(0u32).unwrap().check().unwrap();
+
+    // The other program lets go: the timed retry takes the key over.
+    other.ungrab_key(b.keycode(F9), b.xroot(), 0u16.into()).unwrap().check().unwrap();
+    drop(other);
+    wait_for("the retry", || (b.status()["hotkeys"]["grabbed"] == json!(1)).then_some(()));
+    assert_eq!(b.status()["hotkeys"]["retrying"], json!(false), "no timer once every grab is ours");
+    b.press(&[F9]);
+    wait_for("F9 grabbed", || (b.count("app nine") == 2).then_some(()));
+    b.ok(&["--logout"]);
+    assert_eq!(d.exit_code(), 0);
+}
+
+/// A changed keyboard.json runs setxkbmap beside the loop and loads the key remaps of the
+/// keyboard settings app again afterwards (setxkbmap drops them).
+#[test]
+fn new_layouts_bring_the_key_remaps_back() {
+    let b = Box_::new("remaps");
+    b.script("setxkbmap", "echo setxkbmap \"$@\" >> \"$OUT\"; exec /usr/bin/setxkbmap \"$@\"");
+    b.script("nfua-keybinder", "echo keybinder \"$@\" >> \"$OUT\"");
+    b.config("nfua/session/config.json", &bare(&b, json!({})));
+    b.config("nfua/keybinder/remaps.json", &json!({"remaps": {"CAPS": "Menu"}}));
+    let _d = b.daemon(&["--start"]);
+    wait_for("the daemon", || b.run(&["--status"]).status.success().then_some(()));
+    b.config("nfua/session/keyboard.json", &json!({"layouts": ["us", "ua"], "switch": "ctrl_shift_release"}));
+    wait_for("the remaps", || (b.count("keybinder --apply-remaps") == 1).then_some(()));
+    let out = b.out();
+    let set = out.iter().position(|l| l.starts_with("setxkbmap")).expect("setxkbmap ran");
+    let remap = out.iter().position(|l| l == "keybinder --apply-remaps").unwrap();
+    assert!(set < remap, "remaps after the layouts: {out:?}");
+    wait_for("the layouts applied", || (b.status()["keyboard"]["applied"] == json!(true)).then_some(()));
+
+    // Without remaps nothing extra runs.
+    b.config("nfua/keybinder/remaps.json", &json!({"remaps": {}}));
+    b.config("nfua/session/keyboard.json", &json!({"layouts": ["us"], "switch": "ctrl_shift_release"}));
+    wait_for("setxkbmap again", || (b.out().iter().filter(|l| l.starts_with("setxkbmap")).count() == 2).then_some(()));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(b.count("keybinder --apply-remaps"), 1);
 }

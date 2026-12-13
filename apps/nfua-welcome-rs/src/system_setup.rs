@@ -226,9 +226,7 @@ pub fn snap_scale_percent(scale: f64) -> u32 {
 
 /// Scale in `scale.json` (`{"scale": 1.25}`), as percent.
 pub fn read_scale_percent_from(path: &Path) -> Option<u32> {
-    let v = config::read(path).get("scale").cloned()?;
-    let f = v.as_f64().or_else(|| v.as_str()?.trim().parse().ok())?;
-    (f.is_finite() && (0.5..=4.0).contains(&f)).then(|| snap_scale_percent(f))
+    nfua_common_rs::monitor_scale::shell_scale_of(&config::read(path)).map(snap_scale_percent)
 }
 
 // ------------------------------------------------------------------------- power / lock

@@ -656,9 +656,12 @@ pub fn query_monitors(conn: &RustConnection, root: Window, scr_w: u32, scr_h: u3
     out
 }
 
-/// Resolve the target monitor for `--full` and save an atomic PNG.
+/// Default filename prefix for instant full-screen screenshots (`--quick-save`).
+pub const QUICK_SAVE_PREFIX: &str = "Screenshot";
+
+/// Resolve the target (or pointer-active) monitor and return its PNG-encoded pixels.
 #[allow(clippy::too_many_arguments)]
-pub fn do_full_shot(
+pub fn capture_full_monitor_png(
     conn: &RustConnection,
     root: Window,
     scr_w: u32,
@@ -666,9 +669,8 @@ pub fn do_full_shot(
     shm_ok: bool,
     at_arg: Option<&str>,
     mon_arg: Option<&str>,
-    out_path: &Path,
     png_quality: i64,
-) -> Result<PathBuf, String> {
+) -> Result<Vec<u8>, String> {
     let mons = query_monitors(conn, root, scr_w, scr_h);
     let chosen = if let Some(name) = mon_arg {
         mons.iter()
@@ -715,9 +717,44 @@ pub fn do_full_shot(
     let png_bytes = encode_bgra_png(&bgra, chosen.w, 0, 0, chosen.w, chosen.h, png_quality)?;
     drop(bgra);
     shm_surface::trim_heap();
+    Ok(png_bytes)
+}
+
+/// Resolve the target monitor for `--full` and save an atomic PNG.
+#[allow(clippy::too_many_arguments)]
+pub fn do_full_shot(
+    conn: &RustConnection,
+    root: Window,
+    scr_w: u32,
+    scr_h: u32,
+    shm_ok: bool,
+    at_arg: Option<&str>,
+    mon_arg: Option<&str>,
+    out_path: &Path,
+    png_quality: i64,
+) -> Result<PathBuf, String> {
+    let png_bytes =
+        capture_full_monitor_png(conn, root, scr_w, scr_h, shm_ok, at_arg, mon_arg, png_quality)?;
     write_atomic_bytes(out_path, &png_bytes)?;
     record_recent(out_path);
     fs::canonicalize(out_path).or_else(|_| Ok(out_path.to_path_buf()))
+}
+
+/// Capture the active monitor and atomically save `Screenshot_YYYYMMDD_HHMMSS_N.png` into
+/// `save_dir` (creating the folder if missing). Returns `(saved_path, png_bytes)`.
+pub fn do_quick_save(
+    conn: &RustConnection,
+    root: Window,
+    scr_w: u32,
+    scr_h: u32,
+    shm_ok: bool,
+    save_dir: &Path,
+    png_quality: i64,
+) -> Result<(PathBuf, Vec<u8>), String> {
+    let png_bytes = capture_full_monitor_png(conn, root, scr_w, scr_h, shm_ok, None, None, png_quality)?;
+    let saved = write_new_snip_file(save_dir, QUICK_SAVE_PREFIX, &png_bytes)?;
+    let path = fs::canonicalize(&saved).unwrap_or(saved);
+    Ok((path, png_bytes))
 }
 
 /// Strip agent/harness variables before spawning desktop helper applications (`nfua-paint`, file manager).
@@ -726,11 +763,9 @@ pub fn clean_launch_env() -> Vec<(String, String)> {
 }
 
 /// Variables that must never leak from an agent/harness session or a launcher into the
-/// daemon or the apps it starts (same built-in prefixes as `paths::in_automation`).
+/// daemon or the apps it starts (same built-in hashed prefixes as `paths::in_automation`).
 pub fn is_agent_env_key(k: &str) -> bool {
-    k.starts_with("CLAUDE")
-        || k.starts_with("ANTIGRAVITY_")
-        || k.starts_with("AGY_")
+    nfua_common_rs::agent_gate::is_agent_env_key(k.as_bytes())
         || k == "SNIP_READY_FILE"
         || k == "SNIP_LAUNCHER"
 }

@@ -12,7 +12,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -22,6 +22,9 @@ use crate::model;
 const SSL_FILETYPE_PEM: c_int = 1;
 const SSL_VERIFY_PEER: c_int = 0x01;
 const SSL_VERIFY_FAIL_IF_NO_PEER_CERT: c_int = 0x02;
+const SSL_CTRL_SET_MIN_PROTO_VERSION: c_int = 123;
+const TLS1_2_VERSION: libc::c_long = 0x0303;
+const TLS_HANDSHAKE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
 pub const SSL_ERROR_WANT_READ: c_int = 2;
 pub const SSL_ERROR_WANT_WRITE: c_int = 3;
 const SSL_ERROR_ZERO_RETURN: c_int = 6;
@@ -42,6 +45,7 @@ struct OpenSslFns {
     tls_client_method: unsafe extern "C" fn() -> *const c_void,
     ctx_new: unsafe extern "C" fn(*const c_void) -> *mut c_void,
     ctx_free: unsafe extern "C" fn(*mut c_void),
+    ctx_ctrl: unsafe extern "C" fn(*mut c_void, c_int, libc::c_long, *mut c_void) -> libc::c_long,
     ctx_use_cert_file: unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_int,
     ctx_use_key_file: unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_int,
     ctx_set_verify: unsafe extern "C" fn(*mut c_void, c_int, Option<VerifyCb>),
@@ -127,6 +131,11 @@ fn openssl() -> Result<&'static OpenSslFns, String> {
                     unsafe extern "C" fn(*const c_void) -> *mut c_void
                 ),
                 ctx_free: sym!(ssl_h, c"SSL_CTX_free", unsafe extern "C" fn(*mut c_void)),
+                ctx_ctrl: sym!(
+                    ssl_h,
+                    c"SSL_CTX_ctrl",
+                    unsafe extern "C" fn(*mut c_void, c_int, libc::c_long, *mut c_void) -> libc::c_long
+                ),
                 ctx_use_cert_file: sym!(
                     ssl_h,
                     c"SSL_CTX_use_certificate_file",
@@ -349,6 +358,27 @@ pub fn ensure_identity_cert(dir: &Path, device_id: &str) -> Result<CertBundle, S
     let cert_path = dir.join("cert.pem");
     let key_path = dir.join("key.pem");
 
+    // Serialize concurrent cert generation across threads/processes to eliminate TOCTOU races.
+    let lock_path = dir.join(".cert.lock");
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|e| format!("open cert lock failed: {e}"))?;
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: Valid open file descriptor locked exclusively for the scope of cert init.
+        if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(format!(
+                "flock cert lock failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+
     let need_gen = !(cert_path.exists()
         && key_path.exists()
         && matches!(
@@ -357,10 +387,24 @@ pub fn ensure_identity_cert(dir: &Path, device_id: &str) -> Result<CertBundle, S
         ));
 
     if need_gen {
-        let tmp_cert = dir.join(".cert.pem.tmp");
-        let tmp_key = dir.join(".key.pem.tmp");
-        let _ = fs::remove_file(&tmp_cert);
-        let _ = fs::remove_file(&tmp_key);
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pid = std::process::id();
+        let tmp_cert = dir.join(format!(".cert.pem.tmp.{pid}.{seq}"));
+        let tmp_key = dir.join(format!(".key.pem.tmp.{pid}.{seq}"));
+        // Pre-create private temp files with O_CREAT|O_EXCL and strict mode 0o600 before openssl writes.
+        let _ = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp_key)
+            .map_err(|e| format!("create private tmp key failed: {e}"))?;
+        let _ = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp_cert)
+            .map_err(|e| format!("create private tmp cert failed: {e}"))?;
         let subj = format!("/CN={device_id}/O=NFUA OS/OU=Phone Link");
         let status = Command::new("openssl")
             .args([
@@ -385,16 +429,30 @@ pub fn ensure_identity_cert(dir: &Path, device_id: &str) -> Result<CertBundle, S
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .output()
-            .map_err(|e| format!("openssl req failed: {e}"))?;
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp_key);
+                let _ = fs::remove_file(&tmp_cert);
+                format!("openssl req failed: {e}")
+            })?;
         if !status.status.success() {
+            let _ = fs::remove_file(&tmp_key);
+            let _ = fs::remove_file(&tmp_cert);
             let err = String::from_utf8_lossy(&status.stderr);
             return Err(format!("openssl cert generation failed: {}", err.trim()));
         }
         let _ = fs::set_permissions(&tmp_key, fs::Permissions::from_mode(0o600));
         let _ = fs::set_permissions(&tmp_cert, fs::Permissions::from_mode(0o644));
-        fs::rename(&tmp_key, &key_path).map_err(|e| format!("rename key.pem: {e}"))?;
-        fs::rename(&tmp_cert, &cert_path).map_err(|e| format!("rename cert.pem: {e}"))?;
+        fs::rename(&tmp_key, &key_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_key);
+            let _ = fs::remove_file(&tmp_cert);
+            format!("rename key.pem: {e}")
+        })?;
+        fs::rename(&tmp_cert, &cert_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_cert);
+            format!("rename cert.pem: {e}")
+        })?;
     }
+    drop(lock_file);
 
     let pem_bytes = fs::read(&cert_path).map_err(|e| format!("read cert.pem: {e}"))?;
     let (cert_der, spki_der, _) = parse_pem_cert_info(&pem_bytes)?;
@@ -456,6 +514,15 @@ unsafe impl Send for TlsStream {}
 
 impl TlsStream {
     fn setup(stream: TcpStream, bundle: &CertBundle, is_server: bool) -> Result<Self, String> {
+        Self::setup_with_timeout(stream, bundle, is_server, TLS_HANDSHAKE_DEADLINE)
+    }
+
+    pub(crate) fn setup_with_timeout(
+        stream: TcpStream,
+        bundle: &CertBundle,
+        is_server: bool,
+        timeout: std::time::Duration,
+    ) -> Result<Self, String> {
         let fns = openssl()?;
         let cert_c = CString::new(bundle.cert_path.to_string_lossy().as_bytes())
             .map_err(|_| "invalid cert path".to_string())?;
@@ -471,6 +538,10 @@ impl TlsStream {
             let ctx = (fns.ctx_new)(method);
             if ctx.is_null() {
                 return Err("SSL_CTX_new failed".into());
+            }
+            if (fns.ctx_ctrl)(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, TLS1_2_VERSION, std::ptr::null_mut()) != 1 {
+                (fns.ctx_free)(ctx);
+                return Err("SSL_CTX_set_min_proto_version(TLS1.2) failed".into());
             }
             if (fns.ctx_use_cert_file)(ctx, cert_c.as_ptr(), SSL_FILETYPE_PEM) != 1 {
                 (fns.ctx_free)(ctx);
@@ -492,23 +563,70 @@ impl TlsStream {
                 (fns.ctx_free)(ctx);
                 return Err("SSL_new failed".into());
             }
-            if (fns.ssl_set_fd)(ssl, stream.as_raw_fd()) != 1 {
+            let raw_fd = stream.as_raw_fd();
+            if (fns.ssl_set_fd)(ssl, raw_fd) != 1 {
                 (fns.ssl_free)(ssl);
                 (fns.ctx_free)(ctx);
                 return Err("SSL_set_fd failed".into());
             }
 
-            let rc = if is_server {
-                (fns.ssl_accept)(ssl)
-            } else {
-                (fns.ssl_connect)(ssl)
-            };
-            if rc != 1 {
+            // Enforce a strict total wall-clock deadline across non-blocking TLS handshake rounds.
+            let _ = stream.set_nonblocking(true);
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                let rc = if is_server {
+                    (fns.ssl_accept)(ssl)
+                } else {
+                    (fns.ssl_connect)(ssl)
+                };
+                if rc == 1 {
+                    break;
+                }
                 let err = (fns.ssl_get_error)(ssl, rc);
-                (fns.ssl_free)(ssl);
-                (fns.ctx_free)(ctx);
-                return Err(format!("TLS handshake failed (SSL_get_error={err})"));
+                let events = match err {
+                    SSL_ERROR_WANT_READ => libc::POLLIN,
+                    SSL_ERROR_WANT_WRITE => libc::POLLOUT,
+                    _ => {
+                        (fns.ssl_free)(ssl);
+                        (fns.ctx_free)(ctx);
+                        return Err(format!("TLS handshake failed (SSL_get_error={err})"));
+                    }
+                };
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    (fns.ssl_free)(ssl);
+                    (fns.ctx_free)(ctx);
+                    return Err("TLS handshake timed out".into());
+                }
+                let rem_ms = (deadline - now).as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+                let mut pfd = libc::pollfd {
+                    fd: raw_fd,
+                    events,
+                    revents: 0,
+                };
+                let prc = libc::poll(&mut pfd, 1, rem_ms);
+                if prc == 0 {
+                    (fns.ssl_free)(ssl);
+                    (fns.ctx_free)(ctx);
+                    return Err("TLS handshake timed out".into());
+                }
+                if prc < 0 {
+                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    (fns.ssl_free)(ssl);
+                    (fns.ctx_free)(ctx);
+                    return Err("TLS handshake poll failed".into());
+                }
+                if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+                    && (pfd.revents & events) == 0
+                {
+                    (fns.ssl_free)(ssl);
+                    (fns.ctx_free)(ctx);
+                    return Err("TLS handshake peer closed".into());
+                }
             }
+            let _ = stream.set_nonblocking(false);
 
             let peer_x509 = (fns.ssl_get_peer_cert)(ssl);
             if peer_x509.is_null() {
@@ -519,6 +637,12 @@ impl TlsStream {
             }
             let (peer_cert_der, peer_spki_der, peer_cn) = extract_x509_info(fns, peer_x509);
             (fns.x509_free)(peer_x509);
+            if peer_cert_der.is_empty() || peer_spki_der.is_empty() {
+                (fns.ssl_shutdown)(ssl);
+                (fns.ssl_free)(ssl);
+                (fns.ctx_free)(ctx);
+                return Err("peer certificate missing DER or SPKI".into());
+            }
 
             Ok(Self {
                 ssl,
@@ -543,6 +667,10 @@ impl TlsStream {
 
     pub fn raw_fd(&self) -> RawFd {
         self.stream.as_raw_fd()
+    }
+
+    pub fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
+        self.stream.local_addr()
     }
 
     pub fn set_nonblocking(&self, nb: bool) -> io::Result<()> {
@@ -722,5 +850,52 @@ mod tests {
         assert_eq!(k_a.len(), 8);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_concurrent_ensure_identity_cert_is_race_free() {
+        let dir = std::env::temp_dir().join(format!("nfua-pl-tls-race-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let id = model::new_device_id();
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let d = dir.clone();
+            let id_c = id.clone();
+            handles.push(std::thread::spawn(move || ensure_identity_cert(&d, &id_c).unwrap()));
+        }
+        let bundles: Vec<CertBundle> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for b in &bundles[1..] {
+            assert_eq!(b.cert_der, bundles[0].cert_der, "all concurrent callers must converge on one cert");
+            assert_eq!(b.fingerprint, bundles[0].fingerprint);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_tls_handshake_wall_clock_deadline_aborts_silent_peer() {
+        let dir = std::env::temp_dir().join(format!("nfua-pl-tls-deadline-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let id = model::new_device_id();
+        let bundle = ensure_identity_cert(&dir, &id).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let holder = std::thread::spawn(move || {
+            // Accept and stay silent without sending TLS ClientHello/ServerHello.
+            let _silent = listener.accept().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(600));
+        });
+        let cli = TcpStream::connect(addr).unwrap();
+        let t0 = std::time::Instant::now();
+        let res = TlsStream::setup_with_timeout(
+            cli,
+            &bundle,
+            false,
+            std::time::Duration::from_millis(150),
+        );
+        assert!(res.is_err(), "silent peer must time out at handshake deadline");
+        assert!(t0.elapsed() < std::time::Duration::from_millis(500));
+        let _ = holder.join();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

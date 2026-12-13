@@ -3,7 +3,8 @@
 //! Every mutating command (`xinput`, `xfconf-query -s`, `pactl set-*`, `timedatectl set-*`,
 //! `xdg-mime default`, `nfua-install --updates`, `nfua-sysprop --set-mitigations`,
 //! `nfua-accounts --autologin`, `brightness-toggle`, `nfua-osd brightness`, `powerprofilesctl`,
-//! `nfua-scroll --set/--enable/--disable`, `dbus-update-activation-environment`, `gdbus`)
+//! wheel helper settings (`nfua-scroll-watch` config / `nfua-scroll --set`),
+//! `dbus-update-activation-environment`, `gdbus`)
 //! checks `crate::backends::is_sandboxed()` and refuses/dry-runs in test or automation sessions.
 
 use std::collections::{HashMap, HashSet};
@@ -568,6 +569,8 @@ pub struct MouseState {
     pub scroll_modifier_once: bool,
     pub scroll_status: String,
     pub scroll_available: bool,
+    /// The wheel helper is running and scaling the wheel right now.
+    pub scroll_active: bool,
     pub mouse_count: usize,
     pub mouse_names: Vec<String>,
 }
@@ -585,6 +588,7 @@ impl Default for MouseState {
             scroll_modifier_once: true,
             scroll_status: String::new(),
             scroll_available: false,
+            scroll_active: false,
             mouse_count: 0,
             mouse_names: Vec::new(),
         }
@@ -630,44 +634,294 @@ pub fn load_mouse_state() -> MouseState {
         session_middle_paste(&session_conf_path(), &gtk3_ini_path())
     };
 
-    // nfua-scroll live status
-    if let Some((rc, out, err)) = run_capture("nfua-scroll", &["--status"]) {
-        if rc == 0 {
-            if let Ok(val) = serde_json::from_str::<Value>(&out) {
-                if let Some(s) = val.get("settings") {
-                    st.scroll_enabled = s.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-                    st.scroll_lines = s.get("lines").and_then(Value::as_i64).unwrap_or(3).clamp(1, 20);
-                    st.scroll_modifier_once = s
-                        .get("modifier_once")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(true);
-                }
-                let driver = val
-                    .get("system")
-                    .and_then(|x| x.get("driver_file"))
-                    .and_then(Value::as_str)
-                    .or_else(|| val.get("driver").and_then(Value::as_str))
-                    .unwrap_or("");
-                let running = val.get("running").and_then(Value::as_bool).unwrap_or(false);
-                st.scroll_available = driver == "patched";
-                st.scroll_status = if !st.scroll_available {
-                    "X input driver has no wheel-factor property".into()
-                } else if !st.scroll_enabled {
-                    "Wheel scaling is off (1 step per notch)".into()
-                } else if running {
-                    format!("Helper running · {} lines/notch · driver patched", st.scroll_lines)
-                } else {
-                    "Helper stopped (values saved for next start)".into()
-                };
-            }
-        } else {
-            st.scroll_status = last_line(&err, &out, rc);
-        }
-    } else {
-        st.scroll_status = "nfua-scroll is not installed".into();
-    }
+    // Wheel helper (nfua-scroll-watch): settings file + live status file, no subprocess unless
+    // only the old `nfua-scroll` command-line tool is installed.
+    let has_factor = devs.iter().any(|d| d.props.contains_key(WHEEL_FACTOR_PROP));
+    let wheel = detect_wheel_helper(&WheelHelperEnv::live(has_factor), || {
+        has_tool(LEGACY_SCROLL_CLI)
+            .then(|| run_capture(LEGACY_SCROLL_CLI, &["--status"]))
+            .flatten()
+    });
+    st.scroll_enabled = wheel.enabled;
+    st.scroll_lines = wheel.lines;
+    st.scroll_modifier_once = wheel.modifier_once;
+    st.scroll_available = wheel.available();
+    st.scroll_active = wheel.active();
+    st.scroll_status = wheel.status;
 
     st
+}
+
+// ---------------------------------------------------------------------------
+// Wheel helper (nfua-scroll-watch)
+// ---------------------------------------------------------------------------
+//
+// `nfua-scroll-watch` (XDG autostart `nfua-scroll.desktop`, started by nfua-sessiond) sets the
+// patched libinput driver's wheel factor per window. It reads its settings from
+// `<config>/nfua/scroll/config.json` (`enabled`, `lines`, `modifier_once`, `rules`) and reloads
+// them on change (inotify, atomic replace included). While it runs it publishes
+// `$XDG_RUNTIME_DIR/nfua-scroll_<display>.status.json` (`pid`, `driver`, ...) and removes the file
+// on a clean exit. The old `nfua-scroll` command-line tool is only used when it is installed.
+
+/// Wheel-factor property of the patched libinput X driver.
+pub const WHEEL_FACTOR_PROP: &str = "libinput Scroll Wheel Factor";
+/// The wheel helper daemon.
+pub const WHEEL_HELPER_BIN: &str = "nfua-scroll-watch";
+/// Older command-line front end (`--status`, `--set`, `--enable`, `--disable`).
+const LEGACY_SCROLL_CLI: &str = "nfua-scroll";
+const WHEEL_LINES_MIN: i64 = 1;
+const WHEEL_LINES_MAX: i64 = 20;
+
+/// Where the wheel helper keeps its pieces. Tests point every path at a fake tree.
+#[derive(Debug, Clone)]
+pub struct WheelHelperEnv {
+    /// Directory of the live status file (`$NFUA_SCROLL_RUN`, else `$XDG_RUNTIME_DIR`).
+    pub runtime_dir: Option<PathBuf>,
+    /// `$DISPLAY` of this session (`:0` -> `nfua-scroll_0.status.json`).
+    pub display: String,
+    /// The helper's settings file.
+    pub config_file: PathBuf,
+    /// Every place the helper binary may be installed.
+    pub bin_paths: Vec<PathBuf>,
+    /// `/proc`, to tell a running helper from a stale status file.
+    pub proc_dir: PathBuf,
+    /// Some pointer already exposes [`WHEEL_FACTOR_PROP`] (the driver is patched).
+    pub driver_has_factor: bool,
+}
+
+fn env_nonempty(key: &str) -> Option<String> {
+    env::var(key).ok().filter(|v| !v.trim().is_empty())
+}
+
+/// `$NFUA_SCROLL_CONFIG`, else `<config>/nfua/scroll/config.json`.
+pub fn wheel_config_path() -> PathBuf {
+    env_nonempty("NFUA_SCROLL_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| paths::xdg_base(XdgKind::Config).join(paths::ROOT).join("scroll").join("config.json"))
+}
+
+impl WheelHelperEnv {
+    pub fn live(driver_has_factor: bool) -> Self {
+        let mut bin_paths: Vec<PathBuf> = env::var("PATH")
+            .unwrap_or_default()
+            .split(':')
+            .filter(|d| !d.is_empty())
+            .map(|d| Path::new(d).join(WHEEL_HELPER_BIN))
+            .collect();
+        let home = paths::home_dir();
+        bin_paths.push(home.join(".local/bin").join(WHEEL_HELPER_BIN));
+        bin_paths.push(home.join(".local/libexec/nfua").join(WHEEL_HELPER_BIN));
+        for sys in [
+            "/usr/lib/nfua/nfua-scroll/nfua-scroll-watch",
+            "/usr/libexec/nfua/nfua-scroll-watch",
+            "/usr/lib/nfua/nfua-scroll-watch",
+            "/usr/bin/nfua-scroll-watch",
+        ] {
+            bin_paths.push(sys_root(sys));
+        }
+        Self {
+            runtime_dir: env_nonempty("NFUA_SCROLL_RUN")
+                .or_else(|| env_nonempty("XDG_RUNTIME_DIR"))
+                .map(PathBuf::from),
+            display: env::var("DISPLAY").unwrap_or_default(),
+            config_file: wheel_config_path(),
+            bin_paths,
+            proc_dir: sys_root("/proc"),
+            driver_has_factor,
+        }
+    }
+}
+
+/// What the wheel helper is doing right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WheelHelper {
+    pub installed: bool,
+    pub running: bool,
+    pub patched: bool,
+    pub enabled: bool,
+    pub lines: i64,
+    pub modifier_once: bool,
+    pub status: String,
+}
+
+impl WheelHelper {
+    /// The wheel controls can work: the helper is installed and the driver has the factor.
+    pub fn available(&self) -> bool {
+        self.installed && self.patched
+    }
+
+    /// The helper is really scaling the wheel at this moment.
+    pub fn active(&self) -> bool {
+        self.running && self.patched && self.enabled
+    }
+}
+
+fn json_flag(v: Option<&Value>) -> Option<bool> {
+    match v? {
+        Value::Bool(b) => Some(*b),
+        Value::Number(n) => n.as_i64().map(|n| n != 0),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Some(true),
+            "0" | "false" | "no" | "off" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn json_lines(v: Option<&Value>) -> Option<i64> {
+    match v? {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+    .map(|n| n.clamp(WHEEL_LINES_MIN, WHEEL_LINES_MAX))
+}
+
+/// Status-file names the helper may use for `display` (`:0`, `host:0.0`, ...).
+fn wheel_status_names(display: &str) -> Vec<String> {
+    let num = display.rsplit(':').next().unwrap_or("").trim();
+    let mut out = Vec::new();
+    for cand in [num, num.split('.').next().unwrap_or("")] {
+        if !cand.is_empty() && !cand.contains('/') {
+            let name = format!("nfua-scroll_{cand}.status.json");
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
+/// The `driver` field of a status file whose helper process is still alive.
+fn live_wheel_status(env: &WheelHelperEnv) -> Option<String> {
+    let dir = env.runtime_dir.as_ref()?;
+    let mut files: Vec<PathBuf> = wheel_status_names(&env.display).iter().map(|n| dir.join(n)).collect();
+    // Another display name format: any status file whose helper is alive still counts.
+    if let Ok(rd) = fs::read_dir(dir) {
+        let mut extra: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("nfua-scroll_") && n.ends_with(".status.json"))
+            })
+            .filter(|p| !files.contains(p))
+            .collect();
+        extra.sort();
+        files.extend(extra);
+    }
+    files.iter().find_map(|f| {
+        let val: Value = serde_json::from_str(&fs::read_to_string(f).ok()?).ok()?;
+        let pid = val.get("pid").and_then(Value::as_i64).filter(|p| *p > 0)?;
+        let comm = fs::read_to_string(env.proc_dir.join(pid.to_string()).join("comm")).ok()?;
+        comm.trim()
+            .starts_with("nfua-scroll")
+            .then(|| val.get("driver").and_then(Value::as_str).unwrap_or("").to_string())
+    })
+}
+
+/// The old `nfua-scroll --status` JSON (`settings`, `system.driver_file`, `running`).
+fn wheel_from_legacy_status(rc: i32, out: &str, err: &str) -> WheelHelper {
+    let mut w = WheelHelper {
+        installed: true,
+        running: false,
+        patched: false,
+        enabled: true,
+        lines: 3,
+        modifier_once: true,
+        status: String::new(),
+    };
+    if rc != 0 {
+        w.status = last_line(err, out, rc);
+        return w;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(out) else {
+        w.status = last_line(err, out, rc);
+        return w;
+    };
+    if let Some(s) = val.get("settings") {
+        w.enabled = json_flag(s.get("enabled")).unwrap_or(true);
+        w.lines = json_lines(s.get("lines")).unwrap_or(3);
+        w.modifier_once = json_flag(s.get("modifier_once")).unwrap_or(true);
+    }
+    let driver = val
+        .get("system")
+        .and_then(|x| x.get("driver_file"))
+        .and_then(Value::as_str)
+        .or_else(|| val.get("driver").and_then(Value::as_str))
+        .unwrap_or("");
+    w.patched = driver == "patched";
+    w.running = json_flag(val.get("running")).unwrap_or(false);
+    w.status = wheel_status_text(&w);
+    w
+}
+
+fn wheel_status_text(w: &WheelHelper) -> String {
+    if !w.installed {
+        "Wheel helper (nfua-scroll-watch) is not installed".into()
+    } else if !w.patched {
+        "X input driver has no wheel-factor property".into()
+    } else if !w.enabled {
+        "Wheel scaling is off (1 step per notch)".into()
+    } else if w.running {
+        format!("Helper running · {} lines/notch · driver patched", w.lines)
+    } else {
+        "Helper stopped (values saved for next start)".into()
+    }
+}
+
+/// Find the wheel helper and read its state. `legacy` runs `nfua-scroll --status` and is only
+/// called when `nfua-scroll-watch` is neither running nor installed.
+pub fn detect_wheel_helper(
+    env: &WheelHelperEnv,
+    legacy: impl FnOnce() -> Option<(i32, String, String)>,
+) -> WheelHelper {
+    let live = live_wheel_status(env);
+    let installed = live.is_some() || env.bin_paths.iter().any(|p| p.is_file());
+    if !installed {
+        if let Some((rc, out, err)) = legacy() {
+            return wheel_from_legacy_status(rc, &out, &err);
+        }
+    }
+    let cfg = config::read(&env.config_file);
+    let mut w = WheelHelper {
+        installed,
+        running: live.is_some(),
+        patched: env.driver_has_factor || live.as_deref() == Some("patched"),
+        enabled: json_flag(cfg.get("enabled")).unwrap_or(true),
+        lines: json_lines(cfg.get("lines")).unwrap_or(3),
+        modifier_once: json_flag(cfg.get("modifier_once")).unwrap_or(true),
+        status: String::new(),
+    };
+    w.status = wheel_status_text(&w);
+    w
+}
+
+/// JSON value saved for a wheel helper setting (`enabled`, `lines`, `modifier_once`).
+fn wheel_setting_value(key: &str, val: &str) -> Result<Value, String> {
+    match key {
+        "enabled" | "modifier_once" => json_flag(Some(&Value::String(val.into())))
+            .map(Value::Bool)
+            .ok_or_else(|| format!("{key} must be true or false, not {val:?}")),
+        "lines" => val
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|n| (WHEEL_LINES_MIN..=WHEEL_LINES_MAX).contains(n))
+            .map(Value::from)
+            .ok_or_else(|| format!("lines must be {WHEEL_LINES_MIN}..{WHEEL_LINES_MAX}, not {val:?}")),
+        _ => Err(format!("unknown wheel setting {key:?}")),
+    }
+}
+
+/// Merge one setting into the helper's settings file; the running helper reloads it at once.
+/// Other keys (per-program `rules`) stay as they are.
+fn save_wheel_setting(path: &Path, key: &str, val: &str) -> Result<(), String> {
+    let mut changes = Map::new();
+    changes.insert(key.to_string(), wheel_setting_value(key, val)?);
+    config::merge_write(path, &changes, &[], false).map(|_| ())
 }
 
 pub fn set_mouse_left_handed(left_handed: bool) -> Result<String, String> {
@@ -834,7 +1088,7 @@ fn session_middle_paste(session_conf: &Path, gtk3_ini: &Path) -> bool {
         })?;
         Some(value == "1" || value == "true")
     };
-    published.or_else(own_file).unwrap_or(true)
+    published.or_else(own_file).unwrap_or(false)
 }
 
 fn set_session_middle_paste(session_conf: &Path, on: bool) -> Result<(), String> {
@@ -916,30 +1170,42 @@ pub fn update_ini_key(path: &Path, section: &str, key: &str, value: &str) -> Res
     Ok(())
 }
 
+/// Turn wheel scaling on or off: `nfua-scroll --enable|--disable` when that tool is installed,
+/// otherwise `enabled` in the helper's settings file (nfua-scroll-watch reloads it).
 pub fn set_scroll_enabled(on: bool) -> Result<String, String> {
     let arg = if on { "--enable" } else { "--disable" };
     if backends::is_sandboxed() {
-        return Ok(format!("Dry-run: would run nfua-scroll {arg}"));
+        return Ok(format!("Dry-run: would save enabled={on} for the wheel helper ({arg})"));
     }
-    let Some((rc, out, err)) = run_capture("nfua-scroll", &[arg]) else {
-        return Err("nfua-scroll is not installed".into());
-    };
-    if rc != 0 {
-        return Err(format!("nfua-scroll failed: {}", last_line(&err, &out, rc)));
+    if has_tool(LEGACY_SCROLL_CLI) {
+        let Some((rc, out, err)) = run_capture(LEGACY_SCROLL_CLI, &[arg]) else {
+            return Err("nfua-scroll failed: could not start it".into());
+        };
+        if rc != 0 {
+            return Err(format!("nfua-scroll failed: {}", last_line(&err, &out, rc)));
+        }
+    } else {
+        save_wheel_setting(&wheel_config_path(), "enabled", if on { "true" } else { "false" })
+            .map_err(|e| format!("nfua-scroll failed: {e}"))?;
     }
     Ok(format!("Wheel scaling {}.", if on { "enabled" } else { "disabled" }))
 }
 
+/// Save one wheel helper setting (`lines`, `modifier_once`, `enabled`).
 pub fn set_scroll_key(key: &str, val: &str) -> Result<String, String> {
     let pair = format!("{key}={val}");
     if backends::is_sandboxed() {
-        return Ok(format!("Dry-run: would run nfua-scroll --set {pair}"));
+        return Ok(format!("Dry-run: would save {pair} for the wheel helper"));
     }
-    let Some((rc, out, err)) = run_capture("nfua-scroll", &["--set", &pair]) else {
-        return Err("nfua-scroll is not installed".into());
-    };
-    if rc != 0 {
-        return Err(format!("nfua-scroll failed: {}", last_line(&err, &out, rc)));
+    if has_tool(LEGACY_SCROLL_CLI) {
+        let Some((rc, out, err)) = run_capture(LEGACY_SCROLL_CLI, &["--set", &pair]) else {
+            return Err("nfua-scroll failed: could not start it".into());
+        };
+        if rc != 0 {
+            return Err(format!("nfua-scroll failed: {}", last_line(&err, &out, rc)));
+        }
+    } else {
+        save_wheel_setting(&wheel_config_path(), key, val).map_err(|e| format!("nfua-scroll failed: {e}"))?;
     }
     Ok(format!("Scroll {key} set to {val}."))
 }
@@ -1119,6 +1385,15 @@ impl Default for BrightnessState {
             ddc_bus: None,
             label: "Reading monitor brightness…".into(),
         }
+    }
+}
+
+impl BrightnessState {
+    /// A brightness slider has something to drive: a level was read, or a backlight panel or a
+    /// DDC/CI bus was found. With none of these the brightness is "not reported" and no live
+    /// slider is shown (it would send values to nothing and show a made-up level).
+    pub fn has_target(&self) -> bool {
+        self.level.is_some() || self.panel_id.is_some() || self.ddc_bus.is_some()
     }
 }
 
@@ -2505,6 +2780,38 @@ pub fn set_region_format(key: &str, value: &str) -> Result<String, String> {
     let mut changes = Map::new();
     changes.insert(key.to_string(), json!(value));
     config::merge_write(&reg_path, &changes, &[], true).map_err(|e| e.to_string())?;
+    let tb_path = backends::app_cfg_path("taskbar", "config.json");
+    match key {
+        "clock" => {
+            let fmt = match value {
+                "12" => "%I:%M %p",
+                _ => "%H:%M",
+            };
+            let _ = backends::write_dotted(&tb_path, "clock.time", json!(fmt));
+            backends::run_detached_owned(
+                "nfua-taskbar".into(),
+                vec!["--set".into(), format!("clock.time={fmt}")],
+            );
+        }
+        "week_start" => {
+            let day: i64 = match value.to_ascii_lowercase().as_str() {
+                "monday" => 0,
+                "tuesday" => 1,
+                "wednesday" => 2,
+                "thursday" => 3,
+                "friday" => 4,
+                "saturday" => 5,
+                "sunday" => 6,
+                _ => 0,
+            };
+            let _ = backends::write_dotted(&tb_path, "clock.week_start", json!(day));
+            backends::run_detached_owned(
+                "nfua-taskbar".into(),
+                vec!["--set".into(), format!("clock.week_start={day}")],
+            );
+        }
+        _ => {}
+    }
     Ok(format!("Saved shell region {key} = {value}."))
 }
 
@@ -2522,20 +2829,24 @@ pub fn set_display_language(locale: &str) -> Result<String, String> {
     let mut changes = Map::new();
     changes.insert("display_language".into(), json!(locale));
     config::merge_write(&reg_path, &changes, &[], true).map_err(|e| e.to_string())?;
-    if backends::is_sandboxed() {
+    if backends::is_sandboxed() || cfg!(test) {
         return Ok(format!(
             "Dry-run: saved display_language={locale} and would run localectl set-locale LANG={locale}"
         ));
     }
+    // Sync systemd-localed asynchronously so switching languages in the GUI is instant (< 1 ms)
+    // and never stalls waiting on D-Bus activation or polkit prompts.
     let pair = format!("LANG={locale}");
-    if let Some((rc, out, err)) = run_capture("localectl", &["set-locale", &pair]) {
-        if rc != 0 {
-            return Ok(format!(
-                "Saved shell display language ({locale}); localectl note: {}",
-                last_line(&err, &out, rc)
-            ));
-        }
-    }
+    let _ = std::thread::Builder::new()
+        .name("nfua-localectl".into())
+        .spawn(move || {
+            let _ = Command::new("localectl")
+                .args(["--no-ask-password", "set-locale", &pair])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        });
     Ok(format!("Display language set to {locale} (takes full effect at next sign-in)."))
 }
 
@@ -4721,6 +5032,18 @@ pub fn set_laptop_extra(key: &str, enabled: bool) -> Result<String, String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_brightness_slider_needs_something_to_drive() {
+        let not_reported = BrightnessState {
+            label: "Monitor brightness not reported (DDC/CI or backlight)".into(),
+            ..BrightnessState::default()
+        };
+        assert!(!not_reported.has_target());
+        assert!(BrightnessState { level: Some(40), ..BrightnessState::default() }.has_target());
+        assert!(BrightnessState { ddc_bus: Some("6".into()), ..BrightnessState::default() }.has_target());
+        assert!(BrightnessState { panel_id: Some("intel_backlight".into()), ..BrightnessState::default() }.has_target());
+    }
+
     struct FakeSys(PathBuf);
     impl FakeSys {
         fn new(tag: &str) -> Self {
@@ -5034,16 +5357,16 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let (conf, ini) = (dir.join("config.json"), dir.join("settings.ini"));
-        assert!(session_middle_paste(&conf, &ini), "the toolkit's default");
-        fs::write(&ini, "[Settings]\ngtk-enable-primary-paste = 0\n").unwrap();
-        assert!(!session_middle_paste(&conf, &ini));
+        assert!(!session_middle_paste(&conf, &ini), "middle-click paste off by default");
+        fs::write(&ini, "[Settings]\ngtk-enable-primary-paste = 1\n").unwrap();
+        assert!(session_middle_paste(&conf, &ini));
         fs::write(&conf, r#"{"animations": false, "xsettings_extra": {"Gtk/MenuImages": 1}}"#).unwrap();
-        set_session_middle_paste(&conf, true).unwrap();
-        assert!(session_middle_paste(&conf, &ini), "XSETTINGS win over the file");
+        set_session_middle_paste(&conf, false).unwrap();
+        assert!(!session_middle_paste(&conf, &ini), "XSETTINGS win over the file");
         let now = config::read(&conf);
         assert_eq!((&now["animations"], &now["xsettings_extra"]["Gtk/MenuImages"]), (&json!(false), &json!(1)));
-        set_session_middle_paste(&conf, false).unwrap();
-        assert!(!session_middle_paste(&conf, &ini));
+        set_session_middle_paste(&conf, true).unwrap();
+        assert!(session_middle_paste(&conf, &ini));
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -5453,5 +5776,167 @@ mod tests {
         let lg = lt_charge(&r.0);
         assert_eq!(lg.kind, "lg-laptop");
         assert_eq!(lg.choices, vec![100, 80]);
+    }
+
+    /// A fake home + runtime dir + /proc for the wheel helper.
+    struct WheelTree(FakeSys);
+    impl WheelTree {
+        fn new(tag: &str) -> Self {
+            Self(FakeSys::new(&format!("wheel-{tag}")))
+        }
+        fn p(&self, rel: &str) -> PathBuf {
+            self.0 .0.join(rel)
+        }
+        fn env(&self, display: &str, factor: bool) -> WheelHelperEnv {
+            WheelHelperEnv {
+                runtime_dir: Some(self.p("run")),
+                display: display.into(),
+                config_file: self.p("home/.config/nfua/scroll/config.json"),
+                bin_paths: vec![
+                    self.p("usr/bin/nfua-scroll-watch"),
+                    self.p("home/.local/bin/nfua-scroll-watch"),
+                    self.p("home/.local/libexec/nfua/nfua-scroll-watch"),
+                    self.p("usr/lib/nfua/nfua-scroll/nfua-scroll-watch"),
+                ],
+                proc_dir: self.p("proc"),
+                driver_has_factor: factor,
+            }
+        }
+        /// A running helper: its status file plus a live `/proc/<pid>/comm`.
+        fn running(&self, display_num: &str, pid: u32, driver: &str) {
+            self.0.put(
+                &format!("run/nfua-scroll_{display_num}.status.json"),
+                &format!(r#"{{"pid": {pid}, "worker_pid": {}, "display": ":{display_num}", "driver": "{driver}", "enabled": true, "lines": 3}}"#, pid + 1),
+            );
+            self.0.put(&format!("proc/{pid}/comm"), "nfua-scroll-wat\n");
+        }
+    }
+
+    fn no_legacy() -> Option<(i32, String, String)> {
+        panic!("the old nfua-scroll tool must not run while nfua-scroll-watch is found")
+    }
+
+    #[test]
+    fn wheel_helper_running_from_its_status_file_is_active() {
+        let t = WheelTree::new("running");
+        t.running("0", 4242, "patched");
+        t.0.put("home/.config/nfua/scroll/config.json", r#"{"lines": 5, "rules": ["mpv=leave"]}"#);
+        let w = detect_wheel_helper(&t.env(":0", false), no_legacy);
+        assert!(w.installed && w.running && w.patched && w.enabled, "{w:?}");
+        assert!(w.available() && w.active());
+        assert_eq!(w.lines, 5, "lines come from the settings file the helper reloads");
+        assert_eq!(w.status, "Helper running · 5 lines/notch · driver patched");
+        // Another display string format still finds the helper of this session.
+        let w = detect_wheel_helper(&t.env("localhost:0.0", false), no_legacy);
+        assert!(w.active(), "{w:?}");
+        let w = detect_wheel_helper(&t.env(":7", false), no_legacy);
+        assert!(w.active(), "any live status file counts: {w:?}");
+    }
+
+    #[test]
+    fn wheel_helper_found_at_every_install_path() {
+        let rels = [
+            "usr/bin/nfua-scroll-watch",
+            "home/.local/bin/nfua-scroll-watch",
+            "home/.local/libexec/nfua/nfua-scroll-watch",
+            "usr/lib/nfua/nfua-scroll/nfua-scroll-watch",
+        ];
+        for rel in rels {
+            let t = WheelTree::new(&format!("bin-{}", rel.replace('/', "_")));
+            t.0.put(rel, "\x7fELF");
+            let w = detect_wheel_helper(&t.env(":0", true), no_legacy);
+            assert!(w.installed && !w.running && w.available() && !w.active(), "{rel}: {w:?}");
+            assert_eq!(w.status, "Helper stopped (values saved for next start)", "{rel}");
+            assert!(!w.status.contains("not installed"), "{rel}");
+        }
+        // The usual layout: ~/.local/bin/nfua-scroll-watch -> ../libexec/nfua/nfua-scroll-watch.
+        let t = WheelTree::new("symlink");
+        t.0.put("home/.local/libexec/nfua/nfua-scroll-watch", "\x7fELF");
+        fs::create_dir_all(t.p("home/.local/bin")).unwrap();
+        std::os::unix::fs::symlink(
+            t.p("home/.local/libexec/nfua/nfua-scroll-watch"),
+            t.p("home/.local/bin/nfua-scroll-watch"),
+        )
+        .unwrap();
+        fs::remove_file(t.p("home/.local/libexec/nfua/nfua-scroll-watch")).unwrap();
+        let w = detect_wheel_helper(&t.env(":0", true), || None);
+        assert!(!w.installed, "a dangling symlink is not an install: {w:?}");
+        t.0.put("home/.local/libexec/nfua/nfua-scroll-watch", "\x7fELF");
+        let w = detect_wheel_helper(&t.env(":0", true), no_legacy);
+        assert!(w.installed && w.available(), "{w:?}");
+    }
+
+    #[test]
+    fn wheel_helper_absent_gives_the_honest_warning() {
+        let t = WheelTree::new("absent");
+        let w = detect_wheel_helper(&t.env(":0", true), || None);
+        assert!(!w.installed && !w.running && !w.available() && !w.active(), "{w:?}");
+        assert_eq!(w.status, "Wheel helper (nfua-scroll-watch) is not installed");
+        assert_ne!(
+            crate::l10n::tr_scroll_status("uk", &w.status),
+            w.status,
+            "the warning has a Ukrainian translation"
+        );
+        // A stale status file (helper gone, or the pid now belongs to another program) is ignored.
+        t.0.put("run/nfua-scroll_0.status.json", r#"{"pid": 999, "driver": "patched"}"#);
+        let w = detect_wheel_helper(&t.env(":0", false), || None);
+        assert!(!w.installed && !w.running, "{w:?}");
+        t.0.put("proc/999/comm", "bash\n");
+        let w = detect_wheel_helper(&t.env(":0", false), || None);
+        assert!(!w.installed && !w.running, "{w:?}");
+        // No runtime dir at all.
+        let mut env = t.env(":0", false);
+        env.runtime_dir = None;
+        assert!(!detect_wheel_helper(&env, || None).installed);
+    }
+
+    #[test]
+    fn wheel_helper_warns_when_disabled_or_driver_unpatched() {
+        let t = WheelTree::new("states");
+        t.running("0", 77, "without the property");
+        let w = detect_wheel_helper(&t.env(":0", false), no_legacy);
+        assert!(w.running && !w.patched && !w.available() && !w.active(), "{w:?}");
+        assert_eq!(w.status, "X input driver has no wheel-factor property");
+        // xinput shows the factor property: the driver is patched after all.
+        assert!(detect_wheel_helper(&t.env(":0", true), no_legacy).active());
+
+        t.running("0", 77, "patched");
+        t.0.put("home/.config/nfua/scroll/config.json", r#"{"enabled": false, "lines": 3}"#);
+        let w = detect_wheel_helper(&t.env(":0", false), no_legacy);
+        assert!(w.available() && !w.active() && !w.enabled, "{w:?}");
+        assert_eq!(w.status, "Wheel scaling is off (1 step per notch)");
+    }
+
+    #[test]
+    fn wheel_helper_falls_back_to_the_old_command_line_tool() {
+        let t = WheelTree::new("legacy");
+        let out = r#"{"settings": {"enabled": true, "lines": 4, "modifier_once": false}, "system": {"driver_file": "patched"}, "running": true}"#;
+        let w = detect_wheel_helper(&t.env(":0", false), || Some((0, out.into(), String::new())));
+        assert!(w.installed && w.active() && !w.modifier_once, "{w:?}");
+        assert_eq!(w.status, "Helper running · 4 lines/notch · driver patched");
+        let w = detect_wheel_helper(&t.env(":0", false), || Some((2, String::new(), "no display\n".into())));
+        assert!(!w.available());
+        assert_eq!(w.status, "no display");
+    }
+
+    #[test]
+    fn wheel_settings_are_saved_where_the_helper_reloads_them() {
+        let t = WheelTree::new("save");
+        let cfg = t.p("home/.config/nfua/scroll/config.json");
+        t.0.put("home/.config/nfua/scroll/config.json", r#"{"rules": ["mpv=leave"]}"#);
+        save_wheel_setting(&cfg, "lines", "7").unwrap();
+        save_wheel_setting(&cfg, "enabled", "false").unwrap();
+        save_wheel_setting(&cfg, "modifier_once", "true").unwrap();
+        let m = config::read(&cfg);
+        assert_eq!(m.get("lines"), Some(&json!(7)));
+        assert_eq!(m.get("enabled"), Some(&json!(false)));
+        assert_eq!(m.get("modifier_once"), Some(&json!(true)));
+        assert_eq!(m.get("rules"), Some(&json!(["mpv=leave"])), "per-program rules stay");
+        for (k, v) in [("lines", "0"), ("lines", "21"), ("lines", "x"), ("enabled", "maybe"), ("factor", "3")] {
+            assert!(save_wheel_setting(&cfg, k, v).is_err(), "{k}={v} refused");
+        }
+        assert_eq!(config::read(&cfg).get("lines"), Some(&json!(7)));
+        let w = detect_wheel_helper(&t.env(":0", true), || None);
+        assert_eq!((w.lines, w.enabled, w.modifier_once), (7, false, true));
     }
 }

@@ -24,6 +24,7 @@ use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 use crate::drives;
 use crate::fmt_util::fmt_size;
 use nfua_common_rs::xkb::{keysym_to_char, CoreKeymap};
+use crate::secret::Secret;
 use crate::settings;
 use crate::theme::Palette;
 use crate::ui::{
@@ -564,7 +565,7 @@ pub fn show_password_dialog(
     scale: f32,
     is_new: bool,
     on_parent_expose: &mut dyn FnMut(),
-) -> Option<String> {
+) -> Option<Secret> {
     let w = px(480.0, scale) as u32;
     let b1 = px1(scale);
     let pad = px(16.0, scale);
@@ -628,8 +629,9 @@ pub fn show_password_dialog(
     let phys = PhysicalKeys::from_connection(conn);
     let tkeys = CoreKeymap::from_connection(conn);
 
-    let mut pw1 = String::new();
-    let mut pw2 = String::new();
+    // Typed passwords live in wipe-on-drop buffers (no stale copies when they grow).
+    let mut pw1 = Secret::new();
+    let mut pw2 = Secret::new();
     let mut focus_field: usize = 0; // 0=pw1, 1=pw2
     let mut show_pw = false;
     let mut err_msg = String::new();
@@ -681,25 +683,25 @@ pub fn show_password_dialog(
         draw_button(surf, text, pal, scale, b1, cancel_r, cancel_lbl, false, true, hover_cancel, false);
     };
 
-    render_fn(&mut surf, text, &pw1, &pw2, focus_field, show_pw, &err_msg, hover_ok, hover_cancel);
+    render_fn(&mut surf, text, pw1.as_str(), pw2.as_str(), focus_field, show_pw, &err_msg, hover_ok, hover_cancel);
     let _ = conn.map_window(win.window);
     let mut focused = false;
     let _ = surf.present(conn, win.window, win.gc, win.depth);
     let _ = conn.flush();
 
-    let mut result: Option<String> = None;
+    let mut result: Option<Secret> = None;
     let mut done = false;
     while !done {
         let Ok(ev) = conn.wait_for_event() else {
             break;
         };
         let mut need_paint = false;
-        let try_accept = |pw1: &str, pw2: &str, err_msg: &mut String| -> Option<String> {
+        let try_accept = |pw1: &Secret, pw2: &Secret, err_msg: &mut String| -> Option<Secret> {
             if pw1.is_empty() {
                 *err_msg = i18n::tr("Type a password.").to_string();
                 return None;
             }
-            if is_new && pw1.chars().count() < 8 {
+            if is_new && pw1.char_count() < 8 {
                 *err_msg = i18n::tr("Use at least 8 characters.").to_string();
                 return None;
             }
@@ -707,7 +709,7 @@ pub fn show_password_dialog(
                 *err_msg = i18n::tr("The two passwords are not the same.").to_string();
                 return None;
             }
-            Some(pw1.to_string())
+            Some(pw1.clone())
         };
         match ev {
             Event::Expose(e) if e.window == parent => on_parent_expose(),
@@ -788,7 +790,7 @@ pub fn show_password_dialog(
             _ => {}
         }
         if need_paint && !done {
-            render_fn(&mut surf, text, &pw1, &pw2, focus_field, show_pw, &err_msg, hover_ok, hover_cancel);
+            render_fn(&mut surf, text, pw1.as_str(), pw2.as_str(), focus_field, show_pw, &err_msg, hover_ok, hover_cancel);
             let _ = surf.present(conn, win.window, win.gc, win.depth);
             let _ = conn.flush();
         }

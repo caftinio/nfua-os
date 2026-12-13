@@ -33,6 +33,8 @@ use zbus::message::Body;
 
 const ACTION: &str = "io.github.nfuaos.gpu.set-power-limit";
 const PLAN_ACTION: &str = "io.github.nfuaos.gpu.apply-power-plan";
+const DISPLAY_XORG_ACTION: &str = "io.github.nfuaos.gpu.display-xorg";
+const CLOCK_POLICY_ACTION: &str = "io.github.nfuaos.gpu.clock-policy";
 const SERVICE_VERSION: &str = "1.5";
 
 const METHODS: &[Method] = &[
@@ -80,6 +82,9 @@ const CONDITIONS: &[&str] = &[
     "ConditionPathExists=/proc/driver/nvidia/gpus",
     "ConditionPathExists=/usr/bin/nvidia-smi",
 ];
+
+/// NVIDIA clocks applied by a plan: `(floor MHz, core cap MHz, mode, tool commands)`.
+type NvApplied = (Option<u32>, Option<u32>, &'static str, Vec<String>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Card {
@@ -184,6 +189,10 @@ const TELEMETRY: &str =
 const NOUNITS: &str = "--format=csv,noheader,nounits";
 /// The AMD driver's performance level, below `/sys/class/drm/cardN`.
 const AMD_LEVEL: &str = "device/power_dpm_force_performance_level";
+/// The AMD driver's power profile table, sibling to `power_dpm_force_performance_level`.
+const AMD_POWER_PROFILE_FILE: &str = "pp_power_profile_mode";
+/// The 3D gaming workload profile in `pp_power_profile_mode`.
+const AMD_PROFILE_3D: &str = "3D_FULL_SCREEN";
 const AMD_VENDOR: &str = "0x1002";
 const INTEL_VENDOR: &str = "0x8086";
 const NVIDIA_VENDOR: &str = "0x10de";
@@ -342,7 +351,7 @@ impl Policy {
             vram_floor: mhz("vram_floor_mhz"),
             core_cap: mhz("core_cap_mhz"),
             follow_plan: v["follow_power_plan"].as_bool().unwrap_or(mode != "custom"),
-            persist: v["persist"].as_bool().unwrap_or(false),
+            persist: v["persist"].as_bool().unwrap_or(true),
             plan,
             mode,
         })
@@ -388,13 +397,65 @@ fn plan_mode(plan: &str) -> &'static str {
     }
 }
 
+/// The NVIDIA memory clock mode of a power plan on AC power. Every plan but `max-performance`
+/// keeps the snappy anti-jelly floor: dropping the memory clock to its 405 MHz idle state on AC
+/// brings back the wake-up stutter on high refresh desktops. Only the user's own explicit
+/// `stock` / `adaptive` choice (`explicit_stock`) frees it; battery power is handled before this.
+fn ac_plan_mode(plan: &str, explicit_stock: bool) -> &'static str {
+    match plan_mode(plan) {
+        "stock" if !explicit_stock => "snappy",
+        m => m,
+    }
+}
+
+/// The user chose stock (adaptive) clocks in the kept policy: `"mode": "stock"` or the scheduler's
+/// spelling `"mode": "adaptive"`, set by the user and not by a power plan (`plan` empty).
+fn explicit_stock_text(text: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(text) else {
+        return false;
+    };
+    let mode = v["mode"].as_str().unwrap_or("");
+    let by_plan = v["plan"].as_str().is_some_and(|p| !p.is_empty());
+    (mode.eq_ignore_ascii_case("stock") || mode.eq_ignore_ascii_case("adaptive")) && !by_plan
+}
+
+/// The snappy memory floor: the kept snappy floor when the card still has it, else the card's own
+/// recommendation.
+fn snappy_floor(b: &Bounds, saved: Option<&Policy>) -> u32 {
+    saved
+        .filter(|p| p.mode == "snappy")
+        .and_then(|p| p.vram_floor)
+        .filter(|f| b.mem_ok(*f))
+        .unwrap_or(b.floor)
+}
+
+/// The AMD `power_dpm_force_performance_level` for a power plan.
+/// Never writes `profile_standard`, which locks SCLK/MCLK to fixed mid-range profiling clocks.
 fn amd_level(plan: &str) -> &'static str {
     match plan {
         "power-saver" => "low",
-        "balanced" => "auto",
-        "performance" => "profile_standard",
+        "balanced" | "performance" => "auto",
         _ => "high",
     }
+}
+
+/// Parse the numeric mode ID of `wanted` (e.g. `"3D_FULL_SCREEN"`) from `amdgpu`
+/// `pp_power_profile_mode` sysfs output, handling `*` active markers and `:` suffixes.
+fn parse_amd_power_profile_id(text: &str, wanted: &str) -> Option<u32> {
+    for line in text.lines() {
+        let mut toks = line.split_whitespace();
+        let Some(id) = toks.next().and_then(|t| t.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(raw_name) = toks.next() else {
+            continue;
+        };
+        let name = raw_name.trim_end_matches([':', '*']);
+        if name == wanted {
+            return Some(id);
+        }
+    }
+    None
 }
 
 /// The plan the boot job stands for: the one that set the kept policy, else the one of its mode.
@@ -444,11 +505,28 @@ pub struct Gpu {
     clocks: Mutex<()>,
     /// One processor clock change at a time.
     cpu: Mutex<()>,
+    /// In-memory live GPU plan (`(mode, plan)`) applied via `ApplyPowerPlan` without overwriting `/etc/nfua/gpu-clocks.json`.
+    runtime_gpu_plan: Mutex<Option<(String, String)>>,
+    /// In-memory live GPU policy applied via `SetClockPolicy(..., persist=false)` without overwriting `/etc/nfua/gpu-clocks.json`.
+    runtime_gpu_policy: Mutex<Option<Policy>>,
+    /// In-memory live CPU plan applied via `ApplyCpuPowerPlan` without overwriting `/etc/nfua/cpu-clocks.json`.
+    runtime_cpu_plan: Mutex<Option<String>>,
+    /// In-memory live CPU policy applied via `SetCpuClockPolicy(..., persist=false)` without overwriting `/etc/nfua/cpu-clocks.json`.
+    runtime_cpu_policy: Mutex<Option<CpuPolicy>>,
 }
 
 impl Gpu {
     pub fn new(cfg: Config, runner: Arc<dyn Runner>) -> Self {
-        Self { cfg, runner, clocks: Mutex::new(()), cpu: Mutex::new(()) }
+        Self {
+            cfg,
+            runner,
+            clocks: Mutex::new(()),
+            cpu: Mutex::new(()),
+            runtime_gpu_plan: Mutex::new(None),
+            runtime_gpu_policy: Mutex::new(None),
+            runtime_cpu_plan: Mutex::new(None),
+            runtime_cpu_policy: Mutex::new(None),
+        }
     }
 
     fn smi(&self, words: &[&str]) -> Result<String> {
@@ -626,6 +704,23 @@ impl Gpu {
         read_optional(&self.cfg.path(CLOCK_FILE)).ok().flatten().and_then(|t| Policy::parse(&t))
     }
 
+    fn effective_policy(&self) -> Option<Policy> {
+        self.runtime_gpu_policy
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .or_else(|| self.policy())
+    }
+
+    /// The user explicitly chose stock (adaptive) clocks: a runtime `SetClockPolicy("stock")`, or a
+    /// kept `/etc/nfua/gpu-clocks.json` with `"mode": "stock"` / `"adaptive"` not set by a plan.
+    fn explicit_stock(&self) -> bool {
+        if let Some(p) = self.runtime_gpu_policy.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            return p.mode == "stock" && p.plan.is_none();
+        }
+        read_optional(&self.cfg.path(CLOCK_FILE)).ok().flatten().is_some_and(|t| explicit_stock_text(&t))
+    }
+
     fn save_policy(&self, p: &Policy, card: &str) -> std::io::Result<()> {
         let file = self.cfg.path(CLOCK_FILE);
         store::ensure_dir(file.parent().unwrap_or(Path::new("/")), 0o755)?;
@@ -676,8 +771,22 @@ impl Gpu {
 
     fn clocks_json(&self, t: Option<&Telemetry>, supported: Vec<u32>) -> Value {
         let b = Bounds::new(t, supported.clone());
-        let p = self.policy();
+        let p = self.effective_policy();
+        let follow = p.as_ref().is_none_or(|p| p.follow_plan);
+        let rt = if follow {
+            self.runtime_gpu_plan.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        } else {
+            None
+        };
         let min_mem = supported.first().copied().unwrap_or(MIN_MEM_MHZ);
+        let mode_str = rt
+            .as_ref()
+            .map(|(m, _)| m.as_str())
+            .unwrap_or_else(|| p.as_ref().map_or("stock", |p| p.mode.as_str()));
+        let plan_opt = rt
+            .as_ref()
+            .map(|(_, pl)| pl.clone())
+            .or_else(|| p.as_ref().and_then(|p| p.plan.clone()));
         json!({
             "recommended_vram_floor_mhz": b.as_ref().map(|b| b.floor),
             "min_mem_mhz": b.as_ref().map_or(min_mem, |b| b.min_mem),
@@ -685,11 +794,11 @@ impl Gpu {
             "min_gr_mhz": b.as_ref().map_or(MIN_GR_MHZ, |b| b.min_gr),
             "max_gr_mhz": t.and_then(|t| t.max_gr),
             "supported_mem_clocks": supported,
-            "mode": p.as_ref().map_or("stock", |p| p.mode.as_str()),
+            "mode": mode_str,
             "vram_floor_mhz": p.as_ref().and_then(|p| p.vram_floor),
             "core_cap_mhz": p.as_ref().and_then(|p| p.core_cap),
-            "follow_power_plan": p.as_ref().is_none_or(|p| p.follow_plan),
-            "plan": p.as_ref().and_then(|p| p.plan.clone()),
+            "follow_power_plan": follow,
+            "plan": plan_opt,
             "boot_persisted": self.boot_persisted(),
             "on_battery": self.on_battery(),
             "form_factor": self.form_factor(),
@@ -711,25 +820,51 @@ impl Gpu {
     }
 
     /// Lock (or free) the memory clock from `floor` to the highest, and cap (or free) the core clock.
-    fn apply_clocks(&self, c: &Card, b: &Bounds, floor: Option<u32>, cap: Option<u32>) -> Result<Vec<String>> {
+    /// If the core clock step fails after memory clock succeeded, restores `prev_floor`.
+    fn apply_clocks_inner(
+        &self,
+        c: &Card,
+        b: &Bounds,
+        floor: Option<u32>,
+        cap: Option<u32>,
+        prev_floor: Option<u32>,
+    ) -> Result<Vec<String>> {
         let mem = floor.map(|f| format!("{},{}", f.clamp(b.min_mem, b.max_mem), b.max_mem));
         let gr = cap.map(|g| format!("{},{}", b.min_gr, g.clamp(b.min_gr, b.max_gr)));
-        let steps: [Vec<&str>; 2] = [
-            match &mem {
-                Some(m) => vec!["-i", &c.bus, "-lmc", m],
-                None => vec!["-i", &c.bus, "-rmc"],
-            },
-            match &gr {
-                Some(g) => vec!["-i", &c.bus, "-lgc", g],
-                None => vec!["-i", &c.bus, "-rgc"],
-            },
-        ];
+        let mem_step: Vec<&str> = match &mem {
+            Some(m) => vec!["-i", &c.bus, "-lmc", m],
+            None => vec!["-i", &c.bus, "-rmc"],
+        };
+        let gr_step: Vec<&str> = match &gr {
+            Some(g) => vec!["-i", &c.bus, "-lgc", g],
+            None => vec!["-i", &c.bus, "-rgc"],
+        };
         let mut done = Vec::new();
-        for words in steps {
-            self.smi(&words)?;
-            done.push(words[2..].join(" "));
+        self.smi(&mem_step)?;
+        done.push(mem_step[2..].join(" "));
+        if let Err(e) = self.smi(&gr_step) {
+            // Roll back the memory clock change so we do not leave clocks half-applied.
+            match prev_floor {
+                Some(pf) => {
+                    let prev_m = format!("{},{}", pf.clamp(b.min_mem, b.max_mem), b.max_mem);
+                    let _ = self.smi(&["-i", &c.bus, "-lmc", &prev_m]);
+                }
+                None => {
+                    let _ = self.smi(&["-i", &c.bus, "-rmc"]);
+                }
+            }
+            return Err(e);
         }
+        done.push(gr_step[2..].join(" "));
         Ok(done)
+    }
+
+    fn apply_clocks(&self, c: &Card, b: &Bounds, floor: Option<u32>, cap: Option<u32>) -> Result<Vec<String>> {
+        let prev_floor = self.effective_policy().and_then(|p| match p.mode.as_str() {
+            "custom" => p.vram_floor.filter(|f| b.mem_ok(*f)),
+            m => b.floor_of(m, 0).ok().flatten(),
+        });
+        self.apply_clocks_inner(c, b, floor, cap, prev_floor)
     }
 
     /// The boot unit on (`true`) or off: `(kept at boot, what was done)`. A unit of that name that
@@ -784,8 +919,15 @@ impl Gpu {
             persist: keep,
             plan: None,
         };
-        self.save_policy(&policy, &c.bus)
-            .map_err(|e| HelperError::failed(format!("the clocks are set, but {CLOCK_FILE} was not written: {e}")))?;
+        if persist {
+            self.save_policy(&policy, &c.bus)
+                .map_err(|e| HelperError::failed(format!("the clocks are set, but {CLOCK_FILE} was not written: {e}")))?;
+            *self.runtime_gpu_policy.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        } else {
+            // Runtime-only override: never overwrite persistent `/etc/nfua/gpu-clocks.json` under auth_admin_keep.
+            *self.runtime_gpu_policy.lock().unwrap_or_else(PoisonError::into_inner) = Some(policy.clone());
+        }
+        *self.runtime_gpu_plan.lock().unwrap_or_else(PoisonError::into_inner) = None;
         let (persisted, detail) = self.keep_clocks(keep)?;
         Ok(json!({
             "mode": mode, "vram_floor_mhz": floor, "core_cap_mhz": cap, "max_mem_mhz": b.max_mem,
@@ -806,11 +948,18 @@ impl Gpu {
 
     fn apply_plan(&self, plan: &str) -> Result<Value> {
         let _one = self.clocks.lock().unwrap_or_else(PoisonError::into_inner);
-        let saved = self.policy();
-        if saved.as_ref().is_some_and(|p| !p.follow_plan) {
-            return Ok(json!({"skipped": true, "reason": "custom_override_active", "plan": plan}));
-        }
+        let saved = self.effective_policy();
         let battery = self.on_battery();
+        if saved.as_ref().is_some_and(|p| !p.follow_plan) {
+            let mut v = json!({"skipped": true, "reason": "custom_override_active", "plan": plan});
+            // Custom clock overrides target the NVIDIA card; hybrid laptop iGPUs still follow power
+            // plans and AC/battery transitions so AC floors never stay stuck on battery.
+            if let Some(i) = self.apply_integrated(plan, battery)? {
+                v["integrated"] = i;
+                v["on_battery"] = json!(battery);
+            }
+            return Ok(v);
+        }
         // A sleeping card of a hybrid laptop: the card tool would wake it.
         let rtd3 = self.is_laptop() && self.nvidia_rtd3_suspended();
         let c = match (rtd3, self.card_unless(rtd3)) {
@@ -818,35 +967,43 @@ impl Gpu {
             _ => return self.apply_igpu_plan(plan, battery, rtd3),
         };
         if battery {
-            self.smi(&["-i", &c.bus, "-rmc"])?;
+            let nv_res = self.smi(&["-i", &c.bus, "-rmc"]);
+            // Always tune integrated graphics on battery even if the NVIDIA step fails.
+            let igpu = self.apply_integrated(plan, true);
+            nv_res?;
             let mut v = json!({
                 "plan": plan, "applied_mode": "stock", "on_battery": true, "vendor": "nvidia",
                 "commands": ["-rmc"], "card": c.bus,
             });
-            if let Some(i) = self.apply_integrated(plan, true)? {
+            if let Some(i) = igpu? {
                 v["integrated"] = i;
             }
             return Ok(v);
         }
-        let b = self.bounds(&c).ok_or_else(|| HelperError::failed("the card tool gave no clock ranges"))?;
-        let cap = saved.as_ref().and_then(|p| p.core_cap).filter(|g| b.gr_ok(*g));
-        let mode = plan_mode(plan);
-        let floor = b.floor_of(mode, 0)?;
-        let commands = self.apply_clocks(&c, &b, floor, cap)?;
-        let policy = Policy {
-            mode: mode.into(),
-            vram_floor: floor,
-            core_cap: cap,
-            follow_plan: true,
-            persist: saved.as_ref().is_some_and(|p| p.persist),
-            plan: Some(plan.into()),
-        };
-        let saved = self.save_policy(&policy, &c.bus).is_ok();
+        let nv_res: Result<NvApplied> = (|| {
+            let b = self.bounds(&c).ok_or_else(|| HelperError::failed("the card tool gave no clock ranges"))?;
+            let cap = saved.as_ref().and_then(|p| p.core_cap).filter(|g| b.gr_ok(*g));
+            // On AC power the anti-jelly floor stays unless the user chose stock clocks themselves.
+            let mode = ac_plan_mode(plan, self.explicit_stock());
+            let floor = match mode {
+                "snappy" => Some(snappy_floor(&b, saved.as_ref())),
+                m => b.floor_of(m, 0)?,
+            };
+            let commands = self.apply_clocks(&c, &b, floor, cap)?;
+            Ok((floor, cap, mode, commands))
+        })();
+        // Always tune integrated graphics even if the NVIDIA step fails.
+        let igpu = self.apply_integrated(plan, false);
+        let (floor, cap, mode, commands) = nv_res?;
+        // Runtime live tuning only: passwordless `ApplyPowerPlan` (`allow_active=yes`) must NEVER
+        // persistently overwrite `/etc/nfua/gpu-clocks.json`.
+        *self.runtime_gpu_plan.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((mode.to_string(), plan.to_string()));
         let mut v = json!({
             "plan": plan, "applied_mode": mode, "on_battery": false, "vendor": "nvidia", "vram_floor_mhz": floor,
-            "core_cap_mhz": cap, "commands": commands, "card": c.bus, "saved": saved,
+            "core_cap_mhz": cap, "commands": commands, "card": c.bus, "saved": false,
         });
-        if let Some(i) = self.apply_integrated(plan, false)? {
+        if let Some(i) = igpu? {
             v["integrated"] = i;
         }
         Ok(v)
@@ -921,16 +1078,41 @@ impl Gpu {
         Ok(done)
     }
 
-    /// Set the AMD level on every AMD card: the names of the cards.
-    fn apply_amd(&self, files: &[PathBuf], level: &str) -> Result<Vec<String>> {
+    /// Set the AMD performance level (and optional `pp_power_profile_mode`, e.g. `3D_FULL_SCREEN`)
+    /// on every AMD card: `(card names, whether a power profile mode was applied)`.
+    ///
+    /// In Linux `amdgpu`, selecting `pp_power_profile_mode` requires `power_dpm_force_performance_level`
+    /// to be `"manual"` first (leaving dynamic clock scaling active under the chosen workload profile).
+    /// If `pp_power_profile_mode` is absent, lacks the requested profile, or rejects the write, falls
+    /// back cleanly to writing `level` (`"auto"`).
+    fn apply_amd(&self, files: &[PathBuf], level: &str, profile: Option<&str>) -> Result<(Vec<String>, bool)> {
         let mut cards = Vec::new();
+        let mut applied_profile = false;
         for f in files {
-            store::write_attr(f, level)
-                .map_err(|e| HelperError::failed(format!("{} could not be set: {e}", f.display())))?;
+            let mut used_profile = false;
+            if let Some(wanted) = profile {
+                let pfile = f.with_file_name(AMD_POWER_PROFILE_FILE);
+                if pfile.is_file() {
+                    if let Some(mode_id) =
+                        read_trim(&pfile).and_then(|t| parse_amd_power_profile_id(&t, wanted))
+                    {
+                        store::write_attr(f, "manual")
+                            .map_err(|e| HelperError::failed(format!("{} could not be set: {e}", f.display())))?;
+                        if store::write_attr(&pfile, &mode_id.to_string()).is_ok() {
+                            used_profile = true;
+                            applied_profile = true;
+                        }
+                    }
+                }
+            }
+            if !used_profile {
+                store::write_attr(f, level)
+                    .map_err(|e| HelperError::failed(format!("{} could not be set: {e}", f.display())))?;
+            }
             let card = f.ancestors().nth(2).and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned());
             cards.push(card.unwrap_or_default());
         }
-        Ok(cards)
+        Ok((cards, applied_profile))
     }
 
     /// The AMD and Intel part of a plan; `None` without such graphics.
@@ -951,7 +1133,16 @@ impl Gpu {
         let mut v = json!({});
         if !amd.is_empty() {
             let level = if battery { "auto" } else { amd_level(plan) };
-            v["amd"] = json!({"level": level, "cards": self.apply_amd(&amd, level)?});
+            let want_profile = (!battery && plan == "performance").then_some(AMD_PROFILE_3D);
+            let (cards, profile_applied) = self.apply_amd(&amd, level, want_profile)?;
+            let mut a = json!({
+                "level": if profile_applied { "manual" } else { level },
+                "cards": cards,
+            });
+            if profile_applied {
+                a["power_profile"] = json!(AMD_PROFILE_3D);
+            }
+            v["amd"] = a;
         }
         if !intel.is_empty() {
             let intel_plan = if has_saved_policy { plan } else { "power-saver" };
@@ -975,6 +1166,9 @@ impl Gpu {
             v["vendor"] = json!("amd");
             v["level"] = a["level"].clone();
             v["cards"] = a["cards"].clone();
+            if let Some(pp) = a.get("power_profile") {
+                v["power_profile"] = pp.clone();
+            }
         } else {
             v["vendor"] = json!("intel");
         }
@@ -984,18 +1178,11 @@ impl Gpu {
         if rtd3 {
             v["nvidia_rtd3_suspended"] = json!(true);
         }
-        // Kept on AC power, so the boot job sets the same plan.
+        // Runtime live tuning only: passwordless `ApplyPowerPlan` never writes `/etc/nfua/gpu-clocks.json`.
         if !battery {
-            let follow = self.policy();
-            let policy = Policy {
-                mode: plan_mode(plan).into(),
-                vram_floor: None,
-                core_cap: follow.as_ref().and_then(|p| p.core_cap),
-                follow_plan: true,
-                persist: follow.is_some_and(|p| p.persist),
-                plan: Some(plan.into()),
-            };
-            v["saved"] = json!(self.save_policy(&policy, "").is_ok());
+            *self.runtime_gpu_plan.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some((mode.to_string(), plan.to_string()));
+            v["saved"] = json!(false);
         }
         Ok(v)
     }
@@ -1138,7 +1325,10 @@ impl CpuFreq {
     }
 
     /// The fixed preset of a power plan:
-    /// - Desktops have big coolers: `max-performance` locks full clock (zero downclock).
+    /// - Active CPPC/HWP desktops (`amd-pstate-epp`, `intel_pstate`): keep `scaling_min_freq` at
+    ///   `hw_min` so idle cores do not burn PPT/TDP thermal headroom or lower PB2/TVB boost clocks;
+    ///   governor + EPP drive sub-millisecond ramp-up.
+    /// - Legacy `acpi-cpufreq` desktops keep a modest floor (`30%` / `50%` / `100%`).
     /// - Laptops on AC lift the minimum floor safely (`35%` / `55%` / `70%`) without hard-locking
     ///   100% turbo at idle so thin-and-light chassis stay cool and quiet while boosting to full max.
     /// - Laptops on battery drop floors back down for full battery life.
@@ -1159,11 +1349,18 @@ impl CpuFreq {
                 "performance" => (self.pct(55), hi, Performance, "performance", true),
                 _ => (self.pct(70), hi, Performance, "performance", true),
             }
+        } else if self.active() {
+            match plan {
+                "power-saver" => (lo, hi, Dynamic, "power", true),
+                "balanced" => (lo, hi, Dynamic, "balance_performance", true),
+                "performance" => (lo, hi, Performance, "performance", true),
+                _ => (lo, hi, Performance, "performance", true),
+            }
         } else {
             match plan {
                 "power-saver" => (lo, hi, Dynamic, "power", true),
-                "balanced" => (self.pct(45), hi, Dynamic, "balance_performance", true),
-                "performance" => (self.pct(65), hi, Performance, "performance", true),
+                "balanced" => (self.pct(30), hi, Dynamic, "balance_performance", true),
+                "performance" => (self.pct(50), hi, Performance, "performance", true),
                 _ => (hi, hi, Performance, "performance", true),
             }
         };
@@ -1261,7 +1458,7 @@ impl CpuPolicy {
             epp: word("epp"),
             turbo: v["turbo_on"].as_bool(),
             follow_plan: v["follow_power_plan"].as_bool().unwrap_or(mode != "custom"),
-            persist: v["persist"].as_bool().unwrap_or(false),
+            persist: v["persist"].as_bool().unwrap_or(true),
             mode,
         })
     }
@@ -1338,6 +1535,14 @@ impl Gpu {
         read_optional(&self.cfg.path(CPU_FILE)).ok().flatten().and_then(|t| CpuPolicy::parse(&t))
     }
 
+    fn effective_cpu_policy(&self) -> Option<CpuPolicy> {
+        self.runtime_cpu_policy
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .or_else(|| self.cpu_policy())
+    }
+
     fn save_cpu_policy(&self, p: &CpuPolicy) -> std::io::Result<()> {
         let file = self.cfg.path(CPU_FILE);
         store::ensure_dir(file.parent().unwrap_or(Path::new("/")), 0o755)?;
@@ -1346,7 +1551,16 @@ impl Gpu {
     }
 
     fn cpu_info_json(&self) -> Value {
-        let p = self.cpu_policy();
+        let p = self.effective_cpu_policy();
+        let follow = p.as_ref().is_none_or(|p| p.follow_plan);
+        let rt_plan = if follow {
+            self.runtime_cpu_plan.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        } else {
+            None
+        };
+        let mode_str = rt_plan
+            .as_deref()
+            .unwrap_or_else(|| p.as_ref().map_or("balanced", |p| p.mode.as_str()));
         let (model, cpuinfo_mhz) = parse_cpuinfo(&read_trim(&self.cfg.path("/proc/cpuinfo")).unwrap_or_default());
         let mut v = json!({
             "version": SERVICE_VERSION,
@@ -1354,11 +1568,11 @@ impl Gpu {
             "model_name": model,
             "form_factor": self.form_factor(),
             "on_battery": self.on_battery(),
-            "mode": p.as_ref().map_or("balanced", |p| p.mode.as_str()),
+            "mode": mode_str,
             "policy_saved": p.is_some(),
             "min_floor_mhz": p.as_ref().and_then(|p| p.min_floor),
             "max_cap_mhz": p.as_ref().and_then(|p| p.max_cap),
-            "follow_power_plan": p.as_ref().is_none_or(|p| p.follow_plan),
+            "follow_power_plan": follow,
             "boot_persisted": self.cfg.path(CPU_UNIT).is_file(),
             "boot_unit": CPU_UNIT,
         });
@@ -1538,8 +1752,15 @@ impl Gpu {
             follow_plan: !custom,
             persist,
         };
-        self.save_cpu_policy(&policy)
-            .map_err(|e| HelperError::failed(format!("the processor clocks are set, but {CPU_FILE} was not written: {e}")))?;
+        if persist {
+            self.save_cpu_policy(&policy)
+                .map_err(|e| HelperError::failed(format!("the processor clocks are set, but {CPU_FILE} was not written: {e}")))?;
+            *self.runtime_cpu_policy.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        } else {
+            // Runtime-only override: never overwrite persistent `/etc/nfua/cpu-clocks.json` under auth_admin_keep.
+            *self.runtime_cpu_policy.lock().unwrap_or_else(PoisonError::into_inner) = Some(policy.clone());
+        }
+        *self.runtime_cpu_plan.lock().unwrap_or_else(PoisonError::into_inner) = None;
         let (persisted, detail) = self.keep_unit(&CPU_BOOT, persist)?;
         Ok(json!({
             "mode": mode, "applied": t.to_json(), "follow_power_plan": !custom, "persisted": persisted,
@@ -1553,19 +1774,20 @@ impl Gpu {
         let Some(f) = self.cpufreq() else {
             return Ok(json!({"skipped": true, "reason": "no_cpufreq", "plan": plan, "note": BIOS_LOCKED}));
         };
-        let saved = self.cpu_policy();
+        let saved = self.effective_cpu_policy();
         if saved.as_ref().is_some_and(|p| !p.follow_plan) {
             return Ok(json!({"skipped": true, "reason": "custom_override_active", "plan": plan}));
         }
         let (laptop, battery) = (self.is_laptop(), self.on_battery());
         let t = f.preset(plan, laptop, battery);
         let (writes, warnings) = self.apply_cpu(&f, &t)?;
-        // Kept only on AC power, so the boot job (which runs on AC power only) sets the same plan.
-        let saved = !battery && self.save_cpu_policy(&CpuPolicy::plan(plan, saved.is_some_and(|p| p.persist))).is_ok();
+        // Runtime live tuning only: passwordless `ApplyCpuPowerPlan` (`allow_active=yes`) must NEVER
+        // persistently overwrite `/etc/nfua/cpu-clocks.json`.
+        *self.runtime_cpu_plan.lock().unwrap_or_else(PoisonError::into_inner) = Some(plan.to_string());
         Ok(json!({
             "plan": plan, "form_factor": if laptop { "laptop" } else { "desktop" }, "on_battery": battery,
             "profile": if laptop && battery { "battery" } else { "ac" }, "applied": t.to_json(),
-            "writes": writes, "warnings": warnings, "saved": saved, "driver": f.driver,
+            "writes": writes, "warnings": warnings, "saved": false, "driver": f.driver,
         }))
     }
 }
@@ -1584,7 +1806,10 @@ pub fn cpu_boot_apply(cfg: Config, runner: Arc<dyn Runner>, say: &dyn Fn(&str)) 
         say("NFUA OS CPU clocks: on battery power, the processor keeps the kernel's defaults");
         return 0;
     }
-    let p = g.cpu_policy().unwrap_or_else(CpuPolicy::boot_default);
+    let p = g
+        .cpu_policy()
+        .filter(|p| p.persist)
+        .unwrap_or_else(CpuPolicy::boot_default);
     let t = if p.mode == "custom" {
         let (lo, hi) = (f.hw_min_mhz(), f.hw_max_mhz());
         let ok = |m: &Option<u32>| m.filter(|m| (lo..=hi).contains(m)).map(|m| m * 1000);
@@ -1624,9 +1849,13 @@ pub fn cpu_boot_apply(cfg: Config, runner: Arc<dyn Runner>, say: &dyn Fn(&str)) 
 /// is 1 only when a card refused the clocks.
 pub fn boot_apply(cfg: Config, runner: Arc<dyn Runner>, say: &dyn Fn(&str)) -> i32 {
     let g = Gpu::new(cfg, runner);
-    let saved_policy = g.policy();
+    let saved_policy = g.policy().filter(|p| p.persist);
     let has_saved = saved_policy.is_some();
-    let p = saved_policy.unwrap_or_else(Policy::boot_default);
+    let mut p = saved_policy.unwrap_or_else(Policy::boot_default);
+    // `"mode": "adaptive"` (the scheduler's spelling of stock) is the user's own choice too.
+    if p.mode != "stock" && g.explicit_stock() {
+        p = Policy { mode: "stock".into(), vram_floor: None, ..p };
+    }
     if g.on_battery() {
         say("NFUA OS GPU clocks: on battery power, the card keeps its stock clocks");
         return 0;
@@ -1642,6 +1871,7 @@ pub fn boot_apply(cfg: Config, runner: Arc<dyn Runner>, say: &dyn Fn(&str)) -> i
             Some(b) => {
                 let floor = match p.mode.as_str() {
                     "custom" => p.vram_floor.filter(|f| b.mem_ok(*f)),
+                    "snappy" => Some(snappy_floor(&b, Some(&p))),
                     mode => b.floor_of(mode, 0).unwrap_or(None),
                 };
                 let cap = p.core_cap.filter(|g| b.gr_ok(*g));
@@ -1677,21 +1907,30 @@ impl Service for Gpu {
 
     fn prepare(self: Arc<Self>, method: &str, body: &Body) -> Result<Prepared> {
         Ok(match method {
-            "GetInfo" => Prepared::new(Access::Open, json!({}), move |_| {
+            // Runs nvidia-smi as root: only for an active local session (the power plan action),
+            // and rate-limited.
+            "GetInfo" => Prepared::new(Access::Probe(Some(PLAN_ACTION)), json!({}), move |_| {
                 self.info_json().map(|v| Reply::Text(v.to_string()))
             }),
             "SetPowerLimit" => {
                 let (watts,): (u32,) = args(body)?;
-                self.check(watts)?;
+                if watts == 0 {
+                    return Err(HelperError::invalid("power limit must be above 0 W"));
+                }
                 Prepared::new(Access::Change(ACTION), json!({"watts": watts}), move |_| {
                     self.set(watts).map(|v| Reply::Text(v.to_string()))
                 })
             }
             "SetClockPolicy" => {
                 let (mode, floor, cap, persist): (String, u32, u32, bool) = args(body)?;
-                self.clock_check(&mode, floor, cap)?;
+                if !MODES.contains(&mode.as_str()) {
+                    return Err(HelperError::invalid(format!(
+                        "unknown clock mode {:?}: one of {}", super::brief(&mode), MODES.join(", ")
+                    )));
+                }
                 let request = json!({"mode": mode, "vram_floor_mhz": floor, "core_cap_mhz": cap, "persist": persist});
-                Prepared::new(Access::Change(ACTION), request, move |_| {
+                let action = if persist { CLOCK_POLICY_ACTION } else { ACTION };
+                Prepared::new(Access::Change(action), request, move |_| {
                     self.set_clocks(&mode, floor, cap, persist).map(|v| Reply::Text(v.to_string()))
                 })
             }
@@ -1706,18 +1945,29 @@ impl Service for Gpu {
                     self.apply_plan(&plan).map(|v| Reply::Text(v.to_string()))
                 })
             }
-            "GetCpuClockInfo" => Prepared::new(Access::Open, json!({}), move |_| {
+            "GetCpuClockInfo" => Prepared::new(Access::Probe(None), json!({}), move |_| {
                 Ok(Reply::Text(self.cpu_info_json().to_string()))
             }),
             "SetCpuClockPolicy" => {
                 let (mode, floor, cap, governor, epp, turbo, persist): (String, u32, u32, String, String, bool, bool) =
                     args(body)?;
-                self.cpu_check(&mode, floor, cap, &governor, &epp, turbo)?;
+                if !CPU_MODES.contains(&mode.as_str()) {
+                    return Err(HelperError::invalid(format!(
+                        "unknown processor mode {:?}: one of {}", super::brief(&mode), CPU_MODES.join(", ")
+                    )));
+                }
+                if floor > 0 && cap > 0 && floor > cap {
+                    return Err(HelperError::invalid(format!("the minimum {floor} MHz is above the maximum {cap} MHz")));
+                }
+                if governor.len() > 40 || epp.len() > 40 {
+                    return Err(HelperError::invalid("governor or energy preference name is too long"));
+                }
                 let request = json!({
                     "mode": mode, "min_floor_mhz": floor, "max_cap_mhz": cap, "governor": governor, "epp": epp,
                     "turbo_on": turbo, "persist": persist,
                 });
-                Prepared::new(Access::Change(ACTION), request, move |_| {
+                let action = if persist { CLOCK_POLICY_ACTION } else { ACTION };
+                Prepared::new(Access::Change(action), request, move |_| {
                     self.set_cpu(&mode, floor, cap, &governor, &epp, turbo, persist).map(|v| Reply::Text(v.to_string()))
                 })
             }
@@ -1736,11 +1986,11 @@ impl Service for Gpu {
                 let (spec,): (String,) = args(body)?;
                 // Checked before the password prompt: a bad list or a foreign file is never asked about.
                 let request = json!({"monitors": self.xorg_check(&spec)?.monitors.len()});
-                Prepared::new(Access::Change(ACTION), request, move |_| {
+                Prepared::new(Access::Change(DISPLAY_XORG_ACTION), request, move |_| {
                     self.apply_display_xorg(&spec).map(|v| Reply::Text(v.to_string()))
                 })
             }
-            "ClearDisplayXorg" => Prepared::new(Access::Change(ACTION), json!({}), move |_| {
+            "ClearDisplayXorg" => Prepared::new(Access::Change(DISPLAY_XORG_ACTION), json!({}), move |_| {
                 self.clear_display_xorg().map(|v| Reply::Text(v.to_string()))
             }),
             _ => return Err(not_supported(method)),
@@ -1827,18 +2077,21 @@ mod tests {
     }
 
     #[test]
-    fn values_outside_the_range_and_missing_cards_never_reach_the_prompt() {
+    fn values_outside_the_range_and_missing_cards_never_change_the_card() {
         let (r, run) = two_cards("gpu-range");
         let b = bench(&r, &run);
-        for w in [0u32, 99, 321, u32::MAX] {
+        // Zero is rejected syntactically before Polkit without spawning nvidia-smi.
+        assert_eq!(b.error("SetPowerLimit", &(0u32,)), "Invalid");
+        assert!(b.auth.asked.lock().unwrap().is_empty() && run.lines().is_empty());
+        // Card-dependent range checks happen after authorization without applying -pl.
+        for w in [99u32, 321, u32::MAX] {
             assert_eq!(b.error("SetPowerLimit", &(w,)), "Invalid", "{w}");
         }
         for list in ["", "0, --help, x\n"] {
             let b = bench(&r, &tool(list));
             assert_eq!(b.error("SetPowerLimit", &(200u32,)), "Failed");
-            assert!(b.auth.asked.lock().unwrap().is_empty());
         }
-        assert!(b.auth.asked.lock().unwrap().is_empty() && !run.lines().iter().any(|l| l.contains("-pl")));
+        assert!(!run.lines().iter().any(|l| l.contains("-pl")));
         assert!(!r.path(UNIT).exists());
     }
 
@@ -1959,11 +2212,11 @@ mod tests {
             assert_eq!(clock_calls(&run), want.to_vec(), "{mode} {floor} {cap}");
             assert_eq!(v["persisted"], false);
             assert_eq!(b.auth.asked.lock().unwrap()[0], (ACTION.to_string(), true));
-            let kept: Value = serde_json::from_str(&r.read(CLOCK_FILE)).unwrap();
-            assert_eq!(kept["mode"], mode);
-            assert_eq!(kept["follow_power_plan"], mode != "custom", "{mode}");
+            // persist == false stays strictly in daemon runtime memory and never writes CLOCK_FILE.
+            assert!(!r.path(CLOCK_FILE).exists(), "persist=false must not write {CLOCK_FILE}");
             let c = &b.json("GetInfo", &())["clocks"];
             assert_eq!((&c["mode"], &c["core_cap_mhz"]), (&json!(mode), &json!((cap > 0).then_some(cap))));
+            assert_eq!(c["follow_power_plan"], mode != "custom", "{mode}");
             assert!(!r.path(CLOCK_UNIT).exists());
         }
     }
@@ -1974,6 +2227,7 @@ mod tests {
         let b = bench(&r, &run);
         let v = b.json("SetClockPolicy", &("snappy", 0u32, 0u32, true));
         assert_eq!(v["persisted"], true);
+        assert_eq!(b.auth.asked.lock().unwrap().last().map(|a| a.0.as_str()), Some(CLOCK_POLICY_ACTION));
         let unit = r.read(CLOCK_UNIT);
         // One unit for NVIDIA, AMD, Intel and hybrid laptops: no NVIDIA-only conditions.
         assert!(!unit.contains("nvidiactl") && !unit.contains("ConditionPathExists=/usr/bin/nvidia-smi"));
@@ -1998,20 +2252,29 @@ mod tests {
     }
 
     #[test]
-    fn clock_values_outside_the_card_and_unknown_modes_never_reach_the_prompt() {
+    fn clock_values_outside_the_card_and_unknown_modes_never_change_the_card() {
         let (r, run) = rtx("gpu-clock-range");
         let b = bench(&r, &run);
+        // Unknown modes are rejected syntactically before Polkit without spawning nvidia-smi.
+        for mode in ["turbo", ""] {
+            assert_eq!(b.error("SetClockPolicy", &(mode, 0u32, 0u32, true)), "Invalid", "{mode}");
+        }
+        assert!(b.auth.asked.lock().unwrap().is_empty() && run.lines().is_empty());
+        // Card-dependent bounds are rejected post-auth without applying clocks or writing files.
         for (mode, floor, cap) in [
-            ("turbo", 0u32, 0u32), ("", 0, 0), ("custom", 404, 0), ("custom", 10502, 0), ("custom", u32::MAX, 0),
+            ("custom", 404u32, 0u32), ("custom", 10502, 0), ("custom", u32::MAX, 0),
             ("snappy", 0, 209), ("snappy", 0, 3106), ("max", 0, u32::MAX), ("stock", 0, 1),
         ] {
             assert_eq!(b.error("SetClockPolicy", &(mode, floor, cap, true)), "Invalid", "{mode} {floor} {cap}");
         }
-        assert!(b.auth.asked.lock().unwrap().is_empty() && clock_calls(&run).is_empty());
+        assert!(clock_calls(&run).is_empty());
         assert!(!r.path(CLOCK_FILE).exists() && !r.path(CLOCK_UNIT).exists());
         for (answer, gate, kind) in refusals() {
             let b = Bench::with(&r.config(), Arc::new(Gpu::new(r.config(), run.clone())), answer, gate);
+            run.calls.lock().unwrap().clear();
             assert_eq!(b.error("SetClockPolicy", &("max", 0u32, 0u32, true)), kind);
+            // Denied callers never even spawn nvidia-smi.
+            assert!(run.lines().is_empty(), "refused caller must not spawn nvidia-smi");
         }
         assert!(clock_calls(&run).is_empty() && !r.path(CLOCK_FILE).exists());
     }
@@ -2019,7 +2282,8 @@ mod tests {
     #[test]
     fn power_plans_pick_fixed_policies_on_ac_power() {
         for (plan, mode, want) in [
-            ("power-saver", "stock", ["-rmc", "-rgc"]),
+            // On AC power the anti-jelly floor stays even on power-saver (no explicit stock choice).
+            ("power-saver", "snappy", ["-lmc 5001,10501", "-rgc"]),
             ("balanced", "snappy", ["-lmc 5001,10501", "-rgc"]),
             ("performance", "snappy", ["-lmc 5001,10501", "-rgc"]),
             ("max-performance", "max", ["-lmc 10501,10501", "-rgc"]),
@@ -2028,7 +2292,8 @@ mod tests {
             laptop(&r, true);
             let b = bench(&r, &run);
             let v = b.json("ApplyPowerPlan", &(plan,));
-            assert_eq!((&v["applied_mode"], &v["on_battery"]), (&json!(mode), &json!(false)), "{plan}");
+            assert_eq!((&v["applied_mode"], &v["on_battery"], &v["saved"]), (&json!(mode), &json!(false), &json!(false)), "{plan}");
+            assert!(!r.path(CLOCK_FILE).exists(), "ApplyPowerPlan must not write persistent {CLOCK_FILE}");
             assert_eq!(clock_calls(&run), want.to_vec(), "{plan}");
             assert_eq!(b.auth.asked.lock().unwrap().last().map(|a| a.0.as_str()), Some(PLAN_ACTION));
             let c = &b.json("GetInfo", &())["clocks"];
@@ -2076,17 +2341,81 @@ mod tests {
             assert_eq!((&v["skipped"], &v["reason"]), (&json!(true), &json!("custom_override_active")));
         }
         assert!(clock_calls(&run).is_empty() && r.read(CLOCK_FILE) == kept);
-        // Back to a plan mode: the plans follow again.
+        // Back to a plan mode: the plans follow again (power-saver on AC keeps the snappy floor).
         b.json("SetClockPolicy", &("snappy", 0u32, 0u32, false));
+        assert_eq!(b.json("ApplyPowerPlan", &("power-saver",))["applied_mode"], "snappy");
+        // The user's own runtime stock choice frees the floor.
+        b.json("SetClockPolicy", &("stock", 0u32, 0u32, false));
+        run.calls.lock().unwrap().clear();
         assert_eq!(b.json("ApplyPowerPlan", &("power-saver",))["applied_mode"], "stock");
+        assert_eq!(clock_calls(&run), ["-rmc", "-rgc"]);
+    }
+
+    #[test]
+    fn an_ac_desktop_never_loses_the_anti_jelly_floor_to_a_plan() {
+        // Desktop (no battery), kept snappy policy with the 5001 MHz floor: power-saver keeps it.
+        let (r, run) = rtx("gpu-jelly-desktop");
+        r.write(CLOCK_FILE, r#"{"mode": "snappy", "vram_floor_mhz": 5001, "follow_power_plan": true}"#);
+        let b = bench(&r, &run);
+        let v = b.json("ApplyPowerPlan", &("power-saver",));
+        assert_eq!((&v["applied_mode"], &v["vram_floor_mhz"]), (&json!("snappy"), &json!(5001)));
+        assert_eq!(clock_calls(&run), ["-lmc 5001,10501", "-rgc"]);
+        assert!(!run.lines().iter().any(|l| l.ends_with("-rmc")), "-rmc must never run on an AC desktop");
+        // No kept policy at all (fresh install): the snappy default holds too.
+        let (r, run) = rtx("gpu-jelly-fresh");
+        bench(&r, &run).json("ApplyPowerPlan", &("power-saver",));
+        assert_eq!(clock_calls(&run), ["-lmc 5001,10501", "-rgc"]);
+        // A stock policy a plan once wrote is not the user's own choice.
+        let (r, run) = rtx("gpu-jelly-planstock");
+        r.write(CLOCK_FILE, r#"{"mode": "stock", "plan": "power-saver", "follow_power_plan": true}"#);
+        bench(&r, &run).json("ApplyPowerPlan", &("power-saver",));
+        assert_eq!(clock_calls(&run), ["-lmc 5001,10501", "-rgc"]);
+        // The user's explicit stock / adaptive choice is honored on AC, by plans and at boot.
+        for file in [r#"{"mode": "stock"}"#, r#"{"mode": "adaptive"}"#, r#"{"mode": "Adaptive", "plan": null}"#] {
+            let (r, run) = rtx("gpu-jelly-explicit");
+            r.write(CLOCK_FILE, file);
+            assert_eq!(bench(&r, &run).json("ApplyPowerPlan", &("power-saver",))["applied_mode"], "stock", "{file}");
+            assert_eq!(clock_calls(&run), ["-rmc", "-rgc"], "{file}");
+            let (r, run) = rtx("gpu-jelly-explicit-boot");
+            r.write(CLOCK_FILE, file);
+            assert_eq!(boot_apply(r.config(), run.clone(), &|_| {}), 0);
+            assert_eq!(clock_calls(&run), ["-rmc", "-rgc"], "boot {file}");
+        }
+        // On battery the floor is freed whatever the policy says.
+        let (r, run) = rtx("gpu-jelly-battery");
+        laptop(&r, false);
+        r.write(CLOCK_FILE, r#"{"mode": "snappy", "vram_floor_mhz": 5001}"#);
+        assert_eq!(bench(&r, &run).json("ApplyPowerPlan", &("balanced",))["applied_mode"], "stock");
+        assert_eq!(clock_calls(&run), ["-rmc"]);
+    }
+
+    #[test]
+    fn plan_mode_and_explicit_stock_rules() {
+        assert_eq!(ac_plan_mode("power-saver", false), "snappy");
+        assert_eq!(ac_plan_mode("power-saver", true), "stock");
+        assert_eq!(ac_plan_mode("balanced", true), "snappy");
+        assert_eq!(ac_plan_mode("max-performance", false), "max");
+        assert!(explicit_stock_text(r#"{"mode":"stock"}"#));
+        assert!(explicit_stock_text(r#"{"mode":"adaptive","vram_floor_mhz":null}"#));
+        assert!(!explicit_stock_text(r#"{"mode":"stock","plan":"power-saver"}"#));
+        assert!(!explicit_stock_text(r#"{"mode":"snappy","vram_floor_mhz":5001}"#));
+        assert!(!explicit_stock_text("not json"));
+        let b = Bounds::new(parse_telemetry(TELEMETRY_4070TI).as_ref(), parse_clock_list(CARD_4070TI)).unwrap();
+        let kept = Policy { vram_floor: Some(5001), ..Policy::boot_default() };
+        assert_eq!(snappy_floor(&b, Some(&kept)), 5001);
+        let odd = Policy { vram_floor: Some(99_999), ..Policy::boot_default() };
+        assert_eq!(snappy_floor(&b, Some(&odd)), b.floor);
+        assert_eq!(snappy_floor(&b, None), b.floor);
     }
 
     #[test]
     fn without_an_nvidia_card_plans_set_the_amd_level() {
         let level = "/sys/class/drm/card1/device/power_dpm_force_performance_level";
         let none = || MockRunner::new(|_, _| Err("/usr/bin/nvidia-smi could not be started".into()));
+        // Never write `profile_standard` (which locks SCLK/MCLK to fixed mid-range profiling clocks).
+        assert_ne!(amd_level("performance"), "profile_standard");
         for (plan, want) in
-            [("power-saver", "low"), ("balanced", "auto"), ("performance", "profile_standard"), ("max-performance", "high")]
+            [("power-saver", "low"), ("balanced", "auto"), ("performance", "auto"), ("max-performance", "high")]
         {
             let r = temp_root("gpu-amd");
             r.write(level, "auto\n");
@@ -2108,6 +2437,57 @@ mod tests {
         let r = temp_root("gpu-none");
         let v = bench(&r, &none()).json("ApplyPowerPlan", &("balanced",));
         assert_eq!((&v["skipped"], &v["reason"]), (&json!(true), &json!("no_supported_gpu")));
+    }
+
+    #[test]
+    fn amd_performance_plan_uses_3d_full_screen_profile_when_supported() {
+        const TABLE: &str = "\
+NUM        MODE_NAME     SCLK_UP_HYST   SCLK_DOWN_HYST SCLK_ACTIVE_LEVEL\n\
+  0   BOOTUP_DEFAULT*:        -                -                -\n\
+  1 3D_FULL_SCREEN :          0              100               30\n\
+  2     POWER_SAVING :       10                0               30\n\
+  4               VR :        0               11               50\n";
+        assert_eq!(parse_amd_power_profile_id(TABLE, "3D_FULL_SCREEN"), Some(1));
+        assert_eq!(parse_amd_power_profile_id(TABLE, "BOOTUP_DEFAULT"), Some(0));
+        assert_eq!(parse_amd_power_profile_id(TABLE, "NONEXISTENT"), None);
+        // Active marker on 3D_FULL_SCREEN itself still parses cleanly.
+        assert_eq!(parse_amd_power_profile_id("  1 3D_FULL_SCREEN*: 0 100 30\n", "3D_FULL_SCREEN"), Some(1));
+
+        let level = "/sys/class/drm/card1/device/power_dpm_force_performance_level";
+        let profile = "/sys/class/drm/card1/device/pp_power_profile_mode";
+        let none = || MockRunner::new(|_, _| Err("/usr/bin/nvidia-smi could not be started".into()));
+
+        let r = temp_root("gpu-amd-3d-profile");
+        r.write("/sys/class/drm/card1/device/vendor", "0x1002\n");
+        r.write(level, "auto\n");
+        r.write(profile, TABLE);
+
+        // AC performance plan switches to manual + 3D_FULL_SCREEN (never profile_standard).
+        let v = bench(&r, &none()).json("ApplyPowerPlan", &("performance",));
+        assert_eq!(v["vendor"], "amd");
+        assert_eq!(v["level"], "manual");
+        assert_eq!(v["power_profile"], "3D_FULL_SCREEN");
+        assert_eq!(r.read(level), "manual");
+        assert_eq!(r.read(profile), "1");
+
+        // Switching to balanced or max-performance exits manual cleanly.
+        let v_bal = bench(&r, &none()).json("ApplyPowerPlan", &("balanced",));
+        assert_eq!(v_bal["level"], "auto");
+        assert!(v_bal.get("power_profile").is_none());
+        assert_eq!(r.read(level), "auto");
+
+        let v_max = bench(&r, &none()).json("ApplyPowerPlan", &("max-performance",));
+        assert_eq!(v_max["level"], "high");
+        assert_eq!(r.read(level), "high");
+
+        // On battery, performance stays on auto and does not write pp_power_profile_mode.
+        r.write(profile, TABLE);
+        laptop(&r, false);
+        let v_bat = bench(&r, &none()).json("ApplyPowerPlan", &("performance",));
+        assert_eq!(v_bat["level"], "auto");
+        assert!(v_bat.get("power_profile").is_none());
+        assert_eq!(r.read(level), "auto");
+        assert_eq!(r.read(profile), TABLE);
     }
 
     #[test]
@@ -2149,5 +2529,25 @@ mod tests {
         });
         let r = temp_root("gpu-boot-refused");
         assert_eq!(boot_apply(r.config(), refuse, &say), 1);
+        // Stored policy with persist == false is skipped on boot (falls back to boot_default: snappy).
+        let (r, run) = rtx("gpu-boot-nopersist");
+        r.write(CLOCK_FILE, r#"{"mode": "custom", "vram_floor_mhz": 810, "core_cap_mhz": 1800, "persist": false}"#);
+        assert_eq!(boot_apply(r.config(), run.clone(), &say), 0);
+        assert_eq!(clock_calls(&run), ["-lmc 5001,10501", "-rgc"]);
+    }
+
+    #[test]
+    fn gpu_core_clock_failure_rolls_back_memory_clock() {
+        let r = temp_root("gpu-rollback");
+        let run = MockRunner::new(|t, a| match t {
+            Tool::GpuSmi if a.iter().any(|x| x.starts_with("--query-gpu=index")) => ok("0, 00000000:01:00.0, RTX 4070 Ti\n"),
+            Tool::GpuSmi if a.iter().any(|x| x.starts_with("--query-gpu=pstate")) => ok("P8, 35, 0, 12.0, 210, 405, 3105, 10501\n"),
+            Tool::GpuSmi if a.iter().any(|x| x.starts_with("--query-supported-clocks")) => ok("10501\n5001\n810\n405\n"),
+            Tool::GpuSmi if a.contains(&"-lgc") => fail("driver rejected core clock"),
+            _ => ok(""),
+        });
+        let b = bench(&r, &run);
+        assert_eq!(b.error("SetClockPolicy", &("snappy", 0u32, 2400u32, false)), "Failed");
+        assert_eq!(clock_calls(&run), ["-lmc 5001,10501", "-lgc 210,2400", "-rmc"]);
     }
 }

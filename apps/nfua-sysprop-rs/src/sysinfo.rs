@@ -10,7 +10,7 @@ use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::theme;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::ffi::CStr;
 use std::fs;
@@ -18,12 +18,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-pub const SUNSHINE_FLATPAK: &str = "dev.lizardbyte.app.Sunshine";
-pub const MOONLIGHT_FLATPAK: &str = "com.moonlight_stream.Moonlight";
-pub const SUNSHINE_UNIT: &str = "sunshine.service";
-pub const SUNSHINE_AUTOSTART: &str = "nfua-sunshine.desktop";
-pub const SUNSHINE_WEBUI_URL: &str = "https://localhost:47990";
-pub const SUNSHINE_FIREWALL_PORTS: &str = "any/47984,47989,47998-48000,48010";
+pub const NFUA_REMOTE_BIN: &str = "nfua-remote";
+pub const NFUA_REMOTE_UNIT: &str = "nfua-remote-host.service";
+/// NFUA Remote ports: udp/47990 (discovery), tcp/47991 (control), udp/47992 (media),
+/// tcp/47993 (pairing/QR). Formatted as `PROTO/PORT` for `nfua-firewall --allow-port`.
+pub const NFUA_REMOTE_FIREWALL_PORTS: &str = "any/47990-47993";
+pub const NFUA_REMOTE_FIREWALL_NAME: &str = "NFUA Remote";
 
 pub const RESTORE_NAME: &str = "nfua-restore";
 pub const RESTORE_ROW_TITLE: &str = "System disk (system)";
@@ -909,32 +909,21 @@ pub fn set_effects_with(changes: &BTreeMap<String, bool>, live: bool) -> Vec<(St
 }
 
 // ---------------------------------------------------------------------------
-// Remote access & game streaming (Sunshine / Moonlight / SSH / xrdp)
+// Remote access & streaming (NFUA Remote / SSH / xrdp)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct SunshineState {
+pub struct NfuaRemoteState {
     pub installed: bool,
-    pub source: Option<String>,
-    pub flatpak: bool,
     pub binary: Option<String>,
     pub unit: String,
     pub unit_loaded: bool,
     pub active_state: String,
     pub unit_file_state: String,
     pub running: bool,
+    pub running_via_service: bool,
     pub autostart: bool,
-    pub autostart_mode: Option<String>,
-    pub launch_argv: Option<Vec<String>>,
-    pub webui_url: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct MoonlightState {
-    pub installed: bool,
-    pub source: Option<String>,
-    pub flatpak: bool,
-    pub binary: Option<String>,
+    pub socket_live: bool,
     pub launch_argv: Option<Vec<String>>,
 }
 
@@ -946,6 +935,20 @@ pub struct ClassicRemoteState {
     /// Socket-activation unit when loaded (SSH only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socket: Option<String>,
+    /// The service unit starts at boot (`UnitFileState` enabled / enabled-runtime).
+    #[serde(default)]
+    pub service_enabled: bool,
+    /// The socket unit starts at boot (SSH only).
+    #[serde(default)]
+    pub socket_enabled: bool,
+    /// The socket unit is listening now (SSH only).
+    #[serde(default)]
+    pub socket_active: bool,
+}
+
+/// `UnitFileState` values that start the unit at boot.
+pub fn unit_file_enabled(state: &str) -> bool {
+    matches!(state, "enabled" | "enabled-runtime")
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -953,13 +956,14 @@ pub struct RemoteTools {
     pub installer: bool,
     pub firewall: bool,
     pub services: bool,
-    pub xdg_open: bool,
+    /// The root package helper (`io.github.nfuaos.Install1`) can install packages from here.
+    #[serde(default)]
+    pub pkg_helper: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RemoteState {
-    pub sunshine: SunshineState,
-    pub moonlight: MoonlightState,
+    pub nfua_remote: NfuaRemoteState,
     pub ssh: ClassicRemoteState,
     pub xrdp: ClassicRemoteState,
     #[serde(default)]
@@ -967,25 +971,98 @@ pub struct RemoteState {
     pub tools: RemoteTools,
 }
 
-fn flatpak_apps() -> (Option<PathBuf>, HashSet<String>) {
-    let Some(fp) = tool("flatpak") else {
-        return (None, HashSet::new());
-    };
-    let (rc, out, _) = run_cmd(&fp, &["list", "--app", "--columns=application"]);
-    if rc != 0 {
-        return (Some(fp), HashSet::new());
-    }
-    let mut ids = HashSet::new();
-    for line in out.lines() {
-        let app_id = line.trim().split('\t').next().unwrap_or("").trim();
-        if !app_id.is_empty() && app_id != "Application ID" {
-            ids.insert(app_id.to_string());
+fn find_nfua_remote_in(dirs: &[PathBuf]) -> Option<PathBuf> {
+    for dir in dirs {
+        let p = dir.join(NFUA_REMOTE_BIN);
+        if is_executable(&p) {
+            return Some(p);
         }
     }
-    (Some(fp), ids)
+    None
 }
 
-fn proc_running(names: &[&str], arg_substrs: &[&str]) -> bool {
+/// Detect the native `nfua-remote` binary in standard NFUA OS locations or `$PATH`.
+/// Honors `$NFUA_SYSPROP_TOOLS_DIR` and test-harness isolation.
+pub fn find_nfua_remote() -> Option<PathBuf> {
+    if let Ok(d) = env::var("NFUA_SYSPROP_TOOLS_DIR") {
+        if !d.is_empty() {
+            return find_nfua_remote_in(&[PathBuf::from(d)]);
+        }
+    }
+    if sysbus::in_harness() {
+        return None;
+    }
+    let candidates = [
+        paths::home_dir().join(".local").join("bin"),
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/usr/libexec/nfua"),
+    ];
+    find_nfua_remote_in(&candidates).or_else(|| tool(NFUA_REMOTE_BIN))
+}
+
+fn nfua_remote_socket_paths_in(runtime_dir: &Path) -> [PathBuf; 2] {
+    [
+        runtime_dir.join("nfua-remote").join("host.sock"),
+        runtime_dir.join("nfua-remote-host.sock"),
+    ]
+}
+
+/// Candidate Unix IPC sockets exposed by a live `nfua-remote` host instance.
+pub fn nfua_remote_socket_paths() -> Vec<PathBuf> {
+    let Ok(dir) = env::var("XDG_RUNTIME_DIR") else {
+        return Vec::new();
+    };
+    if dir.is_empty() {
+        return Vec::new();
+    }
+    nfua_remote_socket_paths_in(Path::new(&dir)).into_iter().collect()
+}
+
+fn nfua_remote_socket_live_in(runtime_dir: &Path) -> bool {
+    nfua_remote_socket_paths_in(runtime_dir)
+        .iter()
+        .any(|p| std::os::unix::net::UnixStream::connect(p).is_ok())
+}
+
+/// Returns true only when a live `nfua-remote` host is actively listening on its Unix IPC socket
+/// (stale socket files on disk return `false`).
+pub fn nfua_remote_socket_live() -> bool {
+    if sysbus::in_harness() {
+        return false;
+    }
+    let Ok(dir) = env::var("XDG_RUNTIME_DIR") else {
+        return false;
+    };
+    if dir.is_empty() {
+        return false;
+    }
+    nfua_remote_socket_live_in(Path::new(&dir))
+}
+
+fn stop_nfua_remote_via_socket() -> bool {
+    if sysbus::in_harness() {
+        return false;
+    }
+    use std::io::{Read, Write};
+    use std::time::Duration;
+    for p in nfua_remote_socket_paths() {
+        if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&p) {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+            if stream.write_all(b"STOP\n").is_ok() {
+                let _ = stream.flush();
+                let mut buf = [0u8; 64];
+                let _ = stream.read(&mut buf);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True when a headless `nfua-remote --host` process owned by the current user is running.
+/// Client-only `nfua-remote` GUI windows without `--host` do not match.
+fn nfua_remote_host_proc_running() -> bool {
     if sysbus::in_harness() {
         return false;
     }
@@ -1005,75 +1082,168 @@ fn proc_running(names: &[&str], arg_substrs: &[&str]) -> bool {
                 continue;
             }
         }
-        let comm = rules::read_text(&base.join("comm")).trim().to_string();
-        if names.iter().any(|n| *n == comm) {
+        let Ok(bytes) = fs::read(base.join("cmdline")) else {
+            continue;
+        };
+        let args: Vec<&[u8]> = bytes.split(|&b| b == 0).filter(|a| !a.is_empty()).collect();
+        let Some(argv0) = args.first() else {
+            continue;
+        };
+        let argv0_s = String::from_utf8_lossy(argv0);
+        let exe_name = Path::new(argv0_s.as_ref())
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if exe_name == NFUA_REMOTE_BIN && args.iter().skip(1).any(|a| *a == b"--host") {
             return true;
-        }
-        if !arg_substrs.is_empty() {
-            if let Ok(bytes) = fs::read(base.join("cmdline")) {
-                let cmd = String::from_utf8_lossy(&bytes).replace('\0', " ");
-                if arg_substrs.iter().any(|s| cmd.contains(s)) {
-                    return true;
-                }
-            }
         }
     }
     false
 }
 
-pub fn sunshine_autostart_path() -> PathBuf {
+pub fn nfua_remote_unit_path() -> PathBuf {
     paths::xdg_base(XdgKind::Config)
-        .join("autostart")
-        .join(SUNSHINE_AUTOSTART)
+        .join("systemd")
+        .join("user")
+        .join(NFUA_REMOTE_UNIT)
 }
 
-/// Quote one argument for a desktop-entry `Exec=` line. Desktop Entry spec: reserved characters
-/// go inside double quotes with `"`, `` ` ``, `$` and `\\` backslash-escaped, a literal `%` is
-/// doubled, and the string-value rule then doubles every backslash once more.
-pub fn desktop_exec_arg(arg: &str) -> String {
-    let plain = !arg.is_empty()
-        && arg
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | ',' | ':' | '='));
+/// Quote an executable path for a systemd `ExecStart=` line, refusing empty strings or line breaks.
+pub fn systemd_exec_arg(arg: &str) -> Result<String, String> {
+    if arg.trim().is_empty() || arg.contains(['\n', '\r', '\0']) {
+        return Err("The host executable path is empty or contains a line break.".into());
+    }
+    let plain = arg.chars().all(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | ':' | '=' | '@')
+    });
     if plain {
-        return arg.to_string();
+        return Ok(arg.to_string());
     }
     let mut quoted = String::from("\"");
     for c in arg.chars() {
         match c {
-            '"' | '`' | '$' | '\\' => {
+            '"' | '\\' => {
                 quoted.push('\\');
                 quoted.push(c);
             }
-            '%' => quoted.push_str("%%"),
             _ => quoted.push(c),
         }
     }
     quoted.push('"');
-    quoted.replace('\\', "\\\\")
+    Ok(quoted)
 }
 
-pub fn set_sunshine_autostart_desktop(enabled: bool, exec_line: &str) -> Result<(), String> {
-    let p = sunshine_autostart_path();
-    if !enabled {
-        if p.exists() {
-            fs::remove_file(&p).map_err(|e| e.to_string())?;
-        }
-        return Ok(());
+pub fn nfua_remote_unit_content(binary: &str) -> Result<String, String> {
+    let exec = systemd_exec_arg(binary)?;
+    Ok(format!(
+        "[Unit]\n\
+         Description=NFUA Remote Streaming Host\n\
+         After=graphical-session.target network-online.target\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart={exec} --host\n\
+         Restart=on-failure\n\
+         RestartSec=2\n\
+         \n\
+         [Install]\n\
+         WantedBy=default.target\n"
+    ))
+}
+
+pub fn ensure_nfua_remote_unit_at(path: &Path, binary: &str) -> Result<bool, String> {
+    if path.is_file() {
+        return Ok(false);
     }
-    // A line break would start a new key in the desktop entry (e.g. a second Exec=).
-    if exec_line.trim().is_empty() || exec_line.contains(['\n', '\r', '\0']) {
-        return Err("The start command is empty or contains a line break.".into());
-    }
-    if let Some(parent) = p.parent() {
+    let content = nfua_remote_unit_content(binary)?;
+    if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let content = format!(
-        "[Desktop Entry]\nType=Application\nName=Sunshine\nComment=Game and desktop streaming host\nExec={exec_line}\nTerminal=false\nX-NFUA-Managed=nfua-sysprop\n"
-    );
-    let tmp = PathBuf::from(format!("{}.tmp.{}", p.display(), std::process::id()));
+    let tmp = PathBuf::from(format!("{}.tmp.{}", path.display(), std::process::id()));
     fs::write(&tmp, content).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, &p).map_err(|e| e.to_string())
+    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// Ensure `~/.config/systemd/user/nfua-remote-host.service` exists, creating it atomically if missing.
+/// Returns `Ok(true)` when a new unit file was written, or `Ok(false)` when it already existed.
+pub fn ensure_nfua_remote_unit(binary: &str) -> Result<bool, String> {
+    ensure_nfua_remote_unit_at(&nfua_remote_unit_path(), binary)
+}
+
+fn systemctl_user_query(subcmd: &str, unit: &str) -> Option<String> {
+    if sysbus::in_harness() {
+        return None;
+    }
+    let sc = tool("systemctl")?;
+    let (_rc, out, _err) = run_cmd(&sc, &["--user", subcmd, unit]);
+    let s = out.trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+fn systemctl_user_run(args: &[&str]) -> Result<(), String> {
+    if sysbus::in_harness() {
+        return Err("Inside a test harness only the stand-in services may be changed.".into());
+    }
+    let sc = tool("systemctl").ok_or_else(|| "systemctl was not found.".to_string())?;
+    let mut full = Vec::with_capacity(args.len() + 1);
+    full.push("--user");
+    full.extend_from_slice(args);
+    let (rc, out, err) = run_cmd(&sc, &full);
+    if rc == 0 {
+        return Ok(());
+    }
+    let msg = if !err.trim().is_empty() {
+        err.trim().to_string()
+    } else if !out.trim().is_empty() {
+        out.trim().to_string()
+    } else {
+        format!("systemctl exited with code {rc}")
+    };
+    Err(msg)
+}
+
+pub fn set_nfua_remote_autostart(
+    binary: &str,
+    unit_loaded: bool,
+    enable: bool,
+) -> Result<(), String> {
+    if enable {
+        if !unit_loaded && ensure_nfua_remote_unit(binary)? {
+            let _ = systemctl_user_run(&["daemon-reload"]);
+        }
+        systemctl_user_run(&["enable", NFUA_REMOTE_UNIT])
+    } else {
+        systemctl_user_run(&["disable", NFUA_REMOTE_UNIT])
+    }
+}
+
+pub fn set_nfua_remote_running(
+    binary: &str,
+    unit_loaded: bool,
+    running_via_service: bool,
+    start: bool,
+) -> Result<(), String> {
+    if start {
+        if !unit_loaded && ensure_nfua_remote_unit(binary)? {
+            let _ = systemctl_user_run(&["daemon-reload"]);
+        }
+        systemctl_user_run(&["start", NFUA_REMOTE_UNIT])
+    } else if running_via_service || unit_loaded || nfua_remote_unit_path().is_file() {
+        let res = systemctl_user_run(&["stop", NFUA_REMOTE_UNIT]);
+        if nfua_remote_socket_live() {
+            let _ = stop_nfua_remote_via_socket();
+        }
+        res
+    } else if nfua_remote_socket_live() {
+        if stop_nfua_remote_via_socket() {
+            Ok(())
+        } else {
+            Err("Could not stop NFUA Remote host.".into())
+        }
+    } else {
+        systemctl_user_run(&["stop", NFUA_REMOTE_UNIT])
+    }
 }
 
 fn unit_state(sd: &SystemdClient, names: &[&str]) -> (String, bool, String, String) {
@@ -1123,73 +1293,11 @@ fn ssh_port_state() -> crate::remote_ssh::SshPortState {
         .unwrap_or_default()
 }
 
-pub fn remote() -> RemoteState {
-    let (fp_cmd, fp_apps) = flatpak_apps();
-    let sun_bin = tool("sunshine");
-    let sun_fp = fp_apps.contains(SUNSHINE_FLATPAK);
-    let u_sd = SystemdClient::new(true);
-    let (_, sun_loaded, sun_active, sun_fstate) = unit_state(&u_sd, &[SUNSHINE_UNIT]);
-    let sun_installed = sun_fp || sun_bin.is_some() || sun_loaded;
-    let sun_source = if sun_fp {
-        Some("flatpak".into())
-    } else if sun_bin.is_some() {
-        Some("native".into())
-    } else if sun_loaded {
-        Some("unit".into())
-    } else {
-        None
-    };
-    let mut sun_running = sun_active == "active" || sun_active == "activating";
-    if sun_installed && !sun_running {
-        sun_running = proc_running(&["sunshine"], &[SUNSHINE_FLATPAK]);
-    }
-    let (sun_auto_mode, sun_auto) = if sun_loaded
-        && !matches!(
-            sun_fstate.as_str(),
-            "" | "transient" | "not-found" | "static" | "indirect"
-        ) {
-        (
-            Some("systemd".into()),
-            sun_fstate == "enabled" || sun_fstate == "enabled-runtime",
-        )
-    } else if sun_installed {
-        (Some("desktop".into()), sunshine_autostart_path().is_file())
-    } else {
-        (None, false)
-    };
-    let sun_launch = if let Some(ref b) = sun_bin {
-        Some(vec![b.to_string_lossy().into_owned()])
-    } else if sun_fp {
-        fp_cmd
-            .as_ref()
-            .map(|fp| vec![fp.to_string_lossy().into_owned(), "run".into(), SUNSHINE_FLATPAK.into()])
-    } else {
-        None
-    };
-
-    let moon_bin = tool("moonlight").or_else(|| tool("moonlight-qt"));
-    let moon_fp = fp_apps.contains(MOONLIGHT_FLATPAK);
-    let moon_installed = moon_fp || moon_bin.is_some();
-    let moon_source = if moon_bin.is_some() {
-        Some("native".into())
-    } else if moon_fp {
-        Some("flatpak".into())
-    } else {
-        None
-    };
-    let moon_launch = if let Some(ref b) = moon_bin {
-        Some(vec![b.to_string_lossy().into_owned()])
-    } else if moon_fp {
-        fp_cmd
-            .as_ref()
-            .map(|fp| vec![fp.to_string_lossy().into_owned(), "run".into(), MOONLIGHT_FLATPAK.into()])
-    } else {
-        None
-    };
-
+/// The SSH server as systemd sees it now (also read again after an install).
+pub fn ssh_remote_state() -> ClassicRemoteState {
     let s_sd = SystemdClient::new(false);
-    let (ssh_u_name, ssh_u_loaded, ssh_u_active, _) = unit_state(&s_sd, &["ssh.service", "sshd.service"]);
-    let (ssh_s_name, ssh_s_loaded, ssh_s_active, _) = unit_state(&s_sd, &["ssh.socket"]);
+    let (ssh_u_name, ssh_u_loaded, ssh_u_active, ssh_u_file) = unit_state(&s_sd, &["ssh.service", "sshd.service"]);
+    let (ssh_s_name, ssh_s_loaded, ssh_s_active, ssh_s_file) = unit_state(&s_sd, &["ssh.socket"]);
     let ssh_installed = ssh_u_loaded || ssh_s_loaded || sys_bin_exists("/usr/sbin/sshd");
     let ssh_state = if ssh_u_active == "active" || ssh_u_active == "activating" {
         "running"
@@ -1208,6 +1316,48 @@ pub fn remote() -> RemoteState {
         "ssh.service".into()
     };
 
+    ClassicRemoteState {
+        installed: ssh_installed,
+        state: ssh_state.into(),
+        unit: ssh_unit,
+        socket: ssh_s_loaded.then(|| crate::remote_ssh::SSH_SOCKET.to_string()),
+        service_enabled: ssh_u_loaded && unit_file_enabled(&ssh_u_file),
+        socket_enabled: ssh_s_loaded && unit_file_enabled(&ssh_s_file),
+        socket_active: ssh_s_loaded && matches!(ssh_s_active.as_str(), "active" | "activating"),
+    }
+}
+
+pub fn remote() -> RemoteState {
+    let nr_bin = find_nfua_remote();
+    let u_sd = SystemdClient::new(true);
+    let (_, mut nr_loaded, mut nr_active, mut nr_fstate) = unit_state(&u_sd, &[NFUA_REMOTE_UNIT]);
+    if sysbus::stand_in(true).is_none() && !sysbus::in_harness() {
+        if let Some(a) = systemctl_user_query("is-active", NFUA_REMOTE_UNIT) {
+            nr_active = a;
+        }
+        if let Some(e) = systemctl_user_query("is-enabled", NFUA_REMOTE_UNIT) {
+            nr_fstate = e;
+        }
+        if !nr_loaded
+            && ((!nr_fstate.is_empty() && nr_fstate != "not-found")
+                || nfua_remote_unit_path().is_file())
+        {
+            nr_loaded = true;
+        }
+    }
+    let nr_installed = nr_bin.is_some();
+    let nr_via_service = matches!(nr_active.as_str(), "active" | "activating");
+    let nr_socket_live = nfua_remote_socket_live();
+    let nr_proc_live = !nr_via_service && !nr_socket_live && nfua_remote_host_proc_running();
+    let nr_running = nr_via_service || nr_socket_live || nr_proc_live;
+    let nr_autostart = matches!(nr_fstate.as_str(), "enabled" | "enabled-runtime");
+    let nr_launch = nr_bin
+        .as_ref()
+        .map(|b| vec![b.to_string_lossy().into_owned()]);
+
+    let s_sd = SystemdClient::new(false);
+    let ssh = ssh_remote_state();
+
     let (_, xrdp_loaded, xrdp_active, _) = unit_state(&s_sd, &["xrdp.service"]);
     let xrdp_installed = xrdp_loaded || sys_bin_exists("/usr/sbin/xrdp");
     let xrdp_state = if xrdp_active == "active" || xrdp_active == "activating" {
@@ -1219,46 +1369,32 @@ pub fn remote() -> RemoteState {
     };
 
     RemoteState {
-        sunshine: SunshineState {
-            installed: sun_installed,
-            source: sun_source,
-            flatpak: sun_fp,
-            binary: sun_bin.map(|p| p.to_string_lossy().into_owned()),
-            unit: SUNSHINE_UNIT.into(),
-            unit_loaded: sun_loaded,
-            active_state: sun_active,
-            unit_file_state: sun_fstate,
-            running: sun_running,
-            autostart: sun_auto,
-            autostart_mode: sun_auto_mode,
-            launch_argv: sun_launch,
-            webui_url: SUNSHINE_WEBUI_URL.into(),
+        nfua_remote: NfuaRemoteState {
+            installed: nr_installed,
+            binary: nr_bin.map(|p| p.to_string_lossy().into_owned()),
+            unit: NFUA_REMOTE_UNIT.into(),
+            unit_loaded: nr_loaded,
+            active_state: nr_active,
+            unit_file_state: nr_fstate,
+            running: nr_running,
+            running_via_service: nr_via_service,
+            autostart: nr_autostart,
+            socket_live: nr_socket_live,
+            launch_argv: nr_launch,
         },
-        moonlight: MoonlightState {
-            installed: moon_installed,
-            source: moon_source,
-            flatpak: moon_fp,
-            binary: moon_bin.map(|p| p.to_string_lossy().into_owned()),
-            launch_argv: moon_launch,
-        },
-        ssh: ClassicRemoteState {
-            installed: ssh_installed,
-            state: ssh_state.into(),
-            unit: ssh_unit,
-            socket: ssh_s_loaded.then(|| crate::remote_ssh::SSH_SOCKET.to_string()),
-        },
+        ssh,
         xrdp: ClassicRemoteState {
             installed: xrdp_installed,
             state: xrdp_state.into(),
             unit: "xrdp.service".into(),
-            socket: None,
+            ..Default::default()
         },
         ssh_port: ssh_port_state(),
         tools: RemoteTools {
             installer: tool("nfua-install").is_some(),
             firewall: tool("nfua-firewall").is_some(),
             services: tool("nfua-services").is_some(),
-            xdg_open: tool("xdg-open").is_some(),
+            pkg_helper: sysbus::system_name_available(crate::ssh_install::BUS_NAME),
         },
     }
 }
@@ -1589,24 +1725,23 @@ pub fn print_listing(d: &Value) {
         mit["next_label"].as_str().unwrap_or("?")
     );
     let rem = &d["remote"];
-    let sun_s = if rem["sunshine"]["installed"].as_bool().unwrap_or(false) {
-        if rem["sunshine"]["running"].as_bool().unwrap_or(false) {
-            "running"
+    let nr = &rem["nfua_remote"];
+    let nr_s = if nr["installed"].as_bool().unwrap_or(false) {
+        if nr["running"].as_bool().unwrap_or(false) {
+            if nr["running_via_service"].as_bool().unwrap_or(false) {
+                "running (user service)"
+            } else {
+                "running"
+            }
         } else {
             "stopped"
         }
     } else {
         "not installed"
     };
-    let moon_s = if rem["moonlight"]["installed"].as_bool().unwrap_or(false) {
-        "installed"
-    } else {
-        "not installed"
-    };
     println!(
-        "Remote: Sunshine={}  Moonlight={}  SSH={}  xrdp={}  SSH port 22/tcp: firewall={} allowed={}",
-        sun_s,
-        moon_s,
+        "Remote: NFUA Remote={}  SSH={}  xrdp={}  SSH port 22/tcp: firewall={} allowed={}",
+        nr_s,
         rem["ssh"]["state"].as_str().unwrap_or("not_installed"),
         rem["xrdp"]["state"].as_str().unwrap_or("not_installed"),
         rem["ssh_port"]["firewall"].as_str().unwrap_or("unknown"),
@@ -1618,21 +1753,80 @@ pub fn print_listing(d: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
-    fn autostart_exec_arguments_are_quoted_and_line_breaks_refused() {
-        assert_eq!(desktop_exec_arg("/usr/bin/streamhost"), "/usr/bin/streamhost");
-        assert_eq!(desktop_exec_arg("/opt/my host/bin"), "\"/opt/my host/bin\"");
-        assert_eq!(desktop_exec_arg("/opt/100%/x"), "\"/opt/100%%/x\"");
-        // `"` / `$` / backquote / backslash: quote-level escape, then the string-level doubling.
-        assert_eq!(desktop_exec_arg("/a\"b"), "\"/a\\\\\"b\"");
-        assert_eq!(desktop_exec_arg("/a$b"), "\"/a\\\\$b\"");
-        assert_eq!(desktop_exec_arg("/a\\b"), "\"/a\\\\\\\\b\"");
-        assert_eq!(desktop_exec_arg(""), "\"\"");
-        // Refused before anything is written.
-        for bad in ["/usr/bin/x\nExec=/tmp/evil", "x\r", "", "   ", "a\0b"] {
-            assert!(set_sunshine_autostart_desktop(true, bad).is_err(), "{bad:?}");
+    fn nfua_remote_unit_generation_and_quoting_rules() {
+        assert_eq!(systemd_exec_arg("/usr/bin/nfua-remote").unwrap(), "/usr/bin/nfua-remote");
+        assert_eq!(
+            systemd_exec_arg("/opt/my host/nfua-remote").unwrap(),
+            "\"/opt/my host/nfua-remote\""
+        );
+        assert_eq!(
+            systemd_exec_arg("/a\"b\\c").unwrap(),
+            "\"/a\\\"b\\\\c\""
+        );
+        for bad in ["/usr/bin/x\nExecStart=/tmp/evil", "x\r", "", "   ", "a\0b"] {
+            assert!(systemd_exec_arg(bad).is_err(), "{bad:?}");
+            assert!(nfua_remote_unit_content(bad).is_err(), "{bad:?}");
         }
+
+        let dir = env::temp_dir().join(format!("nfua-sysprop-unit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let unit_file = dir.join("systemd/user/nfua-remote-host.service");
+        let created = ensure_nfua_remote_unit_at(&unit_file, "/usr/bin/nfua-remote").unwrap();
+        assert!(created);
+        let text = fs::read_to_string(&unit_file).unwrap();
+        assert!(text.contains("ExecStart=/usr/bin/nfua-remote --host"));
+        assert!(text.contains("WantedBy=default.target"));
+        // Calling again leaves the existing unit untouched and reports false.
+        fs::write(&unit_file, "# custom\n").unwrap();
+        let created_again = ensure_nfua_remote_unit_at(&unit_file, "/usr/bin/other").unwrap();
+        assert!(!created_again);
+        assert_eq!(fs::read_to_string(&unit_file).unwrap(), "# custom\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nfua_remote_socket_live_detects_bound_listener_and_ignores_stale_file() {
+        let dir = env::temp_dir().join(format!("nfua-sysprop-sock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("nfua-remote")).unwrap();
+
+        assert!(!nfua_remote_socket_live_in(&dir));
+
+        let sock1 = dir.join("nfua-remote-host.sock");
+        let listener1 = std::os::unix::net::UnixListener::bind(&sock1).unwrap();
+        assert!(nfua_remote_socket_live_in(&dir));
+        drop(listener1);
+        // Stale socket file left on disk must not count as running.
+        assert!(sock1.exists());
+        assert!(!nfua_remote_socket_live_in(&dir));
+
+        let sock2 = dir.join("nfua-remote").join("host.sock");
+        let listener2 = std::os::unix::net::UnixListener::bind(&sock2).unwrap();
+        assert!(nfua_remote_socket_live_in(&dir));
+        drop(listener2);
+        assert!(!nfua_remote_socket_live_in(&dir));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_nfua_remote_in_detects_executable_only() {
+        let dir = env::temp_dir().join(format!("nfua-sysprop-tools-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        assert!(find_nfua_remote_in(std::slice::from_ref(&dir)).is_none());
+        let bin = dir.join("nfua-remote");
+        fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(find_nfua_remote_in(std::slice::from_ref(&dir)).is_none());
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(find_nfua_remote_in(std::slice::from_ref(&dir)), Some(bin));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Sandboxed `XDG_CONFIG_HOME` with every config override cleared; restored on drop.
@@ -1712,8 +1906,9 @@ mod tests {
         for &(k, _) in EFFECTS {
             assert!(matches!(e.get(k), Some(Some(_))), "{k} is greyed out");
         }
+        // A clean system draws sharp text: smoothing is off until the user turns it on.
         let expect = effect_map(&[
-            ("font_smoothing", true),
+            ("font_smoothing", false),
             ("rounded_corners", false),
             ("window_physics", false),
             ("edge_snap", true),
@@ -1778,10 +1973,10 @@ mod tests {
         assert_eq!(th["ui_style"], json!("modern"));
         assert_eq!(th["accent"], json!("#00ffcc"));
         let fo = sb.read("nfua/shell/fonts.json");
-        assert_eq!(fo["smoothing"], json!("off"));
+        assert_eq!(fo["smoothing"], json!("on"));
         assert_eq!(fo["ui_size"], json!(10));
         let fc = fs::read_to_string(sb.file("fontconfig/fonts.conf")).unwrap();
-        assert!(fc.contains(r#"name="antialias"><bool>false</bool>"#));
+        assert!(fc.contains(r#"name="antialias"><bool>true</bool>"#));
 
         // And back again.
         let back: BTreeMap<String, bool> = flipped.iter().map(|(k, &v)| (k.clone(), !v)).collect();
@@ -1791,7 +1986,8 @@ mod tests {
         assert_eq!(sb.read("nfua/frames/config.json")["window_physics"], json!("off"));
         assert_eq!(sb.read("nfua/wm/config.json")["window_physics"], json!("off"));
         assert_eq!(sb.read("nfua/shell/theme.json")["ui_style"], json!("classic"));
-        assert_eq!(sb.read("nfua/shell/fonts.json")["smoothing"], json!("on"));
+        assert_eq!(sb.read("nfua/shell/fonts.json")["smoothing"], json!("off"));
+        assert!(fs::read_to_string(sb.file("fontconfig/fonts.conf")).unwrap().contains(r#"name="antialias"><bool>false</bool>"#));
         assert_eq!(sb.read("nfua/taskbar/config.json")["tasks"]["previews"], json!(true));
         assert_eq!(sb.read("nfua/explorer/config.json")["folder_previews"], json!(true));
     }

@@ -911,18 +911,90 @@ fn has_forbidden_metadata_chars(s: &str) -> bool {
     low.contains("javascript:") || low.contains("vbscript:") || low.contains("data:text/html")
 }
 
-/// Convert an arbitrary display name into a clean lowercase `[a-z0-9-]` slug (max 48 chars).
+/// Transliterate Ukrainian Cyrillic and common accented Latin letters into lowercase ASCII
+/// fragments for clean, readable `[a-z0-9-]` theme slugs.
+fn transliterate_slug_char(ch: char, word_start: bool) -> Option<&'static str> {
+    match ch {
+        // Ukrainian alphabet (official Latin transliteration)
+        'а' | 'А' => Some("a"),
+        'б' | 'Б' => Some("b"),
+        'в' | 'В' => Some("v"),
+        'г' | 'Г' => Some("h"),
+        'ґ' | 'Ґ' => Some("g"),
+        'д' | 'Д' => Some("d"),
+        'е' | 'Е' => Some("e"),
+        'є' | 'Є' => Some(if word_start { "ye" } else { "ie" }),
+        'ж' | 'Ж' => Some("zh"),
+        'з' | 'З' => Some("z"),
+        'и' | 'И' => Some("y"),
+        'і' | 'І' => Some("i"),
+        'ї' | 'Ї' => Some(if word_start { "yi" } else { "i" }),
+        'й' | 'Й' => Some(if word_start { "y" } else { "i" }),
+        'к' | 'К' => Some("k"),
+        'л' | 'Л' => Some("l"),
+        'м' | 'М' => Some("m"),
+        'н' | 'Н' => Some("n"),
+        'о' | 'О' => Some("o"),
+        'п' | 'П' => Some("p"),
+        'р' | 'Р' => Some("r"),
+        'с' | 'С' => Some("s"),
+        'т' | 'Т' => Some("t"),
+        'у' | 'У' => Some("u"),
+        'ф' | 'Ф' => Some("f"),
+        'х' | 'Х' => Some("kh"),
+        'ц' | 'Ц' => Some("ts"),
+        'ч' | 'Ч' => Some("ch"),
+        'ш' | 'Ш' => Some("sh"),
+        'щ' | 'Щ' => Some("shch"),
+        'ь' | 'Ь' | '\'' | '\u{2019}' | '\u{02BC}' => Some(""),
+        'ю' | 'Ю' => Some(if word_start { "yu" } else { "iu" }),
+        'я' | 'Я' => Some(if word_start { "ya" } else { "ia" }),
+        // Common European Latin diacritics
+        'ä' | 'Ä' | 'á' | 'Á' | 'à' | 'À' | 'â' | 'Â' | 'ã' | 'Ã' | 'ą' | 'Ą' => Some("a"),
+        'ć' | 'Ć' | 'ç' | 'Ç' | 'č' | 'Č' => Some("c"),
+        'ď' | 'Ď' => Some("d"),
+        'é' | 'É' | 'è' | 'È' | 'ê' | 'Ê' | 'ë' | 'Ë' | 'ę' | 'Ę' | 'ě' | 'Ě' => Some("e"),
+        'í' | 'Í' | 'ì' | 'Ì' | 'î' | 'Î' | 'ï' | 'Ï' => Some("i"),
+        'ł' | 'Ł' => Some("l"),
+        'ń' | 'Ń' | 'ñ' | 'Ñ' | 'ň' | 'Ň' => Some("n"),
+        'ö' | 'Ö' | 'ó' | 'Ó' | 'ò' | 'Ò' | 'ô' | 'Ô' | 'õ' | 'Õ' => Some("o"),
+        'ř' | 'Ř' => Some("r"),
+        'ś' | 'Ś' | 'š' | 'Š' => Some("s"),
+        'ß' => Some("ss"),
+        'ť' | 'Ť' => Some("t"),
+        'ü' | 'Ü' | 'ú' | 'Ú' | 'ù' | 'Ù' | 'û' | 'Û' | 'ů' | 'Ů' => Some("u"),
+        'ý' | 'Ý' | 'ÿ' | 'Ÿ' => Some("y"),
+        'ź' | 'Ź' | 'ż' | 'Ż' | 'ž' | 'Ž' => Some("z"),
+        _ => None,
+    }
+}
+
+/// Convert an arbitrary display name (including Ukrainian Cyrillic & accented Latin) into a clean
+/// lowercase `[a-z0-9-]` slug (max 48 chars).
 pub fn slugify_theme_id(name: &str) -> String {
     let mut out = String::with_capacity(name.len().min(48));
     let mut prev_dash = true;
-    for b in name.bytes() {
-        let lc = b.to_ascii_lowercase();
-        if lc.is_ascii_lowercase() || lc.is_ascii_digit() {
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
             if out.len() >= 48 {
                 break;
             }
-            out.push(lc as char);
+            out.push(ch.to_ascii_lowercase());
             prev_dash = false;
+        } else if let Some(mapped) = transliterate_slug_char(ch, prev_dash) {
+            if mapped.is_empty() {
+                continue;
+            }
+            for b in mapped.bytes() {
+                if out.len() >= 48 {
+                    break;
+                }
+                out.push(b as char);
+            }
+            prev_dash = false;
+            if out.len() >= 48 {
+                break;
+            }
         } else if !prev_dash && !out.is_empty() && out.len() < 48 {
             out.push('-');
             prev_dash = true;
@@ -932,6 +1004,71 @@ pub fn slugify_theme_id(name: &str) -> String {
         out.pop();
     }
     out
+}
+
+/// Generate a unique `[a-z0-9-]` slug (max 48 chars) for a custom theme display name:
+/// - Transliterates Ukrainian Cyrillic and accented Latin via [`slugify_theme_id`].
+/// - Appends `-custom` if the base slug matches a built-in preset.
+/// - Appends `-2`, `-3`, … if the slug collides with any id in `existing_ids` (ignoring
+///   `editing_id` so editing an existing custom theme in place keeps its own slug).
+pub fn unique_custom_theme_id(
+    name: &str,
+    existing_ids: &[&str],
+    editing_id: Option<&str>,
+) -> String {
+    let mut base = slugify_theme_id(name);
+    if base.is_empty() {
+        base = "custom-theme".to_string();
+    }
+    if find_theme(&base).is_some() {
+        let suffix = "-custom";
+        let max_prefix = 48usize.saturating_sub(suffix.len());
+        let mut prefix = base.clone();
+        if prefix.len() > max_prefix {
+            prefix.truncate(max_prefix);
+        }
+        let trimmed = prefix.trim_end_matches('-');
+        base = if trimmed.is_empty() {
+            "custom-theme".to_string()
+        } else {
+            format!("{trimmed}{suffix}")
+        };
+    }
+
+    let is_taken = |cand: &str| -> bool {
+        if find_theme(cand).is_some() {
+            return true;
+        }
+        if let Some(ed) = editing_id {
+            if cand.eq_ignore_ascii_case(ed) {
+                return false;
+            }
+        }
+        existing_ids.iter().any(|id| id.eq_ignore_ascii_case(cand))
+    };
+
+    if !is_taken(&base) {
+        return base;
+    }
+
+    for n in 2u32..=9999 {
+        let suffix = format!("-{n}");
+        let max_prefix = 48usize.saturating_sub(suffix.len());
+        let mut prefix = base.clone();
+        if prefix.len() > max_prefix {
+            prefix.truncate(max_prefix);
+        }
+        let trimmed = prefix.trim_end_matches('-');
+        let cand = if trimmed.is_empty() {
+            format!("custom-theme{suffix}")
+        } else {
+            format!("{trimmed}{suffix}")
+        };
+        if !is_taken(&cand) {
+            return cand;
+        }
+    }
+    base
 }
 
 fn validate_slug(s: &str, field: &str, max_len: usize, allow_underscore: bool) -> Result<(), String> {
@@ -2613,11 +2750,19 @@ mod tests {
         let auto_parsed = parse_nfua_theme_json(&serde_json::to_string(&omitted_id).unwrap()).unwrap();
         assert_eq!(auto_parsed.id, "twilight-cozy-mix");
 
-        // Omitted id + non-ASCII name that slugifies empty falls back to "custom-theme"
-        let mut non_ascii = base.to_json();
-        non_ascii.as_object_mut().unwrap().remove("id");
-        non_ascii["name"] = json!("Нічна Тема");
-        let fallback_parsed = parse_nfua_theme_json(&serde_json::to_string(&non_ascii).unwrap()).unwrap();
+        // Omitted id + Ukrainian Cyrillic name transliterates cleanly into ASCII slug
+        let mut uk_name = base.to_json();
+        uk_name.as_object_mut().unwrap().remove("id");
+        uk_name["name"] = json!("Нічна Тема");
+        let uk_parsed = parse_nfua_theme_json(&serde_json::to_string(&uk_name).unwrap()).unwrap();
+        assert_eq!(uk_parsed.id, "nichna-tema");
+
+        // Omitted id + pure-symbol name that slugifies empty falls back to "custom-theme"
+        let mut symbols_only = base.to_json();
+        symbols_only.as_object_mut().unwrap().remove("id");
+        symbols_only["name"] = json!("*** !!!");
+        let fallback_parsed =
+            parse_nfua_theme_json(&serde_json::to_string(&symbols_only).unwrap()).unwrap();
         assert_eq!(fallback_parsed.id, "custom-theme");
 
         // Apply normalizes wrong dark_mode polarity & fixes failing AA ink automatically
@@ -2831,5 +2976,47 @@ mod tests {
         assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
 
         let _ = fs::remove_dir_all(&xdg_root);
+    }
+
+    #[test]
+    fn ukrainian_slug_transliteration_and_unique_deduplication() {
+        assert_eq!(slugify_theme_id("Нічний Київ"), "nichnyi-kyiv");
+        assert_eq!(slugify_theme_id("Теплий Львів"), "teplyi-lviv");
+        assert_ne!(
+            slugify_theme_id("Нічний Київ"),
+            slugify_theme_id("Теплий Львів")
+        );
+        assert_eq!(slugify_theme_id("Єдність Їжака Юрія Ярослава"), "yednist-yizhaka-yuriia-yaroslava");
+        assert_eq!(slugify_theme_id("Солов'їна Ґрафіка"), "solovina-grafika");
+
+        // Deduplicating user themes appends -2, -3, ... without overwriting existing themes
+        let existing = ["nichnyi-kyiv", "nichnyi-kyiv-2", "teplyi-lviv"];
+        assert_eq!(
+            unique_custom_theme_id("Нічний Київ", &existing, None),
+            "nichnyi-kyiv-3"
+        );
+        assert_eq!(
+            unique_custom_theme_id("Теплий Львів", &existing, None),
+            "teplyi-lviv-2"
+        );
+        // Editing an existing custom theme in place preserves its exact id
+        assert_eq!(
+            unique_custom_theme_id("Нічний Київ", &existing, Some("nichnyi-kyiv")),
+            "nichnyi-kyiv"
+        );
+        // Built-in collision still gets -custom, and a second one gets -custom-2
+        assert_eq!(
+            unique_custom_theme_id("NFUA Obsidian", &[], None),
+            "nfua-obsidian-custom"
+        );
+        assert_eq!(
+            unique_custom_theme_id("NFUA Obsidian", &["nfua-obsidian-custom"], None),
+            "nfua-obsidian-custom-2"
+        );
+        // Non-transliterable symbol-only names also deduplicate cleanly
+        assert_eq!(
+            unique_custom_theme_id("!!!", &["custom-theme"], None),
+            "custom-theme-2"
+        );
     }
 }

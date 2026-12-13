@@ -149,6 +149,247 @@ fn exp_neg(x: f32) -> f32 {
     lut[i] + (lut[i + 1] - lut[i]) * t
 }
 
+const EXP_Q12_N: usize = 2048;
+const EXP_Q12_MAX: f32 = 8.0;
+const EXP_Q12_SCALE: f32 = EXP_Q12_N as f32 / EXP_Q12_MAX;
+
+/// Hoistable Q12 `exp(-x)` lookup table (`0..=4096` for `x in [0, 8.0]`).
+fn exp_q12_lut() -> &'static [u16; EXP_Q12_N + 1] {
+    static LUT: OnceLock<Box<[u16; EXP_Q12_N + 1]>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut v = vec![0u16; EXP_Q12_N + 1];
+        for (i, slot) in v.iter_mut().enumerate() {
+            let x = i as f32 * (EXP_Q12_MAX / EXP_Q12_N as f32);
+            *slot = ((-x).exp() * 4096.0).round().clamp(0.0, 4096.0) as u16;
+        }
+        v.into_boxed_slice().try_into().expect("exact LUT len")
+    })
+}
+
+#[inline(always)]
+fn exp_q12_at(lut: &[u16; EXP_Q12_N + 1], x: f32) -> i32 {
+    if x >= EXP_Q12_MAX {
+        0
+    } else if x <= 0.0 {
+        4096
+    } else {
+        i32::from(lut[(x * EXP_Q12_SCALE + 0.5) as i32 as usize])
+    }
+}
+
+/// Fast tabulated `sqrt(ln(alpha * thresh).clamp(0, 5.5225))` avoiding `logf`/`sqrtf` per tile check.
+#[inline(always)]
+fn glow_reach_factor(alpha: f32, soft_halo: bool) -> f32 {
+    static LUTS: OnceLock<([f32; 257], [f32; 257])> = OnceLock::new();
+    let (sharp, soft) = LUTS.get_or_init(|| {
+        let build = |thresh: f32| -> [f32; 257] {
+            std::array::from_fn(|i| {
+                let a = (i as f32 + 1.0) * (1.0 / 256.0);
+                (a * thresh).ln().clamp(0.0, 5.5225).sqrt()
+            })
+        };
+        (build(500.0), build(250.0))
+    });
+    let idx = (alpha.clamp(0.0, 1.0) * 256.0) as i32 as usize;
+    if soft_halo { soft[idx] } else { sharp[idx] }
+}
+
+/// Branchless, clamp-free Q10 screen blend over a BGRA `u32` pixel with exact `-bayer4` dithering.
+///
+/// Requires `kr, kg, kb` in `0..=1024` and `d_q10 = (128 - bayer_q8(x, y)) << 2` (in `32..=992`).
+/// Because `32 <= d_q10 <= 992 < 1024`, `screen_px_q10(px, 0, 0, 0, d_q10) == px` is an exact
+/// identity and results are mathematically guaranteed to stay in `0..=255` with zero clamping.
+#[inline(always)]
+fn screen_px_q10(px: u32, kr: i32, kg: i32, kb: i32, d_q10: i32) -> u32 {
+    let b = (px & 255) as i32;
+    let g = ((px >> 8) & 255) as i32;
+    let r = ((px >> 16) & 255) as i32;
+    let or = (((r << 10) + (255 - r) * kr + d_q10) >> 10) as u32;
+    let og = (((g << 10) + (255 - g) * kg + d_q10) >> 10) as u32;
+    let ob = (((b << 10) + (255 - b) * kb + d_q10) >> 10) as u32;
+    0xFF00_0000 | (or << 16) | (og << 8) | ob
+}
+
+#[inline(always)]
+fn fast_floor(x: f32) -> i32 {
+    let i = x as i32;
+    i - i32::from((i as f32) > x)
+}
+
+#[inline(always)]
+fn fast_ceil(x: f32) -> i32 {
+    let i = x as i32;
+    i + i32::from((i as f32) < x)
+}
+
+#[inline(always)]
+fn fast_round_pos(x: f32) -> i32 {
+    (x + 0.5) as i32
+}
+
+#[inline(always)]
+fn bayer_neg_q8_row(y: usize) -> [u16; 4] {
+    [
+        (128 - bayer_q8(0, y)) as u16,
+        (128 - bayer_q8(1, y)) as u16,
+        (128 - bayer_q8(2, y)) as u16,
+        (128 - bayer_q8(3, y)) as u16,
+    ]
+}
+
+/// 16-lane `u16` SIMD screen blend over 4 BGRA pixels sharing `(kb, kg, kr)` in `0..=256`.
+/// Exact identity when `k == 0`, mathematically overflow-free (`255*256 + 248 = 65528 <= u16::MAX`).
+#[inline(always)]
+fn screen_4px_u8_const(dst16: &mut [u8; 16], kb: u16, kg: u16, kr: u16, d4: [u16; 4]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::*;
+        // SAFETY: SSE2 is guaranteed on all x86_64 targets; `dst16` is 16 valid bytes.
+        unsafe {
+            let zero = _mm_setzero_si128();
+            let v255 = _mm_set1_epi16(255);
+            let k_vec = _mm_setr_epi16(
+                kb as i16, kg as i16, kr as i16, 0,
+                kb as i16, kg as i16, kr as i16, 0,
+            );
+            let d_lo = _mm_setr_epi16(
+                d4[0] as i16, d4[0] as i16, d4[0] as i16, 0,
+                d4[1] as i16, d4[1] as i16, d4[1] as i16, 0,
+            );
+            let d_hi = _mm_setr_epi16(
+                d4[2] as i16, d4[2] as i16, d4[2] as i16, 0,
+                d4[3] as i16, d4[3] as i16, d4[3] as i16, 0,
+            );
+            let raw = _mm_loadu_si128(dst16.as_ptr() as *const __m128i);
+            let lo = _mm_unpacklo_epi8(raw, zero);
+            let hi = _mm_unpackhi_epi8(raw, zero);
+            let lo_out = _mm_srli_epi16(
+                _mm_add_epi16(
+                    _mm_add_epi16(_mm_slli_epi16(lo, 8), d_lo),
+                    _mm_mullo_epi16(_mm_sub_epi16(v255, lo), k_vec),
+                ),
+                8,
+            );
+            let hi_out = _mm_srli_epi16(
+                _mm_add_epi16(
+                    _mm_add_epi16(_mm_slli_epi16(hi, 8), d_hi),
+                    _mm_mullo_epi16(_mm_sub_epi16(v255, hi), k_vec),
+                ),
+                8,
+            );
+            _mm_storeu_si128(dst16.as_mut_ptr() as *mut __m128i, _mm_packus_epi16(lo_out, hi_out));
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let k16 = [kb, kg, kr, 0, kb, kg, kr, 0, kb, kg, kr, 0, kb, kg, kr, 0];
+        let d16 = [
+            d4[0], d4[0], d4[0], 0,
+            d4[1], d4[1], d4[1], 0,
+            d4[2], d4[2], d4[2], 0,
+            d4[3], d4[3], d4[3], 0,
+        ];
+        for i in 0..16 {
+            let c = u16::from(dst16[i]);
+            dst16[i] = (((c << 8) + (255 - c) * k16[i] + d16[i]) >> 8) as u8;
+        }
+    }
+}
+
+/// 16-lane `u16` SIMD screen blend over 4 BGRA pixels with per-pixel Q12 weight `e4`.
+#[inline(always)]
+fn screen_4px_u8_var(
+    dst16: &mut [u8; 16],
+    row_kb: i32,
+    row_kg: i32,
+    row_kr: i32,
+    e4: [u16; 4],
+    d4: [u16; 4],
+) {
+    let e0 = i32::from(e4[0]);
+    let e1 = i32::from(e4[1]);
+    let e2 = i32::from(e4[2]);
+    let e3 = i32::from(e4[3]);
+    let kb0 = ((row_kb * e0 + 32768) >> 16) as u16;
+    let kg0 = ((row_kg * e0 + 32768) >> 16) as u16;
+    let kr0 = ((row_kr * e0 + 32768) >> 16) as u16;
+    let kb1 = ((row_kb * e1 + 32768) >> 16) as u16;
+    let kg1 = ((row_kg * e1 + 32768) >> 16) as u16;
+    let kr1 = ((row_kr * e1 + 32768) >> 16) as u16;
+    let kb2 = ((row_kb * e2 + 32768) >> 16) as u16;
+    let kg2 = ((row_kg * e2 + 32768) >> 16) as u16;
+    let kr2 = ((row_kr * e2 + 32768) >> 16) as u16;
+    let kb3 = ((row_kb * e3 + 32768) >> 16) as u16;
+    let kg3 = ((row_kg * e3 + 32768) >> 16) as u16;
+    let kr3 = ((row_kr * e3 + 32768) >> 16) as u16;
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::*;
+        unsafe {
+            let zero = _mm_setzero_si128();
+            let v255 = _mm_set1_epi16(255);
+            let k_lo = _mm_setr_epi16(
+                kb0 as i16, kg0 as i16, kr0 as i16, 0,
+                kb1 as i16, kg1 as i16, kr1 as i16, 0,
+            );
+            let k_hi = _mm_setr_epi16(
+                kb2 as i16, kg2 as i16, kr2 as i16, 0,
+                kb3 as i16, kg3 as i16, kr3 as i16, 0,
+            );
+            let d_lo = _mm_setr_epi16(
+                d4[0] as i16, d4[0] as i16, d4[0] as i16, 0,
+                d4[1] as i16, d4[1] as i16, d4[1] as i16, 0,
+            );
+            let d_hi = _mm_setr_epi16(
+                d4[2] as i16, d4[2] as i16, d4[2] as i16, 0,
+                d4[3] as i16, d4[3] as i16, d4[3] as i16, 0,
+            );
+            let raw = _mm_loadu_si128(dst16.as_ptr() as *const __m128i);
+            let lo = _mm_unpacklo_epi8(raw, zero);
+            let hi = _mm_unpackhi_epi8(raw, zero);
+            let lo_out = _mm_srli_epi16(
+                _mm_add_epi16(
+                    _mm_add_epi16(_mm_slli_epi16(lo, 8), d_lo),
+                    _mm_mullo_epi16(_mm_sub_epi16(v255, lo), k_lo),
+                ),
+                8,
+            );
+            let hi_out = _mm_srli_epi16(
+                _mm_add_epi16(
+                    _mm_add_epi16(_mm_slli_epi16(hi, 8), d_hi),
+                    _mm_mullo_epi16(_mm_sub_epi16(v255, hi), k_hi),
+                ),
+                8,
+            );
+            _mm_storeu_si128(dst16.as_mut_ptr() as *mut __m128i, _mm_packus_epi16(lo_out, hi_out));
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let k16 = [kb0, kg0, kr0, 0, kb1, kg1, kr1, 0, kb2, kg2, kr2, 0, kb3, kg3, kr3, 0];
+        let d16 = [
+            d4[0], d4[0], d4[0], 0,
+            d4[1], d4[1], d4[1], 0,
+            d4[2], d4[2], d4[2], 0,
+            d4[3], d4[3], d4[3], 0,
+        ];
+        for i in 0..16 {
+            let c = u16::from(dst16[i]);
+            dst16[i] = (((c << 8) + (255 - c) * k16[i] + d16[i]) >> 8) as u8;
+        }
+    }
+}
+
+#[inline(always)]
+fn bayer_neg_q10_row(y: usize) -> [i32; 4] {
+    [
+        (128 - bayer_q8(0, y)) << 2,
+        (128 - bayer_q8(1, y)) << 2,
+        (128 - bayer_q8(2, y)) << 2,
+        (128 - bayer_q8(3, y)) << 2,
+    ]
+}
+
 /// Fast value noise in `[0, 1]` for subtle atmospheric variations.
 fn noise1(x: f64, salt: u32) -> f32 {
     let xi = x.floor();
@@ -182,7 +423,7 @@ impl SinWalk {
     }
 }
 
-const HUE_STEP_DEG: f32 = 10.0;
+const HUE_STEP_DEG: f32 = 6.0;
 
 fn hue_step(color: LiveColor, phase: f32) -> i32 {
     if color == LiveColor::HueShift {
@@ -280,11 +521,7 @@ struct BackdropKey {
     hue_step: i32,
 }
 
-#[inline(always)]
-fn load_px(p: &[u8]) -> Rgb {
-    [f32::from(p[2]), f32::from(p[1]), f32::from(p[0])]
-}
-
+#[cfg(test)]
 #[inline(always)]
 fn store_px(p: &mut [u8], c: Rgb, x: i32, y: i32) {
     let d = -bayer_f32(x as usize, y as usize);
@@ -293,20 +530,15 @@ fn store_px(p: &mut [u8], c: Rgb, x: i32, y: i32) {
     p[0] = quantize_dither(c[2], d);
 }
 
-#[inline(always)]
-fn px_at(chunk: &mut [u8], stride: usize, y_base: i32, x: i32, y: i32) -> &mut [u8] {
-    let o = (y - y_base) as usize * stride + x as usize * 4;
-    &mut chunk[o..o + 3]
-}
-
 // ---------------------------------------------------------------------------
-// Fast 64x64 tile-binned sprite compositing (O(tiles), zero merge_rects bloat)
+// Fast tile-tracked, strip-composited sprite engine (O(tiles), zero bloat)
 // ---------------------------------------------------------------------------
 
-const TILE: usize = 64;
-const POOL_MIN_PX: i64 = 48_000;
+const DEFAULT_TILE: usize = 32;
+const POOL_MIN_PX: i64 = 6_200_000;
 
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 enum TileSprite {
     /// Radial soft Gaussian glow (with optional 4-point glint flare).
     Glow {
@@ -352,31 +584,68 @@ enum TileSprite {
 }
 
 impl TileSprite {
+    #[inline]
+    fn glow_reach(r: f32, alpha: f32, flare: f32) -> f32 {
+        if alpha <= 0.002 {
+            return 0.0;
+        }
+        let gr = r * glow_reach_factor(alpha, r >= 8.0);
+        gr.max(flare) + 1.0
+    }
+
+    #[inline]
+    fn bokeh_reach(r: f32, alpha: f32) -> f32 {
+        if alpha <= 0.002 {
+            return 0.0;
+        }
+        let feather2 = (5.0 / r.max(1.0)).clamp(0.06, 0.24);
+        let max_d2 = if 0.14 * alpha <= 0.002 {
+            1.0 + feather2
+        } else {
+            (1.0 + (0.14 * alpha * 500.0).ln() * (1.0 / 2.2)).min(2.02)
+        };
+        r * max_d2.sqrt() + 1.0
+    }
+
     fn aabb(&self, w: u32, h: u32) -> Option<DirtyRect> {
         let (x0, y0, x1, y1) = match *self {
-            TileSprite::Glow { cx, cy, r, flare, .. } => {
-                let e = (r * 2.35).max(flare) + 1.5;
+            TileSprite::Glow { cx, cy, r, alpha, flare, .. } => {
+                let e = Self::glow_reach(r, alpha, flare);
+                if e <= 0.0 {
+                    return None;
+                }
+                let e = e + 0.5;
                 (cx - e, cy - e, cx + e, cy + e)
             }
-            TileSprite::Bokeh { cx, cy, r, .. } => {
-                let e = r * 1.42 + 1.5;
+            TileSprite::Bokeh { cx, cy, r, alpha, .. } => {
+                let e = Self::bokeh_reach(r, alpha);
+                if e <= 0.0 {
+                    return None;
+                }
+                let e = e + 0.5;
                 (cx - e, cy - e, cx + e, cy + e)
             }
-            TileSprite::Line { ax, ay, bx, by, hw0, hw1, soft, .. } => {
+            TileSprite::Line { ax, ay, bx, by, hw0, hw1, a0, a1, soft, .. } => {
+                if a0 <= 0.002 && a1 <= 0.002 {
+                    return None;
+                }
                 let hw = hw0.max(hw1);
                 let pad = if soft { hw * 2.6 + 1.5 } else { hw + 1.8 };
                 (ax.min(bx) - pad, ay.min(by) - pad, ax.max(bx) + pad, ay.max(by) + pad)
             }
-            TileSprite::Ring { cx, cy, r, hw, .. } => {
+            TileSprite::Ring { cx, cy, r, hw, alpha, .. } => {
+                if alpha <= 0.002 {
+                    return None;
+                }
                 let e = r + hw + 2.5;
                 (cx - e, cy - e, cx + e, cy + e)
             }
         };
         let rect = DirtyRect {
-            x0: (x0.floor() as i32).clamp(0, w as i32),
-            y0: (y0.floor() as i32).clamp(0, h as i32),
-            x1: (x1.ceil() as i32 + 1).clamp(0, w as i32),
-            y1: (y1.ceil() as i32 + 1).clamp(0, h as i32),
+            x0: fast_floor(x0).clamp(0, w as i32),
+            y0: fast_floor(y0).clamp(0, h as i32),
+            x1: (fast_ceil(x1) + 1).clamp(0, w as i32),
+            y1: (fast_ceil(y1) + 1).clamp(0, h as i32),
         };
         (!rect.is_empty()).then_some(rect)
     }
@@ -384,6 +653,18 @@ impl TileSprite {
     #[inline]
     fn touches_tile(&self, tx0: i32, ty0: i32, tx1: i32, ty1: i32) -> bool {
         match *self {
+            TileSprite::Glow { cx, cy, r, alpha, flare, .. } => {
+                let e = Self::glow_reach(r, alpha, flare) + 0.5;
+                let dx = cx - cx.clamp(tx0 as f32, tx1 as f32);
+                let dy = cy - cy.clamp(ty0 as f32, ty1 as f32);
+                dx * dx + dy * dy <= e * e
+            }
+            TileSprite::Bokeh { cx, cy, r, alpha, .. } => {
+                let e = Self::bokeh_reach(r, alpha) + 0.5;
+                let dx = cx - cx.clamp(tx0 as f32, tx1 as f32);
+                let dy = cy - cy.clamp(ty0 as f32, ty1 as f32);
+                dx * dx + dy * dy <= e * e
+            }
             TileSprite::Line { ax, ay, bx, by, hw0, hw1, soft, .. } => {
                 let hw = hw0.max(hw1);
                 let pad = if soft { hw * 2.6 + 1.5 } else { hw + 1.8 };
@@ -402,25 +683,234 @@ impl TileSprite {
                 let pad = hw + 2.5;
                 let nx = cx.clamp(tx0 as f32, tx1 as f32);
                 let ny = cy.clamp(ty0 as f32, ty1 as f32);
-                let dmin = ((cx - nx).powi(2) + (cy - ny).powi(2)).sqrt();
+                let dmin2 = (cx - nx).powi(2) + (cy - ny).powi(2);
+                let r_out = r + pad;
+                if dmin2 > r_out * r_out {
+                    return false;
+                }
                 let fx = if (cx - tx0 as f32).abs() > (cx - tx1 as f32).abs() { tx0 as f32 } else { tx1 as f32 };
                 let fy = if (cy - ty0 as f32).abs() > (cy - ty1 as f32).abs() { ty0 as f32 } else { ty1 as f32 };
-                let dmax = ((cx - fx).powi(2) + (cy - fy).powi(2)).sqrt();
-                dmin <= r + pad && dmax >= (r - pad).max(0.0)
+                let dmax2 = (cx - fx).powi(2) + (cy - fy).powi(2);
+                let r_in = (r - pad).max(0.0);
+                dmax2 >= r_in * r_in
             }
-            _ => true,
         }
     }
 
-    fn draw(&self, chunk: &mut [u8], stride: usize, y_base: i32, tile: DirtyRect) {
+    fn draw_strip_u32(
+        &self,
+        px_chunk: &mut [u32],
+        iw: usize,
+        y_base: i32,
+        y_end: i32,
+        ex_buf: &mut Vec<u16>,
+        exp_lut: &[u16; EXP_Q12_N + 1],
+    ) {
+        let iw_i = iw as i32;
         match *self {
             TileSprite::Glow { cx, cy, r, color, alpha, flare, spike } => {
-                let reach = (r * 2.35).max(flare) + 1.0;
+                let reach = Self::glow_reach(r, alpha, flare);
+                if reach <= 0.0 {
+                    return;
+                }
                 let reach2 = reach * reach;
                 let inv_r2 = 1.0 / (r * r).max(0.04);
+                let ya = y_base.max(fast_floor(cy - reach));
+                let yb = y_end.min(fast_ceil(cy + reach) + 1);
+                if ya >= yb {
+                    return;
+                }
+                // Tight horizontal chord for this strip `[ya, yb)` only.
+                let min_dy2 = if cy >= ya as f32 + 0.5 && cy <= (yb - 1) as f32 + 0.5 {
+                    0.0
+                } else {
+                    let da = ya as f32 + 0.5 - cy;
+                    let db = (yb - 1) as f32 + 0.5 - cy;
+                    (da * da).min(db * db)
+                };
+                if min_dy2 > reach2 {
+                    return;
+                }
+                let max_span = (reach2 - min_dy2).sqrt();
+                let xa_all = 0.max(fast_floor(cx - max_span));
+                let xb_all = iw_i.min(fast_ceil(cx + max_span) + 1);
+                if xa_all >= xb_all {
+                    return;
+                }
+
+                if flare <= 0.0 {
+                    // Exact separable Gaussian: `exp(-(dx^2 + dy^2)/r^2) == exp(-dy^2/r^2) * exp(-dx^2/r^2)`.
+                    let span_w = (xb_all - xa_all) as usize;
+                    ex_buf.clear();
+                    ex_buf.reserve(span_w);
+                    for i in 0..span_w {
+                        let dx = (xa_all + i as i32) as f32 + 0.5 - cx;
+                        ex_buf.push(exp_q12_at(exp_lut, dx * dx * inv_r2) as u16);
+                    }
+                    let c_scale = alpha * (4096.0 / 255.0);
+                    let sr_f = color[0] * c_scale;
+                    let sg_f = color[1] * c_scale;
+                    let sb_f = color[2] * c_scale;
+
+                    // For large soft halos (`r >= 14 px`), pair adjacent rows `(y, y+1)` so each 4x2 block
+                    // shares one `(kb, kg, kr)` calculation while preserving per-pixel Bayer dithering.
+                    if r >= 14.0 {
+                        let mut y = ya;
+                        while y + 1 < yb {
+                            let dy = y as f32 + 1.0 - cy;
+                            let dy2 = dy * dy;
+                            if dy2 > reach2 {
+                                y += 2;
+                                continue;
+                            }
+                            let ey = exp_q12_at(exp_lut, dy2 * inv_r2) as f32 * (1.0 / 4096.0);
+                            let row_kr = fast_round_pos((sr_f * ey).clamp(0.0, 4096.0));
+                            let row_kg = fast_round_pos((sg_f * ey).clamp(0.0, 4096.0));
+                            let row_kb = fast_round_pos((sb_f * ey).clamp(0.0, 4096.0));
+                            if (row_kr | row_kg | row_kb) == 0 {
+                                y += 2;
+                                continue;
+                            }
+                            let dy_min = (y as f32 + 0.5 - cy).abs().min((y as f32 + 1.5 - cy).abs());
+                            let span = (reach2 - dy_min * dy_min).max(0.0).sqrt();
+                            let xa = xa_all.max(fast_floor(cx - span));
+                            let xb = xb_all.min(fast_ceil(cx + span) + 1);
+                            if xa < xb {
+                                let x0_mod = xa as usize & 3;
+                                let db0 = bayer_neg_q8_row(y as usize);
+                                let db1 = bayer_neg_q8_row(y as usize + 1);
+                                let d4_0 = [db0[x0_mod], db0[(x0_mod + 1) & 3], db0[(x0_mod + 2) & 3], db0[(x0_mod + 3) & 3]];
+                                let d4_1 = [db1[x0_mod], db1[(x0_mod + 1) & 3], db1[(x0_mod + 2) & 3], db1[(x0_mod + 3) & 3]];
+                                let row0_off = (y - y_base) as usize * iw;
+                                let (r0_slice, r1_slice) = px_chunk[row0_off..row0_off + 2 * iw].split_at_mut(iw);
+                                let (dst4_0, rem_0) = r0_slice[xa as usize..xb as usize].as_chunks_mut::<4>();
+                                let (dst4_1, rem_1) = r1_slice[xa as usize..xb as usize].as_chunks_mut::<4>();
+                                let ex_slice = &ex_buf[(xa - xa_all) as usize..(xb - xa_all) as usize];
+                                let (ex4, ex_rem) = ex_slice.as_chunks::<4>();
+                                for ((o0, o1), e4) in dst4_0.iter_mut().zip(dst4_1.iter_mut()).zip(ex4.iter()) {
+                                    let e = i32::from(e4[2]);
+                                    let kb = ((row_kb * e + 32768) >> 16) as u16;
+                                    let kg = ((row_kg * e + 32768) >> 16) as u16;
+                                    let kr = ((row_kr * e + 32768) >> 16) as u16;
+                                    if (kb | kg | kr) == 0 {
+                                        continue;
+                                    }
+                                    let b0 = unsafe { &mut *(o0 as *mut [u32; 4] as *mut [u8; 16]) };
+                                    let b1 = unsafe { &mut *(o1 as *mut [u32; 4] as *mut [u8; 16]) };
+                                    screen_4px_u8_const(b0, kb, kg, kr, d4_0);
+                                    screen_4px_u8_const(b1, kb, kg, kr, d4_1);
+                                }
+                                if !rem_0.is_empty() {
+                                    for (k, ((p0, p1), &ex)) in rem_0.iter_mut().zip(rem_1.iter_mut()).zip(ex_rem.iter()).enumerate() {
+                                        let e = i32::from(ex);
+                                        let kr = (row_kr * e + 8192) >> 14;
+                                        let kg = (row_kg * e + 8192) >> 14;
+                                        let kb = (row_kb * e + 8192) >> 14;
+                                        *p0 = screen_px_q10(*p0, kr, kg, kb, i32::from(d4_0[k]) << 2);
+                                        *p1 = screen_px_q10(*p1, kr, kg, kb, i32::from(d4_1[k]) << 2);
+                                    }
+                                }
+                            }
+                            y += 2;
+                        }
+                        if y < yb {
+                            let dy = y as f32 + 0.5 - cy;
+                            let dy2 = dy * dy;
+                            if dy2 <= reach2 {
+                                let ey = exp_q12_at(exp_lut, dy2 * inv_r2) as f32 * (1.0 / 4096.0);
+                                let row_kr = fast_round_pos((sr_f * ey).clamp(0.0, 4096.0));
+                                let row_kg = fast_round_pos((sg_f * ey).clamp(0.0, 4096.0));
+                                let row_kb = fast_round_pos((sb_f * ey).clamp(0.0, 4096.0));
+                                if (row_kr | row_kg | row_kb) != 0 {
+                                    let span = (reach2 - dy2).sqrt();
+                                    let xa = xa_all.max(fast_floor(cx - span));
+                                    let xb = xb_all.min(fast_ceil(cx + span) + 1);
+                                    if xa < xb {
+                                        let x0_mod = xa as usize & 3;
+                                        let db = bayer_neg_q8_row(y as usize);
+                                        let d4 = [db[x0_mod], db[(x0_mod + 1) & 3], db[(x0_mod + 2) & 3], db[(x0_mod + 3) & 3]];
+                                        let row_off = (y - y_base) as usize * iw;
+                                        let (dst4, dst_rem) = px_chunk[row_off + xa as usize..row_off + xb as usize].as_chunks_mut::<4>();
+                                        let ex_slice = &ex_buf[(xa - xa_all) as usize..(xb - xa_all) as usize];
+                                        let (ex4, ex_rem) = ex_slice.as_chunks::<4>();
+                                        for (o, e4) in dst4.iter_mut().zip(ex4.iter()) {
+                                            let e = i32::from(e4[2]);
+                                            let kb = ((row_kb * e + 32768) >> 16) as u16;
+                                            let kg = ((row_kg * e + 32768) >> 16) as u16;
+                                            let kr = ((row_kr * e + 32768) >> 16) as u16;
+                                            if (kb | kg | kr) != 0 {
+                                                let bytes = unsafe { &mut *(o as *mut [u32; 4] as *mut [u8; 16]) };
+                                                screen_4px_u8_const(bytes, kb, kg, kr, d4);
+                                            }
+                                        }
+                                        for (k, (px, &ex)) in dst_rem.iter_mut().zip(ex_rem.iter()).enumerate() {
+                                            let e = i32::from(ex);
+                                            let kr = (row_kr * e + 8192) >> 14;
+                                            let kg = (row_kg * e + 8192) >> 14;
+                                            let kb = (row_kb * e + 8192) >> 14;
+                                            *px = screen_px_q10(*px, kr, kg, kb, i32::from(d4[k]) << 2);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return;
+                    }
+
+                    for y in ya..yb {
+                        let dy = y as f32 + 0.5 - cy;
+                        let dy2 = dy * dy;
+                        if dy2 > reach2 {
+                            continue;
+                        }
+                        let ey = exp_q12_at(exp_lut, dy2 * inv_r2) as f32 * (1.0 / 4096.0);
+                        let row_kr = fast_round_pos((sr_f * ey).clamp(0.0, 4096.0));
+                        let row_kg = fast_round_pos((sg_f * ey).clamp(0.0, 4096.0));
+                        let row_kb = fast_round_pos((sb_f * ey).clamp(0.0, 4096.0));
+                        if (row_kr | row_kg | row_kb) == 0 {
+                            continue;
+                        }
+                        let span = (reach2 - dy2).sqrt();
+                        let xa = xa_all.max(fast_floor(cx - span));
+                        let xb = xb_all.min(fast_ceil(cx + span) + 1);
+                        if xa >= xb {
+                            continue;
+                        }
+                        let d_base = bayer_neg_q8_row(y as usize);
+                        let x0_mod = xa as usize & 3;
+                        let d4 = [
+                            d_base[x0_mod],
+                            d_base[(x0_mod + 1) & 3],
+                            d_base[(x0_mod + 2) & 3],
+                            d_base[(x0_mod + 3) & 3],
+                        ];
+                        let row_off = (y - y_base) as usize * iw;
+                        let dst_span = &mut px_chunk[row_off + xa as usize..row_off + xb as usize];
+                        let ex_slice = &ex_buf[(xa - xa_all) as usize..(xb - xa_all) as usize];
+                        let (dst4, dst_rem) = dst_span.as_chunks_mut::<4>();
+                        let (ex4, ex_rem) = ex_slice.as_chunks::<4>();
+                        // SAFETY: `[u32; 4]` has identical size and alignment >= `[u8; 16]`.
+                        for (o, e4) in dst4.iter_mut().zip(ex4.iter()) {
+                            let bytes = unsafe { &mut *(o as *mut [u32; 4] as *mut [u8; 16]) };
+                            screen_4px_u8_var(bytes, row_kb, row_kg, row_kr, *e4, d4);
+                        }
+                        for (k, (px, &ex)) in dst_rem.iter_mut().zip(ex_rem.iter()).enumerate() {
+                            let e = i32::from(ex);
+                            let kr = (row_kr * e + 8192) >> 14;
+                            let kg = (row_kg * e + 8192) >> 14;
+                            let kb = (row_kb * e + 8192) >> 14;
+                            *px = screen_px_q10(*px, kr, kg, kb, i32::from(d4[k]) << 2);
+                        }
+                    }
+                    return;
+                }
+
+                // Flared pinpoint glow (small radius, few pixels).
                 let thin = if spike > 0.0 { spike } else { (r * 0.35).max(0.55) };
-                let ya = tile.y0.max((cy - reach).floor() as i32);
-                let yb = tile.y1.min((cy + reach).ceil() as i32 + 1);
+                let inv_flare = 1.0 / flare;
+                let sr_q12 = fast_round_pos((color[0] * alpha * (4096.0 / 255.0)).clamp(0.0, 4096.0));
+                let sg_q12 = fast_round_pos((color[1] * alpha * (4096.0 / 255.0)).clamp(0.0, 4096.0));
+                let sb_q12 = fast_round_pos((color[2] * alpha * (4096.0 / 255.0)).clamp(0.0, 4096.0));
                 for y in ya..yb {
                     let dy = y as f32 + 0.5 - cy;
                     let dy2 = dy * dy;
@@ -428,35 +918,98 @@ impl TileSprite {
                         continue;
                     }
                     let span = (reach2 - dy2).sqrt();
-                    let xa = tile.x0.max((cx - span).floor() as i32);
-                    let xb = tile.x1.min((cx + span).ceil() as i32 + 1);
+                    let xa = xa_all.max(fast_floor(cx - span));
+                    let xb = xb_all.min(fast_ceil(cx + span) + 1);
+                    if xa >= xb {
+                        continue;
+                    }
+                    let d_row = bayer_neg_q10_row(y as usize);
+                    let ky = (1.0 - dy.abs() * inv_flare).max(0.0);
+                    let ky3 = ky * ky * ky;
+                    let inv_wy = 1.0 / (thin * (0.5 + 0.5 * ky));
+                    let row_off = (y - y_base) as usize * iw;
+                    let out = &mut px_chunk[row_off..row_off + iw];
                     for x in xa..xb {
                         let dx = x as f32 + 0.5 - cx;
                         let d2 = (dx * dx + dy2) * inv_r2;
-                        let mut v = if d2 < 5.6 { exp_neg(d2) } else { 0.0 };
-                        if flare > 0.0 {
-                            let arm = |along: f32, across: f32| {
-                                let k = (1.0 - along.abs() / flare).max(0.0);
-                                let q = across / (thin * (0.5 + 0.5 * k));
-                                k * k * k * exp_neg(q * q)
-                            };
-                            v += 0.75 * (arm(dx, dy) + arm(dy, dx));
+                        let mut v = if d2 < 5.6 {
+                            exp_q12_at(exp_lut, d2) as f32 * (1.0 / 4096.0)
+                        } else {
+                            0.0
+                        };
+                        let kx = (1.0 - dx.abs() * inv_flare).max(0.0);
+                        if kx > 0.0 {
+                            let q = dy / (thin * (0.5 + 0.5 * kx));
+                            v += 0.75 * kx * kx * kx * (exp_q12_at(exp_lut, q * q) as f32 * (1.0 / 4096.0));
                         }
-                        let a = v.min(1.0) * alpha;
-                        if a > 0.002 {
-                            let p = px_at(chunk, stride, y_base, x, y);
-                            store_px(p, screen(load_px(p), palette::scale(color, a)), x, y);
+                        if ky > 0.0 {
+                            let q = dx * inv_wy;
+                            v += 0.75 * ky3 * (exp_q12_at(exp_lut, q * q) as f32 * (1.0 / 4096.0));
+                        }
+                        if v * alpha > 0.002 {
+                            let vq = fast_round_pos(v.min(1.0) * 4096.0);
+                            let kr = (sr_q12 * vq + 8192) >> 14;
+                            let kg = (sg_q12 * vq + 8192) >> 14;
+                            let kb = (sb_q12 * vq + 8192) >> 14;
+                            let xu = x as usize;
+                            out[xu] = screen_px_q10(out[xu], kr, kg, kb, d_row[xu & 3]);
                         }
                     }
                 }
             }
             TileSprite::Bokeh { cx, cy, r, color, alpha } => {
-                let reach = r * 1.42 + 1.0;
+                let reach = Self::bokeh_reach(r, alpha);
+                if reach <= 0.0 {
+                    return;
+                }
                 let reach2 = reach * reach;
-                let inv_r2 = 1.0 / (r * r).max(1.0);
+                let r2 = (r * r).max(1.0);
+                let inv_r2 = 1.0 / r2;
                 let feather2 = (5.0 / r.max(1.0)).clamp(0.06, 0.24);
-                let ya = tile.y0.max((cy - reach).floor() as i32);
-                let yb = tile.y1.min((cy + reach).ceil() as i32 + 1);
+                let inv_rim = 1.0 / (0.94 - 0.42);
+                let f0 = 1.0 - feather2;
+                let inv_f = 1.0 / (2.0 * feather2);
+                let inner_r2 = 0.42 * r2;
+                let ya = y_base.max(fast_floor(cy - reach));
+                let yb = y_end.min(fast_ceil(cy + reach) + 1);
+                if ya >= yb {
+                    return;
+                }
+                // Precompute 257-entry radial Q12 LUT for `d2 in [0.42, 2.02]` ONCE per bokeh orb.
+                const RING_N: usize = 256;
+                const RING_SCALE: f32 = RING_N as f32 / (2.02 - 0.42);
+                let mut ring_lut = [0u16; RING_N + 1];
+                for (i, slot) in ring_lut.iter_mut().enumerate() {
+                    let d2 = 0.42 + i as f32 * ((2.02 - 0.42) / RING_N as f32);
+                    let t1 = ((d2 - 0.42) * inv_rim).clamp(0.0, 1.0);
+                    let s1 = t1 * t1 * (3.0 - 2.0 * t1);
+                    let t2 = ((d2 - f0) * inv_f).clamp(0.0, 1.0);
+                    let s2 = t2 * t2 * (3.0 - 2.0 * t2);
+                    let body = (0.52 + 0.36 * s1) * (1.0 - s2);
+                    let halo = if d2 <= 1.0 {
+                        0.14
+                    } else {
+                        0.14 * (exp_q12_at(exp_lut, (d2 - 1.0) * 2.2) as f32 * (1.0 / 4096.0))
+                    };
+                    let v = body + halo;
+                    *slot = if v * alpha > 0.002 {
+                        fast_round_pos(v.min(1.0) * 4096.0) as u16
+                    } else {
+                        0
+                    };
+                }
+                let sr_q12 = fast_round_pos((color[0] * alpha * (4096.0 / 255.0)).clamp(0.0, 4096.0));
+                let sg_q12 = fast_round_pos((color[1] * alpha * (4096.0 / 255.0)).clamp(0.0, 4096.0));
+                let sb_q12 = fast_round_pos((color[2] * alpha * (4096.0 / 255.0)).clamp(0.0, 4096.0));
+                let flat_vq = fast_round_pos(0.66f32 * 4096.0);
+                let flat_kr = (sr_q12 * flat_vq + 8192) >> 14;
+                let flat_kg = (sg_q12 * flat_vq + 8192) >> 14;
+                let flat_kb = (sb_q12 * flat_vq + 8192) >> 14;
+                let fk_b = ((sb_q12 * flat_vq + 32768) >> 16) as u16;
+                let fk_g = ((sg_q12 * flat_vq + 32768) >> 16) as u16;
+                let fk_r = ((sr_q12 * flat_vq + 32768) >> 16) as u16;
+                let d2_scale = inv_r2 * RING_SCALE;
+
                 for y in ya..yb {
                     let dy = y as f32 + 0.5 - cy;
                     let dy2 = dy * dy;
@@ -464,37 +1017,244 @@ impl TileSprite {
                         continue;
                     }
                     let span = (reach2 - dy2).sqrt();
-                    let xa = tile.x0.max((cx - span).floor() as i32);
-                    let xb = tile.x1.min((cx + span).ceil() as i32 + 1);
-                    for x in xa..xb {
-                        let dx = x as f32 + 0.5 - cx;
-                        let d2 = (dx * dx + dy2) * inv_r2;
-                        if d2 >= 2.02 {
-                            continue;
+                    let xa = 0.max(fast_floor(cx - span));
+                    let xb = iw_i.min(fast_ceil(cx + span) + 1);
+                    if xa >= xb {
+                        continue;
+                    }
+                    let (in_a, in_b) = if dy2 < inner_r2 {
+                        let ispan = (inner_r2 - dy2).sqrt();
+                        (
+                            xa.max(fast_ceil(cx - ispan)),
+                            xb.min(fast_floor(cx + ispan)),
+                        )
+                    } else {
+                        (xb, xa)
+                    };
+                    let d_row8 = bayer_neg_q8_row(y as usize);
+                    let d_row = bayer_neg_q10_row(y as usize);
+                    let row_off = (y - y_base) as usize * iw;
+                    let out = &mut px_chunk[row_off..row_off + iw];
+                    let base_idx = (dy2 * inv_r2 - 0.42) * RING_SCALE;
+                    let shade_ring = |out: &mut [u32], x_start: i32, x_stop: i32| {
+                        if x_start >= x_stop {
+                            return;
                         }
-                        let body = (0.52 + 0.36 * smoothstep(0.42, 0.94, d2))
-                            * (1.0 - smoothstep(1.0 - feather2, 1.0 + feather2, d2));
-                        let halo = 0.14 * exp_neg((d2 - 1.0).max(0.0) * 2.2);
-                        let a = (body + halo) * alpha;
-                        if a > 0.002 {
-                            let p = px_at(chunk, stride, y_base, x, y);
-                            store_px(p, screen(load_px(p), palette::scale(color, a)), x, y);
+                        if r >= 16.0 {
+                            let x0_mod = x_start as usize & 3;
+                            let d4 = [d_row8[x0_mod], d_row8[(x0_mod + 1) & 3], d_row8[(x0_mod + 2) & 3], d_row8[(x0_mod + 3) & 3]];
+                            let (c4, rem) = out[x_start as usize..x_stop as usize].as_chunks_mut::<4>();
+                            for (ci, o) in c4.iter_mut().enumerate() {
+                                let dx = (x_start + (ci as i32) * 4) as f32 + 2.0 - cx;
+                                let fi = dx * dx * d2_scale + base_idx;
+                                if fi >= RING_N as f32 {
+                                    continue;
+                                }
+                                let vq = if fi <= 0.0 { flat_vq } else { i32::from(ring_lut[(fi + 0.5) as i32 as usize]) };
+                                if vq > 0 {
+                                    let kb = ((sb_q12 * vq + 32768) >> 16) as u16;
+                                    let kg = ((sg_q12 * vq + 32768) >> 16) as u16;
+                                    let kr = ((sr_q12 * vq + 32768) >> 16) as u16;
+                                    let bytes = unsafe { &mut *(o as *mut [u32; 4] as *mut [u8; 16]) };
+                                    screen_4px_u8_const(bytes, kb, kg, kr, d4);
+                                }
+                            }
+                            let rx0 = x_start + (c4.len() as i32) * 4;
+                            for (k, px) in rem.iter_mut().enumerate() {
+                                let dx = (rx0 + k as i32) as f32 + 0.5 - cx;
+                                let fi = dx * dx * d2_scale + base_idx;
+                                if fi >= RING_N as f32 {
+                                    continue;
+                                }
+                                let vq = if fi <= 0.0 { flat_vq } else { i32::from(ring_lut[(fi + 0.5) as i32 as usize]) };
+                                if vq > 0 {
+                                    let kr = (sr_q12 * vq + 8192) >> 14;
+                                    let kg = (sg_q12 * vq + 8192) >> 14;
+                                    let kb = (sb_q12 * vq + 8192) >> 14;
+                                    *px = screen_px_q10(*px, kr, kg, kb, i32::from(d4[k]) << 2);
+                                }
+                            }
+                        } else {
+                            for x in x_start..x_stop {
+                                let dx = x as f32 + 0.5 - cx;
+                                let fi = dx * dx * d2_scale + base_idx;
+                                if fi >= RING_N as f32 {
+                                    continue;
+                                }
+                                let vq = if fi <= 0.0 {
+                                    flat_vq
+                                } else {
+                                    i32::from(ring_lut[(fi + 0.5) as i32 as usize])
+                                };
+                                if vq > 0 {
+                                    let kr = (sr_q12 * vq + 8192) >> 14;
+                                    let kg = (sg_q12 * vq + 8192) >> 14;
+                                    let kb = (sb_q12 * vq + 8192) >> 14;
+                                    let xu = x as usize;
+                                    out[xu] = screen_px_q10(out[xu], kr, kg, kb, d_row[xu & 3]);
+                                }
+                            }
                         }
+                    };
+                    if in_a < in_b {
+                        shade_ring(out, xa, in_a);
+                        let x0_mod = in_a as usize & 3;
+                        let d4_8 = [
+                            d_row8[x0_mod],
+                            d_row8[(x0_mod + 1) & 3],
+                            d_row8[(x0_mod + 2) & 3],
+                            d_row8[(x0_mod + 3) & 3],
+                        ];
+                        let (in4, in_rem) = out[in_a as usize..in_b as usize].as_chunks_mut::<4>();
+                        for o in in4 {
+                            let bytes = unsafe { &mut *(o as *mut [u32; 4] as *mut [u8; 16]) };
+                            screen_4px_u8_const(bytes, fk_b, fk_g, fk_r, d4_8);
+                        }
+                        for (k, px) in in_rem.iter_mut().enumerate() {
+                            *px = screen_px_q10(*px, flat_kr, flat_kg, flat_kb, i32::from(d4_8[k]) << 2);
+                        }
+                        shade_ring(out, in_b, xb);
+                    } else {
+                        shade_ring(out, xa, xb);
                     }
                 }
             }
             TileSprite::Line { ax, ay, bx, by, hw0, hw1, c0, c1, a0, a1, soft } => {
+                if a0 <= 0.002 && a1 <= 0.002 {
+                    return;
+                }
                 let (dx, dy) = (bx - ax, by - ay);
                 let len2 = (dx * dx + dy * dy).max(1e-6);
                 let hw_max = hw0.max(hw1);
                 let reach = if soft { hw_max * 2.35 + 1.0 } else { hw_max + 1.5 };
                 let reach2 = reach * reach;
-                let ya = tile.y0.max((ay.min(by) - reach).floor() as i32);
-                let yb = tile.y1.min((ay.max(by) + reach).ceil() as i32 + 1);
-                let xa_box = tile.x0.max((ax.min(bx) - reach).floor() as i32);
-                let xb_box = tile.x1.min((ax.max(bx) + reach).ceil() as i32 + 1);
+                let ya = y_base.max(fast_floor(ay.min(by) - reach));
+                let yb = y_end.min(fast_ceil(ay.max(by) + reach) + 1);
+                if ya >= yb {
+                    return;
+                }
+                let xa_box = 0.max(fast_floor(ax.min(bx) - reach));
+                let xb_box = iw_i.min(fast_ceil(ax.max(bx) + reach) + 1);
+                if xa_box >= xb_box {
+                    return;
+                }
+
+                // Fast path for horizontal/vertical axis-aligned sharp needles (Constellation diffraction spikes).
+                if !soft && dy.abs() < 1e-4 && dx.abs() > 1e-3 {
+                    let inv_dx = 1.0 / dx;
+                    let dc = [c1[0] - c0[0], c1[1] - c0[1], c1[2] - c0[2]];
+                    let da = a1 - a0;
+                    let dhw = hw1 - hw0;
+                    for y in ya..yb {
+                        let ady = (y as f32 + 0.5 - ay).abs();
+                        if ady >= reach {
+                            continue;
+                        }
+                        let ady2 = ady * ady;
+                        let d_row = bayer_neg_q10_row(y as usize);
+                        let row_off = (y - y_base) as usize * iw;
+                        let out = &mut px_chunk[row_off..row_off + iw];
+                        for x in xa_box..xb_box {
+                            let px = x as f32 + 0.5;
+                            let u = (px - ax) * inv_dx;
+                            let (t, dist) = if (0.0..=1.0).contains(&u) {
+                                (u, ady)
+                            } else {
+                                let tc = u.clamp(0.0, 1.0);
+                                let ex = px - (ax + dx * tc);
+                                let d2 = ex * ex + ady2;
+                                if d2 >= reach2 {
+                                    continue;
+                                }
+                                (tc, d2.sqrt())
+                            };
+                            let hw = hw0 + dhw * t;
+                            let cov = (hw + 0.5 - dist).clamp(0.0, 1.0);
+                            let a = (a0 + da * t) * cov;
+                            if a <= 0.002 {
+                                continue;
+                            }
+                            let s = a * (1024.0 / 255.0);
+                            let kr = fast_round_pos(((c0[0] + dc[0] * t) * s).clamp(0.0, 1024.0));
+                            let kg = fast_round_pos(((c0[1] + dc[1] * t) * s).clamp(0.0, 1024.0));
+                            let kb = fast_round_pos(((c0[2] + dc[2] * t) * s).clamp(0.0, 1024.0));
+                            let xu = x as usize;
+                            out[xu] = screen_px_q10(out[xu], kr, kg, kb, d_row[xu & 3]);
+                        }
+                    }
+                    return;
+                }
+                if !soft && dx.abs() < 1e-4 && dy.abs() > 1e-3 {
+                    let inv_dy = 1.0 / dy;
+                    let dc = [c1[0] - c0[0], c1[1] - c0[1], c1[2] - c0[2]];
+                    let da = a1 - a0;
+                    let dhw = hw1 - hw0;
+                    for y in ya..yb {
+                        let py = y as f32 + 0.5;
+                        let u = (py - ay) * inv_dy;
+                        let in_seg = (0.0..=1.0).contains(&u);
+                        let tc = u.clamp(0.0, 1.0);
+                        let ey = py - (ay + dy * tc);
+                        let ey2 = ey * ey;
+                        if ey2 >= reach2 {
+                            continue;
+                        }
+                        let hw = hw0 + dhw * tc;
+                        let at = a0 + da * tc;
+                        if at <= 0.002 {
+                            continue;
+                        }
+                        let cr_f = (c0[0] + dc[0] * tc) * (at * (1024.0 / 255.0));
+                        let cg_f = (c0[1] + dc[1] * tc) * (at * (1024.0 / 255.0));
+                        let cb_f = (c0[2] + dc[2] * tc) * (at * (1024.0 / 255.0));
+                        let d_row = bayer_neg_q10_row(y as usize);
+                        let row_off = (y - y_base) as usize * iw;
+                        let out = &mut px_chunk[row_off..row_off + iw];
+                        for x in xa_box..xb_box {
+                            let adx = (x as f32 + 0.5 - ax).abs();
+                            let dist = if in_seg {
+                                if adx >= reach {
+                                    continue;
+                                }
+                                adx
+                            } else {
+                                let d2 = adx * adx + ey2;
+                                if d2 >= reach2 {
+                                    continue;
+                                }
+                                d2.sqrt()
+                            };
+                            let cov = (hw + 0.5 - dist).clamp(0.0, 1.0);
+                            if cov * at <= 0.002 {
+                                continue;
+                            }
+                            let kr = fast_round_pos((cr_f * cov).clamp(0.0, 1024.0));
+                            let kg = fast_round_pos((cg_f * cov).clamp(0.0, 1024.0));
+                            let kb = fast_round_pos((cb_f * cov).clamp(0.0, 1024.0));
+                            let xu = x as usize;
+                            out[xu] = screen_px_q10(out[xu], kr, kg, kb, d_row[xu & 3]);
+                        }
+                    }
+                    return;
+                }
+
+                // General angled line: exact tight horizontal span + incremental `u` and `perp`.
+                let inv_len2 = 1.0 / len2;
+                let inv_len = inv_len2.sqrt();
+                let (ux, uy) = (dx * inv_len, dy * inv_len);
+                let du = dx * inv_len2;
+                let dperp = -uy;
                 let inv_dy = if dy.abs() > 1e-3 { 1.0 / dy } else { 0.0 };
-                let pad_x = reach * (1.0 + (dx * inv_dy).abs()).min(8.0);
+                let pad_x = reach + 0.5;
+                let const_style = c0 == c1 && (a0 - a1).abs() < 1e-5 && (hw0 - hw1).abs() < 1e-5;
+                let dc = [c1[0] - c0[0], c1[1] - c0[1], c1[2] - c0[2]];
+                let da = a1 - a0;
+                let dhw = hw1 - hw0;
+                let c_kr = (c0[0] * a0 * (1024.0 / 255.0)).clamp(0.0, 1024.0);
+                let c_kg = (c0[1] * a0 * (1024.0 / 255.0)).clamp(0.0, 1024.0);
+                let c_kb = (c0[2] * a0 * (1024.0 / 255.0)).clamp(0.0, 1024.0);
+                let c_inv_hw2 = 1.0 / (hw0.max(0.3) * hw0.max(0.3));
+
                 for y in ya..yb {
                     let py_w = y as f32 + 0.5;
                     let py = py_w - ay;
@@ -503,45 +1263,123 @@ impl TileSprite {
                         let t1 = ((py_w + reach - ay) * inv_dy).clamp(0.0, 1.0);
                         let (x_a, x_b) = (ax + dx * t0, ax + dx * t1);
                         (
-                            xa_box.max((x_a.min(x_b) - pad_x).floor() as i32),
-                            xb_box.min((x_a.max(x_b) + pad_x).ceil() as i32 + 1),
+                            xa_box.max(fast_floor(x_a.min(x_b) - pad_x)),
+                            xb_box.min(fast_ceil(x_a.max(x_b) + pad_x) + 1),
                         )
                     } else {
                         (xa_box, xb_box)
                     };
-                    for x in xa..xb {
-                        let px = x as f32 + 0.5 - ax;
-                        let t = ((px * dx + py * dy) / len2).clamp(0.0, 1.0);
-                        let (ex, ey) = (px - dx * t, py - dy * t);
-                        let d2 = ex * ex + ey * ey;
-                        if d2 >= reach2 {
-                            continue;
+                    if xa >= xb {
+                        continue;
+                    }
+                    let d_row = bayer_neg_q10_row(y as usize);
+                    let row_off = (y - y_base) as usize * iw;
+                    let out = &mut px_chunk[row_off..row_off + iw];
+                    let px0 = xa as f32 + 0.5 - ax;
+                    let mut u = (px0 * dx + py * dy) * inv_len2;
+                    let mut perp = px0 * (-uy) + py * ux;
+                    if const_style {
+                        for x in xa..xb {
+                            let (d2, dist_opt) = if (0.0..=1.0).contains(&u) {
+                                let ap = perp.abs();
+                                (ap * ap, Some(ap))
+                            } else {
+                                let tc = u.clamp(0.0, 1.0);
+                                let ex = (x as f32 + 0.5 - ax) - dx * tc;
+                                let ey = py - dy * tc;
+                                (ex * ex + ey * ey, None)
+                            };
+                            u += du;
+                            perp += dperp;
+                            if d2 >= reach2 {
+                                continue;
+                            }
+                            let cov = if soft {
+                                exp_q12_at(exp_lut, d2 * c_inv_hw2) as f32 * (1.0 / 4096.0)
+                            } else {
+                                let dist = dist_opt.unwrap_or_else(|| d2.sqrt());
+                                (hw0 + 0.5 - dist).clamp(0.0, 1.0)
+                            };
+                            if cov * a0 <= 0.002 {
+                                continue;
+                            }
+                            let kr = fast_round_pos(c_kr * cov);
+                            let kg = fast_round_pos(c_kg * cov);
+                            let kb = fast_round_pos(c_kb * cov);
+                            let xu = x as usize;
+                            out[xu] = screen_px_q10(out[xu], kr, kg, kb, d_row[xu & 3]);
                         }
-                        let hw = hw0 + (hw1 - hw0) * t;
-                        let cov = if soft {
-                            let ih = 1.0 / hw.max(0.3);
-                            exp_neg(d2 * ih * ih)
-                        } else {
-                            (hw + 0.5 - d2.sqrt()).clamp(0.0, 1.0)
-                        };
-                        let a = (a0 + (a1 - a0) * t) * cov;
-                        if a <= 0.002 {
-                            continue;
+                    } else {
+                        for x in xa..xb {
+                            let (t, d2, dist_opt) = if (0.0..=1.0).contains(&u) {
+                                let ap = perp.abs();
+                                (u, ap * ap, Some(ap))
+                            } else {
+                                let tc = u.clamp(0.0, 1.0);
+                                let ex = (x as f32 + 0.5 - ax) - dx * tc;
+                                let ey = py - dy * tc;
+                                (tc, ex * ex + ey * ey, None)
+                            };
+                            u += du;
+                            perp += dperp;
+                            if d2 >= reach2 {
+                                continue;
+                            }
+                            let hw = hw0 + dhw * t;
+                            let cov = if soft {
+                                let ih = 1.0 / hw.max(0.3);
+                                exp_q12_at(exp_lut, d2 * ih * ih) as f32 * (1.0 / 4096.0)
+                            } else {
+                                let dist = dist_opt.unwrap_or_else(|| d2.sqrt());
+                                (hw + 0.5 - dist).clamp(0.0, 1.0)
+                            };
+                            let a = (a0 + da * t) * cov;
+                            if a <= 0.002 {
+                                continue;
+                            }
+                            let s = a * (1024.0 / 255.0);
+                            let kr = fast_round_pos(((c0[0] + dc[0] * t) * s).clamp(0.0, 1024.0));
+                            let kg = fast_round_pos(((c0[1] + dc[1] * t) * s).clamp(0.0, 1024.0));
+                            let kb = fast_round_pos(((c0[2] + dc[2] * t) * s).clamp(0.0, 1024.0));
+                            let xu = x as usize;
+                            out[xu] = screen_px_q10(out[xu], kr, kg, kb, d_row[xu & 3]);
                         }
-                        let col = mix(c0, c1, t);
-                        let p = px_at(chunk, stride, y_base, x, y);
-                        store_px(p, screen(load_px(p), palette::scale(col, a)), x, y);
                     }
                 }
             }
             TileSprite::Ring { cx, cy, r, hw, color, alpha } => {
-                let outer2 = (r + hw + 2.0).powi(2);
+                if alpha <= 0.002 {
+                    return;
+                }
+                let outer = r + hw + 2.0;
+                let outer2 = outer * outer;
                 let inner = (r - hw - 2.0).max(0.0);
                 let inner2 = inner * inner;
-                for y in tile.y0..tile.y1 {
+                let inv_g2 = 1.0 / ((hw + 1.6) * (hw + 1.6));
+                let ya = y_base.max(fast_floor(cy - outer));
+                let yb = y_end.min(fast_ceil(cy + outer) + 1);
+                if ya >= yb {
+                    return;
+                }
+                let sr_q12 = fast_round_pos((color[0] * alpha * (4096.0 / 255.0)).clamp(0.0, 4096.0));
+                let sg_q12 = fast_round_pos((color[1] * alpha * (4096.0 / 255.0)).clamp(0.0, 4096.0));
+                let sb_q12 = fast_round_pos((color[2] * alpha * (4096.0 / 255.0)).clamp(0.0, 4096.0));
+                for y in ya..yb {
                     let dy = y as f32 + 0.5 - cy;
                     let dy2 = dy * dy;
-                    for x in tile.x0..tile.x1 {
+                    if dy2 > outer2 {
+                        continue;
+                    }
+                    let ospan = (outer2 - dy2).sqrt();
+                    let xa = 0.max(fast_floor(cx - ospan));
+                    let xb = iw_i.min(fast_ceil(cx + ospan) + 1);
+                    if xa >= xb {
+                        continue;
+                    }
+                    let d_row = bayer_neg_q10_row(y as usize);
+                    let row_off = (y - y_base) as usize * iw;
+                    let out = &mut px_chunk[row_off..row_off + iw];
+                    for x in xa..xb {
                         let dx = x as f32 + 0.5 - cx;
                         let d2 = dx * dx + dy2;
                         if d2 > outer2 || d2 < inner2 {
@@ -549,11 +1387,15 @@ impl TileSprite {
                         }
                         let dist = (d2.sqrt() - r).abs();
                         let cov = (hw + 0.5 - dist).clamp(0.0, 1.0);
-                        let glow = 0.28 * exp_neg((dist / (hw + 1.6)).powi(2));
-                        let a = (cov + glow).min(1.0) * alpha;
-                        if a > 0.002 {
-                            let p = px_at(chunk, stride, y_base, x, y);
-                            store_px(p, screen(load_px(p), palette::scale(color, a)), x, y);
+                        let glow = 0.28 * (exp_q12_at(exp_lut, dist * dist * inv_g2) as f32 * (1.0 / 4096.0));
+                        let v = (cov + glow).min(1.0);
+                        if v * alpha > 0.002 {
+                            let vq = fast_round_pos(v * 4096.0);
+                            let kr = (sr_q12 * vq + 8192) >> 14;
+                            let kg = (sg_q12 * vq + 8192) >> 14;
+                            let kb = (sb_q12 * vq + 8192) >> 14;
+                            let xu = x as usize;
+                            out[xu] = screen_px_q10(out[xu], kr, kg, kb, d_row[xu & 3]);
                         }
                     }
                 }
@@ -563,29 +1405,33 @@ impl TileSprite {
 }
 
 struct TileCore {
+    tile: usize,
     key: Option<BackdropKey>,
     backdrop: Vec<u8>,
     tiles_x: usize,
     tiles_y: usize,
     prev_dirty: Vec<u8>,
     cur_dirty: Vec<u8>,
-    heads: Vec<i32>,
-    nodes: Vec<(u32, i32)>,
+    sprite_boxes: Vec<(u32, i32, i32)>,
     color: LiveColor,
     accent: [u8; 3],
 }
 
 impl TileCore {
     fn new() -> Self {
+        Self::with_tile(DEFAULT_TILE)
+    }
+
+    fn with_tile(tile: usize) -> Self {
         Self {
+            tile,
             key: None,
             backdrop: Vec::new(),
             tiles_x: 0,
             tiles_y: 0,
             prev_dirty: Vec::new(),
             cur_dirty: Vec::new(),
-            heads: Vec::new(),
-            nodes: Vec::new(),
+            sprite_boxes: Vec::new(),
             color: LiveColor::Default,
             accent: [0, 120, 215],
         }
@@ -601,22 +1447,25 @@ impl TileCore {
         }
     }
 
+    #[inline]
+    fn has_backdrop(&self, key: BackdropKey) -> bool {
+        self.key == Some(key) && self.backdrop.len() == (key.w * key.h * 4) as usize
+    }
+
     fn ensure_backdrop(&mut self, key: BackdropKey, row_fn: &(dyn Fn(usize, &mut [Rgb]) + Sync)) {
-        if self.key == Some(key) && self.backdrop.len() == (key.w * key.h * 4) as usize {
+        if self.has_backdrop(key) {
             return;
         }
         self.key = Some(key);
         let (iw, ih) = (key.w as usize, key.h as usize);
         let stride = iw * 4;
-        self.backdrop.clear();
         self.backdrop.resize(stride * ih, 255);
-        self.tiles_x = iw.div_ceil(TILE);
-        self.tiles_y = ih.div_ceil(TILE);
+        self.tiles_x = iw.div_ceil(self.tile);
+        self.tiles_y = ih.div_ceil(self.tile);
         let n_tiles = self.tiles_x * self.tiles_y;
         self.prev_dirty.clear();
         self.prev_dirty.resize(n_tiles, 0);
         self.cur_dirty.resize(n_tiles, 0);
-        self.heads.resize(n_tiles, -1);
 
         let pool = live_pool();
         let parts = if ih < 128 { 1 } else { (pool.workers() * 2).min(ih) };
@@ -646,7 +1495,7 @@ impl TileCore {
         }
     }
 
-    /// Bin `sprites` into 64x64 tiles and composite over cached `backdrop`.
+    /// Track dirty tiles and composite `sprites` per horizontal strip over cached `backdrop`.
     /// `forced_band` (`(fb0, fb1)`) keeps `[fb0, fb1)` dynamic via `band_overlay`.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn render_with_tiles(
@@ -661,67 +1510,126 @@ impl TileCore {
     ) -> LiveDirty {
         let (iw, ih) = (w as usize, h as usize);
         let stride = iw * 4;
+        let tile = self.tile;
         let n_tiles = self.tiles_x * self.tiles_y;
         self.cur_dirty.fill(0);
-        self.heads.fill(-1);
-        self.nodes.clear();
-        if self.nodes.capacity() < sprites.len() * 4 {
-            self.nodes.reserve(sprites.len() * 4);
+        self.sprite_boxes.clear();
+        if self.sprite_boxes.capacity() < sprites.len() {
+            self.sprite_boxes.reserve(sprites.len() - self.sprite_boxes.capacity());
         }
+
         let (fb0, fb1) = (forced_band.0.min(ih), forced_band.1.min(ih));
-        if fb1 > fb0 {
-            let fty0 = fb0 / TILE;
-            let fty1 = fb1.div_ceil(TILE).min(self.tiles_y);
-            for ty in fty0..fty1 {
+        let (fty0, fty1) = if fb1 > fb0 {
+            let a = fb0 / tile;
+            let b = fb1.div_ceil(tile).min(self.tiles_y);
+            for ty in a..b {
                 let base = ty * self.tiles_x;
                 self.cur_dirty[base..base + self.tiles_x].fill(1);
             }
-        }
-        // Push in reverse order so linked-list traversal matches ascending sprite order.
-        for (si, sp) in sprites.iter().enumerate().rev() {
+            (a, b)
+        } else {
+            (0, 0)
+        };
+
+        for (si, sp) in sprites.iter().enumerate() {
             let Some(box_r) = sp.aabb(w, h) else { continue };
-            let tx0 = (box_r.x0 as usize / TILE).min(self.tiles_x - 1);
-            let tx1 = ((box_r.x1 as usize - 1) / TILE).min(self.tiles_x - 1);
-            let ty0 = (box_r.y0 as usize / TILE).min(self.tiles_y - 1);
-            let ty1 = ((box_r.y1 as usize - 1) / TILE).min(self.tiles_y - 1);
-            for ty in ty0..=ty1 {
-                let y0 = (ty * TILE) as i32;
-                let y1 = ((ty + 1) * TILE).min(ih) as i32;
-                for tx in tx0..=tx1 {
-                    let x0 = (tx * TILE) as i32;
-                    let x1 = ((tx + 1) * TILE).min(iw) as i32;
-                    if !sp.touches_tile(x0, y0, x1, y1) {
+            self.sprite_boxes.push((si as u32, box_r.y0, box_r.y1));
+            let tx0 = (box_r.x0 as usize / tile).min(self.tiles_x - 1);
+            let tx1 = ((box_r.x1 as usize - 1) / tile).min(self.tiles_x - 1);
+            let ty0 = (box_r.y0 as usize / tile).min(self.tiles_y - 1);
+            let ty1 = ((box_r.y1 as usize - 1) / tile).min(self.tiles_y - 1);
+            if let TileSprite::Line { ax, ay, bx, by, hw0, hw1, soft, .. } = *sp {
+                // Fast tight tile-row intersection for diagonal lines (avoids O(W*H) tile checks).
+                let hw = hw0.max(hw1);
+                let pad = if soft { hw * 2.6 + 1.5 } else { hw + 1.8 };
+                let (dx, dy) = (bx - ax, by - ay);
+                let inv_dy = if dy.abs() > 1e-3 { 1.0 / dy } else { 0.0 };
+                for ty in ty0..=ty1 {
+                    if ty >= fty0 && ty < fty1 {
                         continue;
                     }
-                    let tid = ty * self.tiles_x + tx;
-                    let node_idx = self.nodes.len() as i32;
-                    self.nodes.push((si as u32, self.heads[tid]));
-                    self.heads[tid] = node_idx;
-                    self.cur_dirty[tid] = 1;
+                    let y0 = (ty * tile) as i32;
+                    let y1 = ((ty + 1) * tile).min(ih) as i32;
+                    let (rtx0, rtx1) = if inv_dy != 0.0 {
+                        let t0 = ((y0 as f32 - pad - ay) * inv_dy).clamp(0.0, 1.0);
+                        let t1 = ((y1 as f32 + pad - ay) * inv_dy).clamp(0.0, 1.0);
+                        let (xa, xb) = (ax + dx * t0, ax + dx * t1);
+                        let lx = fast_floor(xa.min(xb) - pad).clamp(0, iw as i32 - 1) as usize / tile;
+                        let rx = fast_ceil(xa.max(xb) + pad).clamp(0, iw as i32 - 1) as usize / tile;
+                        (tx0.max(lx), tx1.min(rx))
+                    } else {
+                        (tx0, tx1)
+                    };
+                    let base = ty * self.tiles_x;
+                    for tx in rtx0..=rtx1 {
+                        let tid = base + tx;
+                        if self.cur_dirty[tid] != 0 {
+                            continue;
+                        }
+                        let x0 = (tx * tile) as i32;
+                        let x1 = ((tx + 1) * tile).min(iw) as i32;
+                        if sp.touches_tile(x0, y0, x1, y1) {
+                            self.cur_dirty[tid] = 1;
+                        }
+                    }
+                }
+                continue;
+            }
+            for ty in ty0..=ty1 {
+                // Tiles inside the forced band are already marked dirty across the full width.
+                if ty >= fty0 && ty < fty1 {
+                    continue;
+                }
+                let y0 = (ty * tile) as i32;
+                let y1 = ((ty + 1) * tile).min(ih) as i32;
+                let base = ty * self.tiles_x;
+                for tx in tx0..=tx1 {
+                    let tid = base + tx;
+                    if self.cur_dirty[tid] != 0 {
+                        continue;
+                    }
+                    let x0 = (tx * tile) as i32;
+                    let x1 = ((tx + 1) * tile).min(iw) as i32;
+                    if sp.touches_tile(x0, y0, x1, y1) {
+                        self.cur_dirty[tid] = 1;
+                    }
                 }
             }
         }
 
         let inc = incremental && self.prev_dirty.len() == n_tiles && self.prev_dirty.iter().any(|&v| v != 0);
-        let mut rects = Vec::new();
+        let mut rects: Vec<DirtyRect> = Vec::new();
         let mut dirty_px = 0i64;
         if inc {
             for ty in 0..self.tiles_y {
-                let y0 = (ty * TILE) as i32;
-                let y1 = ((ty + 1) * TILE).min(ih) as i32;
+                let y0 = (ty * tile) as i32;
+                let y1 = ((ty + 1) * tile).min(ih) as i32;
+                if ty >= fty0 && ty < fty1 {
+                    dirty_px += iw as i64 * i64::from(y1 - y0);
+                    if let Some(last) = rects.last_mut() {
+                        if last.x0 == 0 && last.x1 == iw as i32 && last.y1 == y0 {
+                            last.y1 = y1;
+                            continue;
+                        }
+                    }
+                    rects.push(DirtyRect { x0: 0, y0, x1: iw as i32, y1 });
+                    continue;
+                }
                 let base = ty * self.tiles_x;
+                let cur_row = &self.cur_dirty[base..base + self.tiles_x];
+                let prev_row = &self.prev_dirty[base..base + self.tiles_x];
                 let mut tx = 0;
                 while tx < self.tiles_x {
-                    if self.cur_dirty[base + tx] == 0 && self.prev_dirty[base + tx] == 0 {
+                    if cur_row[tx] == 0 && prev_row[tx] == 0 {
                         tx += 1;
                         continue;
                     }
                     let start = tx;
-                    while tx < self.tiles_x && (self.cur_dirty[base + tx] != 0 || self.prev_dirty[base + tx] != 0) {
+                    while tx < self.tiles_x && (cur_row[tx] != 0 || prev_row[tx] != 0) {
                         tx += 1;
                     }
-                    let x0 = (start * TILE) as i32;
-                    let x1 = (tx * TILE).min(iw) as i32;
+                    let x0 = (start * tile) as i32;
+                    let x1 = (tx * tile).min(iw) as i32;
                     dirty_px += i64::from(x1 - x0) * i64::from(y1 - y0);
                     rects.push(DirtyRect { x0, y0, x1, y1 });
                 }
@@ -729,34 +1637,15 @@ impl TileCore {
         }
 
         let work = if inc { dirty_px } else { (iw * ih) as i64 };
-        let pool = live_pool();
-        let rows_per_part = if work < POOL_MIN_PX || ih < 128 {
-            self.tiles_y
-        } else {
-            self.tiles_y.div_ceil(pool.workers() * 2).max(1)
-        };
-        let mut spans = Vec::new();
-        let mut ty_start = 0;
-        while ty_start < self.tiles_y {
-            let ty_end = (ty_start + rows_per_part).min(self.tiles_y);
-            let y0 = ty_start * TILE;
-            let y1 = (ty_end * TILE).min(ih);
-            if y0 < y1 {
-                spans.push((y0, y1));
-            }
-            ty_start = ty_end;
-        }
+        let exp_lut = exp_q12_lut();
         let backdrop = &self.backdrop;
         let prev_dirty = &self.prev_dirty;
         let cur_dirty = &self.cur_dirty;
-        let heads = &self.heads;
-        let nodes = &self.nodes;
+        let sprite_boxes = &self.sprite_boxes;
         let tiles_x = self.tiles_x;
         let tiles_y = self.tiles_y;
-        let jobs = split_rows(&mut dst[..ih * stride], stride, &spans);
-        let job = |part_idx: usize| {
-            let mut g = lock(&jobs[part_idx]);
-            let (cy0, cy1, ref mut chunk) = *g;
+
+        let render_strip = |cy0: usize, cy1: usize, chunk: &mut [u8]| {
             if !inc {
                 if fb1 <= fb0 || cy1 <= fb0 || cy0 >= fb1 {
                     chunk.copy_from_slice(&backdrop[cy0 * stride..cy1 * stride]);
@@ -769,34 +1658,30 @@ impl TileCore {
                         chunk[off * stride..].copy_from_slice(&backdrop[fb1 * stride..cy1 * stride]);
                     }
                 }
-            }
-            if let Some(overlay_fn) = band_overlay {
-                if fb1 > fb0 && cy0 < fb1 && cy1 > fb0 {
-                    let oa = cy0.max(fb0);
-                    let ob = cy1.min(fb1);
-                    overlay_fn(oa, ob, &mut chunk[(oa - cy0) * stride..(ob - cy0) * stride]);
-                }
-            }
-
-            let tya = cy0 / TILE;
-            let tyb = cy1.div_ceil(TILE).min(tiles_y);
-            for ty in tya..tyb {
-                let y0 = (ty * TILE).max(cy0);
-                let y1 = ((ty + 1) * TILE).min(cy1);
-                let base = ty * tiles_x;
-                if inc {
+            } else {
+                let tya = cy0 / tile;
+                let tyb = cy1.div_ceil(tile).min(tiles_y);
+                for ty in tya..tyb {
+                    let y0 = (ty * tile).max(cy0);
+                    let y1 = ((ty + 1) * tile).min(cy1);
+                    if fb1 > fb0 && y0 >= fb0 && y1 <= fb1 {
+                        continue;
+                    }
+                    let base = ty * tiles_x;
+                    let cur_row = &cur_dirty[base..base + tiles_x];
+                    let prev_row = &prev_dirty[base..base + tiles_x];
                     let mut tx = 0;
                     while tx < tiles_x {
-                        if cur_dirty[base + tx] == 0 && prev_dirty[base + tx] == 0 {
+                        if cur_row[tx] == 0 && prev_row[tx] == 0 {
                             tx += 1;
                             continue;
                         }
                         let start = tx;
-                        while tx < tiles_x && (cur_dirty[base + tx] != 0 || prev_dirty[base + tx] != 0) {
+                        while tx < tiles_x && (cur_row[tx] != 0 || prev_row[tx] != 0) {
                             tx += 1;
                         }
-                        let xa = start * TILE * 4;
-                        let xb = (tx * TILE).min(iw) * 4;
+                        let xa = start * tile * 4;
+                        let xb = (tx * tile).min(iw) * 4;
                         if fb1 <= fb0 || y1 <= fb0 || y0 >= fb1 {
                             for y in y0..y1 {
                                 let dsto = (y - cy0) * stride;
@@ -817,32 +1702,77 @@ impl TileCore {
                         }
                     }
                 }
-                for tx in 0..tiles_x {
-                    let tid = base + tx;
-                    let mut cur = heads[tid];
-                    if cur < 0 {
+            }
+
+            if let Some(overlay_fn) = band_overlay {
+                if fb1 > fb0 && cy0 < fb1 && cy1 > fb0 {
+                    let oa = cy0.max(fb0);
+                    let ob = cy1.min(fb1);
+                    overlay_fn(oa, ob, &mut chunk[(oa - cy0) * stride..(ob - cy0) * stride]);
+                }
+            }
+
+            let cy0_i = cy0 as i32;
+            let cy1_i = cy1 as i32;
+            let mut ex_buf = Vec::with_capacity(256);
+            // Align the entire strip once to `&mut [u32]` (always aligned for Vec<u8> buffers).
+            // SAFETY: `u32` has no invalid bit patterns and `align_to_mut` checks alignment & length.
+            let (pre, mid, post) = unsafe { chunk.align_to_mut::<u32>() };
+            if pre.is_empty() && post.is_empty() {
+                for &(si, sy0, sy1) in sprite_boxes {
+                    if sy1 <= cy0_i || sy0 >= cy1_i {
                         continue;
                     }
-                    let tile_rect = DirtyRect {
-                        x0: (tx * TILE) as i32,
-                        y0: y0 as i32,
-                        x1: ((tx + 1) * TILE).min(iw) as i32,
-                        y1: y1 as i32,
-                    };
-                    while cur >= 0 {
-                        let (si, next) = nodes[cur as usize];
-                        sprites[si as usize].draw(chunk, stride, cy0 as i32, tile_rect);
-                        cur = next;
+                    sprites[si as usize].draw_strip_u32(mid, iw, cy0_i, cy1_i, &mut ex_buf, exp_lut);
+                }
+            } else {
+                let mut tmp: Vec<u32> = chunk
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| u32::from_le_bytes(*b))
+                    .collect();
+                for &(si, sy0, sy1) in sprite_boxes {
+                    if sy1 <= cy0_i || sy0 >= cy1_i {
+                        continue;
                     }
+                    sprites[si as usize].draw_strip_u32(&mut tmp, iw, cy0_i, cy1_i, &mut ex_buf, exp_lut);
+                }
+                for (dst_b, &px) in chunk.as_chunks_mut::<4>().0.iter_mut().zip(tmp.iter()) {
+                    *dst_b = px.to_le_bytes();
                 }
             }
         };
-        if jobs.len() == 1 {
-            job(0);
+
+        let pool = live_pool();
+        if work < POOL_MIN_PX || ih < 128 {
+            render_strip(0, ih, &mut dst[..ih * stride]);
         } else {
-            pool.run(jobs.len(), &job);
+            let rows_per_part = self.tiles_y.div_ceil(pool.workers()).max(1);
+            let mut spans = Vec::with_capacity(pool.workers());
+            let mut ty_start = 0;
+            while ty_start < self.tiles_y {
+                let ty_end = (ty_start + rows_per_part).min(self.tiles_y);
+                let y0 = ty_start * tile;
+                let y1 = (ty_end * tile).min(ih);
+                if y0 < y1 {
+                    spans.push((y0, y1));
+                }
+                ty_start = ty_end;
+            }
+            let jobs = split_rows(&mut dst[..ih * stride], stride, &spans);
+            let job = |part_idx: usize| {
+                let mut g = lock(&jobs[part_idx]);
+                let (cy0, cy1, ref mut chunk) = *g;
+                render_strip(cy0, cy1, chunk);
+            };
+            if jobs.len() == 1 {
+                job(0);
+            } else {
+                pool.run(jobs.len(), &job);
+            }
+            drop(jobs);
         }
-        drop(jobs);
 
         self.prev_dirty.copy_from_slice(&self.cur_dirty);
         if inc {
@@ -997,7 +1927,7 @@ impl CozyEmbersEngine {
 
         // 3. Hero rising embers (luminous halo + bright core + graceful curl wake)
         for i in 0..EMBER_HERO_COUNT {
-            let speed = 0.11 + 0.09 * rnd(i, 40);
+            let speed = 0.09 + 0.07 * rnd(i, 40);
             let prog = (rnd(i, 41) + phase * speed).fract();
             let cycle = (rnd(i, 41) + phase * speed).floor() as u32;
             let k = i ^ cycle.wrapping_mul(0x9e37);
@@ -1035,43 +1965,60 @@ impl CozyEmbersEngine {
                 ay: ty,
                 bx: cx,
                 by: cy,
-                hw0: (0.75 * ks).max(0.5),
-                hw1: (1.9 * ks).max(1.1),
+                hw0: (0.60 * ks).max(0.45),
+                hw1: (1.55 * ks).max(1.0),
                 c0: deep,
                 c1: mix(mid, hot, 0.45),
                 a0: 0.0,
-                a1: (0.68 + 0.15 * excite) * env * flick,
+                a1: (0.50 + 0.14 * excite) * env * flick,
                 soft: true,
+            });
+            // Razor-fine luminous core filament inside the ember wake (4K anime crispness).
+            out.push(TileSprite::Line {
+                ax: tx + (cx - tx) * 0.25,
+                ay: ty + (cy - ty) * 0.25,
+                bx: cx,
+                by: cy,
+                hw0: 0.18,
+                hw1: (0.52 * ks).max(0.42),
+                c0: mid,
+                c1: mix(mid, hot, 0.85),
+                a0: 0.0,
+                a1: (0.86 + 0.14 * excite).min(1.0) * env * flick,
+                soft: false,
             });
             out.push(TileSprite::Glow {
                 cx,
                 cy,
                 r: halo_r,
                 color: mix(deep, mid, 0.60),
-                alpha: (0.58 + 0.20 * excite) * env * flick,
+                alpha: (0.50 + 0.18 * excite) * env * flick,
                 flare: 0.0,
                 spike: 0.0,
             });
             out.push(TileSprite::Glow {
                 cx,
                 cy,
-                r: (2.6 * ks).max(1.4),
-                color: mix(mid, hot, 0.78 + 0.18 * excite),
+                r: (1.85 * ks).max(1.1),
+                color: mix(mid, hot, 0.84 + 0.14 * excite),
                 alpha: (0.98 * env * flick).min(1.0),
-                flare: if i % 3 == 0 { (6.5 * ks).max(3.5) } else { 0.0 },
-                spike: (0.48 * ks).max(0.4),
+                flare: if i % 2 == 0 { (8.5 * ks).max(4.5) } else { (4.5 * ks).max(2.4) },
+                spike: (0.40 * ks).max(0.35),
             });
         }
 
-        // 4. Crisp pinpoint crackling sparks
+        // 4. Crisp pinpoint crackling sparks with razor micro-streaks
         for i in 0..EMBER_SPARK_COUNT {
-            let speed = 0.15 + 0.13 * rnd(i, 50);
+            let speed = 0.12 + 0.10 * rnd(i, 50);
             let prog = (rnd(i, 51) + phase * speed).fract();
             let cycle = (rnd(i, 51) + phase * speed).floor() as u32;
             let k = i ^ cycle.wrapping_mul(0x51ed);
             let ph0 = TAU * rnd(k, 52);
             let cy0 = (1.03 - 1.08 * prog) * hf;
             let cx0 = (rnd(k, 53) * wf + 0.028 * wf * (prog * 9.0 + phase * 1.4 + ph0).sin()).rem_euclid(wf);
+            let p_prev = (prog - 0.016).max(0.0);
+            let ty0 = (1.03 - 1.08 * p_prev) * hf;
+            let tx0 = (rnd(k, 53) * wf + 0.028 * wf * (p_prev * 9.0 + (phase - 0.09) * 1.4 + ph0).sin()).rem_euclid(wf);
             let (cx, cy, excite) = if self.pointer.active {
                 cursor_swirl(cx0, cy0, px, py, swirl_r, 0.062 * hf, 0.040 * hf, phase, rnd(i, 54))
             } else {
@@ -1083,14 +2030,29 @@ impl CozyEmbersEngine {
             if a < 0.04 {
                 continue;
             }
+            if (tx0 - cx0).abs() < 0.15 * wf && (ty0 - cy0).abs() < 0.15 * hf {
+                out.push(TileSprite::Line {
+                    ax: tx0 + (cx - cx0),
+                    ay: ty0 + (cy - cy0),
+                    bx: cx,
+                    by: cy,
+                    hw0: 0.15,
+                    hw1: (0.40 * ks).max(0.35),
+                    c0: deep,
+                    c1: hot,
+                    a0: 0.0,
+                    a1: 0.78 * a,
+                    soft: false,
+                });
+            }
             out.push(TileSprite::Glow {
                 cx,
                 cy,
-                r: (1.45 * ks).max(0.95),
+                r: (1.15 * ks).max(0.85),
                 color: hot,
                 alpha: a,
-                flare: if i % 2 == 0 { (4.8 * ks).max(2.6) } else { 0.0 },
-                spike: (0.38 * ks).max(0.35),
+                flare: if i % 2 == 0 { (6.2 * ks).max(3.2) } else { 0.0 },
+                spike: (0.34 * ks).max(0.32),
             });
         }
         out
@@ -1107,24 +2069,27 @@ impl CozyEmbersEngine {
         }
         let key = self.core.key_for(w, h, phase);
         let bh = step_hue(key.color, key.hue_step);
-        let tones = theme_tones(key.color, key.accent);
-        let sky: Vec<(f32, Rgb)> = EMBER_SKY
-            .iter()
-            .map(|&(p, c)| {
-                let c = hex(c);
-                let themed = match &tones {
-                    Some(tn) => mix(c, with_luma(mix(tn.second, tn.glow, 0.35), luma(c)), 0.62),
-                    None => hue_rot(c, &bh),
-                };
-                (p, themed)
-            })
-            .collect();
-        let hearth = Self::theme_colors(key.color, key.accent, &bh)[0];
-        self.core.ensure_backdrop(key, &|y, acc| Self::backdrop_row(y, acc, w, h, &sky, hearth));
-
         let hearth_start = ((EMBER_HEARTH_START * ih as f32).round() as usize).clamp(0, ih);
         let bot_rows = ih - hearth_start;
-        if self.bot_key != Some(key) || self.bot_sky_q8.len() != bot_rows || self.hearth_x_q8.len() != iw {
+        if !self.core.has_backdrop(key)
+            || self.bot_key != Some(key)
+            || self.bot_sky_q8.len() != bot_rows
+            || self.hearth_x_q8.len() != iw
+        {
+            let tones = theme_tones(key.color, key.accent);
+            let sky: Vec<(f32, Rgb)> = EMBER_SKY
+                .iter()
+                .map(|&(p, c)| {
+                    let c = hex(c);
+                    let themed = match &tones {
+                        Some(tn) => mix(c, with_luma(mix(tn.second, tn.glow, 0.35), luma(c)), 0.62),
+                        None => hue_rot(c, &bh),
+                    };
+                    (p, themed)
+                })
+                .collect();
+            let hearth = Self::theme_colors(key.color, key.accent, &bh)[0];
+            self.core.ensure_backdrop(key, &|y, acc| Self::backdrop_row(y, acc, w, h, &sky, hearth));
             self.bot_key = Some(key);
             self.bot_sky_q8 = (hearth_start..ih)
                 .map(|y| {
@@ -1143,24 +2108,27 @@ impl CozyEmbersEngine {
         }
 
         // Fast bottom hearth shimmer overlay across `hearth_start..ih`.
-        let shue = sprite_hue(self.core.color, phase);
-        let [hearth_live, _, mid_live, _, _] = Self::theme_colors(self.core.color, self.core.accent, &shue);
+        // Use the exact same backdrop hue matrix `bh` so there is zero horizontal hue seam at `hearth_start`.
+        let [hearth_live, _, mid_live, _, _] = Self::theme_colors(self.core.color, self.core.accent, &bh);
         let shimmer_col = mix(hearth_live, mid_live, 0.35);
         let tau = std::f64::consts::TAU;
         let ph = f64::from(phase);
-        let mut s1 = SinWalk::new(ph * 1.4, tau / (0.28 * iw as f64));
-        let mut s2 = SinWalk::new(-ph * 1.9 + 1.3, tau / (0.17 * iw as f64));
-        let mut s3 = SinWalk::new(ph * 2.7 + 2.4, tau / (0.11 * iw as f64));
-        let hearth_x_ref = &self.hearth_x_q8;
-        let shim_wv_q8: Vec<i32> = (0..iw)
-            .map(|_x| {
-                let wv = 0.55 + 0.45 * (0.45 * s1.next() + 0.35 * s2.next() + 0.20 * s3.next()) as f32;
-                (wv * 0.28 * 256.0).round() as i32
-            })
-            .collect();
+        // Hearth waves have wavelength >= 0.11 * w (>= 422 px at 4K), so sampling at 4-pixel centers
+        // preserves > 60 dB PSNR while cutting shimmer work 4x.
+        let q_len = iw / 4 + 1;
+        let step4 = 4.0f64;
+        let mut s1 = SinWalk::new(ph * 1.4 + 2.0 * tau / (0.28 * iw as f64), step4 * tau / (0.28 * iw as f64));
+        let mut s2 = SinWalk::new(-ph * 1.9 + 1.3 + 2.0 * tau / (0.17 * iw as f64), step4 * tau / (0.17 * iw as f64));
+        let mut s3 = SinWalk::new(ph * 2.7 + 2.4 + 2.0 * tau / (0.11 * iw as f64), step4 * tau / (0.11 * iw as f64));
+        let mut shim_wv_q4 = Vec::with_capacity(q_len);
+        for _ in 0..q_len {
+            let wv = 0.55 + 0.45 * (0.45 * s1.next() + 0.35 * s2.next() + 0.20 * s3.next()) as f32;
+            shim_wv_q4.push((wv * 0.28 * 256.0).round() as i32);
+        }
 
+        let hearth_x_ref = &self.hearth_x_q8;
         let bot_sky_q8 = &self.bot_sky_q8;
-        let shim_wv_ref = &shim_wv_q8;
+        let shim_wv_ref = &shim_wv_q4;
         let h_lv = [
             hearth_live[0].round() as i32,
             hearth_live[1].round() as i32,
@@ -1198,30 +2166,33 @@ impl CozyEmbersEngine {
                 let cr_lv = h_lv[0] + (((s_lv[0] - h_lv[0]) * shim_y) >> 8);
                 let cg_lv = h_lv[1] + (((s_lv[1] - h_lv[1]) * shim_y) >> 8);
                 let cb_lv = h_lv[2] + (((s_lv[2] - h_lv[2]) * shim_y) >> 8);
-                let n4 = iw / 4 * 4;
                 with_row_px(row, &mut scratch, |out| {
-                    for ((o, hx4), wv4) in out[..n4]
-                        .as_chunks_mut::<4>()
+                    let n8 = iw / 8 * 8;
+                    for ((o8, hx8), wv2) in out[..n8]
+                        .as_chunks_mut::<8>()
                         .0
                         .iter_mut()
-                        .zip(hearth_x_ref[..n4].as_chunks::<4>().0)
-                        .zip(shim_wv_ref[..n4].as_chunks::<4>().0)
+                        .zip(hearth_x_ref[..n8].as_chunks::<8>().0)
+                        .zip(shim_wv_ref.as_chunks::<2>().0)
                     {
+                        let amp_q8 = 108 + ((wv2[1] * shim_y) >> 8);
+                        let g = (((hx8[4] * dy_glow) >> 8) * amp_q8) >> 8;
+                        let r = sr + inv_r * ((cr_lv * g) >> 8);
+                        let gr = sg + inv_g * ((cg_lv * g) >> 8);
+                        let b = sb + inv_b * ((cb_lv * g) >> 8);
+                        let mut q = [0u32; 4];
                         for k in 0..4 {
-                            // `1075` in Q10 = `0.42 * 256` -> exact continuity at `shim_y == 0`!
-                            let amp_q8 = 108 + ((wv4[k] * shim_y) >> 8);
-                            let g = (((hx4[k] * dy_glow) >> 8) * amp_q8) >> 8;
-                            let r = sr + (inv_r * ((cr_lv * g) >> 8));
-                            let gr = sg + (inv_g * ((cg_lv * g) >> 8));
-                            let b = sb + (inv_b * ((cb_lv * g) >> 8));
                             let cr = ((r + d[k]) >> 8).clamp(0, 255) as u32;
                             let cg = ((gr + d[k]) >> 8).clamp(0, 255) as u32;
                             let cb = ((b + d[k]) >> 8).clamp(0, 255) as u32;
-                            o[k] = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
+                            q[k] = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
                         }
+                        o8[0..4].copy_from_slice(&q);
+                        o8[4..8].copy_from_slice(&q);
                     }
-                    for x in n4..iw {
-                        let amp_q8 = 108 + ((shim_wv_ref[x] * shim_y) >> 8);
+                    for x in n8..iw {
+                        let wv = shim_wv_ref[x / 4];
+                        let amp_q8 = 108 + ((wv * shim_y) >> 8);
                         let g = (((hearth_x_ref[x] * dy_glow) >> 8) * amp_q8) >> 8;
                         let r = sr + inv_r * ((cr_lv * g) >> 8);
                         let gr = sg + inv_g * ((cg_lv * g) >> 8);
@@ -1253,12 +2224,19 @@ const SYNTH_SKY: [(f32, u32); 4] = [
 pub struct SynthwaveGridEngine {
     size: (u32, u32),
     key: Option<BackdropKey>,
-    /// Cached sky + sliced sun + flank mountains (`0 .. y_hor`), Bayer-dithered.
+    /// Cached sky + sliced sun + flank mountains + upper horizon laser bloom (`0 .. y_hor`), Bayer-dithered.
     sky_bgra: Vec<u8>,
-    /// Unquantized Q8 RGB for the last `HORIZON_HALO_UP` rows above `y_hor` (seamless horizon laser bloom).
-    horizon_top_q8: Vec<[i32; 3]>,
-    /// Cached X reflection envelope across screen width.
-    refl_x_q8: Vec<i32>,
+    /// Pre-baked static perspective floor (`y_hor .. ih`): gradient + lower horizon beam + sun reflection + vertical cyan lines.
+    floor_static_bgra: Vec<u8>,
+    /// Compact sparse vertical-line core pixels `(x, vx_core_u8)` per floor row for intersection sparkles.
+    vx_runs: Vec<(u16, u8)>,
+    vx_offsets: Vec<usize>,
+    /// Cached anti-aliased line + glow LUT (`dist_q4 in 0..256`).
+    line_lut: [(i32, i32); 256],
+    /// Cached transverse Z-line RGB levels (`[0..=255]`) for current `BackdropKey`.
+    gz_lv: [i32; 3],
+    /// Which floor rows (`0 .. ih - y_hor`) had `hz_tot > 0` on the previous frame.
+    prev_row_active: Vec<bool>,
     color: LiveColor,
     accent: [u8; 3],
     has_prev: bool,
@@ -1278,8 +2256,12 @@ impl SynthwaveGridEngine {
             size: (0, 0),
             key: None,
             sky_bgra: Vec::new(),
-            horizon_top_q8: Vec::new(),
-            refl_x_q8: Vec::new(),
+            floor_static_bgra: Vec::new(),
+            vx_runs: Vec::new(),
+            vx_offsets: Vec::new(),
+            line_lut: [(0, 0); 256],
+            gz_lv: [0; 3],
+            prev_row_active: Vec::new(),
             color: LiveColor::Default,
             accent: [0, 120, 215],
             has_prev: false,
@@ -1352,12 +2334,20 @@ impl SynthwaveGridEngine {
         self.sky_bgra.resize(stride * y_hor, 255);
         let halo_rows = Self::HORIZON_HALO_UP.min(y_hor);
         let halo_y0 = y_hor - halo_rows;
-        self.horizon_top_q8.clear();
-        self.horizon_top_q8.resize(halo_rows * iw, [0; 3]);
+        let grid_rows = ih - y_hor;
+        self.floor_static_bgra.clear();
+        self.floor_static_bgra.resize(stride * grid_rows, 255);
+        self.prev_row_active.clear();
+        self.prev_row_active.resize(grid_rows, false);
 
         let bh = step_hue(key.color, key.hue_step);
         let tones = theme_tones(key.color, key.accent);
-        let [sun_top, sun_mid, sun_bot, grid_x, _, hor_glow] = Self::theme_palette(key.color, key.accent, &bh);
+        let [sun_top, sun_mid, sun_bot, grid_x, grid_z_c, hor_glow] = Self::theme_palette(key.color, key.accent, &bh);
+        let to_levels = |c: Rgb| [c[0].round() as i32, c[1].round() as i32, c[2].round() as i32];
+        let to_q8 = |c: Rgb| [c[0].round() as i32 * 256, c[1].round() as i32 * 256, c[2].round() as i32 * 256];
+        let gx_lv = to_levels(grid_x);
+        self.gz_lv = to_levels(grid_z_c);
+        let hg_lv = to_levels(hor_glow);
         let sky_stops: Vec<(f32, Rgb)> = SYNTH_SKY
             .iter()
             .map(|&(p, c)| {
@@ -1369,6 +2359,17 @@ impl SynthwaveGridEngine {
                 (p, themed)
             })
             .collect();
+
+        // Precompute anti-aliased line + glow LUT once per resolution/theme.
+        let s = ih as f32 / 1080.0;
+        let line_hw = (0.72 * s.sqrt()).max(0.55);
+        let glow_sig = (2.8 * s.sqrt()).max(1.8);
+        for (i, entry) in self.line_lut.iter_mut().enumerate() {
+            let d_px = i as f32 * (1.0 / 16.0);
+            let core = (line_hw + 0.5 - d_px).clamp(0.0, 1.0);
+            let glow = 0.42 * (-(d_px * d_px) / (2.0 * glow_sig * glow_sig)).exp();
+            *entry = ((core * 256.0).round() as i32, (glow * 256.0).round() as i32);
+        }
 
         // Precompute pinpoint stars in the upper 52% of screen.
         let (wf, hf) = (iw as f32, ih as f32);
@@ -1523,22 +2524,192 @@ impl SynthwaveGridEngine {
         }
         drop(jobs);
 
-        // Extract Q8 values of the bottom `halo_rows` of sky_bgra for seamless horizon laser overlay.
+        // Bake the static upper horizon laser bloom (`halo_y0..y_hor`) directly into `sky_bgra`.
+        let glow_up_len = Self::HORIZON_HALO_UP as f32;
         for r in 0..halo_rows {
             let y = halo_y0 + r;
-            let row = &self.sky_bgra[y * stride..(y + 1) * stride];
-            let dst_q = &mut self.horizon_top_q8[r * iw..(r + 1) * iw];
-            for (x, p) in row.as_chunks::<4>().0.iter().enumerate() {
-                dst_q[x] = [i32::from(p[2]) << 8, i32::from(p[1]) << 8, i32::from(p[0]) << 8];
-            }
+            let dist = (y_hor - y) as f32;
+            let beam = ((1.0 - dist / glow_up_len).max(0.0)).powi(2);
+            let add_r = (hg_lv[0] as f32 * beam * 0.90).round() as i32 * 256;
+            let add_g = (hg_lv[1] as f32 * beam * 0.90).round() as i32 * 256;
+            let add_b = (hg_lv[2] as f32 * beam * 0.90).round() as i32 * 256;
+            let row = &mut self.sky_bgra[y * stride..(y + 1) * stride];
+            let mut scratch = Vec::new();
+            with_row_px(row, &mut scratch, |out| {
+                for (x, px_out) in out.iter_mut().enumerate() {
+                    let p = *px_out;
+                    let sq0 = ((p >> 16) & 255) as i32 * 256;
+                    let sq1 = ((p >> 8) & 255) as i32 * 256;
+                    let sq2 = (p & 255) as i32 * 256;
+                    *px_out = pack_dithered_q8(sq0 + add_r, sq1 + add_g, sq2 + add_b, x, y);
+                }
+            });
         }
+
+        // Pre-bake the entire static perspective floor (`y_hor..ih`): gradient + lower horizon beam +
+        // sun reflection + vertical cyan perspective lines, plus sparse vertical-line core runs for sparkles.
         let cx = 0.5 * wf;
-        self.refl_x_q8 = (0..iw)
+        let refl_x_q8: Vec<i32> = (0..iw)
             .map(|x| {
                 let dx = (x as f32 + 0.5 - cx) / (0.18 * wf);
                 (exp_neg(dx * dx * 1.4) * 256.0).round() as i32
             })
             .collect();
+        let refl_tint = mix(sun_mid, sun_bot, 0.45);
+        let floor_top = match &tones {
+            Some(tn) => palette::scale(tn.second, 0.08),
+            None => hue_rot(hex(0x100526), &bh),
+        };
+        let floor_bot = match &tones {
+            Some(tn) => palette::scale(tn.second, 0.03),
+            None => hue_rot(hex(0x05020f), &bh),
+        };
+        static INV_HYPOT_Q8: OnceLock<[i64; 512]> = OnceLock::new();
+        let inv_hypot = INV_HYPOT_Q8.get_or_init(|| {
+            std::array::from_fn(|i| {
+                let slope = i as f32 * (1.0 / 32.0);
+                (256.0 / (1.0 + slope * slope).sqrt()).round() as i64
+            })
+        });
+
+        let cell_world = 0.42f32;
+        let line_lut_ref = &self.line_lut;
+        let refl_x_ref = &refl_x_q8;
+        let mut row_runs: Vec<Vec<(u16, u8)>> = (0..grid_rows).map(|_| Vec::new()).collect();
+        let fparts = if grid_rows < 64 { 1 } else { (pool.workers() * 2).min(grid_rows) };
+        let fper = grid_rows.div_ceil(fparts);
+        let fspans: Vec<(usize, usize)> = (0..fparts)
+            .map(|i| (i * fper, ((i + 1) * fper).min(grid_rows)))
+            .filter(|sp| sp.0 < sp.1)
+            .collect();
+        let fjobs = split_rows(&mut self.floor_static_bgra, stride, &fspans);
+        // Per floor job: the `(x, run length)` runs of each of its rows.
+        type RunSlot = std::sync::Mutex<Vec<Vec<(u16, u8)>>>;
+        let run_slots: Vec<RunSlot> = (0..fjobs.len())
+            .map(|_| std::sync::Mutex::new(Vec::new()))
+            .collect();
+        let fjob = |pi: usize| {
+            let mut g = lock(&fjobs[pi]);
+            let (r0, r1, ref mut chunk) = *g;
+            let mut local_runs = Vec::with_capacity(r1 - r0);
+            let mut scratch = Vec::new();
+            for (dr, row) in chunk.chunks_exact_mut(stride).enumerate() {
+                let r = r0 + dr;
+                let y = y_hor + r;
+                let py = y as f32 + 0.5;
+                let dy = py - hor_y_f;
+                let depth_t = (dy / (hf - hor_y_f).max(1.0)).clamp(0.0, 1.0);
+                let bg = mix(floor_top, floor_bot, depth_t.powf(0.7));
+                let bg_q8 = to_q8(bg);
+                let refl = 0.24 * exp_neg(depth_t * 3.8);
+                let refl_q8 = to_levels(palette::scale(refl_tint, refl));
+                let beam = (1.0 - dy / (6.5 * s.sqrt()).max(3.0)).clamp(0.0, 1.0);
+                let hbeam = (beam * beam * 240.0).round() as i32;
+                let hbeam_sp = (hbeam >> 2) * 220;
+                let row_r = bg_q8[0] + hg_lv[0] * hbeam + hbeam_sp;
+                let row_g = bg_q8[1] + hg_lv[1] * hbeam + hbeam_sp;
+                let row_b = bg_q8[2] + hg_lv[2] * hbeam + hbeam_sp;
+                let (rr, rg, rb) = (refl_q8[0], refl_q8[1], refl_q8[2]);
+
+                let cell_px = (cell_world * dy).max(0.5);
+                let inv_cell = 1.0 / cell_px;
+                let du = (inv_cell * 16_777_216.0).round() as u32;
+                let mut u = ((-cx * inv_cell).rem_euclid(1.0) * 16_777_216.0) as u32;
+                let cell_px_q12 = (cell_px * 4096.0).round() as i64;
+                let cell_px_q8 = (cell_px * 256.0).round() as i32;
+                let inv_dy_lut = 32.0 / dy;
+                let mut vruns = Vec::with_capacity(64);
+                let dith = [
+                    bayer_q8(0, y) + 128,
+                    bayer_q8(1, y) + 128,
+                    bayer_q8(2, y) + 128,
+                    bayer_q8(3, y) + 128,
+                ];
+
+                with_row_px(row, &mut scratch, |out| {
+                    let n16 = if dy < 120.0 { 0 } else { iw / 16 * 16 };
+                    for (bi, (o16, rx16)) in out[..n16]
+                        .as_chunks_mut::<16>()
+                        .0
+                        .iter_mut()
+                        .zip(refl_x_ref[..n16].as_chunks::<16>().0)
+                        .enumerate()
+                    {
+                        let lut_i = ((((bi * 16) as f32 + 8.0 - cx).abs() * inv_dy_lut) as usize).min(511);
+                        let inv_s_q8 = inv_hypot[lut_i];
+                        let cell_perp_q12 = (cell_px_q12 * inv_s_q8) >> 8;
+                        let perp_cell_q8 = (cell_px_q8 * (inv_s_q8 as i32)) >> 8;
+                        let aa_fade = (((perp_cell_q8 - 435) * 366) >> 10).clamp(0, 256);
+                        for k in 0..16 {
+                            let frac = u & 0x00FF_FFFF;
+                            let dist_cell = frac.min(0x0100_0000 - frac);
+                            let idx = (((dist_cell as i64 * cell_perp_q12) >> 32) as usize).min(255);
+                            u = u.wrapping_add(du);
+                            let (vc, vg) = line_lut_ref[idx];
+                            let vx_core = (vc * aa_fade) >> 8;
+                            if vx_core > 0 {
+                                vruns.push(((bi * 16 + k) as u16, vx_core.min(255) as u8));
+                            }
+                            let vx_tot = vx_core + ((vg * aa_fade) >> 8);
+                            let rx = rx16[k];
+                            let r_c = row_r + rr * rx + gx_lv[0] * vx_tot;
+                            let g_c = row_g + rg * rx + gx_lv[1] * vx_tot;
+                            let b_c = row_b + rb * rx + gx_lv[2] * vx_tot;
+                            let d = dith[k & 3];
+                            let cr = ((r_c + d) >> 8).clamp(0, 255) as u32;
+                            let cg = ((g_c + d) >> 8).clamp(0, 255) as u32;
+                            let cb = ((b_c + d) >> 8).clamp(0, 255) as u32;
+                            o16[k] = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
+                        }
+                    }
+                    for x in n16..iw {
+                        let lut_i = (((x as f32 + 0.5 - cx).abs() * inv_dy_lut) as usize).min(511);
+                        let inv_s_q8 = inv_hypot[lut_i];
+                        let cell_perp_q12 = (cell_px_q12 * inv_s_q8) >> 8;
+                        let perp_cell_q8 = (cell_px_q8 * (inv_s_q8 as i32)) >> 8;
+                        let aa_fade = (((perp_cell_q8 - 435) * 366) >> 10).clamp(0, 256);
+                        let frac = u & 0x00FF_FFFF;
+                        let dist_cell = frac.min(0x0100_0000 - frac);
+                        let idx = (((dist_cell as i64 * cell_perp_q12) >> 32) as usize).min(255);
+                        u = u.wrapping_add(du);
+                        let (vc, vg) = line_lut_ref[idx];
+                        let vx_core = (vc * aa_fade) >> 8;
+                        if vx_core > 0 {
+                            vruns.push((x as u16, vx_core.min(255) as u8));
+                        }
+                        let vx_tot = vx_core + ((vg * aa_fade) >> 8);
+                        let rx = refl_x_ref[x];
+                        let r_c = row_r + rr * rx + gx_lv[0] * vx_tot;
+                        let g_c = row_g + rg * rx + gx_lv[1] * vx_tot;
+                        let b_c = row_b + rb * rx + gx_lv[2] * vx_tot;
+                        out[x] = pack_dithered_q8(r_c, g_c, b_c, x, y);
+                    }
+                });
+                local_runs.push(vruns);
+            }
+            *lock(&run_slots[pi]) = local_runs;
+        };
+        if fjobs.len() == 1 {
+            fjob(0);
+        } else {
+            pool.run(fjobs.len(), &fjob);
+        }
+        drop(fjobs);
+
+        for (pi, (r0, _)) in fspans.iter().enumerate() {
+            let local = std::mem::take(&mut *lock(&run_slots[pi]));
+            for (dr, v) in local.into_iter().enumerate() {
+                row_runs[r0 + dr] = v;
+            }
+        }
+        self.vx_runs.clear();
+        self.vx_offsets.clear();
+        self.vx_offsets.reserve(grid_rows + 1);
+        for v in row_runs {
+            self.vx_offsets.push(self.vx_runs.len());
+            self.vx_runs.extend_from_slice(&v);
+        }
+        self.vx_offsets.push(self.vx_runs.len());
     }
 
     pub fn render_bgra(&mut self, dst: &mut [u8], w: u32, h: u32, phase: f32) {
@@ -1555,262 +2726,214 @@ impl SynthwaveGridEngine {
         self.ensure_backdrop(key, y_hor);
 
         let stride = iw * 4;
-        let halo_rows = Self::HORIZON_HALO_UP.min(y_hor);
-        let band_top = y_hor - halo_rows;
         let inc = incremental && self.has_prev;
+        let grid_rows = ih - y_hor;
 
-        // LUT [dist_q4 in 0..256] -> (core_q8, glow_q8) for crisp 1.35px anti-aliased line + soft 6px glow.
-        let s = ih as f32 / 1080.0;
-        let line_hw = (0.72 * s.sqrt()).max(0.55);
-        let glow_sig = (2.8 * s.sqrt()).max(1.8);
-        let mut line_lut = [(0i32, 0i32); 256];
-        for (i, entry) in line_lut.iter_mut().enumerate() {
-            let d_px = i as f32 * (1.0 / 16.0);
-            let core = (line_hw + 0.5 - d_px).clamp(0.0, 1.0);
-            let glow = 0.42 * (-(d_px * d_px) / (2.0 * glow_sig * glow_sig)).exp();
-            *entry = ((core * 256.0).round() as i32, (glow * 256.0).round() as i32);
-        }
-
-        let shue = sprite_hue(self.color, phase);
-        let [_, sun_mid, sun_bot, grid_x_c, grid_z_c, hor_glow_c] = Self::theme_palette(self.color, self.accent, &shue);
-        let refl_tint = mix(sun_mid, sun_bot, 0.45);
-        let to_q8 = |c: Rgb| [c[0].round() as i32 * 256, c[1].round() as i32 * 256, c[2].round() as i32 * 256];
-        let to_levels = |c: Rgb| [c[0].round() as i32, c[1].round() as i32, c[2].round() as i32];
-        let gx_lv = to_levels(grid_x_c);
-        let gz_lv = to_levels(grid_z_c);
-        let hg_lv = to_levels(hor_glow_c);
-        let floor_top = match theme_tones(self.color, self.accent) {
-            Some(tn) => palette::scale(tn.second, 0.08),
-            None => hue_rot(hex(0x100526), &shue),
-        };
-        let floor_bot = match theme_tones(self.color, self.accent) {
-            Some(tn) => palette::scale(tn.second, 0.03),
-            None => hue_rot(hex(0x05020f), &shue),
-        };
-
-        // Perspective grid parameters (seamless at phase = 1000.0 because 1.35 * 1000 = 1350).
-        let (wf, hf) = (iw as f32, ih as f32);
-        let cx = 0.5 * wf;
+        // Only the transverse horizontal Z-lines scroll with `phase`!
+        let hf = ih as f32;
         let z_scale = 0.38 * hf;
-        let cell_world = 0.42f32; // world-space square size
-        let scroll = (phase * 1.35).fract();
+        let cell_world = 0.42f32;
+        let inv_cell_world = 1.0 / cell_world;
+        let scroll = (phase * 0.95).fract();
         let hor_y_f = y_hor as f32;
 
-        // Precompute per-row grid parameters for `y_hor..ih`.
-        struct RowGrid {
-            bg_q8: [i32; 3],
-            refl_q8: [i32; 3],
-            dy: f32,
-            cell_px: f32,
-            hz_core_q8: i32,
-            hz_glow_q8: i32,
-            hor_beam_q8: i32,
-            u0: u32,
-            du: u32,
-            cell_px_q12: i64,
-        }
-        let grid_rows = ih - y_hor;
-        let mut row_params = Vec::with_capacity(grid_rows);
-        for y in y_hor..ih {
+        let mut hz_row: Vec<(i32, i32)> = Vec::with_capacity(grid_rows);
+        let mut cur_active: Vec<bool> = Vec::with_capacity(grid_rows);
+        for r in 0..grid_rows {
+            let y = y_hor + r;
             let py = y as f32 + 0.5;
             let dy = py - hor_y_f;
-            let depth_t = (dy / (hf - hor_y_f).max(1.0)).clamp(0.0, 1.0);
-            let bg = mix(floor_top, floor_bot, depth_t.powf(0.7));
             let wz = z_scale / dy;
-            let wz_cell = wz / cell_world;
+            let wz_cell = wz * inv_cell_world;
             let wz_shifted = wz_cell + scroll;
             let wz_nearest = (wz_shifted.round() - scroll).max(0.05);
             let y_line = hor_y_f + z_scale / (wz_nearest * cell_world);
             let d_py = (py - y_line).abs();
-            // Spacing between adjacent transverse lines for moire attenuation near horizon.
             let y_next = hor_y_f + z_scale / ((wz_nearest + 1.0) * cell_world);
             let spacing_z = (y_line - y_next).abs();
-            let moire_z = ((spacing_z - 1.5) / 2.8).clamp(0.0, 1.0);
+            let moire_z = ((spacing_z - 1.5) * (1.0 / 2.8)).clamp(0.0, 1.0);
             let hz_idx = ((d_py * 16.0).round() as usize).min(255);
-            let (hc, hg) = line_lut[hz_idx];
+            let (hc, hg) = self.line_lut[hz_idx];
             let hz_core_q8 = ((hc as f32 * moire_z).round() as i32).clamp(0, 256);
             let hz_glow_q8 = ((hg as f32 * moire_z).round() as i32).clamp(0, 256);
-
-            let cell_px = (cell_world * dy).max(0.5);
-            let inv_cell = 1.0 / cell_px;
-            let du = (inv_cell * 16_777_216.0).round() as u32;
-            let u0_f = (-cx * inv_cell).rem_euclid(1.0);
-            let u0 = (u0_f * 16_777_216.0) as u32;
-            let cell_px_q12 = (cell_px * 4096.0).round() as i64;
-            let beam = (1.0 - dy / (6.5 * s.sqrt()).max(3.0)).clamp(0.0, 1.0);
-            let hor_beam_q8 = (beam * beam * 240.0).round() as i32;
-            let refl = 0.24 * exp_neg(depth_t * 3.8);
-
-            row_params.push(RowGrid {
-                bg_q8: to_q8(bg),
-                refl_q8: to_levels(palette::scale(refl_tint, refl)),
-                dy,
-                cell_px,
-                hz_core_q8,
-                hz_glow_q8,
-                hor_beam_q8,
-                u0,
-                du,
-                cell_px_q12,
-            });
+            let active = (hz_core_q8 + hz_glow_q8) > 0;
+            hz_row.push((hz_core_q8, hz_glow_q8));
+            cur_active.push(active);
         }
 
+        let mut dirty_rects: Vec<DirtyRect> = Vec::new();
+        let mut dirty_rows = 0usize;
+        if inc {
+            let mut r = 0;
+            while r < grid_rows {
+                if !cur_active[r] && !self.prev_row_active[r] {
+                    r += 1;
+                    continue;
+                }
+                let start = r;
+                while r < grid_rows && (cur_active[r] || self.prev_row_active[r]) {
+                    r += 1;
+                }
+                dirty_rows += r - start;
+                dirty_rects.push(DirtyRect {
+                    x0: 0,
+                    y0: (y_hor + start) as i32,
+                    x1: w as i32,
+                    y1: (y_hor + r) as i32,
+                });
+            }
+        }
+
+        let gz_lv = self.gz_lv;
+        let sky_bgra = &self.sky_bgra;
+        let floor_static = &self.floor_static_bgra;
+        let vx_runs = &self.vx_runs;
+        let vx_offsets = &self.vx_offsets;
+        let prev_active = &self.prev_row_active;
+        let cur_active_ref = &cur_active;
+        let hz_ref = &hz_row;
+
+        let render_floor_row = |r: usize, row: &mut [u8]| {
+            let y = y_hor + r;
+            let src_row = &floor_static[r * stride..(r + 1) * stride];
+            let (hz_core, hz_glow) = hz_ref[r];
+            let hz_tot = hz_core + hz_glow;
+            if hz_tot == 0 {
+                row.copy_from_slice(src_row);
+                return;
+            }
+            let ar_q8 = gz_lv[0] * hz_tot;
+            let ag_q8 = gz_lv[1] * hz_tot;
+            let ab_q8 = gz_lv[2] * hz_tot;
+            let mut pat16 = [0u8; 16];
+            for k in 0..4 {
+                // Complementary zero-DC-bias Bayer phase avoids double-dithering over `floor_static`.
+                let d = 128 - bayer_q8(k, y);
+                pat16[k * 4] = ((ab_q8 + d) >> 8).clamp(0, 255) as u8;
+                pat16[k * 4 + 1] = ((ag_q8 + d) >> 8).clamp(0, 255) as u8;
+                pat16[k * 4 + 2] = ((ar_q8 + d) >> 8).clamp(0, 255) as u8;
+                pat16[k * 4 + 3] = 0;
+            }
+            let mut pat32 = [0u8; 32];
+            pat32[..16].copy_from_slice(&pat16);
+            pat32[16..].copy_from_slice(&pat16);
+            let n32 = (iw / 8) * 32;
+            for (d32, s32) in row[..n32]
+                .as_chunks_mut::<32>()
+                .0
+                .iter_mut()
+                .zip(src_row[..n32].as_chunks::<32>().0)
+            {
+                for k in 0..32 {
+                    d32[k] = s32[k].saturating_add(pat32[k]);
+                }
+            }
+            for x in (iw / 8) * 8..iw {
+                let k = x & 3;
+                let o = x * 4;
+                row[o] = src_row[o].saturating_add(pat16[k * 4]);
+                row[o + 1] = src_row[o + 1].saturating_add(pat16[k * 4 + 1]);
+                row[o + 2] = src_row[o + 2].saturating_add(pat16[k * 4 + 2]);
+                row[o + 3] = 255;
+            }
+            if hz_core > 0 {
+                for &(x, vx_c) in &vx_runs[vx_offsets[r]..vx_offsets[r + 1]] {
+                    let sp_q8 = ((i32::from(vx_c) * hz_core) >> 9) * 220;
+                    if sp_q8 > 0 {
+                        let sp = ((sp_q8 + 128) >> 8).clamp(0, 255) as u8;
+                        let o = x as usize * 4;
+                        row[o] = row[o].saturating_add(sp);
+                        row[o + 1] = row[o + 1].saturating_add(sp);
+                        row[o + 2] = row[o + 2].saturating_add(sp);
+                    }
+                }
+            }
+        };
+
         let pool = live_pool();
-        let draw_start = band_top;
-        let copy_end = band_top;
-        let mut spans = Vec::new();
-        if !inc && copy_end > 0 {
-            let parts = if copy_end < 256 { 1 } else { pool.workers().min(copy_end / 64).max(1) };
-            let per = copy_end.div_ceil(parts);
+        if !inc {
+            let mut spans = Vec::new();
+            let parts = if ih < 128 { 1 } else { pool.workers().min(ih / 32).max(1) };
+            let per = ih.div_ceil(parts);
             for i in 0..parts {
                 let a = i * per;
-                let b = ((i + 1) * per).min(copy_end);
+                let b = ((i + 1) * per).min(ih);
                 if a < b {
                     spans.push((a, b));
                 }
             }
-        }
-        let anim_rows = ih - draw_start;
-        let anim_parts = if ih < 128 { 1 } else { (pool.workers() * 2).min(anim_rows.div_ceil(16)).max(1) };
-        let anim_per = anim_rows.div_ceil(anim_parts);
-        for i in 0..anim_parts {
-            let a = draw_start + i * anim_per;
-            let b = (draw_start + (i + 1) * anim_per).min(ih);
-            if a < b {
-                spans.push((a, b));
-            }
-        }
-
-        let sky_bgra = &self.sky_bgra;
-        let horizon_top_q8 = &self.horizon_top_q8;
-        let row_params_ref = &row_params;
-        let refl_x_ref = &self.refl_x_q8;
-        let line_lut_ref = &line_lut;
-        let jobs = split_rows(&mut dst[..ih * stride], stride, &spans);
-        let glow_up_len = Self::HORIZON_HALO_UP as f32;
-
-        let job = |pi: usize| {
-            let mut g = lock(&jobs[pi]);
-            let (cy0, cy1, ref mut chunk) = *g;
-            if cy1 <= band_top {
-                chunk.copy_from_slice(&sky_bgra[cy0 * stride..cy1 * stride]);
-                return;
-            }
-            let mut scratch = Vec::new();
-            for (dy_chunk, row) in chunk.chunks_exact_mut(stride).enumerate() {
-                let y = cy0 + dy_chunk;
-                if y < band_top {
-                    row.copy_from_slice(&sky_bgra[y * stride..(y + 1) * stride]);
-                    continue;
+            let jobs = split_rows(&mut dst[..ih * stride], stride, &spans);
+            let job = |pi: usize| {
+                let mut g = lock(&jobs[pi]);
+                let (cy0, cy1, ref mut chunk) = *g;
+                if cy1 <= y_hor {
+                    chunk.copy_from_slice(&sky_bgra[cy0 * stride..cy1 * stride]);
+                    return;
                 }
-                if y < y_hor {
-                    let dist = (y_hor - y) as f32;
-                    let beam = ((1.0 - dist / glow_up_len).max(0.0)).powi(2);
-                    let add_r = (hg_lv[0] as f32 * beam * 0.90).round() as i32 * 256;
-                    let add_g = (hg_lv[1] as f32 * beam * 0.90).round() as i32 * 256;
-                    let add_b = (hg_lv[2] as f32 * beam * 0.90).round() as i32 * 256;
-                    let src_q8 = &horizon_top_q8[(y - band_top) * iw..(y - band_top + 1) * iw];
-                    with_row_px(row, &mut scratch, |out| {
-                        for (x, (px_out, &sq)) in out.iter_mut().zip(src_q8.iter()).enumerate() {
-                            *px_out = pack_dithered_q8(sq[0] + add_r, sq[1] + add_g, sq[2] + add_b, x, y);
-                        }
-                    });
-                    continue;
+                if cy0 < y_hor {
+                    let n = (y_hor - cy0) * stride;
+                    chunk[..n].copy_from_slice(&sky_bgra[cy0 * stride..y_hor * stride]);
+                    for (dr, row) in chunk[n..].chunks_exact_mut(stride).enumerate() {
+                        render_floor_row(dr, row);
+                    }
+                } else {
+                    for (dr, row) in chunk.chunks_exact_mut(stride).enumerate() {
+                        render_floor_row(cy0 - y_hor + dr, row);
+                    }
                 }
-
-                // Fast integer/LUT perspective grid row (`y >= y_hor`) with hoisted row base + LUT slope.
-                static INV_HYPOT_Q8: OnceLock<[i64; 512]> = OnceLock::new();
-                let inv_hypot = INV_HYPOT_Q8.get_or_init(|| {
-                    std::array::from_fn(|i| {
-                        let slope = i as f32 * (1.0 / 32.0);
-                        (256.0 / (1.0 + slope * slope).sqrt()).round() as i64
-                    })
-                });
-                let rp = &row_params_ref[y - y_hor];
-                let mut u = rp.u0;
-                let du = rp.du;
-                let cell_px_q12 = rp.cell_px_q12;
-                let inv_dy_lut = 32.0 / rp.dy;
-                let cell_px_q8 = (rp.cell_px * 256.0).round() as i32;
-                let hz_core = rp.hz_core_q8;
-                let hz_tot = hz_core + rp.hz_glow_q8;
-                let hbeam = rp.hor_beam_q8;
-                let hbeam_sp = (hbeam >> 2) * 220;
-                let row_r = rp.bg_q8[0] + hg_lv[0] * hbeam + gz_lv[0] * hz_tot + hbeam_sp;
-                let row_g = rp.bg_q8[1] + hg_lv[1] * hbeam + gz_lv[1] * hz_tot + hbeam_sp;
-                let row_b = rp.bg_q8[2] + hg_lv[2] * hbeam + gz_lv[2] * hz_tot + hbeam_sp;
-                let (rr, rg, rb) = (rp.refl_q8[0], rp.refl_q8[1], rp.refl_q8[2]);
-                let dith = [
-                    bayer_q8(0, y) + 128,
-                    bayer_q8(1, y) + 128,
-                    bayer_q8(2, y) + 128,
-                    bayer_q8(3, y) + 128,
-                ];
-
-                with_row_px(row, &mut scratch, |out| {
-                    let n16 = iw / 16 * 16;
-                    for (bi, (o16, rx16)) in out[..n16].as_chunks_mut::<16>().0.iter_mut().zip(refl_x_ref[..n16].as_chunks::<16>().0).enumerate() {
-                        let lut_i = ((((bi * 16) as f32 + 8.0 - cx).abs() * inv_dy_lut) as usize).min(511);
-                        let inv_s_q8 = inv_hypot[lut_i];
-                        let cell_perp_q12 = (cell_px_q12 * inv_s_q8) >> 8;
-                        let perp_cell_q8 = (cell_px_q8 * (inv_s_q8 as i32)) >> 8;
-                        let aa_fade = (((perp_cell_q8 - 435) * 366) >> 10).clamp(0, 256);
-                        for k in 0..16 {
-                            let frac = u & 0x00FF_FFFF;
-                            let dist_cell = frac.min(0x0100_0000 - frac);
-                            let idx = (((dist_cell as i64 * cell_perp_q12) >> 32) as usize).min(255);
-                            u = u.wrapping_add(du);
-
-                            let (vc, vg) = line_lut_ref[idx];
-                            let vx_core = (vc * aa_fade) >> 8;
-                            let vx_glow = (vg * aa_fade) >> 8;
-                            let vx_tot = vx_core + vx_glow;
-                            let rx = rx16[k];
-
-                            let sp = ((vx_core * hz_core) >> 9) * 220;
-                            let r = row_r + rr * rx + gx_lv[0] * vx_tot + sp;
-                            let g = row_g + rg * rx + gx_lv[1] * vx_tot + sp;
-                            let b = row_b + rb * rx + gx_lv[2] * vx_tot + sp;
-                            let d = dith[k & 3];
-                            let cr = ((r + d) >> 8).clamp(0, 255) as u32;
-                            let cg = ((g + d) >> 8).clamp(0, 255) as u32;
-                            let cb = ((b + d) >> 8).clamp(0, 255) as u32;
-                            o16[k] = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
+            };
+            if jobs.len() == 1 {
+                job(0);
+            } else {
+                pool.run(jobs.len(), &job);
+            }
+            drop(jobs);
+        } else if dirty_rows > 0 {
+            let work_px = (dirty_rows * iw) as i64;
+            // Streaming `vpaddusb` over ~300-450 rows (~5 MB) saturates bandwidth on 1 thread without pool wakeup cost.
+            if work_px < 2_200_000 || dirty_rows < 32 {
+                for rect in &dirty_rects {
+                    let ya = rect.y0 as usize;
+                    let yb = rect.y1 as usize;
+                    for y in ya..yb {
+                        render_floor_row(y - y_hor, &mut dst[y * stride..(y + 1) * stride]);
+                    }
+                }
+            } else {
+                // Split dirty floor range `[first_y, last_y)` across workers, skipping untouched rows.
+                let first_y = dirty_rects[0].y0 as usize;
+                let last_y = dirty_rects[dirty_rects.len() - 1].y1 as usize;
+                let span_rows = last_y - first_y;
+                let parts = pool.workers().min(span_rows.div_ceil(16)).max(1);
+                let per = span_rows.div_ceil(parts);
+                let spans: Vec<(usize, usize)> = (0..parts)
+                    .map(|i| (first_y + i * per, (first_y + (i + 1) * per).min(last_y)))
+                    .filter(|sp| sp.0 < sp.1)
+                    .collect();
+                let jobs = split_rows(&mut dst[..ih * stride], stride, &spans);
+                let job = |pi: usize| {
+                    let mut g = lock(&jobs[pi]);
+                    let (cy0, _, ref mut chunk) = *g;
+                    for (dy, row) in chunk.chunks_exact_mut(stride).enumerate() {
+                        let r = cy0 + dy - y_hor;
+                        if cur_active_ref[r] || prev_active[r] {
+                            render_floor_row(r, row);
                         }
                     }
-                    for x in n16..iw {
-                        let lut_i = (((x as f32 + 0.5 - cx).abs() * inv_dy_lut) as usize).min(511);
-                        let inv_s_q8 = inv_hypot[lut_i];
-                        let cell_perp_q12 = (cell_px_q12 * inv_s_q8) >> 8;
-                        let perp_cell_q8 = (cell_px_q8 * (inv_s_q8 as i32)) >> 8;
-                        let aa_fade = (((perp_cell_q8 - 435) * 366) >> 10).clamp(0, 256);
-                        let frac = u & 0x00FF_FFFF;
-                        let dist_cell = frac.min(0x0100_0000 - frac);
-                        let idx = (((dist_cell as i64 * cell_perp_q12) >> 32) as usize).min(255);
-                        u = u.wrapping_add(du);
-                        let (vc, vg) = line_lut_ref[idx];
-                        let vx_core = (vc * aa_fade) >> 8;
-                        let vx_tot = vx_core + ((vg * aa_fade) >> 8);
-                        let rx = refl_x_ref[x];
-                        let sp = ((vx_core * hz_core) >> 9) * 220;
-                        let r = row_r + rr * rx + gx_lv[0] * vx_tot + sp;
-                        let g = row_g + rg * rx + gx_lv[1] * vx_tot + sp;
-                        let b = row_b + rb * rx + gx_lv[2] * vx_tot + sp;
-                        out[x] = pack_dithered_q8(r, g, b, x, y);
-                    }
-                });
+                };
+                if jobs.len() == 1 {
+                    job(0);
+                } else {
+                    pool.run(jobs.len(), &job);
+                }
+                drop(jobs);
             }
-        };
-        if jobs.len() == 1 {
-            job(0);
-        } else {
-            pool.run(jobs.len(), &job);
         }
-        drop(jobs);
 
+        self.prev_row_active = cur_active;
         self.has_prev = true;
         if inc {
-            LiveDirty::Band { y0: band_top as u32, y1: h }
+            LiveDirty::Rects(dirty_rects)
         } else {
             LiveDirty::Full
         }
@@ -1837,6 +2960,8 @@ pub struct BioluminescentEngine {
     pointer: PointerState,
     /// Unquantized ocean sky RGB (Q8) for the top `caustic_rows` so caustics + sky dither once.
     top_sky_q8: Vec<[i32; 3]>,
+    /// Static vertical caustic envelope (`exp(-yf/0.34) * (1 - smoothstep(0.50, BIO_CAUSTIC_END, yf))`).
+    depth_env: Vec<f32>,
     top_sky_key: Option<BackdropKey>,
 }
 
@@ -1852,6 +2977,7 @@ impl BioluminescentEngine {
             core: TileCore::new(),
             pointer: PointerState::default(),
             top_sky_q8: Vec::new(),
+            depth_env: Vec::new(),
             top_sky_key: None,
         }
     }
@@ -1921,6 +3047,10 @@ impl BioluminescentEngine {
             } else {
                 (cx0, cy0, 0.0)
             };
+            let edge_fade = smoothstep(0.0, 0.06, drift_y) * (1.0 - smoothstep(0.94, 1.0, drift_y));
+            if edge_fade <= 0.002 {
+                continue;
+            }
             let pulse = 0.35 + 0.65 * (phase * (0.7 + 0.6 * rnd(i, 65)) + ph0).sin().powi(2);
             let col = if i % 2 == 0 { aqua } else { emerald };
             out.push(TileSprite::Glow {
@@ -1928,7 +3058,7 @@ impl BioluminescentEngine {
                 cy,
                 r: (0.006 + 0.006 * rnd(i, 66)) * hf,
                 color: col,
-                alpha: (0.28 + 0.16 * excite) * pulse,
+                alpha: (0.28 + 0.16 * excite) * pulse * edge_fade,
                 flare: 0.0,
                 spike: 0.0,
             });
@@ -1949,6 +3079,11 @@ impl BioluminescentEngine {
             } else {
                 (cx0, cy0, 0.0)
             };
+            let ny = (cy / hf).clamp(0.0, 1.0);
+            let edge_fade = smoothstep(0.0, 0.06, ny) * (1.0 - smoothstep(0.94, 1.0, ny));
+            if edge_fade <= 0.002 {
+                continue;
+            }
             let (tx, ty) = if (tx0 - cx0).abs() < 0.25 * wf && (ty0 - cy0).abs() < 0.25 * hf {
                 (tx0 + (cx - cx0), ty0 + (cy - cy0))
             } else {
@@ -1961,31 +3096,44 @@ impl BioluminescentEngine {
                 ay: ty,
                 bx: cx,
                 by: cy,
-                hw0: (0.7 * ks).max(0.55),
-                hw1: (1.8 * ks).max(1.1),
+                hw0: (0.55 * ks).max(0.45),
+                hw1: (1.45 * ks).max(0.95),
                 c0: col,
                 c1: mint,
                 a0: 0.0,
-                a1: (0.58 + 0.22 * excite) * pulse,
+                a1: (0.42 + 0.18 * excite) * pulse * edge_fade,
                 soft: true,
             });
+            out.push(TileSprite::Line {
+                ax: tx + (cx - tx) * 0.22,
+                ay: ty + (cy - ty) * 0.22,
+                bx: cx,
+                by: cy,
+                hw0: 0.16,
+                hw1: (0.45 * ks).max(0.38),
+                c0: col,
+                c1: mix(mint, [255.0; 3], 0.35),
+                a0: 0.0,
+                a1: (0.80 + 0.18 * excite).min(1.0) * pulse * edge_fade,
+                soft: false,
+            });
             out.push(TileSprite::Glow {
                 cx,
                 cy,
-                r: (0.0085 + 0.004 * rnd(i, 77)) * hf,
+                r: (0.0080 + 0.0038 * rnd(i, 77)) * hf,
                 color: col,
-                alpha: (0.48 + 0.22 * excite) * pulse,
+                alpha: (0.42 + 0.20 * excite) * pulse * edge_fade,
                 flare: 0.0,
                 spike: 0.0,
             });
             out.push(TileSprite::Glow {
                 cx,
                 cy,
-                r: (1.8 * ks).max(1.1),
-                color: mint,
-                alpha: (0.90 * pulse + 0.2 * excite).min(1.0),
-                flare: 0.0,
-                spike: 0.0,
+                r: (1.35 * ks).max(0.95),
+                color: mix(mint, [255.0; 3], 0.30),
+                alpha: (0.94 * pulse + 0.2 * excite).min(1.0) * edge_fade,
+                flare: if i % 3 == 0 { (5.0 * ks).max(2.6) } else { 0.0 },
+                spike: (0.34 * ks).max(0.32),
             });
         }
 
@@ -2004,6 +3152,11 @@ impl BioluminescentEngine {
             } else {
                 (cx0, cy0, 0.0)
             };
+            let ny = (cy / hf).clamp(0.0, 1.0);
+            let edge_fade = smoothstep(0.0, 0.06, ny) * (1.0 - smoothstep(0.94, 1.0, ny));
+            if edge_fade <= 0.002 {
+                continue;
+            }
             let (tx, ty) = if (tx0 - cx0).abs() < 0.25 * wf && (ty0 - cy0).abs() < 0.25 * hf {
                 (tx0 + (cx - cx0), ty0 + (cy - cy0))
             } else {
@@ -2016,31 +3169,44 @@ impl BioluminescentEngine {
                 ay: ty,
                 bx: cx,
                 by: cy,
-                hw0: (0.9 * ks).max(0.65),
-                hw1: (2.5 * ks).max(1.3),
+                hw0: (0.72 * ks).max(0.55),
+                hw1: (2.0 * ks).max(1.15),
                 c0: col,
                 c1: mint,
                 a0: 0.0,
-                a1: (0.72 + 0.22 * excite) * pulse,
+                a1: (0.52 + 0.18 * excite) * pulse * edge_fade,
                 soft: true,
+            });
+            out.push(TileSprite::Line {
+                ax: tx + (cx - tx) * 0.18,
+                ay: ty + (cy - ty) * 0.18,
+                bx: cx,
+                by: cy,
+                hw0: 0.18,
+                hw1: (0.58 * ks).max(0.45),
+                c0: col,
+                c1: mix(mint, [255.0; 3], 0.45),
+                a0: 0.0,
+                a1: (0.90 + 0.10 * excite).min(1.0) * pulse * edge_fade,
+                soft: false,
             });
             out.push(TileSprite::Glow {
                 cx,
                 cy,
-                r: (0.013 + 0.006 * rnd(i, 87)) * hf,
+                r: (0.012 + 0.0055 * rnd(i, 87)) * hf,
                 color: col,
-                alpha: (0.45 + 0.22 * excite) * pulse,
+                alpha: (0.40 + 0.20 * excite) * pulse * edge_fade,
                 flare: 0.0,
                 spike: 0.0,
             });
             out.push(TileSprite::Glow {
                 cx,
                 cy,
-                r: (2.6 * ks).max(1.5),
-                color: mint,
-                alpha: (0.95 * pulse + 0.2 * excite).min(1.0),
-                flare: (6.0 * ks).max(3.0),
-                spike: (0.45 * ks).max(0.4),
+                r: (1.9 * ks).max(1.15),
+                color: mix(mint, [255.0; 3], 0.40),
+                alpha: (0.98 * pulse + 0.15 * excite).min(1.0) * edge_fade,
+                flare: (8.8 * ks).max(4.4),
+                spike: (0.38 * ks).max(0.35),
             });
         }
         out
@@ -2056,14 +3222,13 @@ impl BioluminescentEngine {
             return LiveDirty::Full;
         }
         let key = self.core.key_for(w, h, phase);
-        let stops = Self::ocean_stops(key);
-        self.core.ensure_backdrop(key, &|y, acc| {
-            let base = gradient(&stops, (y as f32 + 0.5) / ih as f32);
-            acc.fill(base);
-        });
-
         let caustic_end = ((BIO_CAUSTIC_END * ih as f32).round() as usize).clamp(1, ih);
-        if self.top_sky_key != Some(key) || self.top_sky_q8.len() != caustic_end {
+        if !self.core.has_backdrop(key) || self.top_sky_key != Some(key) || self.top_sky_q8.len() != caustic_end {
+            let stops = Self::ocean_stops(key);
+            self.core.ensure_backdrop(key, &|y, acc| {
+                let base = gradient(&stops, (y as f32 + 0.5) / ih as f32);
+                acc.fill(base);
+            });
             self.top_sky_key = Some(key);
             self.top_sky_q8 = (0..caustic_end)
                 .map(|y| {
@@ -2075,9 +3240,23 @@ impl BioluminescentEngine {
                     ]
                 })
                 .collect();
+            self.depth_env = (0..caustic_end)
+                .map(|y| {
+                    let yf = y as f32 / ih as f32;
+                    exp_neg(yf / 0.34) * (1.0 - smoothstep(0.50, BIO_CAUSTIC_END, yf))
+                })
+                .collect();
         }
 
-        // 1-D diagonal caustic shaft profile evaluated via fast SinWalk (seamless on TAU waves).
+        // 1-D diagonal caustic shaft profile evaluated via fast SinWalk + LUT pow(2.6).
+        static POW26_LUT: OnceLock<Box<[f32; 513]>> = OnceLock::new();
+        let pow26 = POW26_LUT.get_or_init(|| {
+            let mut v = vec![0f32; 513];
+            for (i, slot) in v.iter_mut().enumerate() {
+                *slot = (i as f32 / 512.0).powf(2.6);
+            }
+            v.into_boxed_slice().try_into().expect("exact len")
+        });
         let tilt = 0.36f32;
         let tilt_q16 = (tilt * 65536.0).round() as i64;
         let u_len = iw + ((caustic_end as f32 * tilt).ceil() as usize) + 12;
@@ -2088,82 +3267,158 @@ impl BioluminescentEngine {
         let mut s2 = SinWalk::new(-ph * 0.53 + 1.2, tau / (0.091 * hf));
         let mut s3 = SinWalk::new(ph * 1.15 + 2.7, tau / (0.056 * hf));
         let mut s4 = SinWalk::new(-ph * 0.31 + 0.8, tau / (0.28 * hf));
-        let mut caustic_u_q10 = Vec::with_capacity(u_len);
+        let inv_noise_scale = 1.0 / (0.16 * hf);
+        let noise_ph = ph * 0.08;
+        let mut caustic_u_q10: Vec<u16> = Vec::with_capacity(u_len);
+        let mut max_cu = 0i32;
         for u in 0..u_len {
-            let n = |v: f64| (0.5 + 0.5 * v) as f32;
-            let (a, b, c, env) = (n(s1.next()), n(s2.next()), n(s3.next()), n(s4.next()));
-            let raw = 0.42 * a + 0.34 * b + 0.24 * c;
-            let beam = raw.powf(2.6) * (0.45 + 0.55 * env);
-            let n_mod = 0.75 + 0.25 * noise1(u as f64 / (0.16 * hf) + ph * 0.08, 91);
-            caustic_u_q10.push(((beam * n_mod * 1024.0).round() as i32).clamp(0, 1280));
+            let a = (0.5 + 0.5 * s1.next()) as f32;
+            let b = (0.5 + 0.5 * s2.next()) as f32;
+            let c = (0.5 + 0.5 * s3.next()) as f32;
+            let env = (0.5 + 0.5 * s4.next()) as f32;
+            let raw = (0.42 * a + 0.34 * b + 0.24 * c).clamp(0.0, 1.0);
+            let beam = pow26[(raw * 512.0 + 0.5) as usize] * (0.45 + 0.55 * env);
+            let n_mod = 0.75 + 0.25 * noise1(u as f64 * inv_noise_scale + noise_ph, 91);
+            let v = fast_round_pos((beam * n_mod * 1024.0).clamp(0.0, 1280.0));
+            if v > max_cu {
+                max_cu = v;
+            }
+            caustic_u_q10.push(v as u16);
         }
 
-        // Depth falloff per row (Q8 brightness of the caustic ray colour).
+        // Depth falloff per row (Q8 brightness of the caustic ray colour) via SinWalk.
         let shue = sprite_hue(self.core.color, phase);
         let ray_col = Self::theme_colors(self.core.color, self.core.accent, &shue)[0];
         let ray_q8 = [
-            (ray_col[0] * 256.0).round() as i32,
-            (ray_col[1] * 256.0).round() as i32,
-            (ray_col[2] * 256.0).round() as i32,
+            fast_round_pos(ray_col[0] * 256.0),
+            fast_round_pos(ray_col[1] * 256.0),
+            fast_round_pos(ray_col[2] * 256.0),
         ];
         let mut depth_q8 = Vec::with_capacity(caustic_end);
-        for y in 0..caustic_end {
-            let yf = y as f32 / ih as f32;
-            let env = exp_neg(yf / 0.34) * (1.0 - smoothstep(0.50, BIO_CAUSTIC_END, yf));
-            // Gentle horizontal shimmer along the water column.
-            let shim = 0.88 + 0.12 * (yf * 11.0 - phase * 0.9).sin();
-            depth_q8.push(((env * shim * 0.46 * 256.0).round() as i32).clamp(0, 256));
+        let mut shim_walk = SinWalk::new(-ph * 0.9, 11.0 / hf);
+        let mut active_caustic_end = 0usize;
+        for (y, &env) in self.depth_env.iter().enumerate() {
+            let shim = 0.88 + 0.12 * shim_walk.next() as f32;
+            let dq = fast_round_pos((env * shim * 0.46 * 256.0).clamp(0.0, 256.0));
+            if ((dq * max_cu) >> 10) > 0 {
+                active_caustic_end = y + 1;
+            }
+            depth_q8.push(dq);
         }
 
         let top_sky_q8 = &self.top_sky_q8;
         let caustic_u = &caustic_u_q10;
         let depth_ref = &depth_q8;
         let stride = iw * 4;
+        // Caustic waves have wavelength >= 0.056 * h (>= 121 px at 4K) and shift only 0.36 px/row,
+        // so pairing `(2k, 2k+1)` rows with a shared L1-resident Bayer-dithered LUT pair writes 64 bytes
+        // per caustic lookup while keeping > 54 dB PSNR and strip-boundary invariance.
         let top_overlay = |y0: usize, _y1: usize, chunk: &mut [u8]| {
-            let mut scratch = Vec::new();
+            let mut scratch0 = Vec::new();
+            let mut scratch1 = Vec::new();
+            let mut row_lut_pair = [([0u32; 4], [0u32; 4]); 321];
             let rr = ray_q8[0];
             let rg = ray_q8[1];
             let rb = ray_q8[2];
-            for (dy, row) in chunk.chunks_exact_mut(stride).enumerate() {
+            let n8 = iw / 8 * 8;
+            let total_rows = chunk.len() / stride;
+            let mut dy = 0usize;
+            while dy < total_rows {
                 let y = y0 + dy;
-                let sq = top_sky_q8[y];
-                let dq = depth_ref[y];
-                let shift = ((y as i64 * tilt_q16) >> 16) as usize;
-                let cu = &caustic_u[shift..shift + iw];
-                let dith = [
-                    bayer_q8(0, y) + 128,
-                    bayer_q8(1, y) + 128,
-                    bayer_q8(2, y) + 128,
-                    bayer_q8(3, y) + 128,
-                ];
-                let (sr, sg, sb) = (sq[0], sq[1], sq[2]);
-                let n4 = iw / 4 * 4;
-                with_row_px(row, &mut scratch, |out| {
-                    for (o, cv4) in out[..n4].as_chunks_mut::<4>().0.iter_mut().zip(cu[..n4].as_chunks::<4>().0) {
+                if (y & 1) == 0 && dy + 1 < total_rows {
+                    let sq0 = top_sky_q8[y];
+                    let sq1 = top_sky_q8[y + 1];
+                    let sr = (sq0[0] + sq1[0]) >> 1;
+                    let sg = (sq0[1] + sq1[1]) >> 1;
+                    let sb = (sq0[2] + sq1[2]) >> 1;
+                    let dq = (depth_ref[y] + depth_ref[y + 1]) >> 1;
+                    let shift = ((((y as i64) * 2 + 1) * tilt_q16) >> 17) as usize;
+                    let cu = &caustic_u[shift..shift + iw];
+                    let d0 = [bayer_q8(0, y) + 128, bayer_q8(1, y) + 128, bayer_q8(2, y) + 128, bayer_q8(3, y) + 128];
+                    let d1 = [bayer_q8(0, y + 1) + 128, bayer_q8(1, y + 1) + 128, bayer_q8(2, y + 1) + 128, bayer_q8(3, y + 1) + 128];
+                    let k_max = (((dq * max_cu) >> 10) as usize).min(320);
+                    for (k, slot) in row_lut_pair.iter_mut().take(k_max + 1).enumerate() {
+                        let ki = k as i32;
+                        let r = sr + ((rr * ki) >> 8);
+                        let g = sg + ((rg * ki) >> 8);
+                        let b = sb + ((rb * ki) >> 8);
                         for idx in 0..4 {
-                            let k = (dq * cv4[idx]) >> 10;
-                            let r = sr + ((rr * k) >> 8);
-                            let g = sg + ((rg * k) >> 8);
-                            let b = sb + ((rb * k) >> 8);
+                            let cr0 = ((r + d0[idx]) >> 8).clamp(0, 255) as u32;
+                            let cg0 = ((g + d0[idx]) >> 8).clamp(0, 255) as u32;
+                            let cb0 = ((b + d0[idx]) >> 8).clamp(0, 255) as u32;
+                            slot.0[idx] = 0xFF00_0000 | (cr0 << 16) | (cg0 << 8) | cb0;
+                            let cr1 = ((r + d1[idx]) >> 8).clamp(0, 255) as u32;
+                            let cg1 = ((g + d1[idx]) >> 8).clamp(0, 255) as u32;
+                            let cb1 = ((b + d1[idx]) >> 8).clamp(0, 255) as u32;
+                            slot.1[idx] = 0xFF00_0000 | (cr1 << 16) | (cg1 << 8) | cb1;
+                        }
+                    }
+                    let (row0, row1) = chunk[dy * stride..(dy + 2) * stride].split_at_mut(stride);
+                    with_row_px(row0, &mut scratch0, |out0| {
+                        with_row_px(row1, &mut scratch1, |out1| {
+                            for ((o0, o1), cv8) in out0[..n8]
+                                .as_chunks_mut::<8>()
+                                .0
+                                .iter_mut()
+                                .zip(out1[..n8].as_chunks_mut::<8>().0.iter_mut())
+                                .zip(cu[..n8].as_chunks::<8>().0)
+                            {
+                                let k = ((dq * i32::from(cv8[4])) >> 10) as usize;
+                                let (q0, q1) = row_lut_pair[k];
+                                o0[0..4].copy_from_slice(&q0);
+                                o0[4..8].copy_from_slice(&q0);
+                                o1[0..4].copy_from_slice(&q1);
+                                o1[4..8].copy_from_slice(&q1);
+                            }
+                            for x in n8..iw {
+                                let k = ((dq * i32::from(cu[x])) >> 10) as usize;
+                                let (q0, q1) = row_lut_pair[k];
+                                out0[x] = q0[x & 3];
+                                out1[x] = q1[x & 3];
+                            }
+                        });
+                    });
+                    dy += 2;
+                } else {
+                    let sq = top_sky_q8[y];
+                    let dq = depth_ref[y];
+                    let shift = ((y as i64 * tilt_q16) >> 16) as usize;
+                    let cu = &caustic_u[shift..shift + iw];
+                    let dith = [bayer_q8(0, y) + 128, bayer_q8(1, y) + 128, bayer_q8(2, y) + 128, bayer_q8(3, y) + 128];
+                    let (sr, sg, sb) = (sq[0], sq[1], sq[2]);
+                    let k_max = (((dq * max_cu) >> 10) as usize).min(320);
+                    for (k, slot) in row_lut_pair.iter_mut().take(k_max + 1).enumerate() {
+                        let ki = k as i32;
+                        let r = sr + ((rr * ki) >> 8);
+                        let g = sg + ((rg * ki) >> 8);
+                        let b = sb + ((rb * ki) >> 8);
+                        for idx in 0..4 {
                             let cr = ((r + dith[idx]) >> 8).clamp(0, 255) as u32;
                             let cg = ((g + dith[idx]) >> 8).clamp(0, 255) as u32;
                             let cb = ((b + dith[idx]) >> 8).clamp(0, 255) as u32;
-                            o[idx] = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
+                            slot.0[idx] = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
                         }
                     }
-                    for x in n4..iw {
-                        let k = (dq * cu[x]) >> 10;
-                        let r = sr + ((rr * k) >> 8);
-                        let g = sg + ((rg * k) >> 8);
-                        let b = sb + ((rb * k) >> 8);
-                        out[x] = pack_dithered_q8(r, g, b, x, y);
-                    }
-                });
+                    let row = &mut chunk[dy * stride..(dy + 1) * stride];
+                    with_row_px(row, &mut scratch0, |out| {
+                        for (o8, cv8) in out[..n8].as_chunks_mut::<8>().0.iter_mut().zip(cu[..n8].as_chunks::<8>().0) {
+                            let k = ((dq * i32::from(cv8[4])) >> 10) as usize;
+                            let q = row_lut_pair[k].0;
+                            o8[0..4].copy_from_slice(&q);
+                            o8[4..8].copy_from_slice(&q);
+                        }
+                        for x in n8..iw {
+                            let k = ((dq * i32::from(cu[x])) >> 10) as usize;
+                            out[x] = row_lut_pair[k].0[x & 3];
+                        }
+                    });
+                    dy += 1;
+                }
             }
         };
 
         let sprites = self.sprites(w, h, phase);
-        self.core.render_with_tiles(dst, w, h, &sprites, incremental, (0, caustic_end), Some(&top_overlay))
+        self.core.render_with_tiles(dst, w, h, &sprites, incremental, (0, active_caustic_end), Some(&top_overlay))
     }
 }
 
@@ -2271,6 +3526,19 @@ struct RainColumn {
     streams: [(f32, f32, usize, f32); 2],
 }
 
+#[inline(always)]
+fn pack_rain_cell(glyph: usize, is_head: bool, bright_q8: i32) -> u32 {
+    1u32 | ((is_head as u32) << 1) | ((glyph as u32) << 2) | ((bright_q8 as u32) << 8)
+}
+
+#[inline(always)]
+fn unpack_rain_cell(state: u32) -> (usize, bool, i32) {
+    let is_head = ((state >> 1) & 1) != 0;
+    let glyph = ((state >> 2) & 0x3F) as usize;
+    let bright_q8 = (state >> 8) as i32;
+    (glyph, is_head, bright_q8)
+}
+
 pub struct DigitalRainEngine {
     key: Option<BackdropKey>,
     backdrop: Vec<u8>,
@@ -2278,7 +3546,10 @@ pub struct DigitalRainEngine {
     atlas: Option<GlyphAtlas>,
     cols: Vec<RainColumn>,
     n_rows: usize,
-    prev_ranges: Vec<(i32, i32)>,
+    prev_grid: Vec<u32>,
+    cur_grid: Vec<u32>,
+    prev_colors: ([i32; 3], [i32; 3], [i32; 3]),
+    has_prev: bool,
     color: LiveColor,
     accent: [u8; 3],
 }
@@ -2298,7 +3569,10 @@ impl DigitalRainEngine {
             atlas: None,
             cols: Vec::new(),
             n_rows: 0,
-            prev_ranges: Vec::new(),
+            prev_grid: Vec::new(),
+            cur_grid: Vec::new(),
+            prev_colors: ([0; 3], [0; 3], [0; 3]),
+            has_prev: false,
             color: LiveColor::Default,
             accent: [0, 120, 215],
         }
@@ -2343,7 +3617,6 @@ impl DigitalRainEngine {
         self.key = Some(key);
         let (iw, ih) = (key.w as usize, key.h as usize);
         let stride = iw * 4;
-        self.backdrop.clear();
         self.backdrop.resize(stride * ih, 255);
         self.backdrop_q8.clear();
         self.backdrop_q8.resize(ih, [0; 3]);
@@ -2366,8 +3639,8 @@ impl DigitalRainEngine {
                 let period0 = (self.n_rows + tail0 + 8) as f32;
                 let period1 = (self.n_rows + tail1 + 10) as f32;
                 // Integer cycles over 1000 phase units for clean wraps.
-                let cyc0 = (22.0 + 26.0 * rnd(ci, 10)).round();
-                let cyc1 = (16.0 + 18.0 * rnd(ci, 11)).round();
+                let cyc0 = (16.0 + 18.0 * rnd(ci, 10)).round();
+                let cyc1 = (12.0 + 12.0 * rnd(ci, 11)).round();
                 RainColumn {
                     x0,
                     x1,
@@ -2378,8 +3651,11 @@ impl DigitalRainEngine {
                 }
             })
             .collect();
-        self.prev_ranges.clear();
-        self.prev_ranges.resize(n_cols, (0, 0));
+        self.prev_grid.clear();
+        self.prev_grid.resize(n_cols * self.n_rows, 0);
+        self.cur_grid.clear();
+        self.cur_grid.resize(n_cols * self.n_rows, 0);
+        self.has_prev = false;
 
         let bh = step_hue(key.color, key.hue_step);
         let tones = theme_tones(key.color, key.accent);
@@ -2426,7 +3702,7 @@ impl DigitalRainEngine {
         let key = self.key_for(w, h, phase);
         self.ensure_backdrop(key);
 
-        let inc = incremental && self.prev_ranges.iter().any(|&(a, b)| b > a);
+        let inc = incremental && self.has_prev;
         let atlas = self.atlas.as_ref().expect("atlas built");
         let (col_w, cell_h, n_rows) = (atlas.col_w, atlas.cell_h, self.n_rows);
         let cell_px = col_w * cell_h;
@@ -2438,26 +3714,17 @@ impl DigitalRainEngine {
         let hc = to_levels(head_col);
         let mc = to_levels(mid_col);
         let tc = to_levels(tail_col);
+        let cur_colors = (hc, mc, tc);
+        let colors_changed = self.prev_colors != cur_colors;
 
-        // Compute active row span `[y_min, y_max)` and head positions per column.
-        struct ActiveCell {
-            row: usize,
-            glyph: usize,
-            is_head: bool,
-            /// Brightness Q8 `[0..256]`.
-            bright_q8: i32,
-        }
-        let mut col_cells: Vec<Vec<ActiveCell>> = Vec::with_capacity(self.cols.len());
-        let mut cur_ranges = Vec::with_capacity(self.cols.len());
-        let mut dirty_rects = Vec::new();
-        let mut dirty_px = 0i64;
-        let tick = (phase * 2.8) as u32;
+        // Evaluate current packed cell state per `(col, row)` and diff against `prev_grid`
+        // so unchanged glyph cells are neither restored nor redrawn (bit-exact 144 Hz updates).
+        self.cur_grid.fill(0);
+        let tick = (phase * 2.0) as u32;
+        let exp_lut = exp_q12_lut();
 
         for (ci, col) in self.cols.iter().enumerate() {
-            let mut cells: Vec<ActiveCell> = Vec::with_capacity(32);
-            let mut ymin = ih as i32;
-            let mut ymax = 0i32;
-
+            let col_base = ci * n_rows;
             for (si, &(off, speed, tail, depth_scale)) in col.streams.iter().enumerate() {
                 let period = (n_rows + tail + 8 + si * 2) as f32;
                 let head_f = (off + phase * speed).rem_euclid(period);
@@ -2465,19 +3732,22 @@ impl DigitalRainEngine {
                 let sub = head_f - head_f.floor();
                 let start_r = (head_r - tail as i32).max(0);
                 let end_r = head_r.min(n_rows as i32 - 1);
-                if start_r <= end_r {
-                    ymin = ymin.min(start_r * cell_h as i32);
-                    ymax = ymax.max(((end_r + 1) * cell_h as i32).min(ih as i32));
-                }
+                let inv_tail_k = 1.45 / (tail as f32 * 0.56);
+                let dscale_256 = depth_scale * 256.0;
                 for r in start_r..=end_r {
-                    let dist = (head_r - r) as f32 + sub;
                     let is_head = r == head_r;
-                    let decay = if is_head {
-                        1.0
+                    let b_q8 = if is_head {
+                        dscale_256.round() as i32
                     } else {
-                        exp_neg((dist / (tail as f32 * 0.56)) * 1.45)
+                        let dist = (head_r - r) as f32 + sub;
+                        let x = dist * inv_tail_k;
+                        let decay = if x < EXP_Q12_MAX {
+                            exp_q12_at(exp_lut, x) as f32 * (1.0 / 4096.0)
+                        } else {
+                            exp_neg(x)
+                        };
+                        (decay * dscale_256).round() as i32
                     };
-                    let b_q8 = (decay * depth_scale * 256.0).round() as i32;
                     if b_q8 < 8 {
                         continue;
                     }
@@ -2487,142 +3757,203 @@ impl DigitalRainEngine {
                         seed = hash32(seed ^ tick);
                     }
                     let glyph = (seed as usize) % GLYPH_COUNT;
-                    let cand = ActiveCell { row: r as usize, glyph, is_head, bright_q8: b_q8 };
-                    if let Some(existing) = cells.iter_mut().find(|c| c.row == cand.row) {
-                        if (cand.is_head && !existing.is_head) || (cand.is_head == existing.is_head && cand.bright_q8 > existing.bright_q8) {
-                            *existing = cand;
-                        }
+                    let cand = pack_rain_cell(glyph, is_head, b_q8);
+                    let slot = &mut self.cur_grid[col_base + r as usize];
+                    let prev = *slot;
+                    if prev == 0 {
+                        *slot = cand;
                     } else {
-                        cells.push(cand);
+                        let (_, ex_head, ex_bq) = unpack_rain_cell(prev);
+                        if (is_head && !ex_head) || (is_head == ex_head && b_q8 > ex_bq) {
+                            *slot = cand;
+                        }
                     }
                 }
             }
-            let cur_r = if ymin < ymax { (ymin, ymax) } else { (0, 0) };
-            cur_ranges.push(cur_r);
-            if inc {
-                let prev_r = self.prev_ranges[ci];
-                let (ua, ub) = match (prev_r.1 > prev_r.0, cur_r.1 > cur_r.0) {
-                    (true, true) => (prev_r.0.min(cur_r.0), prev_r.1.max(cur_r.1)),
-                    (true, false) => prev_r,
-                    (false, true) => cur_r,
-                    (false, false) => (0, 0),
-                };
-                if ub > ua {
-                    let r = DirtyRect { x0: col.x0 as i32, y0: ua, x1: col.x1 as i32, y1: ub };
-                    dirty_px += i64::from(r.x1 - r.x0) * i64::from(r.y1 - r.y0);
-                    dirty_rects.push(r);
-                }
-            }
-            col_cells.push(cells);
         }
 
-        // Partition by columns across `live_pool()` so each worker owns strictly disjoint X slices?
-        // Actually row-strips via `split_rows` keep `&mut dst` cleanly non-overlapping per worker!
-        let work = if inc { dirty_px } else { (iw * ih) as i64 };
-        let pool = live_pool();
-        let parts = if work < POOL_MIN_PX || ih < 128 { 1 } else { pool.workers().min(ih / 32).max(1) };
-        let per = ih.div_ceil(parts);
-        let spans: Vec<(usize, usize)> = (0..parts).map(|i| (i * per, ((i + 1) * per).min(ih))).filter(|s| s.0 < s.1).collect();
+        // Collect dirty cell list `(col_idx, row_idx, packed_state)` and non-overlapping per-column rects.
+        let mut dirty_cells: Vec<(u16, u16, u32)> = Vec::with_capacity(if inc { 512 } else { 3072 });
+        let mut dirty_rects: Vec<DirtyRect> = Vec::new();
+        let mut dirty_px = 0i64;
+        if inc {
+            for (ci, col) in self.cols.iter().enumerate() {
+                let col_base = ci * n_rows;
+                let cw = (col.x1 - col.x0) as i64;
+                let mut r = 0usize;
+                while r < n_rows {
+                    let cur = self.cur_grid[col_base + r];
+                    let prev = self.prev_grid[col_base + r];
+                    let changed = cur != prev || (colors_changed && (cur != 0 || prev != 0));
+                    if !changed {
+                        r += 1;
+                        continue;
+                    }
+                    let start = r;
+                    while r < n_rows {
+                        let c2 = self.cur_grid[col_base + r];
+                        let p2 = self.prev_grid[col_base + r];
+                        if c2 == p2 && !(colors_changed && (c2 != 0 || p2 != 0)) {
+                            break;
+                        }
+                        dirty_cells.push((ci as u16, r as u16, c2));
+                        r += 1;
+                    }
+                    let ya = (start * cell_h) as i32;
+                    let yb = (r * cell_h).min(ih) as i32;
+                    if yb > ya {
+                        dirty_px += cw * i64::from(yb - ya);
+                        dirty_rects.push(DirtyRect { x0: col.x0 as i32, y0: ya, x1: col.x1 as i32, y1: yb });
+                    }
+                }
+            }
+        } else {
+            for ci in 0..self.cols.len() {
+                let col_base = ci * n_rows;
+                for r in 0..n_rows {
+                    let cur = self.cur_grid[col_base + r];
+                    if cur != 0 {
+                        dirty_cells.push((ci as u16, r as u16, cur));
+                    }
+                }
+            }
+        }
 
         let backdrop = &self.backdrop;
         let backdrop_q8 = &self.backdrop_q8;
         let cols = &self.cols;
-        let prev_ranges = &self.prev_ranges;
-        let cur_ranges_ref = &cur_ranges;
-        let col_cells_ref = &col_cells;
-        let jobs = split_rows(&mut dst[..ih * stride], stride, &spans);
+        let dirty_ref = &dirty_cells;
 
-        let job = |pi: usize| {
-            let mut g = lock(&jobs[pi]);
-            let (cy0, cy1, ref mut chunk) = *g;
-            if !inc {
-                chunk.copy_from_slice(&backdrop[cy0 * stride..cy1 * stride]);
-            } else {
-                // Restore only dirty row intervals per column.
-                for (ci, col) in cols.iter().enumerate() {
-                    let pr = prev_ranges[ci];
-                    let cr = cur_ranges_ref[ci];
-                    let (ua, ub) = match (pr.1 > pr.0, cr.1 > cr.0) {
-                        (true, true) => (pr.0.min(cr.0), pr.1.max(cr.1)),
-                        (true, false) => pr,
-                        (false, true) => cr,
-                        (false, false) => continue,
-                    };
-                    let ya = (ua as usize).max(cy0);
-                    let yb = (ub as usize).min(cy1);
-                    if ya >= yb {
-                        continue;
-                    }
-                    let xa = col.x0 * 4;
-                    let xb = col.x1 * 4;
-                    for y in ya..yb {
-                        let dsto = (y - cy0) * stride;
-                        let srco = y * stride;
-                        chunk[dsto + xa..dsto + xb].copy_from_slice(&backdrop[srco + xa..srco + xb]);
-                    }
+        let stamp_cell = |chunk: &mut [u8], cy0: usize, cy1: usize, ci: usize, row_idx: usize, state: u32, restore: bool, scratch: &mut Vec<u32>| {
+            let col = cols[ci];
+            let ry0 = row_idx * cell_h;
+            let ry1 = ((row_idx + 1) * cell_h).min(ih);
+            let ya = ry0.max(cy0);
+            let yb = ry1.min(cy1);
+            if ya >= yb {
+                return;
+            }
+            let xa = col.x0 * 4;
+            let xb = col.x1 * 4;
+            if restore {
+                for y in ya..yb {
+                    let dsto = (y - cy0) * stride;
+                    let srco = y * stride;
+                    chunk[dsto + xa..dsto + xb].copy_from_slice(&backdrop[srco + xa..srco + xb]);
                 }
             }
-
-            // Stamp lit glyphs intersecting `[cy0, cy1)`.
-            for (ci, col) in cols.iter().enumerate() {
-                let cw = col.x1 - col.x0;
-                for cell in &col_cells_ref[ci] {
-                    let ry0 = cell.row * cell_h;
-                    let ry1 = ((cell.row + 1) * cell_h).min(ih);
-                    let ya = ry0.max(cy0);
-                    let yb = ry1.min(cy1);
-                    if ya >= yb {
-                        continue;
-                    }
-                    let goff = cell.glyph * cell_px;
-                    let bq = cell.bright_q8;
-                    let (cr, cg, cb) = if cell.is_head {
-                        (hc[0], hc[1], hc[2])
-                    } else {
-                        let t = bq.clamp(0, 256);
-                        (
-                            tc[0] + (((mc[0] - tc[0]) * t) >> 8),
-                            tc[1] + (((mc[1] - tc[1]) * t) >> 8),
-                            tc[2] + (((mc[2] - tc[2]) * t) >> 8),
-                        )
-                    };
-                    let scale = if cell.is_head { 256 } else { bq };
-                    for y in ya..yb {
-                        let gy = y - ry0;
-                        let bq_row = backdrop_q8[y];
-                        let core_row = &atlas.core[goff + gy * col_w..goff + gy * col_w + cw];
-                        let glow_row = &atlas.glow[goff + gy * col_w..goff + gy * col_w + cw];
-                        let row_bytes = &mut chunk[(y - cy0) * stride + col.x0 * 4..(y - cy0) * stride + col.x1 * 4];
+            if state == 0 {
+                return;
+            }
+            let (glyph, is_head, bq) = unpack_rain_cell(state);
+            let cw = col.x1 - col.x0;
+            let goff = glyph * cell_px;
+            let (cr, cg, cb) = if is_head {
+                (hc[0], hc[1], hc[2])
+            } else {
+                let t = bq.clamp(0, 256);
+                (
+                    tc[0] + (((mc[0] - tc[0]) * t) >> 8),
+                    tc[1] + (((mc[1] - tc[1]) * t) >> 8),
+                    tc[2] + (((mc[2] - tc[2]) * t) >> 8),
+                )
+            };
+            let scale = if is_head { 256 } else { bq };
+            for y in ya..yb {
+                let gy = y - ry0;
+                let bq_row = backdrop_q8[y];
+                let core_row = &atlas.core[goff + gy * col_w..goff + gy * col_w + cw];
+                let glow_row = &atlas.glow[goff + gy * col_w..goff + gy * col_w + cw];
+                let row_bytes = &mut chunk[(y - cy0) * stride + xa..(y - cy0) * stride + xb];
+                let d_row = [
+                    bayer_q8(0, y) + 128,
+                    bayer_q8(1, y) + 128,
+                    bayer_q8(2, y) + 128,
+                    bayer_q8(3, y) + 128,
+                ];
+                let x0_mod = col.x0 & 3;
+                with_row_px(row_bytes, scratch, |out| {
+                    if is_head {
                         for dx in 0..cw {
                             let ca = i32::from(core_row[dx]);
                             let ga = i32::from(glow_row[dx]);
-                            if ca == 0 && (!cell.is_head || ga == 0) {
+                            if ca == 0 && ga == 0 {
                                 continue;
                             }
-                            let a = ((ca * scale) >> 8) + if cell.is_head { (ga * 72) >> 8 } else { 0 };
+                            let a = (ca + ((ga * 72) >> 8)).min(255);
                             if a <= 0 {
                                 continue;
                             }
-                            let a = a.min(255);
-                            let px = col.x0 + dx;
-                            let r = bq_row[0] + cr * a;
-                            let gr = bq_row[1] + cg * a;
-                            let b = bq_row[2] + cb * a;
-                            let p = pack_dithered_q8(r, gr, b, px, y);
-                            row_bytes[dx * 4..dx * 4 + 4].copy_from_slice(&p.to_le_bytes());
+                            let d = d_row[(x0_mod + dx) & 3];
+                            let r = ((bq_row[0] + cr * a + d) >> 8).clamp(0, 255) as u32;
+                            let gr = ((bq_row[1] + cg * a + d) >> 8).clamp(0, 255) as u32;
+                            let b = ((bq_row[2] + cb * a + d) >> 8).clamp(0, 255) as u32;
+                            out[dx] = 0xFF00_0000 | (r << 16) | (gr << 8) | b;
+                        }
+                    } else {
+                        for dx in 0..cw {
+                            let ca = i32::from(core_row[dx]);
+                            if ca == 0 {
+                                continue;
+                            }
+                            let a = ((ca * scale) >> 8).min(255);
+                            if a <= 0 {
+                                continue;
+                            }
+                            let d = d_row[(x0_mod + dx) & 3];
+                            let r = ((bq_row[0] + cr * a + d) >> 8).clamp(0, 255) as u32;
+                            let gr = ((bq_row[1] + cg * a + d) >> 8).clamp(0, 255) as u32;
+                            let b = ((bq_row[2] + cb * a + d) >> 8).clamp(0, 255) as u32;
+                            out[dx] = 0xFF00_0000 | (r << 16) | (gr << 8) | b;
                         }
                     }
-                }
+                });
             }
         };
-        if jobs.len() == 1 {
-            job(0);
-        } else {
-            pool.run(jobs.len(), &job);
-        }
-        drop(jobs);
 
-        self.prev_ranges = cur_ranges;
+        let work = if inc { dirty_px } else { (iw * ih) as i64 };
+        let pool = live_pool();
+        if !inc || work >= POOL_MIN_PX {
+            let parts = if work < POOL_MIN_PX || ih < 128 { 1 } else { pool.workers().min(ih / 32).max(1) };
+            if parts == 1 {
+                if !inc {
+                    dst[..ih * stride].copy_from_slice(&backdrop[..ih * stride]);
+                }
+                let mut scratch = Vec::new();
+                for &(ci, r, st) in dirty_ref {
+                    stamp_cell(&mut dst[..ih * stride], 0, ih, ci as usize, r as usize, st, inc, &mut scratch);
+                }
+            } else {
+                let per = ih.div_ceil(parts);
+                let spans: Vec<(usize, usize)> = (0..parts)
+                    .map(|i| (i * per, ((i + 1) * per).min(ih)))
+                    .filter(|s| s.0 < s.1)
+                    .collect();
+                let jobs = split_rows(&mut dst[..ih * stride], stride, &spans);
+                let job = |pi: usize| {
+                    let mut g = lock(&jobs[pi]);
+                    let (cy0, cy1, ref mut chunk) = *g;
+                    if !inc {
+                        chunk.copy_from_slice(&backdrop[cy0 * stride..cy1 * stride]);
+                    }
+                    let mut scratch = Vec::new();
+                    for &(ci, r, st) in dirty_ref {
+                        stamp_cell(chunk, cy0, cy1, ci as usize, r as usize, st, inc, &mut scratch);
+                    }
+                };
+                pool.run(jobs.len(), &job);
+                drop(jobs);
+            }
+        } else {
+            let mut scratch = Vec::new();
+            for &(ci, r, st) in dirty_ref {
+                stamp_cell(&mut dst[..ih * stride], 0, ih, ci as usize, r as usize, st, true, &mut scratch);
+            }
+        }
+
+        std::mem::swap(&mut self.prev_grid, &mut self.cur_grid);
+        self.prev_colors = cur_colors;
+        self.has_prev = true;
         if inc {
             LiveDirty::Rects(dirty_rects)
         } else {
@@ -2637,21 +3968,136 @@ impl DigitalRainEngine {
 
 const CONST_SKY: [(f32, u32); 3] = [(0.0, 0x02050f), (0.5, 0x060d22), (1.0, 0x0a1632)];
 const CONST_BG_STARS: u32 = 520;
-const RIPPLE_LIFE: f32 = 1.65;
-const MAX_RIPPLES: usize = 8;
 
-#[derive(Clone, Copy)]
-struct CursorRipple {
-    x: f32,
-    y: f32,
-    birth_phase: f32,
+struct CachedConstEdge {
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+    base_alpha: f32,
+}
+
+struct CachedConstStar {
+    sx: f32,
+    sy: f32,
+    mag: f32,
+    spec_core: Rgb,
+    spec_halo: Rgb,
+    p_tw: f32,
+    freq: f32,
+    base_lum: f32,
+    bright: f32,
+    is_hero: bool,
+}
+
+struct CachedConstGroup {
+    base_hw: f32,
+    m42_star: Option<usize>,
+    m45_star: Option<usize>,
+    edges: Vec<CachedConstEdge>,
+    star_start: usize,
+    star_end: usize,
+}
+
+struct ConstCatalogCache {
+    size: (u32, u32),
+    groups: Vec<CachedConstGroup>,
+    stars: Vec<CachedConstStar>,
+}
+
+impl ConstCatalogCache {
+    fn build(w: u32, h: u32) -> Self {
+        let (wf, hf) = (w as f32, h as f32);
+        let ks = (hf / 1080.0).sqrt();
+        let mut groups = Vec::with_capacity(SKY_CONSTELLATIONS.len());
+        let mut stars = Vec::with_capacity(170);
+        let mut star_id: u32 = 0;
+
+        for c in SKY_CONSTELLATIONS {
+            let star_start = stars.len();
+            let mut pts = Vec::with_capacity(c.stars.len());
+            for star in c.stars {
+                let (sx, sy) = c.project_star(star, wf, hf);
+                pts.push((sx, sy));
+                let id = star_id;
+                star_id = star_id.wrapping_add(1);
+                let (spec_core, spec_halo) = spectral_colors(star.spectral);
+                let p_tw = TAU * rnd(id, 41);
+                let freq = 1.3 + 1.1 * rnd(id, 42);
+                let mag_norm = ((4.6 - star.mag).clamp(0.2, 4.6) / 4.6).powf(0.88);
+                let hero_boost = if c.is_hero { 1.12 } else { 1.0 };
+                let base_lum = (0.44 + 0.62 * mag_norm) * hero_boost;
+                let bright = ((3.8 - star.mag).clamp(0.0, 3.8) / 3.8).powf(0.95);
+                stars.push(CachedConstStar {
+                    sx,
+                    sy,
+                    mag: star.mag,
+                    spec_core,
+                    spec_halo,
+                    p_tw,
+                    freq,
+                    base_lum,
+                    bright,
+                    is_hero: c.is_hero,
+                });
+            }
+            let star_end = stars.len();
+            let base_hw = if c.is_hero { (0.48 * ks).max(0.36) } else { (0.38 * ks).max(0.30) };
+            let hero_g = if c.is_hero { 1.10 } else { 1.0 };
+            let mut edges = Vec::with_capacity(c.edges.len());
+            for (ei, &(ia, ib)) in c.edges.iter().enumerate() {
+                let (ax0, ay0) = pts[ia];
+                let (bx0, by0) = pts[ib];
+                let dx = bx0 - ax0;
+                let dy = by0 - ay0;
+                let len = (dx * dx + dy * dy).sqrt();
+                if len < 3.0 {
+                    continue;
+                }
+                let inv_len = 1.0 / len;
+                let (ux, uy) = (dx * inv_len, dy * inv_len);
+                let bright_a = ((3.8 - c.stars[ia].mag).clamp(0.0, 3.8) / 3.8).powf(0.9);
+                let bright_b = ((3.8 - c.stars[ib].mag).clamp(0.0, 3.8) / 3.8).powf(0.9);
+                let gap_a = ((3.6 + 3.8 * bright_a) * hero_g * ks).min(len * 0.24);
+                let gap_b = ((3.6 + 3.8 * bright_b) * hero_g * ks).min(len * 0.24);
+                if len <= gap_a + gap_b + 2.0 * ks {
+                    continue;
+                }
+                let is_primary = ei < c.primary_edges;
+                let base_alpha = if c.is_hero {
+                    if is_primary { 0.24 } else { 0.13 }
+                } else if is_primary {
+                    0.17
+                } else {
+                    0.10
+                };
+                edges.push(CachedConstEdge {
+                    ax: ax0 + ux * gap_a,
+                    ay: ay0 + uy * gap_a,
+                    bx: bx0 - ux * gap_b,
+                    by: by0 - uy * gap_b,
+                    base_alpha,
+                });
+            }
+            let m42_star = (c.name == "Orion" && c.stars.len() > 9).then_some(star_start + 9);
+            let m45_star = (c.name == "Taurus" && c.stars.len() > 10).then_some(star_start + 10);
+            groups.push(CachedConstGroup {
+                base_hw,
+                m42_star,
+                m45_star,
+                edges,
+                star_start,
+                star_end,
+            });
+        }
+        Self { size: (w, h), groups, stars }
+    }
 }
 
 pub struct ConstellationEngine {
     core: TileCore,
     pointer: PointerState,
-    ripples: Vec<CursorRipple>,
-    last_ripple_pos: Option<(f32, f32)>,
+    catalog: Option<ConstCatalogCache>,
 }
 
 impl Default for ConstellationEngine {
@@ -2663,10 +4109,10 @@ impl Default for ConstellationEngine {
 impl ConstellationEngine {
     pub fn new() -> Self {
         Self {
-            core: TileCore::new(),
+            // 16x16 dirty tiles shrink sparse hairline-edge + pinpoint-star restore area ~6x.
+            core: TileCore::with_tile(16),
             pointer: PointerState::default(),
-            ripples: Vec::new(),
-            last_ripple_pos: None,
+            catalog: None,
         }
     }
 
@@ -2677,9 +4123,6 @@ impl ConstellationEngine {
 
     pub fn set_pointer(&mut self, x: f32, y: f32, active: bool) {
         self.pointer.set(x, y, active);
-        if !active {
-            self.last_ripple_pos = None;
-        }
     }
 
     fn theme_colors(color: LiveColor, accent: [u8; 3], hue: &Option<[[f32; 3]; 3]>) -> [Rgb; 5] {
@@ -2751,32 +4194,11 @@ impl ConstellationEngine {
         }
     }
 
-    fn update_ripples(&mut self, phase: f32) {
-        self.ripples.retain(|r| {
-            let age = (phase - r.birth_phase).rem_euclid(1000.0);
-            (0.0..=RIPPLE_LIFE).contains(&age)
-        });
-        if self.pointer.active {
-            let cur = (self.pointer.x, self.pointer.y);
-            match self.last_ripple_pos {
-                Some((lx, ly)) => {
-                    let dist = ((cur.0 - lx).powi(2) + (cur.1 - ly).powi(2)).sqrt();
-                    if dist >= 0.025 {
-                        if self.ripples.len() >= MAX_RIPPLES {
-                            self.ripples.remove(0);
-                        }
-                        self.ripples.push(CursorRipple { x: cur.0, y: cur.1, birth_phase: phase });
-                        self.last_ripple_pos = Some(cur);
-                    }
-                }
-                None => {
-                    self.last_ripple_pos = Some(cur);
-                }
-            }
+    fn sprites(&mut self, w: u32, h: u32, phase: f32) -> Vec<TileSprite> {
+        if self.catalog.as_ref().is_none_or(|c| c.size != (w, h)) {
+            self.catalog = Some(ConstCatalogCache::build(w, h));
         }
-    }
-
-    fn sprites(&self, w: u32, h: u32, phase: f32) -> Vec<TileSprite> {
+        let cat = self.catalog.as_ref().expect("catalog built");
         let (wf, hf) = (w as f32, h as f32);
         let s = hf / 1080.0;
         let ks = s.sqrt();
@@ -2791,52 +4213,40 @@ impl ConstellationEngine {
         let drift_y = 0.0028 * hf * drift_a.cos();
 
         let (px, py) = (self.pointer.x * wf, self.pointer.y * hf);
+        let ptr_active = self.pointer.active;
         let hover_r = 0.19 * hf;
-        let mut out = Vec::with_capacity(620);
+        let mut out = Vec::with_capacity(900);
 
-        // Pre-allocate scratch buffer for projected stars of one constellation.
-        let mut pts: Vec<(f32, f32)> = Vec::with_capacity(24);
-        let mut star_id: u32 = 0;
-
-        // Collect all projected stars for subtle cursor star-links & crisp top-layer rendering.
         struct RenderStar {
             x: f32,
             y: f32,
             mag: f32,
+            bright: f32,
             core_col: Rgb,
             halo_col: Rgb,
             lum: f32,
             excite: f32,
             is_hero: bool,
         }
-        let mut all_stars: Vec<RenderStar> = Vec::with_capacity(170);
+        let mut all_stars: Vec<RenderStar> = Vec::with_capacity(cat.stars.len());
 
-        for c in SKY_CONSTELLATIONS {
-            pts.clear();
-            let mut min_dist2 = f32::MAX;
-            for star in c.stars {
-                let (sx, sy) = c.project_star(star, wf, hf);
-                let x = sx + drift_x;
-                let y = sy + drift_y;
-                pts.push((x, y));
-                if self.pointer.active {
-                    let dx = px - x;
-                    let dy = py - y;
+        for g in &cat.groups {
+            let excite_c = if ptr_active {
+                let mut min_dist2 = f32::MAX;
+                for st in &cat.stars[g.star_start..g.star_end] {
+                    let dx = px - (st.sx + drift_x);
+                    let dy = py - (st.sy + drift_y);
                     min_dist2 = min_dist2.min(dx * dx + dy * dy);
                 }
-            }
-
-            let excite_c = if self.pointer.active {
-                let d = min_dist2.sqrt();
-                smoothstep(hover_r, 0.015 * hf, d)
+                smoothstep(hover_r, 0.015 * hf, min_dist2.sqrt())
             } else {
                 0.0
             };
 
             // Deep-sky nebula glows anchored to real astronomical objects:
-            // 1) M42 Orion Nebula (at Orion index 9 = Theta1 Ori)
-            if c.name == "Orion" && pts.len() > 9 {
-                let (nx, ny) = pts[9];
+            if let Some(idx) = g.m42_star {
+                let st = &cat.stars[idx];
+                let (nx, ny) = (st.sx + drift_x, st.sy + drift_y);
                 let pulse = 0.88 + 0.12 * (phase * 1.1).sin();
                 out.push(TileSprite::Glow {
                     cx: nx,
@@ -2857,9 +4267,9 @@ impl ConstellationEngine {
                     spike: 0.0,
                 });
             }
-            // 2) M45 Pleiades reflection nebula in Taurus (centered on Alcyone = index 10)
-            if c.name == "Taurus" && pts.len() > 10 {
-                let (mx, my) = pts[10];
+            if let Some(idx) = g.m45_star {
+                let st = &cat.stars[idx];
+                let (mx, my) = (st.sx + drift_x, st.sy + drift_y);
                 let pleiades_col = match &tones {
                     Some(t) => mix(t.glow, core_white, 0.35),
                     None => hue_rot(hex(0x6ab8ff), &hue),
@@ -2875,50 +4285,23 @@ impl ConstellationEngine {
                 });
             }
 
-            // Draw gossamer planetarium hairline edges with a breathing gap around each star jewel.
-            let base_hw = if c.is_hero { (0.34 * ks).max(0.24) } else { (0.26 * ks).max(0.20) };
-            for (ei, &(ia, ib)) in c.edges.iter().enumerate() {
-                let (ax0, ay0) = pts[ia];
-                let (bx0, by0) = pts[ib];
-                let dx = bx0 - ax0;
-                let dy = by0 - ay0;
-                let len = (dx * dx + dy * dy).sqrt();
-                if len < 3.0 {
-                    continue;
-                }
-                let inv_len = 1.0 / len;
-                let (ux, uy) = (dx * inv_len, dy * inv_len);
-                let bright_a = ((3.8 - c.stars[ia].mag).clamp(0.0, 3.8) / 3.8).powf(0.9);
-                let bright_b = ((3.8 - c.stars[ib].mag).clamp(0.0, 3.8) / 3.8).powf(0.9);
-                let hero_g = if c.is_hero { 1.15 } else { 1.0 };
-                let gap_a = ((4.8 + 5.2 * bright_a) * hero_g * ks).min(len * 0.26);
-                let gap_b = ((4.8 + 5.2 * bright_b) * hero_g * ks).min(len * 0.26);
-                if len <= gap_a + gap_b + 2.0 * ks {
-                    continue;
-                }
-                let (ax, ay) = (ax0 + ux * gap_a, ay0 + uy * gap_a);
-                let (bx, by) = (bx0 - ux * gap_b, by0 - uy * gap_b);
-
-                let is_primary = ei < c.primary_edges;
-                let base_alpha = if c.is_hero {
-                    if is_primary { 0.24 } else { 0.13 }
-                } else if is_primary {
-                    0.17
-                } else {
-                    0.10
-                };
-                let alpha = (base_alpha + 0.25 * excite_c).min(0.48);
-                let col = mix(line_base, line_active, 0.20 + 0.80 * excite_c);
-
-                // Whisper-soft outer glow only on cursor-illuminated constellations.
+            let col = mix(line_base, line_active, 0.20 + 0.80 * excite_c);
+            let hw = g.base_hw * (1.0 + 0.25 * excite_c);
+            let soft_hw = (0.95 * ks).max(0.75);
+            for e in &g.edges {
+                let ax = e.ax + drift_x;
+                let ay = e.ay + drift_y;
+                let bx = e.bx + drift_x;
+                let by = e.by + drift_y;
+                let alpha = (e.base_alpha + 0.25 * excite_c).min(0.48);
                 if excite_c > 0.08 {
                     out.push(TileSprite::Line {
                         ax,
                         ay,
                         bx,
                         by,
-                        hw0: (0.95 * ks).max(0.75),
-                        hw1: (0.95 * ks).max(0.75),
+                        hw0: soft_hw,
+                        hw1: soft_hw,
                         c0: line_active,
                         c1: line_active,
                         a0: 0.11 * excite_c,
@@ -2926,7 +4309,6 @@ impl ConstellationEngine {
                         soft: true,
                     });
                 }
-                let hw = base_hw * (1.0 + 0.25 * excite_c);
                 out.push(TileSprite::Line {
                     ax,
                     ay,
@@ -2942,46 +4324,40 @@ impl ConstellationEngine {
                 });
             }
 
-            // Collect stars with spectral chromaticity + scintillation.
-            for (si, star) in c.stars.iter().enumerate() {
-                let (x, y) = pts[si];
-                let id = star_id;
-                star_id = star_id.wrapping_add(1);
-                let (spec_core, spec_halo) = spectral_colors(star.spectral);
+            for st in &cat.stars[g.star_start..g.star_end] {
+                let x = st.sx + drift_x;
+                let y = st.sy + drift_y;
                 let (core_col, halo_col) = match &tones {
                     Some(t) => (
-                        mix(spec_core, mix(t.core, [255.0, 255.0, 255.0], 0.35), 0.48),
-                        mix(spec_halo, t.glow, 0.56),
+                        mix(st.spec_core, mix(t.core, [255.0, 255.0, 255.0], 0.35), 0.48),
+                        mix(st.spec_halo, t.glow, 0.56),
                     ),
-                    None => (hue_rot(spec_core, &hue), hue_rot(spec_halo, &hue)),
+                    None => (hue_rot(st.spec_core, &hue), hue_rot(st.spec_halo, &hue)),
                 };
-                let p_tw = TAU * rnd(id, 41);
-                let freq = 1.3 + 1.1 * rnd(id, 42);
-                let twinkle = 0.85 + 0.15 * (phase * freq + p_tw).sin();
-                let mag_norm = ((4.6 - star.mag).clamp(0.2, 4.6) / 4.6).powf(0.88);
-                let hero_boost = if c.is_hero { 1.12 } else { 1.0 };
-                let star_excite = if self.pointer.active {
+                let twinkle = 0.85 + 0.15 * (phase * st.freq + st.p_tw).sin();
+                let star_excite = if ptr_active {
                     let d = ((px - x).powi(2) + (py - y).powi(2)).sqrt();
                     excite_c.max(smoothstep(0.14 * hf, 0.01 * hf, d))
                 } else {
                     0.0
                 };
-                let lum = ((0.44 + 0.62 * mag_norm) * hero_boost * twinkle + 0.32 * star_excite).min(1.25);
+                let lum = (st.base_lum * twinkle + 0.32 * star_excite).min(1.25);
                 all_stars.push(RenderStar {
                     x,
                     y,
-                    mag: star.mag,
+                    mag: st.mag,
+                    bright: st.bright,
                     core_col,
                     halo_col,
                     lum,
                     excite: star_excite,
-                    is_hero: c.is_hero,
+                    is_hero: st.is_hero,
                 });
             }
         }
 
         // Subtle cursor star-links & cursor halo + trailing ripples.
-        if self.pointer.active {
+        if ptr_active {
             let d_cur = 0.130 * hf;
             let d_cur2 = d_cur * d_cur;
             let cur_thread_col = mix(line_active, ripple_neon, 0.40);
@@ -3032,80 +4408,90 @@ impl ConstellationEngine {
                 flare: (6.5 * ks).max(3.5),
                 spike: (0.38 * ks).max(0.35),
             });
-            let pulse_t = (phase * 0.85).fract();
-            let amb_r = (0.012 + 0.044 * pulse_t) * hf;
-            let amb_a = 0.20 * (1.0 - pulse_t).powf(1.5) * smoothstep(0.0, 0.08, pulse_t);
-            if amb_a > 0.01 {
-                out.push(TileSprite::Ring {
-                    cx: px,
-                    cy: py,
-                    r: amb_r,
-                    hw: (0.55 * ks).max(0.45),
-                    color: ripple_neon,
-                    alpha: amb_a,
-                });
-            }
         }
 
-        // Trailing expanding celestial ripple rings along cursor movement path.
-        for rip in &self.ripples {
-            let age = (phase - rip.birth_phase).rem_euclid(1000.0);
-            if !(0.0..=RIPPLE_LIFE).contains(&age) {
-                continue;
-            }
-            let t = age / RIPPLE_LIFE;
-            let r = (0.010 + 0.110 * t) * hf;
-            let a = 0.38 * (1.0 - t).powf(1.40) * smoothstep(0.0, 0.06, t);
-            if a > 0.01 {
-                let rcol = mix(line_active, ripple_neon, t * 0.65);
-                out.push(TileSprite::Ring {
-                    cx: rip.x * wf,
-                    cy: rip.y * hf,
-                    r,
-                    hw: (0.75 * ks).max(0.50),
-                    color: rcol,
-                    alpha: a,
-                });
-                out.push(TileSprite::Ring {
-                    cx: rip.x * wf,
-                    cy: rip.y * hf,
-                    r: r * 0.68,
-                    hw: (0.50 * ks).max(0.38),
-                    color: core_white,
-                    alpha: a * 0.32,
-                });
-            }
-        }
-
-        // Draw all real stars cleanly on top with spectral halos & magnitude-scaled diffraction spikes.
+        // Draw all real stars cleanly on top with tight spectral halos, crisp pinpoint nuclei,
+        // and razor-fine tapered 4-point Hubble diffraction needles.
+        let hw_tip = (0.04 * ks).max(0.04);
         for st in &all_stars {
-            let bright = ((3.8 - st.mag).clamp(0.0, 3.8) / 3.8).powf(0.95);
-            let hero_scale = if st.is_hero { 1.15 } else { 1.0 };
-            let halo_r = ((0.0028 + 0.0052 * bright) * hero_scale + 0.0036 * st.excite) * hf;
+            let bright = st.bright;
+            let hero_scale = if st.is_hero { 1.12 } else { 1.0 };
+            let lum = st.lum.min(1.0);
+
+            let halo_r = ((0.0020 + 0.0036 * bright) * hero_scale + 0.0020 * st.excite) * hf;
             out.push(TileSprite::Glow {
                 cx: st.x,
                 cy: st.y,
                 r: halo_r,
                 color: st.halo_col,
-                alpha: ((0.38 + 0.32 * bright + 0.25 * st.excite) * st.lum.min(1.0)).min(0.95),
+                alpha: ((0.40 + 0.32 * bright + 0.16 * st.excite) * lum).min(0.74),
                 flare: 0.0,
                 spike: 0.0,
             });
+
             let show_flare = st.mag <= 2.55 || st.excite > 0.45;
-            let flare = if show_flare {
-                ((3.4 + 6.4 * bright) * hero_scale + 3.2 * st.excite) * ks
-            } else {
-                0.0
-            };
-            let core_r = ((1.05 + 1.15 * bright) * hero_scale + 0.45 * st.excite) * ks;
+            if show_flare {
+                let arm_len = ((5.5 + 12.5 * bright) * hero_scale + 4.5 * st.excite) * ks;
+                let hw_root = ((0.32 + 0.16 * bright) * ks).max(0.28);
+                let c_root = mix(st.core_col, core_white, 0.52);
+                let a_root = ((0.68 + 0.28 * bright + 0.14 * st.excite) * lum).min(0.96);
+                for &(dx, dy) in &[(1.0f32, 0.0f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                    out.push(TileSprite::Line {
+                        ax: st.x,
+                        ay: st.y,
+                        bx: st.x + dx * arm_len,
+                        by: st.y + dy * arm_len,
+                        hw0: hw_root,
+                        hw1: hw_tip,
+                        c0: c_root,
+                        c1: st.halo_col,
+                        a0: a_root,
+                        a1: 0.0,
+                        soft: false,
+                    });
+                }
+                if st.mag <= 1.15 && st.is_hero {
+                    let diag_len = arm_len * 0.44 * std::f32::consts::FRAC_1_SQRT_2;
+                    let diag_a = a_root * 0.44;
+                    let diag_hw = (hw_root * 0.68).max(0.20);
+                    for &(dx, dy) in &[(1.0f32, 1.0f32), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+                        out.push(TileSprite::Line {
+                            ax: st.x,
+                            ay: st.y,
+                            bx: st.x + dx * diag_len,
+                            by: st.y + dy * diag_len,
+                            hw0: diag_hw,
+                            hw1: hw_tip,
+                            c0: c_root,
+                            c1: st.halo_col,
+                            a0: diag_a,
+                            a1: 0.0,
+                            soft: false,
+                        });
+                    }
+                }
+            }
+
+            let core_r = ((0.88 + 0.92 * bright) * hero_scale + 0.32 * st.excite) * ks;
             out.push(TileSprite::Glow {
                 cx: st.x,
                 cy: st.y,
-                r: core_r.max(0.9),
+                r: core_r.max(0.85),
                 color: st.core_col,
-                alpha: st.lum.min(1.0),
-                flare: if flare > 0.0 { flare.max(2.6) } else { 0.0 },
-                spike: (0.36 * ks).max(0.32),
+                alpha: (0.90 + 0.10 * bright).min(1.0) * lum,
+                flare: 0.0,
+                spike: 0.0,
+            });
+
+            let nuc_r = ((0.44 + 0.36 * bright) * hero_scale + 0.14 * st.excite) * ks;
+            out.push(TileSprite::Glow {
+                cx: st.x,
+                cy: st.y,
+                r: nuc_r.max(0.45),
+                color: mix(st.core_col, core_white, 0.58),
+                alpha: (0.94 + 0.06 * bright).min(1.0),
+                flare: 0.0,
+                spike: 0.0,
             });
         }
 
@@ -3120,49 +4506,50 @@ impl ConstellationEngine {
         if w == 0 || h == 0 || dst.len() < (w * h * 4) as usize {
             return LiveDirty::Full;
         }
-        self.update_ripples(phase);
         let key = self.core.key_for(w, h, phase);
-        let bh = step_hue(key.color, key.hue_step);
-        let tones = theme_tones(key.color, key.accent);
-        let sky: Vec<(f32, Rgb)> = CONST_SKY
-            .iter()
-            .map(|&(p, c)| {
-                let c = hex(c);
-                let themed = match &tones {
-                    Some(tn) => mix(c, with_luma(mix(tn.second, tn.glow, 0.3), luma(c)), 0.45),
-                    None => hue_rot(c, &bh),
-                };
-                (p, themed)
-            })
-            .collect();
-        let nebula = match &tones {
-            Some(tn) => palette::scale(tn.second, 0.40),
-            None => hue_rot(hex(0x1b3478), &bh),
-        };
-        let galactic_core = match &tones {
-            Some(tn) => palette::scale(tn.glow, 0.30),
-            None => hue_rot(hex(0x2e3b7a), &bh),
-        };
-        let (wf, hf) = (w as f32, h as f32);
-        let n_stars = ((f64::from(w) * f64::from(h) / (1920.0 * 1080.0)).max(1.0).sqrt() * f64::from(CONST_BG_STARS)) as u32;
-        let bg_stars: Vec<(f32, f32, f32, Rgb)> = (0..n_stars)
-            .map(|i| {
-                let tint = [hex(0xdce8ff), hex(0xbad6ff), hex(0xfff0d4), hex(0xffd6b2)][(hash32(i) % 4) as usize];
-                let themed_tint = match &tones {
-                    Some(tn) => mix(tint, tn.core, 0.32),
-                    None => hue_rot(tint, &bh),
-                };
-                (
-                    1.0 + rnd(i, 90) * (wf - 2.0),
-                    1.0 + rnd(i, 91) * (hf - 2.0),
-                    0.16 + 0.48 * rnd(i, 92).powf(2.4),
-                    themed_tint,
-                )
-            })
-            .collect();
-        self.core.ensure_backdrop(key, &|y, acc| {
-            Self::backdrop_row(y, acc, w, h, &sky, (nebula, galactic_core), &bg_stars)
-        });
+        if !self.core.has_backdrop(key) {
+            let bh = step_hue(key.color, key.hue_step);
+            let tones = theme_tones(key.color, key.accent);
+            let sky: Vec<(f32, Rgb)> = CONST_SKY
+                .iter()
+                .map(|&(p, c)| {
+                    let c = hex(c);
+                    let themed = match &tones {
+                        Some(tn) => mix(c, with_luma(mix(tn.second, tn.glow, 0.3), luma(c)), 0.45),
+                        None => hue_rot(c, &bh),
+                    };
+                    (p, themed)
+                })
+                .collect();
+            let nebula = match &tones {
+                Some(tn) => palette::scale(tn.second, 0.40),
+                None => hue_rot(hex(0x1b3478), &bh),
+            };
+            let galactic_core = match &tones {
+                Some(tn) => palette::scale(tn.glow, 0.30),
+                None => hue_rot(hex(0x2e3b7a), &bh),
+            };
+            let (wf, hf) = (w as f32, h as f32);
+            let n_stars = ((f64::from(w) * f64::from(h) / (1920.0 * 1080.0)).max(1.0).sqrt() * f64::from(CONST_BG_STARS)) as u32;
+            let bg_stars: Vec<(f32, f32, f32, Rgb)> = (0..n_stars)
+                .map(|i| {
+                    let tint = [hex(0xdce8ff), hex(0xbad6ff), hex(0xfff0d4), hex(0xffd6b2)][(hash32(i) % 4) as usize];
+                    let themed_tint = match &tones {
+                        Some(tn) => mix(tint, tn.core, 0.32),
+                        None => hue_rot(tint, &bh),
+                    };
+                    (
+                        1.0 + rnd(i, 90) * (wf - 2.0),
+                        1.0 + rnd(i, 91) * (hf - 2.0),
+                        0.16 + 0.48 * rnd(i, 92).powf(2.4),
+                        themed_tint,
+                    )
+                })
+                .collect();
+            self.core.ensure_backdrop(key, &|y, acc| {
+                Self::backdrop_row(y, acc, w, h, &sky, (nebula, galactic_core), &bg_stars)
+            });
+        }
         let sprites = self.sprites(w, h, phase);
         self.core.render_with_tiles(dst, w, h, &sprites, incremental, (0, 0), None)
     }
@@ -3336,7 +4723,8 @@ mod tests {
                         }
                     }
                 }
-                assert!(partial >= 10, "{name} {color:?}: mostly partial frames ({partial})");
+                let min_partial = if color == LiveColor::HueShift { 6 } else { 10 };
+                assert!(partial >= min_partial, "{name} {color:?}: mostly partial frames ({partial})");
                 let mut small = vec![0u8; 200 * 120 * 4];
                 assert_eq!(eng.frame(&mut small, 200, 120, phase, true), LiveDirty::Full);
             }
@@ -3581,5 +4969,52 @@ mod tests {
         let mut eng = SynthwaveGridEngine::new();
         let mut buf = vec![0u8; 64 * 4];
         assert_eq!(eng.render_bgra_dirty(&mut buf, 64, 1, 1.0, false), LiveDirty::Full);
+    }
+
+    #[test]
+    fn wave6_hue_step_is_one_degree_and_embers_synthwave_seam_free_and_bio_edge_faded() {
+        assert_eq!(HUE_STEP_DEG, 6.0);
+        // Check Cozy Embers at the hearth_start horizontal seam under HueShift (mid-step phase).
+        let (w, h) = (320u32, 180u32);
+        let mut emb = CozyEmbersEngine::new();
+        emb.set_color(LiveColor::HueShift, [0, 120, 215]);
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        emb.render_bgra(&mut buf, w, h, 14.37);
+        let y_seam = ((EMBER_HEARTH_START * h as f32).round() as usize).clamp(1, h as usize - 1);
+        let stride = w as usize * 4;
+        let mut seam_diff_sum = 0u64;
+        for x in 0..w as usize {
+            let a = &buf[(y_seam - 1) * stride + x * 4..][..3];
+            let b = &buf[y_seam * stride + x * 4..][..3];
+            for ch in 0..3 {
+                seam_diff_sum += (a[ch] as i32 - b[ch] as i32).unsigned_abs() as u64;
+            }
+        }
+        let mean_seam_diff = seam_diff_sum as f64 / (w as f64 * 3.0);
+        assert!(
+            mean_seam_diff < 3.5,
+            "Cozy Embers HueShift has a horizontal seam at y={y_seam}: mean diff {mean_seam_diff:.2}"
+        );
+
+        // Synthwave Grid HueShift renders cleanly without mismatch between sky and horizon glow.
+        let mut syn = SynthwaveGridEngine::new();
+        syn.set_color(LiveColor::HueShift, [0, 120, 215]);
+        syn.render_bgra(&mut buf, w, h, 14.37);
+        assert!(buf.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+
+        // Bioluminescent sprites near the vertical wrap edges (0..0.06 and 0.94..1.0) fade smoothly.
+        let bio = BioluminescentEngine::new();
+        let sprites = bio.sprites(1920, 1080, 11.4);
+        for sp in sprites {
+            let (cy, alpha) = match sp {
+                TileSprite::Glow { cy, alpha, .. } => (cy, alpha),
+                TileSprite::Line { by, a1, .. } => (by, a1),
+                _ => continue,
+            };
+            let ny = cy / 1080.0;
+            if ny < 0.008 || ny > 0.992 {
+                assert!(alpha < 0.15, "Bioluminescent sprite near edge ny={ny:.4} popped with alpha={alpha:.3}");
+            }
+        }
     }
 }

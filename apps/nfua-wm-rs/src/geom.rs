@@ -212,6 +212,21 @@ pub fn clamp_into(r: Rect, area: Rect) -> Rect {
     }
 }
 
+/// `r` moved (never resized) so that [`monitor_for`] gives `m`: as it is when it already does,
+/// else pulled into `area` (`m`'s workarea), else centred on `m`. Keeps a fullscreen, maximized or
+/// snapped window on its output when its floating size changes.
+pub fn pin_to_monitor(monitors: &[Rect], r: Rect, m: usize, area: Rect) -> Rect {
+    let Some(&mon) = monitors.get(m) else { return r };
+    if monitor_for(monitors, r) == m {
+        return r;
+    }
+    let pulled = clamp_into(r, area);
+    if monitor_for(monitors, pulled) == m {
+        return pulled;
+    }
+    Rect { x: mon.x + (mon.w - r.w) / 2, y: mon.y + (mon.h - r.h) / 2, ..r }
+}
+
 /// Most spots [`cascade_slot`] tries before giving up.
 pub const CASCADE_TRIES: usize = 64;
 
@@ -385,6 +400,26 @@ mod tests {
 
     const E: Extents = Extents { left: 2, right: 2, top: 62, bottom: 2 };
     const FULL: Rect = Rect::new(0, 0, 3840, 2160);
+
+    #[test]
+    fn a_held_window_stays_on_the_output_it_is_shown_on() {
+        // Two 1920 px monitors side by side. A floating restore rect 500 wide at x=1650 overlaps
+        // LEFT by 270 and RIGHT by 230: LEFT. Doubled by a scale change it overlaps RIGHT by 730.
+        let mons = [Rect::new(0, 0, 1920, 1080), Rect::new(1920, 0, 1920, 1080)];
+        let before = Rect::new(1650, 100, 500, 400);
+        assert_eq!(monitor_for(&mons, before), 0);
+        let grown = Rect::new(1650, 100, 1000, 800);
+        assert_eq!(monitor_for(&mons, grown), 1, "this is how fullscreen used to jump outputs");
+        let pinned = pin_to_monitor(&mons, grown, 0, mons[0]);
+        assert_eq!(monitor_for(&mons, pinned), 0);
+        assert_eq!((pinned.w, pinned.h), (1000, 800), "moved, never resized");
+        // Already right: untouched. Larger than the monitor: centred on it, still its output.
+        assert_eq!(pin_to_monitor(&mons, before, 0, mons[0]), before);
+        let huge = Rect::new(3000, 0, 2500, 1000);
+        let p = pin_to_monitor(&mons, huge, 0, mons[0]);
+        assert_eq!(monitor_for(&mons, p), 0);
+        assert_eq!(pin_to_monitor(&mons, huge, 7, mons[0]), huge, "no such monitor");
+    }
 
     fn bottom_strut(px: u32, x0: u32, x1: u32) -> Strut {
         Strut::from_cardinals(&[0, 0, 0, px, 0, 0, 0, 0, 0, 0, x0, x1], 3840, 2160).unwrap()

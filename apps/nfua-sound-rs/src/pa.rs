@@ -20,6 +20,7 @@ use std::process::{Command, Stdio};
 
 use nfua_common_rs::config;
 use nfua_common_rs::paths::{self, XdgKind};
+use nfua_common_rs::pulse::{self, model::raw_of, Request, Target, Vol};
 use serde_json::{json, Map, Value};
 
 use crate::routing::{self, Routes};
@@ -1372,6 +1373,31 @@ pub fn log_change(what: &str, do_cmd: &str, undo_cmd: &str) {
     }
 }
 
+/// Stand-in socket of the native sound server link for tests.
+pub const PULSE_STANDIN: &str = "NFUA_SOUND_PULSE";
+
+/// A native connection to the sound server: the `NFUA_SOUND_PULSE` stand-in, else the real
+/// server, but never while a test pinned a `pactl` stand-in or in an automated session.
+pub fn native() -> Option<pulse::Client> {
+    let pactl_pinned = env::var_os("NFUA_SOUND_PACTL").is_some_and(|v| !v.is_empty());
+    let path = pulse::server_path(PULSE_STANDIN, !pactl_pinned && !cfg!(test))?;
+    pulse::Client::connect(&path, "nfua-sound", "io.github.nfuaos.sound").ok()
+}
+
+/// One change over the native link (logged like a `pactl` change, with the same do/undo words);
+/// `None` when there is no native link and `pactl` has to do it.
+fn native_change(req: Request, args: &[String], what: &str, undo_args: Option<&[String]>) -> Option<Result<(), String>> {
+    let mut c = native()?;
+    Some(c.act(req).map_err(|e| e.to_string()).map(|()| {
+        let undo_s = undo_args.map(cmdline).unwrap_or_else(|| "(none)".to_string());
+        log_change(what, &cmdline(args), &undo_s);
+    }))
+}
+
+fn dev_target(dev: &Device) -> Target {
+    Target::Name(dev.name.clone())
+}
+
 fn run_change(args: &[String], what: &str, undo_args: Option<&[String]>, log: bool) -> Result<String, String> {
     let out = pactl(args)?;
     if log {
@@ -1424,12 +1450,15 @@ pub fn set_default(dev: &Device, old: &str) -> Result<(), String> {
     } else {
         Some(vec![format!("set-default-{k}"), old.to_string()])
     };
-    run_change(
-        &args,
-        &format!("default {} device", dev.direction.as_str()),
-        undo.as_deref(),
-        true,
-    )?;
+    let what = format!("default {} device", dev.direction.as_str());
+    let req = match dev.direction {
+        Direction::Playback => Request::SetDefaultSink(dev.name.clone()),
+        Direction::Recording => Request::SetDefaultSource(dev.name.clone()),
+    };
+    if let Some(r) = native_change(req, &args, &what, undo.as_deref()) {
+        return r;
+    }
+    run_change(&args, &what, undo.as_deref(), true)?;
     Ok(())
 }
 
@@ -1449,12 +1478,16 @@ pub fn set_volume(dev: &Device, values: &[i32]) -> Result<Vec<i32>, String> {
     for v in &old {
         undo.push(format!("{v}%"));
     }
-    run_change(
-        &args,
-        &format!("volume of {}", dev.name),
-        Some(&undo),
-        true,
-    )?;
+    let what = format!("volume of {}", dev.name);
+    let raw: Vec<u32> = vals.iter().map(|v| raw_of(*v as u16)).collect();
+    let req = match dev.direction {
+        Direction::Playback => Request::SetSinkVolume(dev_target(dev), raw),
+        Direction::Recording => Request::SetSourceVolume(dev_target(dev), raw),
+    };
+    if let Some(r) = native_change(req, &args, &what, Some(&undo)) {
+        return r.map(|()| vals);
+    }
+    run_change(&args, &what, Some(&undo), true)?;
     Ok(vals)
 }
 
@@ -1470,7 +1503,15 @@ pub fn set_mute(dev: &Device, on: bool) -> Result<(), String> {
         dev.name.clone(),
         if dev.mute { "1" } else { "0" }.to_string(),
     ];
-    run_change(&args, &format!("mute of {}", dev.name), Some(&undo), true)?;
+    let what = format!("mute of {}", dev.name);
+    let req = match dev.direction {
+        Direction::Playback => Request::SetSinkMute(dev_target(dev), on),
+        Direction::Recording => Request::SetSourceMute(dev_target(dev), on),
+    };
+    if let Some(r) = native_change(req, &args, &what, Some(&undo)) {
+        return r;
+    }
+    run_change(&args, &what, Some(&undo), true)?;
     Ok(())
 }
 
@@ -1668,12 +1709,19 @@ pub fn set_sink_input_volume(si: &SinkInput, value: i32) -> Result<i32, String> 
         idx,
         format!("{old}%"),
     ];
-    run_change(
-        &args,
-        &format!("volume of stream #{}", si.index),
-        Some(&undo),
-        true,
-    )?;
+    let what = format!("volume of stream #{}", si.index);
+    if let (Ok(index), Some(mut c)) = (u32::try_from(si.index), native()) {
+        // Keep the stream's balance: scale its channels instead of flattening them.
+        let current = match c.call(Request::SinkInput(index)) {
+            Ok(pulse::Reply::SinkInput(info)) => Vol(info.volume.clone()),
+            _ => Vol::flat(si.channels.len().max(1), old.clamp(0, 150) as u16),
+        };
+        let vol = current.scaled_to(val as u16).0;
+        c.act(Request::SetSinkInputVolume(index, vol)).map_err(|e| e.to_string())?;
+        log_change(&what, &cmdline(&args), &cmdline(&undo));
+        return Ok(val);
+    }
+    run_change(&args, &what, Some(&undo), true)?;
     Ok(val)
 }
 
@@ -1689,12 +1737,13 @@ pub fn set_sink_input_mute(si: &SinkInput, on: bool) -> Result<(), String> {
         idx,
         if si.mute { "1" } else { "0" }.to_string(),
     ];
-    run_change(
-        &args,
-        &format!("mute of stream #{}", si.index),
-        Some(&undo),
-        true,
-    )?;
+    let what = format!("mute of stream #{}", si.index);
+    if let Ok(index) = u32::try_from(si.index) {
+        if let Some(r) = native_change(Request::SetSinkInputMute(index, on), &args, &what, Some(&undo)) {
+            return r;
+        }
+    }
+    run_change(&args, &what, Some(&undo), true)?;
     Ok(())
 }
 
@@ -1704,7 +1753,6 @@ pub fn route_app(key: &str, sink: Option<&str>) -> Result<(), String> {
     let path = routing::routes_path();
     let old = routing::load(&path).remove(key);
     routing::remember(&path, key, sink).map_err(|e| format!("the choice was not saved ({e})"))?;
-    let exe = tool("pactl").ok_or_else(|| "pactl is not installed".to_string())?;
     let target = sink.unwrap_or(routing::DEFAULT_SINK);
     let describe = |s: Option<&str>| match s {
         Some(s) => format!("remember {} for {}", sh_quote(s), sh_quote(key)),
@@ -1715,6 +1763,10 @@ pub fn route_app(key: &str, sink: Option<&str>) -> Result<(), String> {
         &describe(sink),
         &describe(old.as_deref()),
     );
+    if let Some(mut c) = native() {
+        return routing::move_app_with(&mut routing::NativeOps(&mut c), key, target).map(|_| ());
+    }
+    let exe = tool("pactl").ok_or_else(|| "pactl is not installed".to_string())?;
     routing::move_app(&exe, key, target).map(|_| ())
 }
 
@@ -1725,7 +1777,9 @@ pub fn reapply_routes(routes: &Routes, only: Option<i64>) {
     if paths::in_automation() && !stand_in {
         return;
     }
-    if let Some(exe) = tool("pactl") {
+    if let Some(mut c) = native() {
+        routing::reapply_with(&mut routing::NativeOps(&mut c), routes, only);
+    } else if let Some(exe) = tool("pactl") {
         routing::reapply(&exe, routes, only);
     }
 }

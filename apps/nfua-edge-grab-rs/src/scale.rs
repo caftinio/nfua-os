@@ -229,10 +229,8 @@ pub fn shell_scale() -> f64 {
         return scale_default();
     };
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
-        if let Some(s) = val.get("scale").and_then(|v| v.as_f64()) {
-            if (1.0..=4.0).contains(&s) {
-                return s;
-            }
+        if let Some(s) = val.get("scale").and_then(nfua_common_rs::monitor_scale::shell_scale_value) {
+            return s;
         }
     }
     scale_default()

@@ -1330,6 +1330,7 @@ mod tests {
         assert_eq!(bad_dark.border_strong, mix_rgb(bad_dark.card, bad_dark.text, 0.28));
 
         // ModernTokens::current reads cached theme.json across repeated calls and invalidates on write
+        let _env_guard = crate::theme::lock_theme_env_for_test();
         let tmp_dir = std::env::temp_dir().join(format!("nfua-modern-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(&tmp_dir).unwrap();

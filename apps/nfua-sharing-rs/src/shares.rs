@@ -1204,20 +1204,13 @@ pub fn check_folder(path: &Path, scan: bool) -> Verdict {
 }
 
 // ---------------------------------------------------------------------------
-// Strict write gate (CLAUDE* / automation / readonly / sandbox)
+// Strict write gate (agent session / automation / readonly / sandbox)
 // ---------------------------------------------------------------------------
 
-/// True if running inside an automated agent session (`CLAUDE*`, `ANTIGRAVITY_*`, `AGY_*`, `NFUA_AUTOMATION`).
+/// True if running inside an automated agent session (agent-session env prefixes, see
+/// `agent_gate`; `NFUA_AGENT_READONLY`, `NFUA_AUTOMATION`).
 pub fn in_automation_session() -> bool {
-    if paths::in_automation() {
-        return true;
-    }
-    env::vars().any(|(k, v)| {
-        !v.is_empty()
-            && (k.starts_with("CLAUDE")
-                || k.starts_with("ANTIGRAVITY_")
-                || k.starts_with("AGY_"))
-    })
+    paths::in_automation() || nfua_common_rs::agent_gate::current_env_is_agent()
 }
 
 /// True if `$HOME` differs from the current user's real passwd home dir.
@@ -1448,7 +1441,15 @@ pub fn set_guest_flags(guest_ok: bool, conf: &Conf) -> Result<Vec<String>, Strin
         if let Some(prob) = comment_problem(&s.comment) {
             return Err(prob);
         }
-        run_net(&["add", &s.name, &s.path, &s.comment, &acl_s, &guest_arg])?;
+        let share_path = Path::new(&s.path);
+        let verdict = check_folder(share_path, false);
+        if verdict.level == VerdictLevel::Refuse {
+            return Err(verdict.reasons.join(" "));
+        }
+        let canon = fs::canonicalize(share_path)
+            .map_err(|e| format!("Share folder {} is no longer accessible: {e}", s.path))?;
+        let canon_str = share_path_arg(&canon)?;
+        run_net(&["add", &s.name, &canon_str, &s.comment, &acl_s, &guest_arg])?;
         done.push(s.name);
     }
     if !done.is_empty() {

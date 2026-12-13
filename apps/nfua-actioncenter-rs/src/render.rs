@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use nfua_common_rs::glass::PopupGlassCache;
 use nfua_common_rs::icon_loader::{IconLoader, IconPixmap};
 use nfua_common_rs::i18n;
 use nfua_common_rs::modern_ui::{self, mix_rgb, ModernTokens};
@@ -117,6 +118,17 @@ impl Rect {
     }
     pub fn expanded(&self, dx: i32, dy: i32) -> Self {
         Self::new(self.x - dx, self.y - dy, self.w + 2 * dx, self.h + 2 * dy)
+    }
+    pub fn intersect(self, other: Self) -> Option<Self> {
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = self.right().min(other.right());
+        let y1 = self.bottom().min(other.bottom());
+        if x1 > x0 && y1 > y0 {
+            Some(Self::new(x0, y0, x1 - x0, y1 - y0))
+        } else {
+            None
+        }
     }
     pub fn to_phys(self, scale: f32) -> Self {
         let s = |v: i32| ((v as f32) * scale).round() as i32;
@@ -520,6 +532,7 @@ pub struct PanelRenderState<'a> {
     pub sb_drag: bool,
     pub swipe: Option<(u64, i32)>,
     pub drag_tile_id: Option<&'a str>,
+    pub screen_off_armed: bool,
     pub scroll: i32,
     pub now: f64,
 }
@@ -1085,22 +1098,29 @@ pub fn compute_panel_layout(
     }
 
     // Populate hit zones (back-to-front order so hit_test `.rev()` matches topmost element!)
-    // 1. Scrollable list items (clipped to view_rect)
+    // 1. Scrollable list items (strictly clipped to view_rect so obscured scrolled cards
+    //    behind the header or Quick Actions dock can never receive clicks or hover)
+    let vr = lay.view_rect;
     for r in &lay.rows {
         let sy = lay.list_top + r.y;
-        if sy + r.h <= lay.view_rect.y || sy >= lay.view_rect.bottom() {
+        if sy + r.h <= vr.y || sy >= vr.bottom() {
             continue;
         }
+        let mut push_clipped = |hit: PanelHit, rect: Rect| {
+            if let Some(clipped) = rect.intersect(vr) {
+                lay.hits.push((hit, clipped));
+            }
+        };
         match &r.kind {
             RowKind::Group { key, .. } => {
-                lay.hits.push((PanelHit::Group(key.clone()), Rect::new(side, sy, cw, r.h)));
-                lay.hits.push((
+                push_clipped(PanelHit::Group(key.clone()), Rect::new(side, sy, cw, r.h));
+                push_clipped(
                     PanelHit::GroupClose(key.clone()),
                     Rect::new(side + cw - 32, sy + 3, 28, 28),
-                ));
+                );
             }
             RowKind::More { key, .. } => {
-                lay.hits.push((PanelHit::More(key.clone()), Rect::new(side, sy, cw, r.h)));
+                push_clipped(PanelHit::More(key.clone()), Rect::new(side, sy, cw, r.h));
             }
             RowKind::Card {
                 entry,
@@ -1112,17 +1132,17 @@ pub fn compute_panel_layout(
             } => {
                 let card = Rect::new(side, sy, cw, r.h);
                 let uid = entry.uid;
-                lay.hits.push((PanelHit::Card(uid), card));
+                push_clipped(PanelHit::Card(uid), card);
                 if *more {
-                    lay.hits.push((
+                    push_clipped(
                         PanelHit::CardChev(uid),
                         Rect::new(card.right() - 62, card.y + 4, 28, 28),
-                    ));
+                    );
                 }
-                lay.hits.push((
+                push_clipped(
                     PanelHit::CardClose(uid),
                     Rect::new(card.right() - 32, card.y + 4, 28, 28),
-                ));
+                );
                 if st.expanded.contains(&uid) && !links.is_empty() {
                     let has_img = !entry.image.is_empty() || !entry.image_icon.is_empty();
                     let show_icon_box = has_img || modern;
@@ -1142,15 +1162,15 @@ pub fn compute_panel_layout(
                         ly = ly.max((card.y + PAD + IMG + 4) as f32);
                     }
                     for i in 0..links.len() {
-                        lay.hits.push((
+                        push_clipped(
                             PanelHit::CardLink(uid, i),
                             Rect::new(tx, ly as i32 + (i as i32) * LINK_H, card.right() - PAD - tx, LINK_H),
-                        ));
+                        );
                     }
                 }
                 if !buttons.is_empty() {
                     for (i, br) in card_button_rects(card, buttons.len(), modern).into_iter().enumerate() {
-                        lay.hits.push((PanelHit::CardBtn(uid, buttons[i].0.clone()), br));
+                        push_clipped(PanelHit::CardBtn(uid, buttons[i].0.clone()), br);
                     }
                 }
             }
@@ -1432,6 +1452,7 @@ fn paint_slider_modern(
     draw_circle(surf, fill_x_l * scale, cy_l * scale, inner_r, Some(fill_col), None);
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn render_panel(
     surf: &mut ShmSurface,
@@ -1444,6 +1465,22 @@ pub fn render_panel(
     tok: &ModernTokens,
     scale: f32,
 ) {
+    render_panel_with_glass(surf, store, st, lay, eng, icon_loader, look, tok, scale, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_panel_with_glass(
+    surf: &mut ShmSurface,
+    store: &Store,
+    st: &PanelRenderState<'_>,
+    lay: &PanelLayout,
+    eng: &mut Option<TextEngine>,
+    icon_loader: &mut IconLoader,
+    look: &PanelLook,
+    tok: &ModernTokens,
+    scale: f32,
+    glass_bg: Option<&PopupGlassCache>,
+) {
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let sf = |v: f32| v * scale;
     let pw = surf.width() as i32;
@@ -1452,7 +1489,10 @@ pub fn render_panel(
     let modern = st.ui_style.is_modern();
     let side = if modern { SIDE_MODERN } else { SIDE };
 
-    surf.clear(if modern { tok.canvas } else { look.bg });
+    let use_glass = glass_bg.is_some_and(|g| g.blit_into(surf));
+    if !use_glass {
+        surf.clear(if modern { tok.canvas } else { look.bg });
+    }
 
     // 1. Scrollable Notifications List (painted first; top header & bottom dock overpaint cleanly!)
     let vr = lay.view_rect;
@@ -1543,28 +1583,33 @@ pub fn render_panel(
                         st.hover,
                         Some(PanelHit::Group(k)) | Some(PanelHit::GroupClose(k)) if k == key
                     );
-                    if hov {
-                        let cr = Rect::new(side + cw - 32, y + 3, 28, 28);
-                        if matches!(st.hover, Some(PanelHit::GroupClose(k)) if k == key) {
-                            let pcr = cr.to_phys(scale);
-                            if modern {
-                                let r_cl = ModernTokens::radius_px(tok.r_pill, pcr.w, pcr.h, scale);
-                                modern_ui::fill_rounded_rect(surf, pcr.x, pcr.y, pcr.w, pcr.h, r_cl, tok.hover);
-                                modern_ui::stroke_rounded_rect(surf, pcr.x, pcr.y, pcr.w, pcr.h, r_cl, edge_w, tok.border);
-                            } else {
-                                surf.fill_rect(pcr.x, pcr.y, pcr.w, pcr.h, look.btn_hover);
-                            }
+                    let cr = Rect::new(side + cw - 32, y + 3, 28, 28);
+                    if hov && matches!(st.hover, Some(PanelHit::GroupClose(k)) if k == key) {
+                        let pcr = cr.to_phys(scale);
+                        if modern {
+                            let r_cl = ModernTokens::radius_px(tok.r_pill, pcr.w, pcr.h, scale);
+                            modern_ui::fill_rounded_rect(surf, pcr.x, pcr.y, pcr.w, pcr.h, r_cl, tok.hover);
+                            modern_ui::stroke_rounded_rect(surf, pcr.x, pcr.y, pcr.w, pcr.h, r_cl, edge_w, tok.border);
+                        } else {
+                            surf.fill_rect(pcr.x, pcr.y, pcr.w, pcr.h, look.btn_hover);
                         }
-                        draw_icon(
-                            surf,
-                            "close",
-                            sf(cr.cx()),
-                            sf(cr.cy()),
-                            10.0,
-                            if modern { tok.text } else { look.text },
-                            scale,
-                        );
                     }
+                    let close_col = if hov {
+                        if modern { tok.text } else { look.text }
+                    } else if modern {
+                        mix_rgb(tok.canvas, tok.muted, 0.55)
+                    } else {
+                        mix_rgb(look.bg, look.dim, 0.55)
+                    };
+                    draw_icon(
+                        surf,
+                        "close",
+                        sf(cr.cx()),
+                        sf(cr.cy()),
+                        10.0,
+                        close_col,
+                        scale,
+                    );
                 }
                 RowKind::More { key, title, expanded } => {
                     let mr = Rect::new(side, y, cw, row.h);
@@ -1601,9 +1646,9 @@ pub fn render_panel(
                         );
                     }
                     let icon_name = if *expanded {
-                        "chevron_down"
-                    } else {
                         "chevron_up"
+                    } else {
+                        "chevron_down"
                     };
                     draw_icon(
                         surf,
@@ -1984,8 +2029,10 @@ pub fn render_panel(
         }
     }
 
-    // 2. Top opaque region (clips scrolled cards above view_rect cleanly!)
-    if modern {
+    // 2. Top opaque/glass region (clips scrolled cards above view_rect cleanly!)
+    if let Some(g) = glass_bg.filter(|_| use_glass) {
+        g.blit_rect_into(surf, 0, 0, pw, s(vr.y));
+    } else if modern {
         surf.fill_rect(0, 0, pw, s(vr.y), tok.canvas);
     } else {
         surf.fill_rect(edge_w, 0, pw - edge_w, s(vr.y), look.bg);
@@ -2737,9 +2784,20 @@ pub fn render_panel(
         }
     }
 
-    // 3. Bottom Quick Actions Dock (opaque overpaint + subtle divider line)
+    // 3. Bottom Quick Actions Dock (opaque/glass overpaint + subtle divider line)
     let bs_p = s(lay.bottom_start);
-    if modern {
+    if let Some(g) = glass_bg.filter(|_| use_glass) {
+        g.blit_rect_into(surf, 0, bs_p, pw, ph - bs_p);
+        let div_col = if tok.is_light { (24, 30, 42, 42) } else { (255, 255, 255, 40) };
+        nfua_common_rs::glass::blend_rect_rgba(
+            surf,
+            if modern { s(TILE_SIDE) } else { edge_w },
+            bs_p,
+            if modern { pw - s(2 * TILE_SIDE) } else { pw - edge_w },
+            edge_w,
+            div_col,
+        );
+    } else if modern {
         surf.fill_rect(0, bs_p, pw, ph - bs_p, tok.canvas);
         surf.fill_rect(s(TILE_SIDE), bs_p, pw - s(2 * TILE_SIDE), edge_w, tok.border);
     } else {
@@ -3278,9 +3336,37 @@ pub fn render_panel(
         let hov = matches!(st.hover, Some(PanelHit::Tile(id)) if id == tid);
         let down = matches!(st.pressed, Some(PanelHit::Tile(id)) if id == tid) && hov;
         let accent = on && st.accent_tiles;
-        let fg = if modern {
+        let is_caution = tid == "screen_off";
+        let is_armed = is_caution && st.screen_off_armed && !st.edit_tiles;
+        let (fg, icon_fg) = if modern {
             let r_tile = ModernTokens::radius_px(tok.r_card, pr.w, pr.h, scale);
-            let (bg, border) = if accent {
+            let (bg, border, text_col, ic_col) = if is_armed {
+                let b = if down {
+                    mix_rgb(tok.danger, (0, 0, 0), 0.16)
+                } else if hov {
+                    mix_rgb(tok.danger, (255, 255, 255), 0.10)
+                } else {
+                    tok.danger
+                };
+                let ink = theme::contrast_ink(b);
+                (b, mix_rgb(b, (255, 255, 255), 0.18), ink, ink)
+            } else if is_caution {
+                let base_bg = mix_rgb(tok.card, tok.warning, if tok.is_light { 0.10 } else { 0.13 });
+                let b = if down {
+                    mix_rgb(tok.card2, tok.warning, 0.20)
+                } else if hov {
+                    mix_rgb(tok.hover, tok.warning, 0.22)
+                } else {
+                    base_bg
+                };
+                let brd = mix_rgb(
+                    if hov { tok.border_strong } else { tok.border },
+                    tok.warning,
+                    if hov { 0.72 } else { 0.50 },
+                );
+                let ic = theme::ensure_visible_on_bg(tok.warning, b, 3.2);
+                (b, brd, if !tl.available { tok.muted } else { tok.text }, ic)
+            } else if accent {
                 let b = if down {
                     mix_rgb(tok.accent, (0, 0, 0), 0.16)
                 } else if hov {
@@ -3288,7 +3374,8 @@ pub fn render_panel(
                 } else {
                     tok.accent
                 };
-                (b, mix_rgb(b, (255, 255, 255), 0.14))
+                let ink = if !tl.available { tok.muted } else { tok.accent_ink };
+                (b, mix_rgb(b, (255, 255, 255), 0.14), ink, ink)
             } else if on {
                 let b = if down {
                     tok.card2
@@ -3297,7 +3384,8 @@ pub fn render_panel(
                 } else {
                     tok.accent_soft
                 };
-                (b, tok.accent)
+                let ink = if !tl.available { tok.muted } else { tok.text };
+                (b, tok.accent, ink, ink)
             } else {
                 let b = if down {
                     tok.card2
@@ -3306,53 +3394,78 @@ pub fn render_panel(
                 } else {
                     tok.card
                 };
-                (b, if hov { tok.border_strong } else { tok.border })
+                let ink = if !tl.available { tok.muted } else { tok.text };
+                (b, if hov { tok.border_strong } else { tok.border }, ink, ink)
             };
             modern_ui::fill_rounded_rect(surf, pr.x, pr.y, pr.w, pr.h, r_tile, bg);
             modern_ui::stroke_rounded_rect(surf, pr.x, pr.y, pr.w, pr.h, r_tile, edge_w, border);
-            if !tl.available {
-                tok.muted
-            } else if accent {
-                tok.accent_ink
-            } else {
-                tok.text
-            }
+            (text_col, ic_col)
         } else {
-            let bg = if accent {
-                if down {
+            let (bg, text_col, ic_col, caution_brd) = if is_armed {
+                let danger = (0xc4, 0x2b, 0x1c);
+                let b = if down {
+                    mix_rgb(danger, (0, 0, 0), 0.16)
+                } else if hov {
+                    mix_rgb(danger, (255, 255, 255), 0.10)
+                } else {
+                    danger
+                };
+                (b, (255, 255, 255), (255, 255, 255), Some(mix_rgb(b, (255, 255, 255), 0.25)))
+            } else if is_caution {
+                let b = if down {
+                    mix_rgb(look.tile_down, look.warn, 0.22)
+                } else if hov {
+                    mix_rgb(look.tile_hover, look.warn, 0.22)
+                } else {
+                    mix_rgb(look.tile, look.warn, 0.12)
+                };
+                let ic = theme::ensure_visible_on_bg(look.warn, b, 3.2);
+                let ink = if !tl.available { look.disabled } else { look.text };
+                (b, ink, ic, Some(mix_rgb(look.edge, look.warn, 0.55)))
+            } else if accent {
+                let b = if down {
                     look.accent_down
                 } else if hov {
                     look.accent_hover
                 } else {
                     look.accent
-                }
+                };
+                let ink = if !tl.available { look.disabled } else { look.on_accent };
+                (b, ink, ink, None)
             } else if on {
-                if down {
+                let b = if down {
                     look.tile_down
                 } else if hov {
                     look.tile_hover
                 } else {
                     look.btn_hover
-                }
-            } else if down {
-                look.tile_down
-            } else if hov {
-                look.tile_hover
+                };
+                let ink = if !tl.available { look.disabled } else { look.text };
+                (b, ink, ink, None)
             } else {
-                look.tile
+                let b = if down {
+                    look.tile_down
+                } else if hov {
+                    look.tile_hover
+                } else {
+                    look.tile
+                };
+                let ink = if !tl.available { look.disabled } else { look.text };
+                (b, ink, ink, None)
             };
             surf.fill_rect(pr.x, pr.y, pr.w, pr.h, bg);
-            if !tl.available {
-                look.disabled
-            } else if accent {
-                look.on_accent
-            } else {
-                look.text
+            if let Some(cb) = caution_brd {
+                surf.stroke_rect(pr.x, pr.y, pr.w, pr.h, edge_w, cb);
             }
+            (text_col, ic_col)
         };
 
         let avail_w = (r.w - 12).max(20) as f32;
-        let tile_label = i18n::tr_dyn(&tl.label);
+        let tile_label = if is_armed {
+            std::borrow::Cow::Borrowed(i18n::tr("Click again to turn screen off"))
+        } else {
+            i18n::tr_dyn(&tl.label)
+        };
         if text_w_logical(eng, &tile_label, F_TILE, scale, FontRole::UiRegular) <= avail_w {
             draw_icon(
                 surf,
@@ -3360,7 +3473,7 @@ pub fn render_panel(
                 sf((r.x + 20) as f32),
                 sf((r.y + 19) as f32),
                 18.0,
-                fg,
+                icon_fg,
                 scale,
             );
             draw_text_in_rect(
@@ -3382,7 +3495,7 @@ pub fn render_panel(
                 sf((r.x + 20) as f32),
                 sf((r.y + 13) as f32),
                 18.0,
-                fg,
+                icon_fg,
                 scale,
             );
             let lh = line_h_logical(eng, F_TILE, scale, FontRole::UiRegular);
@@ -3483,13 +3596,15 @@ pub fn render_panel(
         }
     }
 
-    // Outer frame border
-    if modern {
-        let r_win = ModernTokens::radius_px(tok.r_window, pw, ph, scale);
-        modern_ui::stroke_rounded_rect(surf, 0, 0, pw, ph, r_win, edge_w, tok.border_strong);
-    } else {
-        // Left 1px edge line over full height
-        surf.fill_rect(0, 0, edge_w, ph, look.edge);
+    // Outer frame border (Fresnel G2 rim is already drawn once by PopupGlassCache when glass is active)
+    if !use_glass {
+        if modern {
+            let r_win = ModernTokens::radius_px(tok.r_window, pw, ph, scale);
+            modern_ui::stroke_rounded_rect(surf, 0, 0, pw, ph, r_win, edge_w, tok.border_strong);
+        } else {
+            // Left 1px edge line over full height
+            surf.fill_rect(0, 0, edge_w, ph, look.edge);
+        }
     }
 }
 

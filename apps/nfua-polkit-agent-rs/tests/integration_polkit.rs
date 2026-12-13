@@ -261,6 +261,8 @@ fn test_live_x11_xtest_preview_interactive_controls() {
             .env("XDG_RUNTIME_DIR", &rt)
             .env("QT_SCREEN_SCALE_FACTORS", "2")
             .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
+            .env("NFUA_LOCALE", "en")
+            .env("LANG", "C.UTF-8")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -378,6 +380,10 @@ fn test_live_x11_xtest_preview_interactive_controls() {
     assert_eq!(st_caps_off["caps_on"], false, "Second Caps Lock tap must clear Caps Lock warning");
 
     // 7. Click Approve in preview mode -> clears & zeroizes password, shows preview banner
+    // Wait for SUBMIT_ARM_DELAY (400ms) since window map so the arming guard permits submission.
+    if let Some(rem) = Duration::from_millis(450).checked_sub(t0.elapsed()) {
+        thread::sleep(rem);
+    }
     let (wx, wy) = find_client_window(&conn, root).map(|g| (g.1, g.2)).unwrap();
     let acx = wx + st_caps_off["rects"]["approve_btn"]["cx"].as_i64().unwrap() as i16;
     let acy = wy + st_caps_off["rects"]["approve_btn"]["cy"].as_i64().unwrap() as i16;
@@ -576,6 +582,8 @@ sys.exit(1)
             .env("DBUS_SESSION_BUS_ADDRESS", &bus_addr)
             .env("QT_SCREEN_SCALE_FACTORS", "2")
             .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
+            .env("NFUA_LOCALE", "en")
+            .env("LANG", "C.UTF-8")
             .env("NFUA_POLKIT_AGENT_SERVER", &sock)
             .env("NFUA_POLKIT_TEST", "1")
             .env("NFUA_POLKIT_USE_SESSION_BUS", "1")
@@ -887,6 +895,8 @@ fn test_helper_unix_socket_protocol_end_to_end() {
             .env("DBUS_SESSION_BUS_ADDRESS", &bus_addr)
             .env("QT_SCREEN_SCALE_FACTORS", "2")
             .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
+            .env("NFUA_LOCALE", "en")
+            .env("LANG", "C.UTF-8")
             .env("NFUA_POLKIT_AGENT_SERVER", &sock)
             .env("NFUA_POLKIT_TEST", "1")
             .env("NFUA_POLKIT_USE_SESSION_BUS", "1")

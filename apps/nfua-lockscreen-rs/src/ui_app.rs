@@ -5,8 +5,10 @@
 //!   `CursorManager`, `WheelCoalescer`, F1 `dialogs::show_about_dialog` with strict 90° logo).
 //! - `--demo <STATE>`: 19 reproducible demo states + lossless PNG `--shot` (refuses `:0`).
 
+use crate::dm_switch;
 use crate::layout_switch::{self, KeyKind, PendingSwitch, ReleaseSwitch};
 use crate::settings::{self, LockConfig};
+use crate::strings;
 use crate::view::{FixedClock, LockState, LockView, UiStateJson, WRONG_TEXT};
 use crate::x11_util::{self, MinuteTimerFd, SignalPipe, XkbMonitor};
 use nfua_common_rs::dialogs::{self, AboutInfo};
@@ -51,6 +53,8 @@ const STALE_KILL_SECS: f64 = 2.0;
 struct WorkerUpdates {
     power_failed: Option<String>,
     note: Option<(String, Instant)>,
+    /// Answer of the background "Other user" probe.
+    dm_switch: Option<bool>,
 }
 
 struct WakePipe {
@@ -95,18 +99,39 @@ fn wake_fd(fd: RawFd) {
 // Power & Switch User background watchers (1:1 with `lockui.py:Actions`)
 // ---------------------------------------------------------------------------
 
+const SYSTEMCTL_BIN: &str = "/usr/bin/systemctl";
+const DM_TOOL_BIN: &str = "/usr/bin/dm-tool";
+
+fn resolve_system_tool(abs_path: &'static str, bare_name: &'static str, test_env_key: &'static str) -> String {
+    if !settings::is_packaged_path(None) {
+        if let Ok(over) = env::var(test_env_key) {
+            if !over.is_empty() {
+                return over;
+            }
+        }
+        if settings::in_hidden_test()
+            || env::var_os("NFUA_LOCK_TEST_POWER_WAIT").is_some()
+            || env::var_os("NFUA_LOCK_TEST_ACTIVE_VT").is_some()
+        {
+            return bare_name.to_string();
+        }
+    }
+    abs_path.to_string()
+}
+
 fn spawn_power_action(
     what: &str,
     view: &mut LockView,
     updates: Arc<Mutex<WorkerUpdates>>,
     wake: RawFd,
 ) {
-    let (cmd_name, arg, verb, action_tr): (&str, &str, &str, &str) = match what {
-        "Sleep" => ("systemctl", "suspend", "sleep", i18n::tr("Sleep")),
-        "Shut down" => ("systemctl", "poweroff", "shut down", i18n::tr("Shut down")),
-        "Restart" => ("systemctl", "reboot", "restart", i18n::tr("Restart")),
+    let (arg, action_tr): (&str, &str) = match what {
+        "Sleep" => ("suspend", i18n::tr("Sleep")),
+        "Shut down" => ("poweroff", i18n::tr("Shut down")),
+        "Restart" => ("reboot", i18n::tr("Restart")),
         _ => return,
     };
+    let cmd_s = resolve_system_tool(SYSTEMCTL_BIN, "systemctl", "NFUA_LOCK_TEST_SYSTEMCTL");
     if what != "Sleep" {
         view.state = LockState::Bye;
         view.bye_text = if what == "Shut down" {
@@ -115,7 +140,7 @@ fn spawn_power_action(
             i18n::tr("Restarting").to_string()
         };
     }
-    eprintln!("lockui: power: {cmd_name} {arg}");
+    eprintln!("lockui: power: {cmd_s} {arg}");
     settings::mark_was_locked();
 
     let wait_s = env::var("NFUA_LOCK_TEST_POWER_WAIT")
@@ -124,11 +149,12 @@ fn spawn_power_action(
         .filter(|&v| v > 0.0)
         .unwrap_or(90.0);
     let is_sleep = what == "Sleep";
-    let verb_s = verb.to_string();
+    let head = strings::tr(strings::power_failed_head(what));
     let action_s = action_tr.to_string();
-    let is_en = i18n::current_locale() == "en";
+    let own_words = strings::has_power_texts(i18n::current_locale());
+    let no_answer = strings::tr("The system did not answer.");
+    let still_running = strings::tr("The PC is still running.");
     let arg_s = arg.to_string();
-    let cmd_s = cmd_name.to_string();
 
     thread::spawn(move || {
         let child = Command::new(&cmd_s)
@@ -142,8 +168,8 @@ fn spawn_power_action(
             Err(e) => {
                 eprintln!("lockui: power: cannot run {cmd_s}: {e}");
                 if let Ok(mut u) = updates.lock() {
-                    u.power_failed = Some(if is_en {
-                        format!("Couldn't {verb_s}. {e}")
+                    u.power_failed = Some(if own_words {
+                        format!("{head} {e}")
                     } else {
                         format!("{action_s}: {}: {e}", i18n::tr("Failed"))
                     });
@@ -170,8 +196,8 @@ fn spawn_power_action(
         let Some(st) = status else {
             eprintln!("lockui: power: {cmd_s} {arg_s} gave no answer in 30 s");
             if let Ok(mut u) = updates.lock() {
-                u.power_failed = Some(if is_en {
-                    format!("Couldn't {verb_s}. The system did not answer.")
+                u.power_failed = Some(if own_words {
+                    format!("{head} {no_answer}")
                 } else {
                     format!("{action_s}: {}", i18n::tr("Failed"))
                 });
@@ -202,8 +228,8 @@ fn spawn_power_action(
             };
             eprintln!("lockui: power: {cmd_s} {arg_s} failed ({st:?}): {first}");
             if let Ok(mut u) = updates.lock() {
-                u.power_failed = Some(if is_en {
-                    format!("Couldn't {verb_s}.{suffix}")
+                u.power_failed = Some(if own_words {
+                    format!("{head}{suffix}")
                 } else {
                     format!("{action_s}: {}{suffix}", i18n::tr("Failed"))
                 });
@@ -218,8 +244,8 @@ fn spawn_power_action(
         thread::sleep(Duration::from_secs_f64(wait_s));
         eprintln!("lockui: power: still running {wait_s:.0} s after {cmd_s} {arg_s}");
         if let Ok(mut u) = updates.lock() {
-            u.power_failed = Some(if is_en {
-                format!("Couldn't {verb_s}. The PC is still running.")
+            u.power_failed = Some(if own_words {
+                format!("{head} {still_running}")
             } else {
                 format!("{action_s}: {}", i18n::tr("Failed"))
             });
@@ -228,42 +254,39 @@ fn spawn_power_action(
     });
 }
 
+/// The `dm-tool` the lock UI and `--switch-user` would run (test override outside packaged
+/// installs).
+pub(crate) fn dm_tool_path() -> String {
+    resolve_system_tool(DM_TOOL_BIN, "dm-tool", "NFUA_LOCK_TEST_DM_TOOL")
+}
+
+/// Show a short note on the lock screen (the session stays locked whatever happens).
+fn post_note(updates: &Arc<Mutex<WorkerUpdates>>, wake: RawFd, text: &str) {
+    if let Ok(mut u) = updates.lock() {
+        u.note = Some((text.to_string(), Instant::now() + Duration::from_secs(8)));
+    }
+    wake_fd(wake);
+}
+
 fn spawn_switch_user(updates: Arc<Mutex<WorkerUpdates>>, wake: RawFd) {
     eprintln!("lockui: Other user clicked");
     let vt = env::var("XDG_VTNR").unwrap_or_default();
+    let dm_tool = dm_tool_path();
     thread::spawn(move || {
-        let child = Command::new("dm-tool")
-            .arg("switch-to-greeter")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn();
-        let mut child = match child {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("lockui: dm-tool switch-to-greeter: cannot run: {e}");
-                return;
-            }
-        };
         eprintln!(
-            "lockui: dm-tool switch-to-greeter started (pid {}, session VT {})",
-            child.id(),
+            "lockui: switch-to-greeter via {dm_tool} (session VT {})",
             if vt.is_empty() { "?" } else { &vt }
         );
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let st = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break Some(st),
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
-                _ => break None,
+        // Bounded: a missing, failing or hung helper ends here with the screen still locked.
+        match dm_switch::run_switch_to_greeter(&dm_tool, dm_switch::SWITCH_TIMEOUT) {
+            dm_switch::SwitchResult::Switched => {}
+            dm_switch::SwitchResult::Failed(why) => {
+                eprintln!("lockui: switch-to-greeter failed: {why}");
+                post_note(&updates, wake, i18n::tr("Couldn't open the sign-in screen"));
+                return;
             }
-        };
-        let Some(st) = st else {
-            eprintln!("lockui: dm-tool switch-to-greeter: no answer after 20 s");
-            return;
-        };
-        eprintln!("lockui: dm-tool switch-to-greeter exited {:?}", st.code());
-        if !st.success() || vt.is_empty() {
+        }
+        if vt.is_empty() {
             return;
         }
         let own_vt = format!("tty{vt}");
@@ -276,13 +299,7 @@ fn spawn_switch_user(updates: Arc<Mutex<WorkerUpdates>>, wake: RawFd) {
             }
         }
         eprintln!("lockui: the login screen did NOT come up: still on {own_vt}");
-        if let Ok(mut u) = updates.lock() {
-            u.note = Some((
-                i18n::tr("Couldn't open the sign-in screen").to_string(),
-                Instant::now() + Duration::from_secs(8),
-            ));
-        }
-        wake_fd(wake);
+        post_note(&updates, wake, i18n::tr("Couldn't open the sign-in screen"));
     });
 }
 
@@ -510,6 +527,10 @@ pub fn run_saver() -> i32 {
         Err(_) => return 1,
     };
 
+    #[cfg(test)]
+    if !settings::test_fence::hidden_display(None) {
+        return 1;
+    }
     let (conn, screen_num) = match RustConnection::connect(None) {
         Ok(c) => c,
         Err(e) => {
@@ -575,6 +596,20 @@ pub fn run_saver() -> i32 {
     let mut desktop_sig = settings::file_signature(&desktop_cfg_path);
     let mut locale_sig = settings::file_signature(&locale_path);
     let mut view = LockView::new(settings::load_config_from(&cfg_path), true);
+    let updates = Arc::new(Mutex::new(WorkerUpdates::default()));
+    // Asked once per lock, off the paint path: the lock maps at once with "Other user" hidden
+    // and the tile appears when a display manager that can switch has answered.
+    view.dm_switch_available = false;
+    {
+        let updates = Arc::clone(&updates);
+        let wake = wake_pipe.write_fd();
+        dm_switch::spawn_probe(dm_tool_path(), move |available| {
+            if let Ok(mut u) = updates.lock() {
+                u.dm_switch = Some(available);
+            }
+            wake_fd(wake);
+        });
+    }
     let xkb = XkbMonitor::open(None);
     let (layout_codes, xkb_options) = settings::query_xkb_names(None);
     let evdev_map = settings::load_evdev_short_map(Path::new(settings::EVDEV_XML));
@@ -652,7 +687,6 @@ pub fn run_saver() -> i32 {
         if preferred { ", primary monitor" } else { "" }
     );
 
-    let updates = Arc::new(Mutex::new(WorkerUpdates::default()));
     let mut auth_client: Option<UnixStream> = None;
     let mut auth_buf: Vec<u8> = Vec::with_capacity(256);
     let mut pam_lines: Vec<String> = Vec::new();
@@ -833,6 +867,18 @@ pub fn run_saver() -> i32 {
                         view.enter_signin();
                     }
                     dirty = true;
+                }
+                if let Some(available) = u.dm_switch.take() {
+                    if !available {
+                        eprintln!(
+                            "lockui: no display manager owns {}: Other user hidden",
+                            dm_switch::DM_BUS_NAME
+                        );
+                    }
+                    if available != view.dm_switch_available {
+                        view.dm_switch_available = available;
+                        dirty = true;
+                    }
                 }
             }
         }
@@ -1369,6 +1415,10 @@ pub fn run_preview() -> i32 {
         Ok(p) => p,
         Err(_) => return 1,
     };
+    #[cfg(test)]
+    if !settings::test_fence::hidden_display(None) {
+        return 1;
+    }
     let (conn, screen_num) = match RustConnection::connect(None) {
         Ok(c) => c,
         Err(e) => {
@@ -2022,6 +2072,10 @@ pub fn run_demo(opts: DemoOpts) -> i32 {
         return 1;
     }
 
+    #[cfg(test)]
+    if !settings::test_fence::hidden_display(None) {
+        return 1;
+    }
     let (conn, screen_num) = match RustConnection::connect(None) {
         Ok(c) => c,
         Err(e) => {

@@ -137,6 +137,21 @@ pub fn min_existing_bytes(used_bytes: u64) -> u64 {
     align_up_mib(buffered.max(MIN_EXISTING_FLOOR_BYTES))
 }
 
+/// Bytes consumed by rounding the end of an unaligned partition up to the next 1 MiB boundary
+/// (using 512-byte sectors from `lsblk START`). Returns `0` when already 1 MiB-aligned or unknown.
+pub fn start_sector_alignment_padding_bytes(start_sector_512: Option<u64>) -> u64 {
+    const MIB_SECS_512: u64 = MIB / 512;
+    let Some(start) = start_sector_512 else {
+        return 0;
+    };
+    let rem = start % MIB_SECS_512;
+    if rem == 0 {
+        0
+    } else {
+        (MIB_SECS_512 - rem) * 512
+    }
+}
+
 /// Compute safe resize bounds for `part`, rejecting ineligible partitions.
 pub fn shrink_bounds(part: &PartInfo) -> Result<ShrinkBounds, String> {
     if part.is_esp {
@@ -144,6 +159,13 @@ pub fn shrink_bounds(part: &PartInfo) -> Result<ShrinkBounds, String> {
     }
     if let Some(m) = &part.mountpoint {
         return Err(format!("Partition {} is currently mounted at {m}; unmount it first", part.path));
+    }
+    if !part.active_holders.is_empty() {
+        return Err(format!(
+            "Partition {} is in use by active device mapping(s) ({}); close them first",
+            part.path,
+            part.active_holders.join(", ")
+        ));
     }
     let fs_type = ShrinkFs::from_fstype(&part.fstype).ok_or_else(|| {
         format!(
@@ -181,7 +203,8 @@ pub fn shrink_bounds(part: &PartInfo) -> Result<ShrinkBounds, String> {
             MIN_NFUA_BYTES as f64 / GIB as f64
         ));
     }
-    let old_aligned_bytes = align_down_mib(part.size_bytes);
+    let align_pad = start_sector_alignment_padding_bytes(part.start_sector);
+    let old_aligned_bytes = align_down_mib(part.size_bytes.saturating_sub(align_pad));
     let min_existing = min_existing_bytes(used_bytes);
     if old_aligned_bytes < min_existing.saturating_add(MIN_NFUA_BYTES) {
         return Err(format!(
@@ -231,8 +254,9 @@ pub fn build_resize_cmd_preview(
             format!("resize2fs {source_part} {new_mib}M"),
         ],
     };
-    cmds.push(format!("sfdisk --no-reread -N {num} {disk}  # shrink partition to {new_mib}MiB"));
-    cmds.push(format!("sfdisk --no-reread --append {disk}  # create {nfua_mib}MiB NFUA OS partition"));
+    cmds.push(format!(
+        "sfdisk --no-reread {disk}  # atomically shrink partition {num} to {new_mib}MiB and add {nfua_mib}MiB NFUA OS partition"
+    ));
     cmds
 }
 
@@ -330,9 +354,10 @@ pub fn is_extended_mbr_parttype(parttype: &str) -> bool {
 
 /// Pre-flight MBR (`dos`) checks before shrinking `part` to create a new NFUA OS partition:
 /// - Refuses shrinking logical partitions (`>= 5`) on MBR.
-/// - Refuses 4-primary MBR disks when all 4 primary slots (`1..=4`) are used and no extended
-///   partition has enough free space (`nfua_alloc_bytes`) inside it.
-pub fn check_mbr_shrink_eligibility(disk: &DiskInfo, part: &PartInfo, nfua_alloc_bytes: u64) -> Result<(), String> {
+/// - Refuses 4-primary MBR disks when all 4 primary slots (`1..=4`) are already used (even when
+///   one is an extended container, since space freed after a shrunk primary sits outside the
+///   extended partition and cannot take a 5th primary slot; matches `compute_shrink_sfdisk_geom`).
+pub fn check_mbr_shrink_eligibility(disk: &DiskInfo, part: &PartInfo, _nfua_alloc_bytes: u64) -> Result<(), String> {
     if !disk.pttype.eq_ignore_ascii_case("dos") {
         return Ok(());
     }
@@ -342,34 +367,16 @@ pub fn check_mbr_shrink_eligibility(disk: &DiskInfo, part: &PartInfo, nfua_alloc
             part.path, disk.path
         ));
     }
-    let primaries: Vec<&PartInfo> = disk
+    let primaries = disk
         .partitions
         .iter()
         .filter(|q| partition_number(&q.path).is_some_and(|n| (1..=4).contains(&n)))
-        .collect();
-    if primaries.len() >= 4 {
-        if let Some(ext) = primaries.iter().copied().find(|q| is_extended_mbr_parttype(&q.parttype)) {
-            let logical_used: u64 = disk
-                .partitions
-                .iter()
-                .filter(|q| partition_number(&q.path).is_some_and(|n| n >= 5))
-                .map(|q| q.size_bytes)
-                .sum();
-            let ext_free = ext.size_bytes.saturating_sub(logical_used);
-            // Note: Linux sysfs reports MBR extended containers as 1024 B (`<= 4096`); without
-            // confirmed free extended space >= `nfua_alloc_bytes` we refuse before any resize.
-            if ext.size_bytes <= 4096 || ext_free < nfua_alloc_bytes {
-                return Err(format!(
-                    "Cannot create a new partition on MBR disk {}: 4 primary partitions exist and extended partition {} has insufficient free space",
-                    disk.path, ext.path
-                ));
-            }
-        } else {
-            return Err(format!(
-                "Cannot create a new partition on MBR disk {}: all 4 primary partitions are already used (no extended partition)",
-                disk.path
-            ));
-        }
+        .count();
+    if primaries >= 4 {
+        return Err(format!(
+            "Cannot create a new partition on MBR disk {}: all 4 primary partition slots are already used",
+            disk.path
+        ));
     }
     Ok(())
 }
@@ -424,8 +431,8 @@ pub struct ShrinkSfdiskGeom {
     pub is_gpt: bool,
 }
 
-/// Compute explicit 1 MiB-aligned `start=<sector>` and size after the shrunk partition, allowing up
-/// to 2 MiB of alignment slack when rounding `new_start_sector` up from unaligned boundaries.
+/// Compute explicit 1 MiB-aligned `start=<sector>` and exact requested size after the shrunk
+/// partition, refusing to silently create a partition smaller than requested or below minimum.
 pub fn compute_shrink_sfdisk_geom(
     table: &SfdiskTable,
     source_part: &str,
@@ -494,13 +501,13 @@ pub fn compute_shrink_sfdisk_geom(
     let avail_mib = avail_secs / mib_secs;
     let req_mib = nfua_alloc_bytes / MIB;
 
-    if avail_mib.saturating_add(2) < req_mib || avail_mib * MIB < MIN_ROOT_PART_BYTES {
+    if avail_mib < req_mib || avail_mib * MIB < MIN_NFUA_BYTES || avail_mib * MIB < MIN_ROOT_PART_BYTES {
         return Err(format!(
-            "Insufficient aligned space after shrinking {}: {} MiB available at sector {new_start_sector}, {} MiB requested",
-            src.node, avail_mib, req_mib
+            "Insufficient aligned space after shrinking {}: {} MiB available at sector {new_start_sector}, {} MiB requested (minimum {} MiB)",
+            src.node, avail_mib, req_mib, MIN_NFUA_BYTES / MIB
         ));
     }
-    let create_mib = req_mib.min(avail_mib);
+    let create_mib = req_mib;
     let create_sectors = create_mib * mib_secs;
 
     Ok(ShrinkSfdiskGeom {
@@ -599,18 +606,32 @@ pub fn verify_sfdisk_noact_output(stdout: &str, expected_old_count: usize) -> Re
     Ok(())
 }
 
-/// Locate the actual newly created partition device path from `sfdisk -J` before/after snapshots.
+/// Locate the newly created partition device path from `sfdisk -J` before/after snapshots.
+/// Requires an exact, unambiguous match on start sector, sector count, and (when provided)
+/// partition number; never blindly falls back to an unrelated unfamiliar partition node.
 pub fn find_new_sfdisk_partition(
     before: &SfdiskTable,
     after: &SfdiskTable,
     new_start_sector: u64,
+    expected_sectors: u64,
+    expected_part_num: Option<u32>,
 ) -> Option<String> {
     let old_nodes: std::collections::HashSet<&str> = before.partitions.iter().map(|p| p.node.as_str()).collect();
-    let new_parts: Vec<&SfdiskPart> = after.partitions.iter().filter(|p| !old_nodes.contains(p.node.as_str())).collect();
-    if let Some(exact) = new_parts.iter().find(|p| p.start == new_start_sector) {
-        return Some(exact.node.clone());
+    let matches: Vec<&SfdiskPart> = after
+        .partitions
+        .iter()
+        .filter(|p| !old_nodes.contains(p.node.as_str()))
+        .filter(|p| p.start == new_start_sector && p.size == expected_sectors)
+        .filter(|p| match expected_part_num {
+            Some(want) => partition_number(&p.node) == Some(want),
+            None => partition_number(&p.node).is_some(),
+        })
+        .collect();
+    if matches.len() == 1 {
+        Some(matches[0].node.clone())
+    } else {
+        None
     }
-    new_parts.first().map(|p| p.node.clone())
 }
 
 #[cfg(test)]
@@ -678,8 +699,7 @@ mod tests {
         assert_eq!(sp.nfua_alloc_bytes % MIB, 0);
         assert!(sp.new_existing_bytes + sp.nfua_alloc_bytes <= ntfs.size_bytes);
         assert!(sp.resize_cmd_preview.iter().any(|c| c.contains("ntfsresize") && c.contains("/dev/nvme0n1p3")));
-        assert!(sp.resize_cmd_preview.iter().any(|c| c.contains("sfdisk --no-reread -N 3 /dev/nvme0n1")));
-        assert!(sp.resize_cmd_preview.iter().any(|c| c.contains("sfdisk --no-reread --append /dev/nvme0n1")));
+        assert!(sp.resize_cmd_preview.iter().any(|c| c.contains("sfdisk --no-reread /dev/nvme0n1")));
 
         let ext4 = mk_part("/dev/sda2", "ext4", 200, Some(40));
         let sp_ext = shrink_plan(&ext4, 80 * GIB).unwrap();
@@ -688,7 +708,7 @@ mod tests {
         assert_eq!(sp_ext.nfua_alloc_bytes, 80 * GIB);
         assert!(sp_ext.resize_cmd_preview.iter().any(|c| c.contains("e2fsck -f")));
         assert!(sp_ext.resize_cmd_preview.iter().any(|c| c.contains("resize2fs /dev/sda2")));
-        assert!(sp_ext.resize_cmd_preview.iter().any(|c| c.contains("sfdisk --no-reread -N 2 /dev/sda")));
+        assert!(sp_ext.resize_cmd_preview.iter().any(|c| c.contains("sfdisk --no-reread /dev/sda")));
     }
 
     #[test]
@@ -761,13 +781,14 @@ mod tests {
         let full4 = mk_dos(vec![p1.clone(), p2.clone(), p3.clone(), p4.clone()]);
         assert!(check_mbr_shrink_eligibility(&full4, &p1, 40 * GIB).unwrap_err().contains("4 primary"));
 
-        // 3 primaries + full extended + logical p5 -> refuse both p1 (no free extended) and p5 (logical)
-        let mut ext_full = mk_part("/dev/sda4", "", 50, None);
-        ext_full.parttype = "0x0f".into();
+        // 3 primaries + extended (even with free space inside extended) + logical p5 ->
+        // refuse both p1 (all 4 primary slots used, aligned with compute_shrink_sfdisk_geom) and p5 (logical)
+        let mut ext_with_free = mk_part("/dev/sda4", "", 150, None);
+        ext_with_free.parttype = "0x0f".into();
         let p5 = mk_part("/dev/sda5", "ntfs", 50, Some(10));
-        let full_ext = mk_dos(vec![p1.clone(), p2.clone(), p3.clone(), ext_full, p5.clone()]);
-        assert!(check_mbr_shrink_eligibility(&full_ext, &p1, 40 * GIB).unwrap_err().contains("insufficient free space"));
-        assert!(check_mbr_shrink_eligibility(&full_ext, &p5, 20 * GIB).unwrap_err().contains("logical partition"));
+        let four_with_ext = mk_dos(vec![p1.clone(), p2.clone(), p3.clone(), ext_with_free, p5.clone()]);
+        assert!(check_mbr_shrink_eligibility(&four_with_ext, &p1, 40 * GIB).unwrap_err().contains("4 primary"));
+        assert!(check_mbr_shrink_eligibility(&four_with_ext, &p5, 20 * GIB).unwrap_err().contains("logical partition"));
 
         // 3 primaries + extended with kernel 1024B marker -> refuse
         let mut ext_k = mk_part("/dev/sda4", "", 0, None);
@@ -801,18 +822,28 @@ mod tests {
             }
         }"#;
         let t = parse_sfdisk_json(j).unwrap();
-        // Shrinking unaligned p2 (start=1050625, 50 GiB = 104857600 sectors) to 30 GiB + 20 GiB NFUA:
-        // shrunk_end = 1050625 + 62914560 = 63965185; next 1 MiB = 63965185.div_ceil(2048)*2048 = 63967232
-        // avail = 105908225 - 63967232 = 41940993 sectors = 20479 MiB (1 MiB alignment slack <= 2 MiB -> accepted!)
-        let g = compute_shrink_sfdisk_geom(&t, "/dev/nvme0n1p2", 30 * GIB, 20 * GIB).unwrap();
+        // Unaligned p2 (start=1050625, 50 GiB): requesting 30 GiB + 20 GiB leaves only 20479 MiB
+        // after rounding up to 1 MiB, so compute_shrink_sfdisk_geom MUST reject instead of silently
+        // shrinking below requested/minimum size.
+        assert!(compute_shrink_sfdisk_geom(&t, "/dev/nvme0n1p2", 30 * GIB, 20 * GIB).is_err());
+
+        // When planned with start_sector accounted for, shrink_plan reserves the 1 MiB alignment
+        // padding (30 GiB - 1 MiB existing + full 20 GiB NFUA OS), and compute_shrink_sfdisk_geom
+        // produces the exact full 20 GiB!
+        let mut p2 = mk_part("/dev/nvme0n1p2", "ntfs", 50, Some(10));
+        p2.start_sector = Some(1_050_625);
+        let sp = shrink_plan(&p2, 20 * GIB).unwrap();
+        assert_eq!(sp.new_existing_bytes, 30 * GIB - MIB);
+        assert_eq!(sp.nfua_alloc_bytes, 20 * GIB);
+        let g = compute_shrink_sfdisk_geom(&t, "/dev/nvme0n1p2", sp.new_existing_bytes, sp.nfua_alloc_bytes).unwrap();
         assert_eq!(g.new_start_sector % 2048, 0);
-        assert!(g.new_start_sector >= 1050625 + 62_914_560);
-        assert_eq!(g.create_mib, 20 * 1024 - 1);
+        assert!(g.new_start_sector >= 1_050_625 + g.new_existing_sectors);
+        assert_eq!(g.create_mib, 20 * 1024);
         assert_eq!(g.create_sectors, g.create_mib * 2048);
 
         let dump = "label: gpt\n\n/dev/nvme0n1p1 : start= 2048, size= 1048576, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name=\"EFI\"\n/dev/nvme0n1p2 : start= 1050625, size= 104857600, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name=\"size=99, Win\"\n";
         let script = build_sfdisk_noact_script(dump, "/dev/nvme0n1p2", &g).unwrap();
-        assert!(script.contains("size=62914560, type=EBD0A0A2"));
+        assert!(script.contains(&format!("size={}, type=EBD0A0A2", g.new_existing_sectors)));
         assert!(script.contains("name=\"size=99, Win\""));
         assert!(script.contains(&format!("start={}, size={}, type={}, name=\"NFUA OS\"", g.new_start_sector, g.create_sectors, LINUX_PARTTYPE.to_ascii_uppercase())));
 
@@ -820,7 +851,25 @@ mod tests {
         assert!(verify_sfdisk_noact_output("All partitions used.\n", 4).is_err());
         assert!(verify_sfdisk_noact_output("/dev/sda1: Created a new partition 1\n/dev/sda2: Created a new partition 2\n/dev/sda3: Created a new partition 3\n", 2).is_ok());
 
-        // Verify find_new_sfdisk_partition finds actual added node
+        // Verify find_new_sfdisk_partition requires exact geometry & number match (no blind fallback)
+        let mut t_wrong_start = t.clone();
+        t_wrong_start.partitions.push(SfdiskPart {
+            node: "/dev/nvme0n1p3".into(),
+            start: g.new_start_sector + 2048,
+            size: g.create_sectors,
+            parttype: LINUX_PARTTYPE.to_string(),
+        });
+        assert_eq!(find_new_sfdisk_partition(&t, &t_wrong_start, g.new_start_sector, g.create_sectors, Some(3)), None);
+
+        let mut t_wrong_size = t.clone();
+        t_wrong_size.partitions.push(SfdiskPart {
+            node: "/dev/nvme0n1p3".into(),
+            start: g.new_start_sector,
+            size: g.create_sectors - 2048,
+            parttype: LINUX_PARTTYPE.to_string(),
+        });
+        assert_eq!(find_new_sfdisk_partition(&t, &t_wrong_size, g.new_start_sector, g.create_sectors, Some(3)), None);
+
         let mut t_after = t.clone();
         t_after.partitions.push(SfdiskPart {
             node: "/dev/nvme0n1p3".into(),
@@ -828,6 +877,10 @@ mod tests {
             size: g.create_sectors,
             parttype: LINUX_PARTTYPE.to_string(),
         });
-        assert_eq!(find_new_sfdisk_partition(&t, &t_after, g.new_start_sector).as_deref(), Some("/dev/nvme0n1p3"));
+        assert_eq!(find_new_sfdisk_partition(&t, &t_after, g.new_start_sector, g.create_sectors, Some(4)), None);
+        assert_eq!(
+            find_new_sfdisk_partition(&t, &t_after, g.new_start_sector, g.create_sectors, Some(3)).as_deref(),
+            Some("/dev/nvme0n1p3")
+        );
     }
 }

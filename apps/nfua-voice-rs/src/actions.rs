@@ -14,6 +14,7 @@ use std::fs;
 use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use x11rb::connection::Connection;
+use x11rb::protocol::res::{self, ClientIdMask, ClientIdSpec};
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ClientMessageData, ClientMessageEvent, ConnectionExt, EventMask, Window as XWin,
 };
@@ -1256,9 +1257,20 @@ impl<'a> Executor<'a> {
     }
 
     fn do_type(&mut self, act: &Value) -> ActionResult {
-        let text = act.get("text").and_then(Value::as_str).unwrap_or("");
+        let raw = act.get("text").and_then(Value::as_str).unwrap_or("");
+        let text = sanitize_type_text(raw);
+        if text.is_empty() {
+            return ActionResult::Fail("Nothing safe to type".into());
+        }
+        if self.real_x {
+            if let Some(why) = inspect_active_window_for_type() {
+                return ActionResult::Fail(format!(
+                    "Refused to type into sensitive window ({why})"
+                ));
+            }
+        }
         if self
-            .call(&[wire::program(wire::DICTATE), "--type".into(), text.into()])
+            .call(&[wire::program(wire::DICTATE), "--type".into(), text])
             .is_none()
         {
             return ActionResult::Fail("Could not type the text".into());
@@ -1508,4 +1520,233 @@ pub fn result_did_lines(res: &Value) -> Vec<String> {
 #[allow(dead_code)]
 pub fn empty_map() -> Map<String, Value> {
     Map::new()
+}
+
+/// Strip `\r`, `\n`, `\t`, and all control characters before voice-typing into any window.
+pub fn sanitize_type_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !matches!(c, '\r' | '\n' | '\t') && !c.is_control())
+        .collect()
+}
+
+/// Returns `Some(reason)` when voice typing MUST be refused for the active window
+/// (auth prompts, lock screen, CAD, Run box, Accounts, password managers, `sudo` terminals).
+pub fn sensitive_type_target_reason(
+    wm_class: &str,
+    title: &str,
+    exe_name: Option<&str>,
+    child_comms: &[String],
+) -> Option<&'static str> {
+    const BLOCKED_APPS: &[&str] = &[
+        "nfua-polkit-agent",
+        "polkit",
+        "nfua-cad",
+        "nfua-lockscreen",
+        "nfua-run",
+        "nfua-accounts",
+        "pinentry",
+        "ssh-askpass",
+        "gcr-prompter",
+        "keepassxc",
+        "keepass",
+        "bitwarden",
+        "1password",
+        "enpass",
+        "seahorse",
+    ];
+    const TERMINAL_APPS: &[&str] = &[
+        "nfua-terminal",
+        "xfce4-terminal",
+        "gnome-terminal",
+        "konsole",
+        "alacritty",
+        "kitty",
+        "wezterm",
+        "xterm",
+        "urxvt",
+        "rxvt",
+        "tilix",
+        "terminator",
+        "foot",
+        "lxterminal",
+        "mate-terminal",
+        "qterminal",
+        "st-256color",
+    ];
+    const PRIVILEGED_CMDS: &[&str] = &[
+        "sudo",
+        "su",
+        "passwd",
+        "ssh",
+        "pkexec",
+        "doas",
+        "gpg",
+        "ssh-add",
+        "ssh-keygen",
+        "pinentry",
+    ];
+
+    let cls_low = wm_class.replace('\0', " ").to_ascii_lowercase();
+    let title_low = title.to_ascii_lowercase();
+    let exe_low = exe_name
+        .map(|s| s.strip_suffix(" (deleted)").unwrap_or(s).to_ascii_lowercase())
+        .unwrap_or_default();
+
+    for &tok in BLOCKED_APPS {
+        if cls_low.contains(tok) || exe_low.contains(tok) {
+            return Some(tok);
+        }
+    }
+
+    let is_term = TERMINAL_APPS
+        .iter()
+        .any(|&t| cls_low.contains(t) || exe_low == t || exe_low.ends_with(t));
+    if is_term {
+        for comm in child_comms {
+            let c_low = comm.trim().to_ascii_lowercase();
+            for &cmd in PRIVILEGED_CMDS {
+                if c_low == cmd || (cmd == "pinentry" && c_low.starts_with("pinentry")) {
+                    return Some(cmd);
+                }
+            }
+        }
+        for &cmd in PRIVILEGED_CMDS {
+            if title_low
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+                .any(|tok| tok == cmd || (cmd == "pinentry" && tok.starts_with("pinentry")))
+            {
+                return Some(cmd);
+            }
+        }
+    }
+    None
+}
+
+fn collect_child_comms(root_pid: u32, max_depth: usize, out: &mut Vec<String>) {
+    let mut frontier = vec![root_pid];
+    for _ in 0..max_depth {
+        if frontier.is_empty() || out.len() >= 64 {
+            break;
+        }
+        let mut next = Vec::new();
+        for pid in frontier {
+            let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
+                continue;
+            };
+            for task in tasks.flatten() {
+                let Ok(children) = fs::read_to_string(task.path().join("children")) else {
+                    continue;
+                };
+                for tok in children.split_whitespace() {
+                    if let Ok(cpid) = tok.parse::<u32>() {
+                        if let Ok(comm) = fs::read_to_string(format!("/proc/{cpid}/comm")) {
+                            let c = comm.trim().to_string();
+                            if !c.is_empty() && !out.contains(&c) {
+                                out.push(c);
+                            }
+                        }
+                        if next.len() < 32 {
+                            next.push(cpid);
+                        }
+                    }
+                }
+            }
+        }
+        frontier = next;
+    }
+}
+
+fn inspect_active_window_for_type() -> Option<&'static str> {
+    if lockwatch::is_session_locked() {
+        return Some("locked session");
+    }
+    let Ok((conn, screen_num)) = RustConnection::connect(None) else {
+        return None;
+    };
+    let root = conn.setup().roots[screen_num].root;
+    let active_xid = read_cardinals(&conn, root, "_NET_ACTIVE_WINDOW")
+        .first()
+        .copied()
+        .unwrap_or(0);
+    if active_xid == 0 {
+        return None;
+    }
+    let wm_class = read_text_prop(&conn, active_xid, "WM_CLASS");
+    let mut title = read_text_prop(&conn, active_xid, "_NET_WM_NAME");
+    if title.is_empty() {
+        title = read_text_prop(&conn, active_xid, "WM_NAME");
+    }
+    let spec = ClientIdSpec {
+        client: active_xid,
+        mask: ClientIdMask::LOCAL_CLIENT_PID,
+    };
+    let pid = res::query_client_ids(&conn, &[spec])
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .and_then(|r| {
+            r.ids
+                .into_iter()
+                .find_map(|id| id.value.first().copied().filter(|&p| p > 1))
+        });
+    let (exe_name, child_comms) = if let Some(pid) = pid {
+        let exe = fs::read_link(format!("/proc/{pid}/exe"))
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .or_else(|| {
+                fs::read_to_string(format!("/proc/{pid}/comm"))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+            });
+        let mut comms = Vec::new();
+        collect_child_comms(pid, 4, &mut comms);
+        (exe, comms)
+    } else {
+        (None, Vec::new())
+    };
+    sensitive_type_target_reason(&wm_class, &title, exe_name.as_deref(), &child_comms)
+}
+
+#[cfg(test)]
+mod type_guard_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_type_text_strips_newlines_tabs_and_controls() {
+        assert_eq!(sanitize_type_text("hello\r\n\tworld\x1b"), "helloworld");
+        assert_eq!(sanitize_type_text("Привіт світ 123"), "Привіт світ 123");
+    }
+
+    #[test]
+    fn sensitive_type_target_blocks_auth_run_password_managers_and_sudo() {
+        for (cls, title) in [
+            ("nfua-polkit-agent", "Authenticate"),
+            ("polkit-kde-authentication-agent-1", "Auth"),
+            ("nfua-cad", "Security"),
+            ("nfua-lockscreen", "Lock"),
+            ("nfua-run", "Run"),
+            ("nfua-accounts", "Accounts"),
+            ("KeePassXC", "Passwords"),
+            ("Bitwarden", "Vault"),
+            ("xfce4-terminal", "sudo apt upgrade"),
+        ] {
+            assert!(
+                sensitive_type_target_reason(cls, title, None, &[]).is_some(),
+                "must refuse typing into ({cls}, {title})"
+            );
+        }
+        assert!(sensitive_type_target_reason(
+            "nfua-terminal",
+            "Terminal",
+            Some("nfua-terminal"),
+            &["bash".into(), "sudo".into()]
+        )
+        .is_some());
+        assert!(sensitive_type_target_reason(
+            "nfua-notepad",
+            "draft.txt",
+            Some("nfua-notepad"),
+            &[]
+        )
+        .is_none());
+    }
 }

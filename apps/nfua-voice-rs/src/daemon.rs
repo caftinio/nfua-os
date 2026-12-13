@@ -22,20 +22,25 @@
 //! - Preserves `$NFUA_VOICE_FAKE_TEXT` for deterministic offline/CI testing.
 
 use crate::{actions, catalog, settings, uk, wire};
-use nfua_common_rs::{lockwatch, paths};
+use nfua_common_rs::{ipc, lockwatch, paths};
 use serde_json::{json, Value};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::os::unix::io::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
+
+const MAX_ACTIVE_CLIENTS: usize = 32;
+const MAX_WAITERS: usize = 8;
+const SUN_PATH_MAX: usize = 107;
 
 pub const SAMPLE_RATE: u32 = 16_000;
 const CHUNK_SAMPLES: usize = 1_600; // 100 ms at 16 kHz
@@ -151,21 +156,33 @@ const LOG_MAX_BYTES: u64 = 1024 * 1024;
 
 pub fn append_log(msg: &str) {
     let path = wire::log_path();
+    append_log_to(&path, msg);
+}
+
+fn append_log_to(path: &Path, msg: &str) {
     if let Some(parent) = path.parent() {
-        let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(parent);
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        if paths::create_dir_0700(parent).is_err() {
+            return;
+        }
     }
-    if fs::metadata(&path).map(|m| m.len() > LOG_MAX_BYTES).unwrap_or(false) {
-        let mut old = path.clone().into_os_string();
-        old.push(".1");
-        let _ = fs::rename(&path, PathBuf::from(old));
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return;
+        }
+        if meta.len() > LOG_MAX_BYTES {
+            let mut old = path.as_os_str().to_os_string();
+            old.push(".1");
+            let _ = fs::rename(path, PathBuf::from(old));
+        }
     }
     if let Ok(mut f) = OpenOptions::new()
         .create(true)
         .append(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .mode(0o600)
-        .open(&path)
+        .open(path)
     {
+        let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
         let _ = writeln!(f, "[{}] {}", now_timestamp(), msg);
     }
 }
@@ -212,22 +229,31 @@ pub fn encode_wav_s16le(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
     out
 }
 
+fn write_private_temp_file(path: &Path, data: &[u8]) -> Result<TempFileGuard, std::io::Error> {
+    let mut f = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .mode(0o600)
+        .open(path)?;
+    f.write_all(data)?;
+    Ok(TempFileGuard(path.to_path_buf()))
+}
+
 /// Write a private (`0600`) temporary file inside `$XDG_RUNTIME_DIR` and return an RAII guard.
 fn write_runtime_temp(prefix: &str, suffix: &str, data: &[u8]) -> Result<TempFileGuard, String> {
     let rt = wire::runtime_dir();
-    let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(&rt);
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = rt.join(format!("{prefix}-{}-{seq}{suffix}", std::process::id()));
-    let mut f = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|e| format!("create temp audio file failed: {e}"))?;
-    f.write_all(data)
-        .map_err(|e| format!("write temp audio file failed: {e}"))?;
-    Ok(TempFileGuard(path))
+    paths::create_dir_0700(&rt).map_err(|e| format!("create temp audio dir failed: {e}"))?;
+    for _ in 0..16 {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = rt.join(format!("{prefix}-{}-{seq}{suffix}", std::process::id()));
+        match write_private_temp_file(&path, data) {
+            Ok(guard) => return Ok(guard),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create temp audio file failed: {e}")),
+        }
+    }
+    Err("create temp audio file failed: could not allocate unique file".into())
 }
 
 #[derive(Debug, Clone)]
@@ -445,25 +471,28 @@ fn engine_socket_candidates() -> Vec<PathBuf> {
     vec![wire::runtime_dir().join(format!("{}.sock", wire::DICTATE))]
 }
 
+fn engine_ask_socket(sock: &Path, line: &str, timeout: Duration) -> Option<Value> {
+    if !sock.exists() {
+        return None;
+    }
+    let mut stream = UnixStream::connect(sock).ok()?;
+    let cred = ipc::peer_cred(&stream).ok()?;
+    if cred.uid != paths::effective_uid() {
+        return None;
+    }
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    stream.write_all(format!("{line}\n").as_bytes()).ok()?;
+    let mut reader = BufReader::new(stream);
+    let mut resp = String::new();
+    reader.read_line(&mut resp).ok()?;
+    serde_json::from_str::<Value>(resp.trim()).ok()
+}
+
 fn engine_ask(line: &str, timeout: Duration) -> Option<Value> {
     for sock in engine_socket_candidates() {
-        if !sock.exists() {
-            continue;
-        }
-        let Ok(mut stream) = UnixStream::connect(&sock) else {
-            continue;
-        };
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
-        if stream.write_all(format!("{line}\n").as_bytes()).is_err() {
-            continue;
-        }
-        let mut reader = BufReader::new(stream);
-        let mut resp = String::new();
-        if reader.read_line(&mut resp).is_ok() {
-            if let Ok(v) = serde_json::from_str::<Value>(resp.trim()) {
-                return Some(v);
-            }
+        if let Some(v) = engine_ask_socket(&sock, line, timeout) {
+            return Some(v);
         }
     }
     None
@@ -903,6 +932,8 @@ struct DaemonState {
     sessions: u64,
     /// Clients accepted but not yet answered (the daemon never idle-exits under them).
     clients: usize,
+    /// Active blocking `wait` RPC callers (capped at `MAX_WAITERS`).
+    waiters: usize,
     last: Value,
     pending: Option<PendingOffer>,
     context: Option<String>,
@@ -954,6 +985,7 @@ impl DaemonState {
             started: Instant::now(),
             sessions: 0,
             clients: 0,
+            waiters: 0,
             last: json!({}),
             pending: None,
             context: None,
@@ -1293,19 +1325,25 @@ fn handle_request(shared: &Arc<Mutex<DaemonState>>, req: &Value) -> Value {
             let secs = req.get("timeout").and_then(Value::as_f64).unwrap_or(60.0);
             let deadline = Instant::now() + safe_secs(secs, 0.1, MAX_WAIT_S);
             let mut st = lock(shared);
-            loop {
+            if st.waiters >= MAX_WAITERS {
+                return json!({ "ok": false, "error": "too many waiters" });
+            }
+            st.waiters += 1;
+            let res = loop {
                 if st.state == "idle" {
-                    return json!({ "ok": true, "last": st.last });
+                    break json!({ "ok": true, "last": st.last });
                 }
                 let now = Instant::now();
                 if now >= deadline {
-                    return json!({ "ok": false, "error": "timeout" });
+                    break json!({ "ok": false, "error": "timeout" });
                 }
                 st = STATE_CV
                     .wait_timeout(st, deadline - now)
                     .map(|(g, _)| g)
                     .unwrap_or_else(|e| e.into_inner().0);
-            }
+            };
+            st.waiters = st.waiters.saturating_sub(1);
+            res
         }
         "quit" => {
             let mut st = lock(shared);
@@ -1323,9 +1361,13 @@ fn handle_request(shared: &Arc<Mutex<DaemonState>>, req: &Value) -> Value {
     }
 }
 
-/// Send one JSON request to the daemon socket.
+/// Send one JSON request to the daemon socket (verifying peer UID via `SO_PEERCRED`).
 pub fn send_request(path: &Path, req: &Value, timeout: Duration) -> Result<Value, String> {
     let mut stream = UnixStream::connect(path).map_err(|e| e.to_string())?;
+    let cred = ipc::peer_cred(&stream).map_err(|e| e.to_string())?;
+    if cred.uid != paths::effective_uid() {
+        return Err("refusing socket owned by another user".into());
+    }
     stream.set_read_timeout(Some(timeout)).ok();
     stream.set_write_timeout(Some(timeout)).ok();
     let line = format!("{}\n", req);
@@ -1337,6 +1379,83 @@ pub fn send_request(path: &Path, req: &Value, timeout: Duration) -> Result<Value
         return Ok(json!({}));
     }
     serde_json::from_str(&resp).map_err(|e| e.to_string())
+}
+
+/// Bind a non-blocking AF_UNIX socket with `0600` set BEFORE `bind(2)` (refusing symlinks).
+fn bind_unix_0600_nonblocking(path: &Path) -> std::io::Result<UnixListener> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing symlink socket path",
+            ));
+        }
+        fs::remove_file(path)?;
+    }
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() || bytes.len() > SUN_PATH_MAX {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid socket path length",
+        ));
+    }
+    // SAFETY: creating a local AF_UNIX non-blocking CLOEXEC stream socket.
+    let raw_fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            0,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: newly created fd owned here.
+    let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    // Apply 0600 BEFORE bind(2) so the created socket inode is never world-accessible.
+    if unsafe { libc::fchmod(owned.as_raw_fd(), 0o600) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, &src) in addr.sun_path.iter_mut().zip(bytes.iter()) {
+        *dst = src as libc::c_char;
+    }
+    let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1)
+        as libc::socklen_t;
+    // SAFETY: valid initialized sockaddr_un.
+    if unsafe {
+        libc::bind(
+            owned.as_raw_fd(),
+            (&addr as *const libc::sockaddr_un).cast(),
+            addr_len,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let verify = (|| -> std::io::Result<()> {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        let sock_meta = fs::symlink_metadata(path)?;
+        if !sock_meta.file_type().is_socket()
+            || sock_meta.uid() != paths::effective_uid()
+            || (sock_meta.permissions().mode() & 0o777) != 0o600
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "socket inode failed 0600 ownership check",
+            ));
+        }
+        if unsafe { libc::listen(owned.as_raw_fd(), 64) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    })();
+    if let Err(e) = verify {
+        let _ = fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(UnixListener::from(owned))
 }
 
 /// Serve one client: read at most `MAX_REQUEST_BYTES` of one line, answer, close.
@@ -1419,20 +1538,19 @@ pub fn serve() -> i32 {
         let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(parent);
     }
     // A live daemon already answers on this socket: never steal it (a stale file refuses).
-    if UnixStream::connect(&path).is_ok() {
-        append_log("another daemon already listens; this one exits");
-        return 0;
+    if let Ok(probe) = UnixStream::connect(&path) {
+        if ipc::peer_cred(&probe).is_ok_and(|c| c.uid == paths::effective_uid()) {
+            append_log("another daemon already listens; this one exits");
+            return 0;
+        }
     }
-    let _ = fs::remove_file(&path);
-    let listener = match UnixListener::bind(&path) {
+    let listener = match bind_unix_0600_nonblocking(&path) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("nfua-voice --daemon: bind {} failed: {e}", path.display());
             return 1;
         }
     };
-    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    let _ = listener.set_nonblocking(true);
     let Some((wake_r, wake_w)) = make_wake_pipe() else {
         eprintln!("nfua-voice --daemon: cannot create wake pipe");
         let _ = fs::remove_file(&path);
@@ -1449,17 +1567,42 @@ pub fn serve() -> i32 {
     ));
 
     loop {
-        // Accept everything queued (the listener is non-blocking).
+        // Accept everything queued (the listener is non-blocking), enforcing SO_PEERCRED + cap.
+        let my_uid = paths::effective_uid();
         loop {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    {
+                    let Ok(cred) = ipc::peer_cred(&stream) else {
+                        drop(stream);
+                        continue;
+                    };
+                    if cred.uid != my_uid {
+                        drop(stream);
+                        continue;
+                    }
+                    let accepted = {
                         let mut st = lock(&shared);
-                        st.last_active = Instant::now();
-                        st.clients += 1;
+                        if st.clients >= MAX_ACTIVE_CLIENTS {
+                            false
+                        } else {
+                            st.last_active = Instant::now();
+                            st.clients += 1;
+                            true
+                        }
+                    };
+                    if !accepted {
+                        drop(stream);
+                        continue;
                     }
                     let s2 = Arc::clone(&shared);
-                    thread::spawn(move || serve_client(s2, stream));
+                    if thread::Builder::new()
+                        .name("nfua-voice-client".into())
+                        .spawn(move || serve_client(s2, stream))
+                        .is_err()
+                    {
+                        let mut st = lock(&shared);
+                        st.clients = st.clients.saturating_sub(1);
+                    }
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
@@ -1757,5 +1900,66 @@ mod tests {
             Some(v) => env::set_var("NFUA_LOCK_STATE", v),
             None => env::remove_var("NFUA_LOCK_STATE"),
         }
+    }
+
+    #[test]
+    fn test_log_and_temp_file_hygiene_and_engine_peer_uid() {
+        use std::os::unix::fs::symlink;
+
+        let dir = env::temp_dir().join(format!("nfua-voice-hygiene-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        paths::create_dir_0700(&dir).unwrap();
+
+        // 1. append_log_to creates 0600 file and refuses symlinks
+        let log_file = dir.join("voice.log");
+        append_log_to(&log_file, "hello");
+        let meta = fs::symlink_metadata(&log_file).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert!(fs::read_to_string(&log_file).unwrap().contains("hello"));
+
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, "keep").unwrap();
+        let sym_log = dir.join("sym.log");
+        symlink(&victim, &sym_log).unwrap();
+        append_log_to(&sym_log, "injected");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+
+        // 2. write_private_temp_file uses O_CREAT|O_EXCL|O_NOFOLLOW + 0600
+        let tmp_ok = dir.join("audio.wav");
+        {
+            let guard = write_private_temp_file(&tmp_ok, b"RIFF").unwrap();
+            let tmeta = fs::symlink_metadata(&guard.0).unwrap();
+            assert_eq!(tmeta.permissions().mode() & 0o777, 0o600);
+            // Existing path must be refused
+            assert!(write_private_temp_file(&tmp_ok, b"overwrite").is_err());
+        }
+        assert!(!tmp_ok.exists());
+
+        let sym_tmp = dir.join("sym.wav");
+        symlink(&victim, &sym_tmp).unwrap();
+        assert!(write_private_temp_file(&sym_tmp, b"pwn").is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+
+        // 3. engine_ask_socket verifies same-UID peer and parses JSON response
+        let sock_path = dir.join("engine.sock");
+        let listener = bind_unix_0600_nonblocking(&sock_path).unwrap();
+        let srv = thread::spawn(move || {
+            let dl = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < dl {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut req = String::new();
+                    let _ = BufReader::new(&s).read_line(&mut req);
+                    let _ = s.write_all(b"{\"ok\":true,\"model_loaded\":true}\n");
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let resp = engine_ask_socket(&sock_path, "status", Duration::from_secs(2))
+            .expect("same-uid engine socket responds");
+        assert_eq!(resp["ok"], json!(true));
+        srv.join().unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

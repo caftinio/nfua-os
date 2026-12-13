@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::context_menu::{show_context_menu_with_expose, MenuItem, MenuMark};
-use nfua_common_rs::dialogs::{self, AboutInfo, UnsavedChoice};
+use nfua_common_rs::dialogs::{self, AboutInfo, ConfirmOpts, UnsavedChoice};
 use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::modern_ui::ModernTokens;
@@ -501,7 +501,8 @@ mod widgets {
         };
         let tw = (w - inset * 2).max(2);
         let col = if hovered { tok.muted } else { tok.border_strong };
-        fill_rounded_rect(surf, x + inset, y, tw, h, tw / 2, col);
+        // Hard-pixel thumb: square ends, no antialiased caps.
+        surf.fill_rect(x + inset, y, tw, h, col);
     }
 
     pub fn draw_card(
@@ -549,11 +550,13 @@ pub fn window_title() -> &'static str {
     i18n::tr(TITLE)
 }
 pub const DEFAULT_W_LOGICAL: f32 = 1140.0;
-/// Tall enough that the whole Start button tab (effects, logo designer and the
-/// "Program rules" card) fits without scrolling; see `start_tab_content_h_logical`.
-pub const DEFAULT_H_LOGICAL: f32 = 580.0;
+/// Tall enough that all 7 settings in the Wheel tab's Card 2 fit without clipping and
+/// the left-card snapshot status sits cleanly below the action buttons (`1140×740`).
+pub const DEFAULT_H_LOGICAL: f32 = 740.0;
 const MIN_W_LOGICAL: f32 = 900.0;
 const MIN_H_LOGICAL: f32 = 480.0;
+/// How often an open configurator re-reads the display refresh rate (one `xrandr` call).
+const HZ_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const PT_TO_PX: f32 = 96.0 / 72.0;
 const UI_LPX: f32 = 9.0 * PT_TO_PX;
 const TITLE_LPX: f32 = 9.8 * PT_TO_PX;
@@ -573,6 +576,16 @@ const START_LAYERS_EXTRA_H_LOGICAL: f32 = 140.0;
 const START_CARD3_H_LOGICAL: f32 = 182.0;
 const START_CARD_GAP_LOGICAL: f32 = 10.0;
 const START_TAIL_LOGICAL: f32 = 8.0;
+
+/// Pane height the Wheel tab is laid out for: the pane of a default-size window. A
+/// shorter pane scrolls instead of squeezing the cards (logical px).
+pub fn wheel_tab_pane_h_logical() -> f32 {
+    DEFAULT_H_LOGICAL
+        - (CHROME_PAD_LOGICAL + CHROME_TAB_H_LOGICAL)
+        - CHROME_FOOTER_H_LOGICAL
+        - CHROME_FOOTER_GAP_LOGICAL
+        - CHROME_PAD_LOGICAL
+}
 
 /// Full scrollable height of the Start button tab's cards (logical px).
 #[cfg(test)]
@@ -608,6 +621,8 @@ pub fn start_rules_card_span_logical(layers_expanded: bool) -> (f32, f32) {
 const XK_BACKSPACE: u32 = 0xff08;
 const XK_F1: u32 = 0xffbe;
 const XK_KP_ENTER: u32 = 0xff8d;
+const XK_PAGE_UP: u32 = 0xff55;
+const XK_PAGE_DOWN: u32 = 0xff56;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigTab {
@@ -726,6 +741,122 @@ impl Rect {
     fn contains(self, px: i32, py: i32) -> bool {
         px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
     }
+}
+
+/// A scrolled region with its own interactive scrollbar (thumb drag, track click, wheel).
+/// `pos` is a row index for row lists and a pixel offset for the Wheel tab.
+#[derive(Debug, Clone, Copy, Default)]
+struct ScrollRegion {
+    pos: i32,
+    max: i32,
+    /// Rows (row lists) or pixels (Wheel tab) visible at once.
+    page: i32,
+    /// Wheel step in `pos` units.
+    step: i32,
+    /// Area where the mouse wheel scrolls this region.
+    view: Rect,
+    sb: Option<VScrollbar>,
+    drag: Option<i32>,
+    hover: bool,
+    /// Scroll the selected row into view on the next paint.
+    reveal: bool,
+}
+
+impl ScrollRegion {
+    fn set_bounds(&mut self, max: i32, page: i32, step: i32, view: Rect) {
+        self.max = max.max(0);
+        self.page = page.max(1);
+        self.step = step.max(1);
+        self.view = view;
+        self.pos = self.pos.clamp(0, self.max);
+        if self.max == 0 {
+            self.sb = None;
+            self.drag = None;
+            self.hover = false;
+        }
+    }
+
+    /// Scroll by `notches` wheel notches (`> 0` = up). Returns `true` if `pos` moved.
+    fn wheel(&mut self, notches: i32) -> bool {
+        let next = scroll_clamped(self.pos, self.max, -notches * self.step);
+        let moved = next != self.pos;
+        self.pos = next;
+        moved
+    }
+
+    /// Bring row `idx` into the visible `page` rows.
+    fn reveal_row(&mut self, idx: i32) {
+        self.pos = reveal_pos(self.pos, self.max, self.page, idx);
+    }
+}
+
+/// `[track_x, track_y, track_w, track_h, thumb_y, thumb_h]` for status/tests.
+fn sb_json(sb: VScrollbar) -> Value {
+    json!([sb.track_x, sb.track_y, sb.track_w, sb.track_h, sb.thumb_y, sb.thumb_h])
+}
+
+fn sr_json(r: &ScrollRegion) -> Value {
+    json!({
+        "pos": r.pos,
+        "max": r.max,
+        "page": r.page,
+        "sb": r.sb.map(sb_json).unwrap_or(Value::Null),
+    })
+}
+
+/// `pos + delta` clamped to `0..=max`.
+fn scroll_clamped(pos: i32, max: i32, delta: i32) -> i32 {
+    pos.saturating_add(delta).clamp(0, max.max(0))
+}
+
+/// Smallest move of `pos` that shows row `idx` in a `page`-row view.
+fn reveal_pos(pos: i32, max: i32, page: i32, idx: i32) -> i32 {
+    let page = page.max(1);
+    let p = if idx < pos {
+        idx
+    } else if idx >= pos + page {
+        idx - page + 1
+    } else {
+        pos
+    };
+    p.clamp(0, max.max(0))
+}
+
+/// Vertical wheel direction for an X11 button (`4` up = `1`, `5` down = `-1`). Horizontal
+/// tilt (`6`/`7`) never scrolls a vertical list.
+fn vertical_wheel_dir(detail: u8) -> Option<i32> {
+    match detail {
+        4 => Some(1),
+        5 => Some(-1),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageKey {
+    PageUp,
+    PageDown,
+    Home,
+    End,
+}
+
+/// New scroll offset for a keyboard paging key on a pixel-scrolled view `view_h` tall
+/// (PageUp/PageDown move one view height, Home/End jump to the top/bottom).
+fn page_key_target(key: PageKey, pos: i32, max: i32, view_h: i32) -> i32 {
+    let page = view_h.max(1);
+    match key {
+        PageKey::PageUp => scroll_clamped(pos, max, -page),
+        PageKey::PageDown => scroll_clamped(pos, max, page),
+        PageKey::Home => 0,
+        PageKey::End => max.max(0),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScrollId {
+    Rules,
+    Patterns,
+    Wheel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -900,8 +1031,19 @@ pub struct Configurator {
     start_sb: Option<VScrollbar>,
     start_sb_drag: Option<i32>,
     start_sb_hover: bool,
+    start_view_h: i32,
+    /// Tab pane of the last paint (inner scrollbars only react inside it).
+    pane_r: Rect,
+    rules_sr: ScrollRegion,
+    pats_sr: ScrollRegion,
+    wheel_sr: ScrollRegion,
+    wheel_fit_short: bool,
+    wheel_extra_h: i32,
+    wheel_fit_key: String,
     pub anim_phase: f32,
     pub last_anim_tick: Instant,
+    /// When the display refresh rate was last re-read (see [`Configurator::poll_display_rate`]).
+    pub last_hz_poll: Instant,
 
     // Search/filter (Ctrl+F)
     pub filter_open: bool,
@@ -912,7 +1054,12 @@ pub struct Configurator {
     status_kind: StatusKind,
     focus: FocusField,
     caret: usize,
+    sel_anchor: Option<usize>,
+    text_dragging: bool,
+    text_drag_rect: Option<Rect>,
+    last_text_click: Option<(Instant, i32, FocusField, u8)>,
     hover_hit: Option<HitId>,
+    pressed_hit: Option<HitId>,
     hits: Vec<HitBox>,
     wheel_preview_rect: Rect,
     cursors: CursorManager,
@@ -1067,15 +1214,29 @@ impl Configurator {
             start_sb: None,
             start_sb_drag: None,
             start_sb_hover: false,
+            start_view_h: 0,
+            pane_r: Rect::default(),
+            rules_sr: ScrollRegion::default(),
+            pats_sr: ScrollRegion::default(),
+            wheel_sr: ScrollRegion::default(),
+            wheel_fit_short: false,
+            wheel_extra_h: 0,
+            wheel_fit_key: String::new(),
             anim_phase: 0.0,
             last_anim_tick: Instant::now(),
+            last_hz_poll: Instant::now(),
             filter_open: false,
             filter_text: String::new(),
             status_text: load_err.or(logo_err).unwrap_or_default(),
             status_kind: StatusKind::Normal,
             focus: FocusField::None,
             caret: 0,
+            sel_anchor: None,
+            text_dragging: false,
+            text_drag_rect: None,
+            last_text_click: None,
             hover_hit: None,
+            pressed_hit: None,
             hits: Vec::new(),
             wheel_preview_rect: Rect::default(),
             cursors: CursorManager::new(conn, screen_num, scale),
@@ -1100,6 +1261,7 @@ impl Configurator {
             _ => snap.apps_mode == ThemeMode::Light,
         };
         self.accent_hex = snap.accent;
+        crate::wheel_render::set_pixel_style(crate::wheel_render::PixelStyle::from_system());
         self.needs_repaint = true;
     }
 
@@ -1168,6 +1330,21 @@ impl Configurator {
         true
     }
 
+    /// Re-read the display refresh rate at most every [`HZ_POLL_INTERVAL`] so the "Auto (Hz-3)"
+    /// pill and the wheel preview follow a mode switch made while the window is open, instead of
+    /// keeping the rate seen at startup. Returns `true` (and schedules a repaint) when it changed.
+    pub fn poll_display_rate(&mut self) -> bool {
+        self.poll_display_rate_at(Instant::now())
+    }
+
+    pub(crate) fn poll_display_rate_at(&mut self, now: Instant) -> bool {
+        let changed = poll_refresh_rate(&mut self.ctx, &mut self.hz, &mut self.last_hz_poll, now);
+        if changed {
+            self.needs_repaint = true;
+        }
+        changed
+    }
+
     fn glow_scale(&self) -> f32 {
         let Some(p) = self.current_pattern() else {
             return 1.0;
@@ -1188,7 +1365,7 @@ impl Configurator {
         if let Some(p) = self.items.get(self.cur_preset) {
             if let Some(FpsCap::Fixed(n)) = p.settings.fps_cap {
                 if n > 0 {
-                    self.fps_cap_spin = n.clamp(1, 1000);
+                    self.fps_cap_spin = n.clamp(1, crate::model::FPS_CAP_MAX);
                     if !matches!(n, 60 | 120 | 141 | 160 | 240) {
                         self.fps_custom_mode = true;
                     }
@@ -1321,7 +1498,21 @@ impl Configurator {
                 "swatch_2": self.hit_rect_json(HitId::SwatchColour(2)),
                 "save": self.hit_rect_json(HitId::BtnSave),
                 "save_apply": self.hit_rect_json(HitId::BtnSaveApply),
+                "rule_add": self.hit_rect_json(HitId::RuleAdd),
             },
+            "scroll": {
+                "start": {
+                    "pos": self.start_scroll_y,
+                    "max": self.start_max_scroll,
+                    "sb": self.start_sb.map(sb_json).unwrap_or(Value::Null),
+                },
+                "wheel": sr_json(&self.wheel_sr),
+                "rules": sr_json(&self.rules_sr),
+                "patterns": sr_json(&self.pats_sr),
+            },
+            "size": [self.w, self.h],
+            "scale": self.scale,
+            "cur_rule": self.cur_rule,
             "start": {
                 "patterns": self.all_patterns().iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
                 "current": self.cur_pat_id,
@@ -1595,6 +1786,47 @@ impl Configurator {
         }
     }
 
+    /// Keyboard paging of the current tab's page scroll (no text field has focus).
+    fn apply_page_key(&mut self, key: PageKey) {
+        let (pos, max, view) = match self.tab {
+            ConfigTab::Start => (self.start_scroll_y, self.start_max_scroll, self.start_view_h),
+            ConfigTab::Wheel => (self.wheel_sr.pos, self.wheel_sr.max, self.wheel_sr.page),
+        };
+        let next = page_key_target(key, pos, max, view);
+        if next != pos {
+            match self.tab {
+                ConfigTab::Start => self.start_scroll_y = next,
+                ConfigTab::Wheel => self.wheel_sr.pos = next,
+            }
+            self.needs_repaint = true;
+        }
+    }
+
+    /// Wheel-tab layout guard: `ok == false` means a row or wrap did not fit and was
+    /// dropped, so the tab is repainted taller (see `paint_wheel_tab`).
+    fn wheel_row_fits(&mut self, ok: bool) -> bool {
+        if !ok {
+            self.wheel_fit_short = true;
+        }
+        ok
+    }
+
+    /// Inner scroll regions painted on the current tab.
+    fn tab_scroll_ids(&self) -> &'static [ScrollId] {
+        match self.tab {
+            ConfigTab::Wheel => &[ScrollId::Wheel],
+            ConfigTab::Start => &[ScrollId::Rules, ScrollId::Patterns],
+        }
+    }
+
+    fn sr_mut(&mut self, id: ScrollId) -> &mut ScrollRegion {
+        match id {
+            ScrollId::Rules => &mut self.rules_sr,
+            ScrollId::Patterns => &mut self.pats_sr,
+            ScrollId::Wheel => &mut self.wheel_sr,
+        }
+    }
+
     fn hit_at(&self, px: i32, py: i32) -> Option<HitBox> {
         for hb in self.hits.iter().rev() {
             if hb.rect.contains(px, py) {
@@ -1623,9 +1855,29 @@ impl Configurator {
         Some(index_for_angle(order.len(), ang))
     }
 
-    pub fn handle_motion(&mut self, conn: &RustConnection, ev: &MotionNotifyEvent) {
+    pub fn handle_motion(
+        &mut self,
+        conn: &RustConnection,
+        ev: &MotionNotifyEvent,
+        text: &mut Option<TextEngine>,
+    ) {
         let px = ev.event_x as i32;
         let py = ev.event_y as i32;
+        if self.text_dragging {
+            if let Some(r) = self.text_drag_rect {
+                let rel_x = px - (r.x + self.px(10.0));
+                let scale = self.scale;
+                if let Some(val) = self.active_text_str() {
+                    let idx = text_char_index_at_x(val, rel_x, text, scale);
+                    if idx != self.caret {
+                        self.caret = idx;
+                        self.needs_repaint = true;
+                    }
+                }
+                self.cursors.set(conn, self.win.window, CursorKind::Text);
+                return;
+            }
+        }
         if let (Some(grab), Some(sb)) = (self.start_sb_drag, self.start_sb) {
             let ns = sb.drag_scroll(py, grab);
             if ns != self.start_scroll_y {
@@ -1634,13 +1886,38 @@ impl Configurator {
             }
             return;
         }
+        // An inner list scrollbar drag follows the pointer even off the track (clamped).
+        for &id in self.tab_scroll_ids() {
+            let r = self.sr_mut(id);
+            if let (Some(grab), Some(sb)) = (r.drag, r.sb) {
+                let ns = sb.drag_scroll(py, grab);
+                let moved = ns != r.pos;
+                r.pos = ns;
+                if moved {
+                    self.needs_repaint = true;
+                }
+                return;
+            }
+        }
         let next_sb_hov = self.tab == ConfigTab::Start
             && self.start_sb.is_some_and(|sb| sb.hit_track(px, py));
         if next_sb_hov != self.start_sb_hover {
             self.start_sb_hover = next_sb_hov;
             self.needs_repaint = true;
         }
-        let hb = if next_sb_hov { None } else { self.hit_at(px, py) };
+        let mut list_sb_hov = false;
+        let in_pane = self.pane_r.contains(px, py);
+        for &id in self.tab_scroll_ids() {
+            let r = self.sr_mut(id);
+            let h = in_pane && r.sb.is_some_and(|sb| sb.hit_track(px, py));
+            let changed = h != r.hover;
+            r.hover = h;
+            list_sb_hov |= h;
+            if changed {
+                self.needs_repaint = true;
+            }
+        }
+        let hb = if next_sb_hov || list_sb_hov { None } else { self.hit_at(px, py) };
         let new_id = hb.filter(|b| b.enabled).map(|b| b.id);
         let mut cursor = hb
             .filter(|b| b.enabled)
@@ -1667,26 +1944,178 @@ impl Configurator {
         self.cursors.set(conn, self.win.window, cursor);
     }
 
-    pub fn handle_button_release(&mut self, ev: &ButtonReleaseEvent) {
+    /// Buttons, checkboxes, pills, tabs and spin arrows arm on `ButtonPress` and execute on
+    /// matching `ButtonRelease` (dragging off cancels). Text inputs, list rows, dropdown menus,
+    /// and tile painting still act on press.
+    fn hit_fires_on_release(id: HitId) -> bool {
+        matches!(
+            id,
+            HitId::Tab(_)
+                | HitId::BtnAbout
+                | HitId::BtnDefaults
+                | HitId::BtnApply
+                | HitId::BtnSave
+                | HitId::BtnSaveApply
+                | HitId::BtnClose
+                | HitId::FilterClear
+                | HitId::PresetAdd
+                | HitId::PresetRemove
+                | HitId::PresetUp
+                | HitId::PresetDown
+                | HitId::SwatchColour(_)
+                | HitId::IconPill(_)
+                | HitId::FpsPill(_)
+                | HitId::VsyncPill(_)
+                | HitId::PowerPlanPill(_)
+                | HitId::GameModePill(_)
+                | HitId::GameModeCpuPill(_)
+                | HitId::CompositorPill(_)
+                | HitId::GpuLimitPill(_)
+                | HitId::BtnUseIcon
+                | HitId::ChkShowText
+                | HitId::ChkRestore
+                | HitId::SpinFpsCapUp
+                | HitId::SpinFpsCapDown
+                | HitId::SpinGpuWattsUp
+                | HitId::SpinGpuWattsDown
+                | HitId::SegPrevDark
+                | HitId::SegPrevLight
+                | HitId::ChkEffects
+                | HitId::ChkPrivacy
+                | HitId::PatNew
+                | HitId::PatDup
+                | HitId::PatDel
+                | HitId::BrushMode(_)
+                | HitId::BrushQuick(_)
+                | HitId::ChkGlow
+                | HitId::SpinGlowStrUp
+                | HitId::SpinGlowStrDown
+                | HitId::SpinGlowSizeUp
+                | HitId::SpinGlowSizeDown
+                | HitId::SpinPeriodUp
+                | HitId::SpinPeriodDown
+                | HitId::SegStyleClassic
+                | HitId::SegStyleModern
+                | HitId::ToggleLayers
+                | HitId::RuleAdd
+                | HitId::RuleDel
+                | HitId::RuleUp
+                | HitId::RuleDown
+                | HitId::ChkRuleEnabled
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn confirm_destructive(
+        &mut self,
+        conn: &RustConnection,
+        screen_num: usize,
+        text: &mut Option<TextEngine>,
+        title: &str,
+        heading: &str,
+        body: &str,
+        confirm_label: &str,
+    ) -> bool {
+        let Some(eng) = text.as_mut() else {
+            return true;
+        };
+        let ok = dialogs::show_confirm_dialog(
+            conn,
+            screen_num,
+            self.win.window,
+            eng,
+            self.scale,
+            self.light_theme,
+            &ConfirmOpts {
+                title,
+                heading,
+                body,
+                confirm_label,
+                cancel_label: i18n::tr("Cancel"),
+                danger: true,
+            },
+            &mut || {
+                let _ = self
+                    .surface
+                    .present(conn, self.win.window, self.win.gc, self.win.depth);
+                let _ = conn.flush();
+            },
+        );
+        self.needs_repaint = true;
+        ok
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_button_release(
+        &mut self,
+        conn: &RustConnection,
+        screen_num: usize,
+        ev: &ButtonReleaseEvent,
+        text: &mut Option<TextEngine>,
+        icons: &mut IconLoader,
+    ) -> ConfigAction {
+        let px = ev.event_x as i32;
+        let py = ev.event_y as i32;
+        if ev.detail == 1 && self.text_dragging {
+            self.text_dragging = false;
+            self.text_drag_rect = None;
+            if self.sel_anchor == Some(self.caret) {
+                self.sel_anchor = None;
+            }
+            self.needs_repaint = true;
+            return ConfigAction::None;
+        }
         if ev.detail == 1 && self.start_sb_drag.take().is_some() {
-            let px = ev.event_x as i32;
-            let py = ev.event_y as i32;
             self.start_sb_hover = self.tab == ConfigTab::Start
                 && self.start_sb.is_some_and(|sb| sb.hit_track(px, py));
             self.needs_repaint = true;
+            return ConfigAction::None;
         }
+        if ev.detail == 1 {
+            let mut ended = false;
+            for id in [ScrollId::Rules, ScrollId::Patterns, ScrollId::Wheel] {
+                let r = self.sr_mut(id);
+                if r.drag.take().is_some() {
+                    r.hover = r.sb.is_some_and(|sb| sb.hit_track(px, py));
+                    ended = true;
+                }
+            }
+            if ended {
+                self.needs_repaint = true;
+                return ConfigAction::None;
+            }
+        }
+        if ev.detail == 1 {
+            if let Some(armed) = self.pressed_hit.take() {
+                self.needs_repaint = true;
+                if let Some(hb) = self.hit_at(px, py) {
+                    if hb.enabled && hb.id == armed {
+                        return self.execute_hit(conn, screen_num, hb, px, py, text, icons);
+                    }
+                }
+            }
+        }
+        ConfigAction::None
     }
 
     pub fn handle_leave(&mut self, conn: &RustConnection) {
         let mut ch = false;
-        if self.hover_hit.is_some() || self.wheel_hover != HoverTarget::None {
+        if self.hover_hit.is_some() || self.pressed_hit.is_some() || self.wheel_hover != HoverTarget::None {
             self.hover_hit = None;
+            self.pressed_hit = None;
             self.wheel_hover = HoverTarget::None;
             ch = true;
         }
         if self.start_sb_drag.is_none() && self.start_sb_hover {
             self.start_sb_hover = false;
             ch = true;
+        }
+        for id in [ScrollId::Rules, ScrollId::Patterns, ScrollId::Wheel] {
+            let r = self.sr_mut(id);
+            if r.drag.is_none() && r.hover {
+                r.hover = false;
+                ch = true;
+            }
         }
         if ch {
             self.needs_repaint = true;
@@ -1741,6 +2170,25 @@ impl Configurator {
         (r.x, r.y + r.h)
     }
 
+    fn active_text_str(&self) -> Option<&str> {
+        match self.focus {
+            FocusField::PresetName => self.items.get(self.cur_preset).map(|p| p.name.as_str()),
+            FocusField::PatternName => {
+                if self.is_current_pattern_builtin() {
+                    None
+                } else {
+                    self.current_pattern().map(|p| p.name.as_str())
+                }
+            }
+            FocusField::RuleProgram => self
+                .cur_rule
+                .and_then(|i| self.logo_data.rules.get(i))
+                .map(|r| r.value.as_str()),
+            FocusField::FilterInput => Some(self.filter_text.as_str()),
+            FocusField::None => None,
+        }
+    }
+
     fn active_text_mut(&mut self) -> Option<(&mut String, usize)> {
         match self.focus {
             FocusField::PresetName => self.items.get_mut(self.cur_preset).map(|p| (&mut p.name, 32)),
@@ -1772,8 +2220,13 @@ impl Configurator {
         let px = ev.event_x as i32;
         let py = ev.event_y as i32;
 
-        // Wheel events (Buttons 4/5/6/7) via WheelCoalescer
-        if let Some(dir) = WheelCoalescer::dir_from_button(ev.detail) {
+        // Horizontal tilt (buttons 6/7): nothing here scrolls sideways, and a tilt must
+        // never move a vertical list or step a spin box.
+        if matches!(ev.detail, 6 | 7) {
+            return ConfigAction::None;
+        }
+        // Vertical wheel (buttons 4/5)
+        if let Some(dir) = vertical_wheel_dir(ev.detail) {
             // Spin boxes step once per physical notch; the page scrolls on every event.
             let delta = dir;
             if let Some(hb) = self.hit_at(px, py) {
@@ -1824,6 +2277,18 @@ impl Configurator {
                     }
                 }
             }
+            let in_pane = self.pane_r.contains(px, py);
+            for &id in self.tab_scroll_ids() {
+                let r = self.sr_mut(id);
+                let over = in_pane
+                    && (r.view.contains(px, py) || r.sb.is_some_and(|sb| sb.hit_track(px, py)));
+                if over && r.max > 0 {
+                    if r.wheel(delta) {
+                        self.needs_repaint = true;
+                    }
+                    return ConfigAction::None;
+                }
+            }
             if self.tab == ConfigTab::Start && self.start_max_scroll > 0 {
                 let step = (18.0 * self.scale).round() as i32;
                 self.start_scroll_y = (self.start_scroll_y - delta * step).clamp(0, self.start_max_scroll);
@@ -1867,7 +2332,25 @@ impl Configurator {
                                     "apply" => return self.trigger_apply_now(),
                                     "up" => self.move_preset(-1),
                                     "down" => self.move_preset(1),
-                                    "remove" => self.remove_preset(),
+                                    "remove" => {
+                                        let pname = self
+                                            .items
+                                            .get(self.cur_preset)
+                                            .map(|p| i18n::tr_dyn(&p.name).into_owned())
+                                            .unwrap_or_default();
+                                        let heading = format!("{} “{pname}”?", i18n::tr("Remove"));
+                                        if self.confirm_destructive(
+                                            conn,
+                                            screen_num,
+                                            text,
+                                            i18n::tr("Remove"),
+                                            &heading,
+                                            crate::l10n::ts("This removes the selected preset from the wheel."),
+                                            i18n::tr("Remove"),
+                                        ) {
+                                            self.remove_preset();
+                                        }
+                                    }
                                     _ => {}
                                 }
                             }
@@ -1878,17 +2361,26 @@ impl Configurator {
                     | HitId::InputPatternName
                     | HitId::InputRuleProgram
                     | HitId::FilterInput => {
-                        self.focus = match hb.id {
+                        let new_focus = match hb.id {
                             HitId::InputPresetName => FocusField::PresetName,
                             HitId::InputPatternName => FocusField::PatternName,
                             HitId::InputRuleProgram => FocusField::RuleProgram,
                             _ => FocusField::FilterInput,
                         };
+                        if self.focus != new_focus {
+                            self.focus = new_focus;
+                            self.sel_anchor = None;
+                            self.caret = self
+                                .active_text_str()
+                                .map(|s| s.chars().count())
+                                .unwrap_or(0);
+                        }
                         let menu = vec![
                             MenuItem::action("cut", i18n::tr("Cut")).with_shortcut("Ctrl+X"),
                             MenuItem::action("copy", i18n::tr("Copy")).with_shortcut("Ctrl+C"),
                             MenuItem::action("paste", i18n::tr("Paste")).with_shortcut("Ctrl+V"),
                             MenuItem::Separator,
+                            MenuItem::action("select_all", i18n::tr("Select all")).with_shortcut("Ctrl+A"),
                             MenuItem::action("clear", i18n::tr("Clear")),
                         ];
                         if let Some(act) =
@@ -1908,6 +2400,22 @@ impl Configurator {
             return ConfigAction::None;
         }
 
+        let in_pane = self.pane_r.contains(px, py);
+        for &id in self.tab_scroll_ids() {
+            let r = self.sr_mut(id);
+            if !in_pane {
+                break;
+            }
+            if let Some((grab, jump)) = r.sb.and_then(|sb| sb.on_press(px, py)) {
+                r.drag = Some(grab);
+                r.hover = true;
+                if let Some(ns) = jump {
+                    r.pos = ns;
+                }
+                self.needs_repaint = true;
+                return ConfigAction::None;
+            }
+        }
         if self.tab == ConfigTab::Start {
             if let Some(sb) = self.start_sb {
                 if let Some((grab, jump)) = sb.on_press(px, py) {
@@ -1924,10 +2432,56 @@ impl Configurator {
 
         let Some(hb) = self.hit_at(px, py) else {
             self.focus = FocusField::None;
+            self.sel_anchor = None;
+            self.text_dragging = false;
+            self.text_drag_rect = None;
             self.needs_repaint = true;
             return ConfigAction::None;
         };
         if !hb.enabled {
+            return ConfigAction::None;
+        }
+
+        // Left-click directly in a text input: exact caret placement, drag highlight,
+        // Shift+click selection extension, double-click word, triple-click select all.
+        if let Some(target_focus) = match hb.id {
+            HitId::FilterInput => Some(FocusField::FilterInput),
+            HitId::InputPresetName => Some(FocusField::PresetName),
+            HitId::InputPatternName if !self.is_current_pattern_builtin() => {
+                Some(FocusField::PatternName)
+            }
+            HitId::InputRuleProgram if self.cur_rule.is_some() => Some(FocusField::RuleProgram),
+            _ => None,
+        } {
+            let shift = ev.state.contains(KeyButMask::SHIFT);
+            if self.focus != target_focus {
+                self.focus = target_focus;
+                self.sel_anchor = None;
+                self.caret = self
+                    .active_text_str()
+                    .map(|s| s.chars().count())
+                    .unwrap_or(0);
+            }
+            let rel_x = px - (hb.rect.x + self.px(10.0));
+            let scale = self.scale;
+            let val_owned = self.active_text_str().unwrap_or("").to_string();
+            let idx = text_char_index_at_x(&val_owned, rel_x, text, scale);
+            text_mouse_press(
+                &val_owned,
+                target_focus,
+                idx,
+                rel_x,
+                scale,
+                shift,
+                Instant::now(),
+                &mut self.caret,
+                &mut self.sel_anchor,
+                &mut self.text_dragging,
+                &mut self.last_text_click,
+            );
+            self.text_drag_rect = self.text_dragging.then_some(hb.rect);
+            self.pressed_hit = None;
+            self.needs_repaint = true;
             return ConfigAction::None;
         }
 
@@ -1940,17 +2494,50 @@ impl Configurator {
                 | HitId::FilterInput
         ) {
             self.focus = FocusField::None;
+            self.sel_anchor = None;
+            self.text_dragging = false;
+            self.text_drag_rect = None;
         }
 
+        if Self::hit_fires_on_release(hb.id) {
+            self.pressed_hit = Some(hb.id);
+            self.needs_repaint = true;
+            return ConfigAction::None;
+        }
+        self.pressed_hit = None;
+        self.execute_hit(conn, screen_num, hb, px, py, text, icons)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_hit(
+        &mut self,
+        conn: &RustConnection,
+        screen_num: usize,
+        hb: HitBox,
+        px: i32,
+        py: i32,
+        text: &mut Option<TextEngine>,
+        icons: &mut IconLoader,
+    ) -> ConfigAction {
         match hb.id {
             HitId::Tab(t) => self.show_tab(t),
             HitId::BtnAbout => self.show_about(conn, screen_num, text, icons),
             HitId::BtnDefaults => {
-                self.items = model::default_presets();
-                self.cur_preset = 0;
-                self.sync_spinboxes_from_current();
-                self.update_dirty_status();
-                self.needs_repaint = true;
+                if self.confirm_destructive(
+                    conn,
+                    screen_num,
+                    text,
+                    i18n::tr("Reset to defaults"),
+                    crate::l10n::ts("Reset all presets to defaults?"),
+                    crate::l10n::ts("Your current wheel presets will be replaced with the default set until you save or close without saving."),
+                    i18n::tr("Reset to defaults"),
+                ) {
+                    self.items = model::default_presets();
+                    self.cur_preset = 0;
+                    self.sync_spinboxes_from_current();
+                    self.update_dirty_status();
+                    self.needs_repaint = true;
+                }
             }
             HitId::BtnApply => return self.trigger_apply_now(),
             HitId::BtnSave => {
@@ -1982,7 +2569,25 @@ impl Configurator {
                 }
             }
             HitId::PresetAdd => self.add_preset(),
-            HitId::PresetRemove => self.remove_preset(),
+            HitId::PresetRemove => {
+                let pname = self
+                    .items
+                    .get(self.cur_preset)
+                    .map(|p| i18n::tr_dyn(&p.name).into_owned())
+                    .unwrap_or_default();
+                let heading = format!("{} “{pname}”?", i18n::tr("Remove"));
+                if self.confirm_destructive(
+                    conn,
+                    screen_num,
+                    text,
+                    i18n::tr("Remove"),
+                    &heading,
+                    crate::l10n::ts("This removes the selected preset from the wheel."),
+                    i18n::tr("Remove"),
+                ) {
+                    self.remove_preset();
+                }
+            }
             HitId::PresetUp => self.move_preset(-1),
             HitId::PresetDown => self.move_preset(1),
             HitId::InputPresetName => {
@@ -2473,6 +3078,7 @@ impl Configurator {
                     enabled: true,
                 });
                 self.cur_rule = Some(self.logo_data.rules.len() - 1);
+                self.rules_sr.reveal = true;
                 self.update_dirty_status();
                 self.needs_repaint = true;
             }
@@ -2485,6 +3091,7 @@ impl Configurator {
                         } else {
                             Some(i.min(self.logo_data.rules.len() - 1))
                         };
+                        self.rules_sr.reveal = true;
                         self.update_dirty_status();
                         self.needs_repaint = true;
                     }
@@ -2707,18 +3314,9 @@ impl Configurator {
         if self.items.len() >= MAX_PRESETS {
             return;
         }
-        let mut n = 1usize;
-        while self
-            .items
-            .iter()
-            .any(|p| p.name.eq_ignore_ascii_case(&format!("Preset {n}")))
-        {
-            n += 1;
-        }
-        let pbase = i18n::tr("Preset");
-        let name = format!("{pbase} {n}");
+        let (id, name) = next_custom_preset_slot(&self.items, crate::l10n::ts("Preset"));
         self.items.push(Preset {
-            id: format!("preset-{n}"),
+            id,
             name,
             colour: "#8764b8".into(),
             icon: "presets.custom".into(),
@@ -2784,6 +3382,7 @@ impl Configurator {
         pat.id = pid.clone();
         self.logo_data.patterns.push(pat);
         self.cur_pat_id = pid;
+        self.pats_sr.reveal = true;
         self.update_dirty_status();
         self.needs_repaint = true;
     }
@@ -2800,15 +3399,8 @@ impl Configurator {
             .count();
         if used > 0 {
             self.status_kind = StatusKind::Error;
-            self.status_text = if i18n::current_locale() == "en" {
-                format!("Not deleted: {used} rule(s) use this pattern; change them first.")
-            } else {
-                format!(
-                    "{}: {} ({used})",
-                    i18n::tr("Error"),
-                    i18n::tr("Active Rules")
-                )
-            };
+            self.status_text = crate::l10n::ts("Not deleted: {n} rule(s) use this pattern; change them first.")
+                .replace("{n}", &used.to_string());
             self.needs_repaint = true;
             return;
         }
@@ -2820,6 +3412,7 @@ impl Configurator {
             .first()
             .map(|p| p.id.clone())
             .unwrap_or_else(|| "builtin:base".into());
+        self.pats_sr.reveal = true;
         self.update_dirty_status();
         self.needs_repaint = true;
     }
@@ -2832,12 +3425,13 @@ impl Configurator {
         }
         self.logo_data.rules.swap(i, j as usize);
         self.cur_rule = Some(j as usize);
+        self.rules_sr.reveal = true;
         self.update_dirty_status();
         self.needs_repaint = true;
     }
 
     fn step_fps_cap(&mut self, delta: i32) {
-        self.fps_cap_spin = (self.fps_cap_spin as i32 + delta).clamp(1, 1000) as u32;
+        self.fps_cap_spin = (self.fps_cap_spin as i64 + i64::from(delta)).clamp(1, i64::from(crate::model::FPS_CAP_MAX)) as u32;
         if let Some(p) = self.items.get_mut(self.cur_preset) {
             if matches!(p.settings.fps_cap, Some(FpsCap::Fixed(n)) if n > 0) {
                 p.settings.fps_cap = Some(FpsCap::Fixed(self.fps_cap_spin));
@@ -2890,27 +3484,58 @@ impl Configurator {
 
     fn run_text_edit_cmd(&mut self, conn: &RustConnection, cmd: &str) {
         let win = self.win.window;
+        let focus = self.focus;
         match cmd {
+            "select_all" => {
+                if let Some(val) = self.active_text_str() {
+                    let len = val.chars().count();
+                    self.sel_anchor = if len > 0 { Some(0) } else { None };
+                    self.caret = len;
+                    self.needs_repaint = true;
+                }
+            }
             "copy" => {
-                if let Some((s, _)) = self.active_text_mut() {
-                    let txt = s.clone();
-                    if let Some(ref mut clip) = self.clipboard {
-                        clip.set_text(conn, win, txt);
+                let caret = self.caret;
+                let anchor = self.sel_anchor;
+                if let Some(val) = self.active_text_str() {
+                    let len = val.chars().count();
+                    let txt = if let Some((s, e)) = text_sel_range(caret, anchor, len) {
+                        val.chars().skip(s).take(e - s).collect::<String>()
+                    } else {
+                        val.to_string()
+                    };
+                    if !txt.is_empty() {
+                        if let Some(ref mut clip) = self.clipboard {
+                            clip.set_text(conn, win, txt);
+                        }
                     }
                 }
             }
             "cut" => {
+                let mut caret = self.caret;
+                let mut anchor = self.sel_anchor;
                 let mut copied = None;
                 if let Some((s, _)) = self.active_text_mut() {
-                    copied = Some(s.clone());
-                    s.clear();
+                    let len = s.chars().count();
+                    if let Some((ss, se)) = text_sel_range(caret, anchor, len) {
+                        copied = Some(s.chars().skip(ss).take(se - ss).collect::<String>());
+                        text_delete_selection(s, &mut caret, &mut anchor);
+                    } else if !s.is_empty() {
+                        copied = Some(s.clone());
+                        s.clear();
+                        caret = 0;
+                        anchor = None;
+                    }
                 }
+                self.caret = caret;
+                self.sel_anchor = anchor;
                 if let Some(txt) = copied {
-                    self.caret = 0;
                     if let Some(ref mut clip) = self.clipboard {
                         clip.set_text(conn, win, txt);
                     }
-                    self.update_dirty_status();
+                    if focus != FocusField::FilterInput {
+                        self.update_dirty_status();
+                    }
                     self.needs_repaint = true;
                 }
             }
@@ -2921,17 +3546,24 @@ impl Configurator {
                     .and_then(|c| c.read_text(conn, win, false, Duration::from_millis(120)));
                 if let Some(txt) = pasted {
                     let clean: String = txt.chars().filter(|c| !c.is_control()).collect();
-                    let caret = self.caret;
+                    let mut caret = self.caret;
+                    let mut anchor = self.sel_anchor;
+                    let mut changed = false;
                     if let Some((s, max_len)) = self.active_text_mut() {
-                        let mut chars: Vec<char> = s.chars().collect();
-                        let pos = caret.min(chars.len());
-                        let room = max_len.saturating_sub(chars.len());
-                        let ins: Vec<char> = clean.chars().take(room).collect();
-                        let add = ins.len();
-                        chars.splice(pos..pos, ins);
-                        *s = chars.into_iter().collect();
-                        self.caret = pos + add;
-                        self.update_dirty_status();
+                        changed = text_replace_or_insert(
+                            s,
+                            &mut caret,
+                            &mut anchor,
+                            max_len,
+                            &clean,
+                        );
+                    }
+                    self.caret = caret;
+                    self.sel_anchor = anchor;
+                    if changed {
+                        if focus != FocusField::FilterInput {
+                            self.update_dirty_status();
+                        }
                         self.needs_repaint = true;
                     }
                 }
@@ -2940,7 +3572,10 @@ impl Configurator {
                 if let Some((s, _)) = self.active_text_mut() {
                     s.clear();
                     self.caret = 0;
-                    self.update_dirty_status();
+                    self.sel_anchor = None;
+                    if focus != FocusField::FilterInput {
+                        self.update_dirty_status();
+                    }
                     self.needs_repaint = true;
                 }
             }
@@ -2960,6 +3595,7 @@ impl Configurator {
     ) -> ConfigAction {
         let kc = ev.detail;
         let ctrl = ev.state.contains(KeyButMask::CONTROL);
+        let shift = ev.state.contains(KeyButMask::SHIFT);
 
         if phys_keys.is_keycode(kc, XK_F1) {
             self.show_about(conn, screen_num, text, icons);
@@ -2973,12 +3609,19 @@ impl Configurator {
             self.filter_open = !self.filter_open;
             if self.filter_open {
                 self.focus = FocusField::FilterInput;
-                self.caret = self.filter_text.chars().count();
+                let len = self.filter_text.chars().count();
+                self.caret = len;
+                self.sel_anchor = if len > 0 { Some(0) } else { None };
             } else {
                 self.filter_text.clear();
                 self.focus = FocusField::None;
+                self.sel_anchor = None;
             }
             self.needs_repaint = true;
+            return ConfigAction::None;
+        }
+        if ctrl && phys_keys.is_keycode(kc, b'a' as u32) && self.focus != FocusField::None {
+            self.run_text_edit_cmd(conn, "select_all");
             return ConfigAction::None;
         }
         if ctrl && phys_keys.is_keycode(kc, b'c' as u32) && self.focus != FocusField::None {
@@ -3005,11 +3648,13 @@ impl Configurator {
                 self.filter_open = false;
                 self.filter_text.clear();
                 self.focus = FocusField::None;
+                self.sel_anchor = None;
                 self.needs_repaint = true;
                 return ConfigAction::None;
             }
             if self.focus != FocusField::None {
                 self.focus = FocusField::None;
+                self.sel_anchor = None;
                 self.needs_repaint = true;
                 return ConfigAction::None;
             }
@@ -3023,69 +3668,110 @@ impl Configurator {
         if self.focus != FocusField::None {
             if phys_keys.is_keycode(kc, XK_RETURN) || phys_keys.is_keycode(kc, XK_KP_ENTER) {
                 self.focus = FocusField::None;
+                self.sel_anchor = None;
                 self.needs_repaint = true;
                 return ConfigAction::None;
             }
-            let cur_caret = self.caret;
+            let mut cur_caret = self.caret;
+            let mut cur_anchor = self.sel_anchor;
             let focus = self.focus;
+            let mut mutated = false;
+            let mut repaint = false;
             if let Some((s, max_len)) = self.active_text_mut() {
-                let mut chars: Vec<char> = s.chars().collect();
-                let pos = cur_caret.min(chars.len());
+                let len = s.chars().count();
+                cur_caret = cur_caret.min(len);
                 if phys_keys.is_keycode(kc, XK_BACKSPACE) {
-                    if pos > 0 {
-                        chars.remove(pos - 1);
+                    if text_delete_selection(s, &mut cur_caret, &mut cur_anchor) {
+                        mutated = true;
+                        repaint = true;
+                    } else if cur_caret > 0 {
+                        let mut chars: Vec<char> = s.chars().collect();
+                        chars.remove(cur_caret - 1);
                         *s = chars.into_iter().collect();
-                        self.caret = pos - 1;
-                        if focus != FocusField::FilterInput {
-                            self.update_dirty_status();
-                        }
-                        self.needs_repaint = true;
+                        cur_caret -= 1;
+                        cur_anchor = None;
+                        mutated = true;
+                        repaint = true;
                     }
-                    return ConfigAction::None;
-                }
-                if phys_keys.is_keycode(kc, XK_DELETE) {
-                    if pos < chars.len() {
-                        chars.remove(pos);
+                } else if phys_keys.is_keycode(kc, XK_DELETE) {
+                    if text_delete_selection(s, &mut cur_caret, &mut cur_anchor) {
+                        mutated = true;
+                        repaint = true;
+                    } else if cur_caret < len {
+                        let mut chars: Vec<char> = s.chars().collect();
+                        chars.remove(cur_caret);
                         *s = chars.into_iter().collect();
-                        if focus != FocusField::FilterInput {
-                            self.update_dirty_status();
-                        }
-                        self.needs_repaint = true;
+                        cur_anchor = None;
+                        mutated = true;
+                        repaint = true;
                     }
-                    return ConfigAction::None;
-                }
-                if phys_keys.is_keycode(kc, XK_LEFT) {
-                    self.caret = pos.saturating_sub(1);
-                    self.needs_repaint = true;
-                    return ConfigAction::None;
-                }
-                if phys_keys.is_keycode(kc, XK_RIGHT) {
-                    self.caret = (pos + 1).min(chars.len());
-                    self.needs_repaint = true;
-                    return ConfigAction::None;
-                }
-                if phys_keys.is_keycode(kc, XK_HOME) {
-                    self.caret = 0;
-                    self.needs_repaint = true;
-                    return ConfigAction::None;
-                }
-                if phys_keys.is_keycode(kc, XK_END) {
-                    self.caret = chars.len();
-                    self.needs_repaint = true;
-                    return ConfigAction::None;
-                }
-                if !ctrl {
-                    // Active layout group (Ukrainian, accented Latin...), not just group-0 ASCII.
-                    let typed = crate::typing::typed_char(conn, kc, ev.state);
-                    if let Some(new_caret) = typed.and_then(|ch| insert_typed(s, pos, max_len, ch)) {
-                        self.caret = new_caret;
-                        if focus != FocusField::FilterInput {
-                            self.update_dirty_status();
+                } else if phys_keys.is_keycode(kc, XK_LEFT) {
+                    if let (Some((ss, _)), false) = (text_sel_range(cur_caret, cur_anchor, len), shift) {
+                        cur_caret = ss;
+                        cur_anchor = None;
+                    } else {
+                        let next = cur_caret.saturating_sub(1);
+                        text_move_cursor(&mut cur_caret, &mut cur_anchor, next, len, shift);
+                    }
+                    repaint = true;
+                } else if phys_keys.is_keycode(kc, XK_RIGHT) {
+                    if let (Some((_, se)), false) = (text_sel_range(cur_caret, cur_anchor, len), shift) {
+                        cur_caret = se;
+                        cur_anchor = None;
+                    } else {
+                        let next = cur_caret + 1;
+                        text_move_cursor(&mut cur_caret, &mut cur_anchor, next, len, shift);
+                    }
+                    repaint = true;
+                } else if phys_keys.is_keycode(kc, XK_HOME) {
+                    text_move_cursor(&mut cur_caret, &mut cur_anchor, 0, len, shift);
+                    repaint = true;
+                } else if phys_keys.is_keycode(kc, XK_END) {
+                    text_move_cursor(&mut cur_caret, &mut cur_anchor, len, len, shift);
+                    repaint = true;
+                } else if !ctrl {
+                    // Active layout group (Ukrainian, accented Latin, NumPad...), not just group-0 ASCII.
+                    if let Some(ch) = crate::typing::typed_char(conn, kc, ev.state) {
+                        let mut buf = [0u8; 4];
+                        if text_replace_or_insert(
+                            s,
+                            &mut cur_caret,
+                            &mut cur_anchor,
+                            max_len,
+                            ch.encode_utf8(&mut buf),
+                        ) {
+                            mutated = true;
+                            repaint = true;
                         }
-                        self.needs_repaint = true;
                     }
                 }
             }
+            self.caret = cur_caret;
+            self.sel_anchor = cur_anchor;
+            if mutated && focus != FocusField::FilterInput {
+                self.update_dirty_status();
+            }
+            if repaint {
+                self.needs_repaint = true;
+            }
+            return ConfigAction::None;
+        }
+
+        // Unfocused keyboard paging of the scrolled tab (PageUp/PageDown = one view,
+        // Home/End = top/bottom).
+        let page_key = if phys_keys.is_keycode(kc, XK_PAGE_UP) {
+            Some(PageKey::PageUp)
+        } else if phys_keys.is_keycode(kc, XK_PAGE_DOWN) {
+            Some(PageKey::PageDown)
+        } else if phys_keys.is_keycode(kc, XK_HOME) {
+            Some(PageKey::Home)
+        } else if phys_keys.is_keycode(kc, XK_END) {
+            Some(PageKey::End)
+        } else {
+            None
+        };
+        if let Some(key) = page_key {
+            self.apply_page_key(key);
             return ConfigAction::None;
         }
 
@@ -3270,7 +3956,7 @@ impl Configurator {
             help_lbl,
             false,
             true,
-            self.hover_hit == Some(HitId::BtnAbout),
+            HitId::BtnAbout,
         );
         self.push_hit(help_r, HitId::BtnAbout, CursorKind::Pointer, true);
 
@@ -3298,7 +3984,7 @@ impl Configurator {
                 "×",
                 false,
                 true,
-                self.hover_hit == Some(HitId::FilterClear),
+                HitId::FilterClear,
             );
             self.push_hit(cr, HitId::FilterClear, CursorKind::Pointer, true);
         }
@@ -3326,6 +4012,7 @@ impl Configurator {
         let pane_rect = Rect::new(pad, pane_y, (w - 2 * pad).max(self.px(400.0)), pane_h);
 
         self.draw_header_bar(text, pal, w, pad, tab_h);
+        self.pane_r = pane_rect;
 
         // Paint active tab body
         match self.tab {
@@ -3354,7 +4041,7 @@ impl Configurator {
                 reset_lbl,
                 false,
                 true,
-                self.hover_hit == Some(HitId::BtnDefaults),
+                HitId::BtnDefaults,
             );
             self.push_hit(dr, HitId::BtnDefaults, CursorKind::Pointer, true);
             left_x += dw + self.px(12.0);
@@ -3382,7 +4069,7 @@ impl Configurator {
             close_lbl,
             false,
             true,
-            self.hover_hit == Some(HitId::BtnClose),
+            HitId::BtnClose,
         );
         self.push_hit(close_r, HitId::BtnClose, CursorKind::Pointer, true);
 
@@ -3396,7 +4083,7 @@ impl Configurator {
                 sa_lbl,
                 true,
                 true,
-                self.hover_hit == Some(HitId::BtnSaveApply),
+                HitId::BtnSaveApply,
             );
             self.push_hit(sa_r, HitId::BtnSaveApply, CursorKind::Pointer, true);
             self.draw_button(
@@ -3406,7 +4093,7 @@ impl Configurator {
                 save_lbl,
                 false,
                 true,
-                self.hover_hit == Some(HitId::BtnSave),
+                HitId::BtnSave,
             );
             self.push_hit(sv_r, HitId::BtnSave, CursorKind::Pointer, true);
             sv_r.x - gap
@@ -3419,7 +4106,7 @@ impl Configurator {
                 save_lbl,
                 true,
                 true,
-                self.hover_hit == Some(HitId::BtnSave),
+                HitId::BtnSave,
             );
             self.push_hit(sv_r, HitId::BtnSave, CursorKind::Pointer, true);
             sv_r.x - gap
@@ -3498,7 +4185,110 @@ impl Configurator {
         );
     }
 
+    /// Wheel tab: laid out for the default pane height; a shorter window scrolls it
+    /// (interactive scrollbar on the right, wheel, PageUp/PageDown/Home/End).
     fn paint_wheel_tab(
+        &mut self,
+        text: &mut Option<TextEngine>,
+        icons: &mut IconLoader,
+        pal: Palette,
+        pane: Rect,
+    ) {
+        // Rows that wrap (narrow window, long Ukrainian labels) make the tab taller than
+        // its default layout: grow the content until nothing is dropped. The extra height
+        // is kept per layout key so steady repaints are a single pass.
+        // Same preset edits only ever grow it, so a click never makes the view jump.
+        let fit_key = format!(
+            "{}|{}|{}|{}|{}",
+            pane.w,
+            self.scale,
+            i18n::current_locale(),
+            self.items.len(),
+            self.cur_preset
+        );
+        if fit_key != self.wheel_fit_key {
+            self.wheel_fit_key = fit_key;
+            self.wheel_extra_h = 0;
+        }
+        let sb_w = self.px(12.0);
+        let base_h = self.px(wheel_tab_pane_h_logical());
+        let hits_at = self.hits.len();
+        let keep_pos = self.wheel_sr.pos;
+        for attempt in 0..16 {
+            let need_h = (base_h + self.wheel_extra_h).max(pane.h);
+            let max = (need_h - pane.h).max(0);
+            let step = (18.0 * self.scale).round() as i32;
+            self.wheel_sr.pos = keep_pos;
+            self.wheel_sr.set_bounds(max, pane.h, step, pane);
+            let content = if max == 0 {
+                pane
+            } else {
+                Rect::new(pane.x, pane.y - self.wheel_sr.pos, pane.w - sb_w, need_h)
+            };
+            self.wheel_fit_short = false;
+            self.paint_wheel_tab_body(text, icons, pal, content);
+            if !self.wheel_fit_short || attempt == 15 {
+                break;
+            }
+            // Wipe the attempt (pixels and hit boxes) and retry taller.
+            self.hits.truncate(hits_at);
+            let w = self.w as i32;
+            self.surface
+                .fill_rect(0, pane.y, w, (self.h as i32 - pane.y).max(0), pal.window);
+            self.wheel_extra_h += self.px(36.0);
+        }
+        let need_h = (base_h + self.wheel_extra_h).max(pane.h);
+        if need_h <= pane.h {
+            self.wheel_sr.sb = None;
+            return;
+        }
+
+        // Cut the overhang above/below the pane and repaint the header on top (its hit
+        // boxes are pushed last, so they win over any scrolled-away control).
+        let w = self.w as i32;
+        self.surface.fill_rect(0, 0, w, pane.y, pal.window);
+        self.surface.fill_rect(
+            0,
+            pane.y + pane.h,
+            w,
+            (self.h as i32 - pane.y - pane.h).max(0),
+            pal.window,
+        );
+        let pad = self.px(CHROME_PAD_LOGICAL);
+        let tab_h = self.px(CHROME_TAB_H_LOGICAL);
+        self.draw_header_bar(text, pal, w, pad, tab_h);
+
+        let track_x = pane.x + pane.w - sb_w;
+        let track_y = pane.y + self.px(2.0);
+        let track_h = pane.h - self.px(4.0);
+        let min_hit_w = (14.0 * self.scale).round() as i32;
+        let sb = VScrollbar::compute(
+            track_x,
+            track_y,
+            sb_w,
+            track_h,
+            pane.h,
+            need_h,
+            self.wheel_sr.pos,
+            self.px(28.0),
+            min_hit_w,
+        );
+        self.wheel_sr.sb = sb;
+        if let Some(sb) = sb {
+            widgets::draw_scroll_thumb(
+                &mut self.surface,
+                sb.track_x,
+                sb.thumb_y,
+                sb.track_w,
+                sb.thumb_h,
+                &pal.tok,
+                self.wheel_sr.hover || self.wheel_sr.drag.is_some(),
+                self.scale,
+            );
+        }
+    }
+
+    fn paint_wheel_tab_body(
         &mut self,
         text: &mut Option<TextEngine>,
         icons: &mut IconLoader,
@@ -3568,6 +4358,7 @@ impl Configurator {
             presets: &order,
             active: self.active_id.as_deref(),
             hover: self.wheel_hover,
+            pressed: None,
             selected_id: Some(cur.id.as_str()),
             under_bgra: None,
             bg_rgb: prev_bg,
@@ -3586,17 +4377,29 @@ impl Configurator {
         );
 
         let hint_y = wp_y + wp_side + self.px(8.0);
-        self.draw_centered_text(
-            text,
-            Rect::new(left_card.x + lpx, hint_y, left_card.w - 2 * lpx, self.px(18.0)),
-            i18n::tr("Click any slice to select · Middle-click desktop to summon"),
-            SMALL_LPX,
-            FontRole::UiRegular,
-            pal.dim_text,
-        );
+        let hint = i18n::tr("Click any slice to select · Middle-click desktop to summon");
+        let hint_w = left_card.w - 2 * lpx;
+        // A hint wider than the card breaks at " · " onto two lines instead of eliding.
+        let hint_lines: Vec<&str> =
+            if self.measure_ui_w(text, hint, SMALL_LPX, FontRole::UiRegular, 300.0) > hint_w {
+                hint.splitn(2, " · ").collect()
+            } else {
+                vec![hint]
+            };
+        let hint_line_h = self.px(16.0);
+        for (li, line) in hint_lines.iter().enumerate() {
+            self.draw_centered_text(
+                text,
+                Rect::new(left_card.x + lpx, hint_y + li as i32 * hint_line_h, hint_w, self.px(18.0)),
+                line,
+                SMALL_LPX,
+                FontRole::UiRegular,
+                pal.dim_text,
+            );
+        }
 
         // Quick slice reorder + remove + apply row inside Left Card
-        let act_y = hint_y + self.px(24.0);
+        let act_y = hint_y + self.px(24.0) + (hint_lines.len() as i32 - 1) * hint_line_h;
         let act_h = self.px(28.0);
         let agap = self.px(6.0);
         let can_up = self.cur_preset > 0;
@@ -3614,7 +4417,7 @@ impl Configurator {
         let mut ax_cur = left_card.x + lpx;
         for (&(lbl, hit, en), aw) in act_items.iter().zip(act_ws) {
             let br = Rect::new(ax_cur, act_y, aw, act_h);
-            self.draw_button(text, pal, br, lbl, false, en, self.hover_hit == Some(hit));
+            self.draw_button(text, pal, br, lbl, false, en, hit);
             self.push_hit(br, hit, CursorKind::Pointer, en);
             ax_cur += aw + agap;
         }
@@ -3630,7 +4433,7 @@ impl Configurator {
 
         // Start button glow summary
         let glow_y = div_y + self.px(10.0);
-        if glow_y + self.px(40.0) < left_card.y + left_card.h {
+        if self.wheel_row_fits(glow_y + self.px(40.0) < left_card.y + left_card.h) {
             self.draw_left_text(
                 text,
                 Rect::new(left_card.x + lpx, glow_y, left_card.w - 2 * lpx, self.px(20.0)),
@@ -3646,6 +4449,7 @@ impl Configurator {
             items_snap.sort_by_key(|p| model::glow_colour(p).is_none());
             for p in &items_snap {
                 if gy + g_row_h > left_card.y + left_card.h - snap_reserve {
+                    self.wheel_row_fits(false);
                     break;
                 }
                 let pdisp = i18n::tr_dyn(&p.name);
@@ -3723,7 +4527,9 @@ impl Configurator {
             left_card.w - 2 * lpx,
             self.px(30.0),
         );
-        self.draw_wrapped_text(text, snap_r, &snap_msg, SMALL_LPX, FontRole::UiRegular, pal.dim_text, 2);
+        if snap_r.y >= div_y + self.px(4.0) {
+            self.draw_wrapped_text(text, snap_r, &snap_msg, SMALL_LPX, FontRole::UiRegular, pal.dim_text, 2);
+        }
 
         // ---- Right Column: Slice Selector Strip + Clean NFUA 5.0 Card Editor ----
         let bar_h = self.px(38.0);
@@ -3798,18 +4604,14 @@ impl Configurator {
             add_lbl,
             false,
             can_add,
-            self.hover_hit == Some(HitId::PresetAdd),
+            HitId::PresetAdd,
         );
         self.push_hit(add_r, HitId::PresetAdd, CursorKind::Pointer, can_add);
 
         // ---- Card 1: Slice Identity & Visuals ----
         let c1_y = bar_r.y + bar_h + self.px(10.0);
-        let has_pic_note = cur.icon_file.is_some();
-        let c1_h = self.px(if has_pic_note { 236.0 } else { 216.0 });
-        let c1 = Rect::new(right_x, c1_y, right_w, c1_h);
-        self.draw_card(pal, c1);
         let cpad_x = self.px(16.0);
-        let cpad_y = self.px(12.0);
+        let cpad_y = self.px(10.0);
         let row_labels = [
             "Label:",
             "Rim Color:",
@@ -3828,9 +4630,38 @@ impl Configurator {
             .max()
             .unwrap_or(self.px(84.0));
         let lbl_w = (max_lbl_w + self.px(12.0)).clamp(self.px(96.0), self.px(142.0));
-        let fx = c1.x + cpad_x + lbl_w;
-        let fw = (c1.w - 2 * cpad_x - lbl_w).max(self.px(200.0));
+        let fx = right_x + cpad_x + lbl_w;
+        let fw = (right_w - 2 * cpad_x - lbl_w).max(self.px(200.0));
         let ctrl_h = self.px(28.0);
+
+        // A narrow window (or long Ukrainian labels) moves Picture / Use Icon to their
+        // own line and stacks the two checkboxes instead of eliding or overflowing.
+        let pic_lbl = i18n::tr("Picture...");
+        let use_lbl = i18n::tr("Use Icon");
+        let mut icon_lbls: Vec<&str> = ICONS.iter().map(|s| model::icon_title(s)).collect();
+        icon_lbls.push(pic_lbl);
+        icon_lbls.push(use_lbl);
+        let igap = self.px(5.0);
+        let icon_need: i32 = icon_lbls
+            .iter()
+            .map(|l| self.measure_ui_w(text, l, UI_LPX, FontRole::UiRegular, 56.0) + self.px(16.0))
+            .sum::<i32>()
+            + igap * (icon_lbls.len() as i32 - 1);
+        let icon_wrap = icon_need > fw;
+        let chk_h = self.px(22.0);
+        let chk1_lbl = i18n::tr("Show label & pill on wheel");
+        let chk2_lbl = i18n::tr("Restore desktop settings (Normal)");
+        let chk1_need = self.px(24.0) + self.measure_ui_w(text, chk1_lbl, UI_LPX, FontRole::UiRegular, 180.0);
+        let chk2_need = self.px(24.0) + self.measure_ui_w(text, chk2_lbl, UI_LPX, FontRole::UiRegular, 180.0);
+        let chk_stack = chk1_need + self.px(12.0) + chk2_need > fw;
+
+        // Constant height for a given layout so toggling a custom picture never shifts
+        // checkboxes or Card 2.
+        let c1_h = self.px(200.0)
+            + if icon_wrap { ctrl_h + self.px(8.0) } else { 0 }
+            + if chk_stack { chk_h + self.px(4.0) } else { 0 };
+        let c1 = Rect::new(right_x, c1_y, right_w, c1_h);
+        self.draw_card(pal, c1);
 
         // Header + Mode badge
         let mode_lbl = if cur.restore {
@@ -3878,8 +4709,8 @@ impl Configurator {
             false,
         );
 
-        let mut fy = c1.y + cpad_y + self.px(32.0);
-        let row_gap = self.px(10.0);
+        let mut fy = c1.y + cpad_y + self.px(28.0);
+        let row_gap = self.px(8.0);
 
         // Label input
         self.draw_left_text(
@@ -3912,8 +4743,15 @@ impl Configurator {
             FontRole::UiRegular,
             pal.text,
         );
-        let sw_sz = self.px(26.0);
-        let sw_gap = self.px(7.0);
+        // Shrink the swatches (never the colour button) when the row is narrow.
+        let n_sw = CURATED_NEON_SWATCHES.len() as i32;
+        let sw_room = fw - self.px(100.0);
+        let (sw_sz, sw_gap) = if n_sw * (self.px(26.0) + self.px(7.0)) <= sw_room {
+            (self.px(26.0), self.px(7.0))
+        } else {
+            let gap = self.px(4.0);
+            ((sw_room / n_sw.max(1) - gap).clamp(self.px(14.0), self.px(26.0)), gap)
+        };
         let mut sx = fx;
         for (idx, &(_nm, hex)) in CURATED_NEON_SWATCHES.iter().enumerate() {
             let sr = Rect::new(sx, fy + (ctrl_h - sw_sz) / 2, sw_sz, sw_sz);
@@ -3953,7 +4791,7 @@ impl Configurator {
             self.push_hit(sr, HitId::SwatchColour(idx), CursorKind::Pointer, true);
             sx += sw_sz + sw_gap;
         }
-        let cust_w = (fx + fw - sx).max(self.px(96.0)).min(self.px(124.0));
+        let cust_w = (fx + fw - sx).min(self.px(124.0)).max(self.px(40.0));
         let col_r = Rect::new(sx + self.px(4.0), fy, cust_w - self.px(4.0), ctrl_h);
         self.draw_colour_button(
             text,
@@ -3974,13 +4812,13 @@ impl Configurator {
             FontRole::UiRegular,
             pal.text,
         );
-        let pic_lbl = i18n::tr("Picture...");
-        let use_lbl = i18n::tr("Use Icon");
-        let mut icon_lbls: Vec<&str> = ICONS.iter().map(|s| model::icon_title(s)).collect();
-        icon_lbls.push(pic_lbl);
-        icon_lbls.push(use_lbl);
-        let igap = self.px(5.0);
-        let icon_ws = self.distributed_widths(text, &icon_lbls, fw, igap);
+        let icon_ws: Vec<i32> = if icon_wrap {
+            let mut ws = self.distributed_widths(text, &icon_lbls[..ICONS.len()], fw, igap);
+            ws.extend(self.distributed_widths(text, &icon_lbls[ICONS.len()..], fw, igap));
+            ws
+        } else {
+            self.distributed_widths(text, &icon_lbls, fw, igap)
+        };
         let mut ix = fx;
         for (idx, (&slot, &w_i)) in ICONS.iter().zip(icon_ws.iter()).enumerate() {
             let ir = Rect::new(ix, fy, w_i, ctrl_h);
@@ -4000,6 +4838,10 @@ impl Configurator {
         }
         let pic_w = icon_ws[ICONS.len()];
         let use_w = icon_ws[ICONS.len() + 1];
+        if icon_wrap {
+            ix = fx;
+            fy += ctrl_h + self.px(8.0);
+        }
         let pic_r = Rect::new(ix, fy, pic_w, ctrl_h);
         let use_r = Rect::new(pic_r.x + pic_w + igap, fy, use_w, ctrl_h);
         self.draw_button(
@@ -4009,7 +4851,7 @@ impl Configurator {
             pic_lbl,
             false,
             true,
-            self.hover_hit == Some(HitId::BtnPicture),
+            HitId::BtnPicture,
         );
         self.push_hit(pic_r, HitId::BtnPicture, CursorKind::Pointer, true);
         let use_en = cur.icon_file.is_some();
@@ -4020,10 +4862,46 @@ impl Configurator {
             use_lbl,
             false,
             use_en,
-            self.hover_hit == Some(HitId::BtnUseIcon),
+            HitId::BtnUseIcon,
         );
         self.push_hit(use_r, HitId::BtnUseIcon, CursorKind::Pointer, use_en);
         fy += ctrl_h + self.px(8.0);
+
+        // Behavior toggles stay at a fixed Y coordinate; custom-picture note sits in a
+        // dedicated bottom slot below them so toggling Picture / Use Icon never jumps controls.
+        let chk1_w = if chk_stack {
+            fw
+        } else {
+            chk1_need.clamp(self.px(210.0), (fw - self.px(200.0)).max(self.px(210.0)))
+        };
+        let chk1_r = Rect::new(fx, fy, chk1_w, chk_h);
+        self.draw_checkbox(
+            text,
+            pal,
+            chk1_r,
+            chk1_lbl,
+            cur.show_text,
+            true,
+            self.hover_hit == Some(HitId::ChkShowText),
+        );
+        self.push_hit(chk1_r, HitId::ChkShowText, CursorKind::Pointer, true);
+        let chk2_r = if chk_stack {
+            fy += chk_h + self.px(4.0);
+            Rect::new(fx, fy, fw, chk_h)
+        } else {
+            Rect::new(fx + chk1_w + self.px(12.0), fy, (fw - chk1_w - self.px(12.0)).max(self.px(180.0)), chk_h)
+        };
+        self.draw_checkbox(
+            text,
+            pal,
+            chk2_r,
+            chk2_lbl,
+            cur.restore,
+            true,
+            self.hover_hit == Some(HitId::ChkRestore),
+        );
+        self.push_hit(chk2_r, HitId::ChkRestore, CursorKind::Pointer, true);
+        fy += chk_h + self.px(4.0);
 
         if let Some(ref fpath) = cur.icon_file {
             let base = std::path::Path::new(fpath)
@@ -4043,40 +4921,10 @@ impl Configurator {
                 FontRole::UiRegular,
                 pal.dim_text,
             );
-            fy += self.px(20.0);
         }
 
-        // Behavior toggles
-        let chk_h = self.px(22.0);
-        let chk1_lbl = i18n::tr("Show label & pill on wheel");
-        let chk2_lbl = i18n::tr("Restore desktop settings (Normal)");
-        let chk1_need = self.px(24.0) + self.measure_ui_w(text, chk1_lbl, UI_LPX, FontRole::UiRegular, 180.0);
-        let chk1_w = chk1_need.clamp(self.px(210.0), (fw - self.px(200.0)).max(self.px(210.0)));
-        let chk1_r = Rect::new(fx, fy, chk1_w, chk_h);
-        self.draw_checkbox(
-            text,
-            pal,
-            chk1_r,
-            chk1_lbl,
-            cur.show_text,
-            true,
-            self.hover_hit == Some(HitId::ChkShowText),
-        );
-        self.push_hit(chk1_r, HitId::ChkShowText, CursorKind::Pointer, true);
-        let chk2_r = Rect::new(fx + chk1_w + self.px(12.0), fy, (fw - chk1_w - self.px(12.0)).max(self.px(180.0)), chk_h);
-        self.draw_checkbox(
-            text,
-            pal,
-            chk2_r,
-            chk2_lbl,
-            cur.restore,
-            true,
-            self.hover_hit == Some(HitId::ChkRestore),
-        );
-        self.push_hit(chk2_r, HitId::ChkRestore, CursorKind::Pointer, true);
-
         // ---- Card 2: Performance & Display Rules ----
-        let c2_y = c1.y + c1.h + self.px(12.0);
+        let c2_y = c1.y + c1.h + self.px(10.0);
         let c2_h = (top_y + cols_h - c2_y).max(self.px(240.0));
         let c2 = Rect::new(right_x, c2_y, right_w, c2_h);
         self.draw_card(pal, c2);
@@ -4095,9 +4943,10 @@ impl Configurator {
             if set_en { pal.text } else { pal.dim_text },
         );
 
-        let mut sy = c2.y + cpad_y + self.px(32.0);
-        let max_sy = c2.y + c2.h - self.px(10.0);
+        let mut sy = c2.y + cpad_y + self.px(28.0);
+        let max_sy = c2.y + c2.h - self.px(8.0);
         let pgap = self.px(6.0);
+        let srow_gap = self.px(8.0);
 
         // 1. FPS Cap pills (Uncapped, 60, 120, 141, 160, 240, Auto Hz-3, Custom, App Default)
         self.draw_left_text(
@@ -4222,26 +5071,13 @@ impl Configurator {
             self.hover_hit == Some(HitId::FpsPill(FpsPillChoice::AppDefault)),
         );
         self.push_hit(def_r, HitId::FpsPill(FpsPillChoice::AppDefault), CursorKind::Pointer, set_en);
-        sy += ctrl_h + self.px(3.0);
+        sy += ctrl_h + srow_gap;
 
         let fps_note = self.setting_note(&cur, "fps_cap");
-        if !fps_note.is_empty() && sy < max_sy {
-            let used = self.draw_wrapped_text(
-                text,
-                Rect::new(fx, sy, fw, self.px(32.0)),
-                &fps_note,
-                SMALL_LPX,
-                FontRole::UiRegular,
-                pal.dim_text,
-                2,
-            );
-            sy += used + self.px(8.0);
-        } else {
-            sy += self.px(8.0);
-        }
+        let mut vs_note = String::new();
 
         // 2. V-Sync pills (App Default, Off, On)
-        if sy + ctrl_h <= max_sy {
+        if self.wheel_row_fits(sy + ctrl_h <= max_sy) {
             self.draw_left_text(
                 text,
                 Rect::new(c2.x + cpad_x, sy, lbl_w, ctrl_h),
@@ -4265,26 +5101,12 @@ impl Configurator {
                 self.push_hit(vr, hit, CursorKind::Pointer, set_en);
                 vx += pw + pgap;
             }
-            sy += ctrl_h + self.px(3.0);
-            let vs_note = self.setting_note(&cur, "vsync");
-            if !vs_note.is_empty() && sy < max_sy {
-                let used = self.draw_wrapped_text(
-                    text,
-                    Rect::new(fx, sy, fw, self.px(32.0)),
-                    &vs_note,
-                    SMALL_LPX,
-                    FontRole::UiRegular,
-                    pal.dim_text,
-                    2,
-                );
-                sy += used + self.px(8.0);
-            } else {
-                sy += self.px(8.0);
-            }
+            vs_note = self.setting_note(&cur, "vsync");
+            sy += ctrl_h + srow_gap;
         }
 
         // 3. Power Plan pills
-        if sy + ctrl_h <= max_sy {
+        if self.wheel_row_fits(sy + ctrl_h <= max_sy) {
             self.draw_left_text(
                 text,
                 Rect::new(c2.x + cpad_x, sy, lbl_w, ctrl_h),
@@ -4314,7 +5136,7 @@ impl Configurator {
                 let lbl = model::plan_title(plan_name);
                 let pw = self.pill_w(text, lbl, 72.0);
                 if px_x > fx && px_x + pw > fx + fw {
-                    if sy + 2 * ctrl_h + pgap <= max_sy {
+                    if self.wheel_row_fits(sy + 2 * ctrl_h + pgap <= max_sy) {
                         px_x = fx;
                         sy += ctrl_h + pgap;
                     } else {
@@ -4336,7 +5158,7 @@ impl Configurator {
                         format!("{} ({})", model::plan_title(want), i18n::tr("not offered on this PC"))
                     };
                     let pw = self.pill_w(text, &lbl, 110.0);
-                    if px_x > fx && px_x + pw.min(fw) > fx + fw && sy + 2 * ctrl_h + pgap <= max_sy {
+                    if px_x > fx && px_x + pw.min(fw) > fx + fw && self.wheel_row_fits(sy + 2 * ctrl_h + pgap <= max_sy) {
                         px_x = fx;
                         sy += ctrl_h + pgap;
                     }
@@ -4344,11 +5166,11 @@ impl Configurator {
                     self.draw_pill_chip(text, pal, pr, &lbl, set_en, Some(cur_rim), set_en, false);
                 }
             }
-            sy += ctrl_h + self.px(10.0);
+            sy += ctrl_h + srow_gap;
         }
 
         // 4. Game Mode pills
-        if sy + ctrl_h <= max_sy {
+        if self.wheel_row_fits(sy + ctrl_h <= max_sy) {
             self.draw_left_text(
                 text,
                 Rect::new(c2.x + cpad_x, sy, lbl_w, ctrl_h),
@@ -4380,11 +5202,11 @@ impl Configurator {
                 self.push_hit(gr, hit, CursorKind::Pointer, set_en);
                 gx_x += pw + pgap;
             }
-            sy += ctrl_h + self.px(10.0);
+            sy += ctrl_h + srow_gap;
         }
 
         // 5. Game Mode CPU Split pills
-        if sy + ctrl_h <= max_sy {
+        if self.wheel_row_fits(sy + ctrl_h <= max_sy) {
             self.draw_left_text(
                 text,
                 Rect::new(c2.x + cpad_x, sy, lbl_w, ctrl_h),
@@ -4406,7 +5228,7 @@ impl Configurator {
             .into_iter()
             .enumerate()
             {
-                if cx_x > fx && cx_x + pw > fx + fw && sy + 2 * ctrl_h + pgap <= max_sy {
+                if cx_x > fx && cx_x + pw > fx + fw && self.wheel_row_fits(sy + 2 * ctrl_h + pgap <= max_sy) {
                     cx_x = fx;
                     sy += ctrl_h + pgap;
                 }
@@ -4425,11 +5247,11 @@ impl Configurator {
                 self.push_hit(cr, hit, CursorKind::Pointer, set_en);
                 cx_x += cr.w + pgap;
             }
-            sy += ctrl_h + self.px(10.0);
+            sy += ctrl_h + srow_gap;
         }
 
         // 6. Compositor & GPU Power Limit
-        if sy + ctrl_h <= max_sy {
+        if self.wheel_row_fits(sy + ctrl_h <= max_sy) {
             self.draw_left_text(
                 text,
                 Rect::new(c2.x + cpad_x, sy, lbl_w, ctrl_h),
@@ -4470,10 +5292,10 @@ impl Configurator {
                     pal.dim_text,
                 );
             }
-            sy += ctrl_h + self.px(10.0);
+            sy += ctrl_h + srow_gap;
         }
 
-        if sy + ctrl_h <= max_sy {
+        if self.wheel_row_fits(sy + ctrl_h <= max_sy) {
             self.draw_left_text(
                 text,
                 Rect::new(c2.x + cpad_x, sy, lbl_w, ctrl_h),
@@ -4539,6 +5361,32 @@ impl Configurator {
                         pal.dim_text,
                     );
                 }
+            }
+            sy += ctrl_h + self.px(6.0);
+        }
+
+        // Dynamic FPS / V-Sync advisory notes sit at the bottom of Card 2 so toggling any
+        // pill never shifts rows 2..7 under the cursor.
+        let mut card2_notes = Vec::new();
+        if !fps_note.is_empty() {
+            card2_notes.push(fps_note);
+        }
+        if !vs_note.is_empty() {
+            card2_notes.push(vs_note);
+        }
+        if !card2_notes.is_empty() && sy < max_sy {
+            let combined = card2_notes.join("  ·  ");
+            let avail_h = (max_sy - sy).min(self.px(32.0));
+            if avail_h >= self.px(14.0) {
+                self.draw_wrapped_text(
+                    text,
+                    Rect::new(fx, sy, fw, avail_h),
+                    &combined,
+                    SMALL_LPX,
+                    FontRole::UiRegular,
+                    pal.dim_text,
+                    2,
+                );
             }
         }
     }
@@ -4614,6 +5462,13 @@ impl Configurator {
         let gap = self.px(START_CARD_GAP_LOGICAL);
         let total_h = card1_h + gap + card2_h + gap + card3_h + self.px(START_TAIL_LOGICAL);
         let view_h = (inner_bot - inner_top).max(self.px(100.0));
+        self.start_view_h = view_h;
+        // Lists of cards scrolled out of view get no scrollbar this frame.
+        for id in [ScrollId::Rules, ScrollId::Patterns] {
+            let r = self.sr_mut(id);
+            r.sb = None;
+            r.view = Rect::default();
+        }
         self.start_max_scroll = (total_h - view_h).max(0);
         self.start_scroll_y = self.start_scroll_y.clamp(0, self.start_max_scroll);
 
@@ -4671,10 +5526,14 @@ impl Configurator {
             );
 
             let body_y = c2.y + p_y + self.px(24.0);
-            let left_w = self.px(236.0);
-            let right_w = self.px(252.0);
+            // Side columns give up width (down to a floor) before the designer column
+            // squeezes its controls in a narrow window.
             let gap = self.px(14.0);
-            let mid_w = (c2.w - 2 * p_x - left_w - right_w - 2 * gap).max(self.px(280.0));
+            let cols_avail = c2.w - 2 * p_x - 2 * gap;
+            let short = (self.px(400.0) - (cols_avail - self.px(236.0) - self.px(252.0))).max(0);
+            let left_w = (self.px(236.0) - short / 2).max(self.px(190.0));
+            let right_w = (self.px(252.0) - (short - short / 2)).max(self.px(210.0));
+            let mid_w = (cols_avail - left_w - right_w).max(self.px(280.0));
             let lx = c2.x + p_x;
             let mx = lx + left_w + gap;
             let rx = mx + mid_w + gap;
@@ -4707,23 +5566,45 @@ impl Configurator {
             let all_pats: Vec<LogoPattern> = self.all_patterns().into_iter().cloned().collect();
             let filt = fold_name(self.filter_text.trim());
             let prow_h = self.px(30.0);
+            let prow_gap = self.px(2.0);
+            let shown: Vec<(usize, &LogoPattern)> = all_pats
+                .iter()
+                .enumerate()
+                .filter(|(_, pat)| {
+                    if filt.is_empty() {
+                        return true;
+                    }
+                    let pdisp = if pat.builtin {
+                        i18n::tr_dyn(&pat.name)
+                    } else {
+                        std::borrow::Cow::Borrowed(pat.name.as_str())
+                    };
+                    fold_name(&pat.name).contains(&filt) || fold_name(&pdisp).contains(&filt)
+                })
+                .collect();
+            let p_usable = plist_r.h - self.px(10.0);
+            let p_page = ((p_usable + prow_gap) / (prow_h + prow_gap)).max(1);
+            let p_total = shown.len() as i32;
+            self.pats_sr.set_bounds(p_total - p_page, p_page, 1, plist_r);
+            if std::mem::take(&mut self.pats_sr.reveal) {
+                if let Some(sel_pos) = shown.iter().position(|(_, p)| p.id == self.cur_pat_id) {
+                    self.pats_sr.reveal_row(sel_pos as i32);
+                }
+            }
+            let p_sb_w = if self.pats_sr.max > 0 { self.px(10.0) } else { 0 };
             let mut pry = plist_r.y + self.px(6.0);
-            for (idx, pat) in all_pats.iter().enumerate() {
+            for &(idx, pat) in shown.iter().skip(self.pats_sr.pos as usize).take(p_page as usize) {
                 let pdisp = if pat.builtin {
                     i18n::tr_dyn(&pat.name)
                 } else {
                     std::borrow::Cow::Borrowed(pat.name.as_str())
                 };
-                if !filt.is_empty()
-                    && !fold_name(&pat.name).contains(&filt)
-                    && !fold_name(&pdisp).contains(&filt)
-                {
-                    continue;
-                }
-                if pry + prow_h > plist_r.y + plist_r.h - self.px(4.0) {
-                    break;
-                }
-                let rr = Rect::new(plist_r.x + self.px(6.0), pry, plist_r.w - self.px(12.0), prow_h);
+                let rr = Rect::new(
+                    plist_r.x + self.px(6.0),
+                    pry,
+                    plist_r.w - self.px(12.0) - p_sb_w,
+                    prow_h,
+                );
                 let sel = pat.id == self.cur_pat_id;
                 let hov = self.hover_hit == Some(HitId::PatternRow(idx));
                 if sel || hov {
@@ -4750,22 +5631,30 @@ impl Configurator {
                     pat,
                     pal.accent,
                 );
+                // "(built in)" goes first when the row is narrow, never the name.
+                let lbl_room = rr.w - th_sz - self.px(16.0);
                 let lbl = if pat.builtin {
-                    format!("{pdisp}  ({})", i18n::tr("built in"))
+                    let full = format!("{pdisp}  ({})", i18n::tr("built in"));
+                    if self.measure_ui_w(text, &full, UI_LPX, FontRole::UiRegular, 160.0) <= lbl_room {
+                        full
+                    } else {
+                        pdisp.into_owned()
+                    }
                 } else {
                     pat.name.clone()
                 };
                 self.draw_left_text_fit(
                     text,
-                    Rect::new(rr.x + th_sz + self.px(12.0), rr.y, rr.w - th_sz - self.px(16.0), rr.h),
+                    Rect::new(rr.x + th_sz + self.px(12.0), rr.y, lbl_room, rr.h),
                     &lbl,
                     UI_LPX,
                     FontRole::UiRegular,
                     pal.text,
                 );
                 self.push_hit(rr, HitId::PatternRow(idx), CursorKind::Pointer, true);
-                pry += prow_h + self.px(2.0);
+                pry += prow_h + prow_gap;
             }
+            self.paint_list_scrollbar(pal, ScrollId::Patterns, plist_r, p_total);
 
             let pby = plist_r.y + plist_r.h + self.px(8.0);
             let pbg = self.px(4.0);
@@ -4780,7 +5669,7 @@ impl Configurator {
             let mut pbx = lx;
             for (&(lbl, hit, en), pbw) in pbtns.iter().zip(pbws) {
                 let br = Rect::new(pbx, pby, pbw, btn_h);
-                self.draw_button(text, pal, br, lbl, false, en, self.hover_hit == Some(hit));
+                self.draw_button(text, pal, br, lbl, false, en, hit);
                 self.push_hit(br, hit, CursorKind::Pointer, en);
                 pbx += pbw + pbg;
             }
@@ -4843,10 +5732,10 @@ impl Configurator {
                     FontRole::UiRegular,
                     pal.dim_text,
                 );
-                my += self.px(20.0);
-            } else {
-                my += self.px(6.0);
             }
+            // Reserve a constant slot so switching between built-in and custom patterns
+            // never jumps the 3x3 Tile Painter grid or controls below it.
+            my += self.px(20.0);
 
             // Tile painter: 3×3 grid of 48×48 logical px sharp 90° cells
             self.draw_left_text(
@@ -4891,18 +5780,20 @@ impl Configurator {
             let bh = self.px(22.0);
             let brush_items = [
                 (i18n::tr("Menu"), None),
-                (i18n::tr("Base"), Some("base")),
+                (crate::l10n::ts("Base"), Some("base")),
                 (i18n::tr("Ink"), Some("ink")),
                 (i18n::tr("Accent"), Some("accent")),
                 (i18n::tr("Off"), Some("off")),
             ];
-            let mut bw_list: Vec<i32> = brush_items
-                .iter()
-                .map(|&(lbl, _)| {
-                    self.measure_ui_w(text, lbl, SMALL_LPX, FontRole::UiRegular, 36.0) + self.px(14.0)
-                })
-                .collect();
             let brush_gaps = (brush_items.len() as i32 - 1) * self.px(4.0);
+            let brush_text: Vec<i32> = brush_items
+                .iter()
+                .map(|&(lbl, _)| self.measure_ui_w(text, lbl, SMALL_LPX, FontRole::UiRegular, 36.0))
+                .collect();
+            // Roomy padding when it fits, tight padding before any label is cut.
+            let roomy = brush_text.iter().sum::<i32>() + brush_items.len() as i32 * self.px(14.0) + brush_gaps;
+            let bpad = if roomy <= mfw { self.px(14.0) } else { self.px(8.0) };
+            let mut bw_list: Vec<i32> = brush_text.iter().map(|w| w + bpad).collect();
             let brush_sum: i32 = bw_list.iter().sum::<i32>();
             if brush_sum + brush_gaps > mfw {
                 let avail_b = (mfw - brush_gaps).max(brush_items.len() as i32 * 20);
@@ -4944,11 +5835,19 @@ impl Configurator {
             }
             my += bh + self.px(4.0);
 
-            // Quick color swatches + Custom...
+            // Quick color swatches + Custom... (swatches shrink so Custom... always fits)
             let mut sx = mfx;
-            let sw_sz = self.px(22.0);
+            let cust_lbl = i18n::tr("Custom...");
+            let cust_need = (self.measure_ui_w(text, cust_lbl, UI_LPX, FontRole::UiRegular, 52.0)
+                + self.px(18.0))
+            .max(self.px(68.0));
+            let n_q = QUICK_COLOURS.len() as i32;
+            let q_gap = self.px(4.0);
+            let q_room = mfw - cust_need;
+            let sw_sz = (q_room / n_q.max(1) - q_gap).clamp(self.px(14.0), self.px(22.0));
+            let sw_y = my + (self.px(22.0) - sw_sz) / 2;
             for (qi, &(_nm, hex)) in QUICK_COLOURS.iter().enumerate() {
-                let sr = Rect::new(sx, my, sw_sz, sw_sz);
+                let sr = Rect::new(sx, sw_y, sw_sz, sw_sz);
                 let checked = self.active_brush.as_deref() == Some(hex);
                 draw_rounded_box(
                     &mut self.surface,
@@ -4971,14 +5870,10 @@ impl Configurator {
                 self.surface
                     .fill_rect(sr.x + ins, sr.y + ins, sr.w - 2 * ins, sr.h - 2 * ins, col);
                 self.push_hit(sr, HitId::BrushQuick(qi), CursorKind::Pointer, editable);
-                sx += sw_sz + self.px(4.0);
+                sx += sw_sz + q_gap;
             }
-            let cust_lbl = i18n::tr("Custom...");
-            let cust_w = (self.measure_ui_w(text, cust_lbl, UI_LPX, FontRole::UiRegular, 52.0)
-                + self.px(18.0))
-            .max(self.px(68.0))
-            .min((mfx + mfw - sx).max(self.px(68.0)));
-            let cust_r = Rect::new(sx, my, cust_w, sw_sz);
+            let cust_w = cust_need.min((mfx + mfw - sx).max(self.px(40.0)));
+            let cust_r = Rect::new(sx, my, cust_w, self.px(22.0));
             self.draw_button(
                 text,
                 pal,
@@ -4986,10 +5881,10 @@ impl Configurator {
                 cust_lbl,
                 false,
                 editable,
-                self.hover_hit == Some(HitId::BrushCustom),
+                HitId::BrushCustom,
             );
             self.push_hit(cust_r, HitId::BrushCustom, CursorKind::Pointer, editable);
-            my += sw_sz + self.px(8.0);
+            my += self.px(22.0) + self.px(8.0);
 
             // "Off" tiles & Low-contrast tiles
             self.draw_left_text(
@@ -5147,7 +6042,17 @@ impl Configurator {
                 "breathe" => i18n::tr("Breathe"),
                 _ => i18n::tr("Steady"),
             };
-            let aw = (mfw - self.px(6.0)) / 2;
+            // The combo gets room for its longest choice; the ms spin box keeps the rest.
+            let anim_need = ["Steady", "Pulse", "Breathe"]
+                .iter()
+                .map(|&l| self.measure_ui_w(text, i18n::tr(l), UI_LPX, FontRole::UiRegular, 60.0))
+                .max()
+                .unwrap_or(self.px(60.0))
+                + self.px(40.0);
+            let aw = anim_need
+                .max((mfw - self.px(6.0)) / 2)
+                .min(mfw - self.px(6.0) - self.px(92.0))
+                .max(self.px(60.0));
             let ar = Rect::new(mfx, my, aw, ctrl_h);
             self.draw_combo(text, pal, ar, anim_lbl, editable, self.hover_hit == Some(HitId::ComboAnim));
             self.push_hit(ar, HitId::ComboAnim, CursorKind::Pointer, editable);
@@ -5173,17 +6078,26 @@ impl Configurator {
             let sseg_half = self
                 .measure_ui_w(text, cl_lbl, SMALL_LPX, FontRole::UiBold, 44.0)
                 .max(self.measure_ui_w(text, mod_lbl, SMALL_LPX, FontRole::UiBold, 44.0));
-            let sseg_w = (sseg_half * 2 + self.px(24.0)).max(self.px(122.0)).min(rcard.w - 2 * rpx - self.px(80.0));
+            let sseg_need = (sseg_half * 2 + self.px(24.0)).max(self.px(122.0));
             let sseg_h = self.px(24.0);
-            let sseg_r = Rect::new(rcard.x + rcard.w - rpx - sseg_w, rcard.y + rpy, sseg_w, sseg_h);
-            self.draw_left_text_fit(
-                text,
-                Rect::new(rcard.x + rpx, rcard.y + rpy, (rcard.w - 2 * rpx - sseg_w - self.px(6.0)).max(40), sseg_h),
-                i18n::tr("Live preview"),
-                TITLE_LPX,
-                FontRole::UiBold,
-                pal.text,
-            );
+            let lp_lbl = i18n::tr("Live preview");
+            let lp_w = self.measure_ui_w(text, lp_lbl, TITLE_LPX, FontRole::UiBold, 90.0);
+            let inner_w = rcard.w - 2 * rpx;
+            // Title and Classic/Modern switch share a line when both fit; otherwise the
+            // switch moves under the title at full width (never cut).
+            let stacked = lp_w + self.px(6.0) + sseg_need > inner_w;
+            let (title_r, sseg_r) = if stacked {
+                (
+                    Rect::new(rcard.x + rpx, rcard.y + rpy, inner_w, sseg_h),
+                    Rect::new(rcard.x + rpx, rcard.y + rpy + sseg_h + self.px(6.0), inner_w, sseg_h),
+                )
+            } else {
+                (
+                    Rect::new(rcard.x + rpx, rcard.y + rpy, inner_w - sseg_need - self.px(6.0), sseg_h),
+                    Rect::new(rcard.x + rcard.w - rpx - sseg_need, rcard.y + rpy, sseg_need, sseg_h),
+                )
+            };
+            self.draw_left_text_fit(text, title_r, lp_lbl, TITLE_LPX, FontRole::UiBold, pal.text);
             self.draw_segbar(
                 text,
                 pal,
@@ -5333,13 +6247,28 @@ impl Configurator {
             );
 
             let rrow_h = self.px(24.0);
-            let mut rry = rlist_r.y + self.px(4.0);
-            for i in 0..self.logo_data.rules.len() {
-                if rry + rrow_h > rlist_r.y + rlist_r.h - self.px(4.0) {
-                    break;
+            let rrow_gap = self.px(2.0);
+            let r_usable = rlist_r.h - self.px(8.0);
+            let r_page = ((r_usable + rrow_gap) / (rrow_h + rrow_gap)).max(1);
+            let r_total = self.logo_data.rules.len() as i32;
+            self.rules_sr.set_bounds(r_total - r_page, r_page, 1, rlist_r);
+            if std::mem::take(&mut self.rules_sr.reveal) {
+                if let Some(ci) = self.cur_rule {
+                    self.rules_sr.reveal_row(ci as i32);
                 }
+            }
+            let r_sb_w = if self.rules_sr.max > 0 { self.px(10.0) } else { 0 };
+            let r_first = self.rules_sr.pos as usize;
+            let r_last = (r_first + r_page as usize).min(self.logo_data.rules.len());
+            let mut rry = rlist_r.y + self.px(4.0);
+            for i in r_first..r_last {
                 let r = self.logo_data.rules[i].clone();
-                let rr = Rect::new(rlist_r.x + self.px(4.0), rry, rlist_r.w - self.px(8.0), rrow_h);
+                let rr = Rect::new(
+                    rlist_r.x + self.px(4.0),
+                    rry,
+                    rlist_r.w - self.px(8.0) - r_sb_w,
+                    rrow_h,
+                );
                 let sel = self.cur_rule == Some(i);
                 if sel || self.hover_hit == Some(HitId::RuleRow(i)) {
                     draw_rounded_box(
@@ -5386,8 +6315,9 @@ impl Configurator {
                     pal.text,
                 );
                 self.push_hit(rr, HitId::RuleRow(i), CursorKind::Pointer, true);
-                rry += rrow_h + self.px(2.0);
+                rry += rrow_h + rrow_gap;
             }
+            self.paint_list_scrollbar(pal, ScrollId::Rules, rlist_r, r_total);
 
             let rbtn_y = rlist_r.y + rlist_r.h + self.px(6.0);
             let rbg = self.px(4.0);
@@ -5407,7 +6337,7 @@ impl Configurator {
             let mut rbx = rlist_r.x;
             for (&(lbl, hit, en), rbw) in rbtns.iter().zip(rbws) {
                 let br = Rect::new(rbx, rbtn_y, rbw, btn_h);
-                self.draw_button(text, pal, br, lbl, false, en, self.hover_hit == Some(hit));
+                self.draw_button(text, pal, br, lbl, false, en, hit);
                 self.push_hit(br, hit, CursorKind::Pointer, en);
                 rbx += rbw + rbg;
             }
@@ -5489,7 +6419,7 @@ impl Configurator {
                 run_lbl,
                 false,
                 ren,
-                self.hover_hit == Some(HitId::BtnRunningProgs),
+                HitId::BtnRunningProgs,
             );
             self.push_hit(run_r, HitId::BtnRunningProgs, CursorKind::Pointer, ren);
             rfy += rch + self.px(5.0);
@@ -5568,6 +6498,44 @@ impl Configurator {
         }
     }
 
+    /// Scrollbar for a row list drawn inside `list_r` (rows already painted from
+    /// `region.pos`). Does nothing when every row fits.
+    fn paint_list_scrollbar(&mut self, pal: Palette, id: ScrollId, list_r: Rect, total_rows: i32) {
+        let sb_w = self.px(10.0);
+        let inset = self.px(2.0);
+        let min_thumb = self.px(18.0);
+        let min_hit = (14.0 * self.scale).round() as i32;
+        let r = *self.sr_mut(id);
+        let sb = if r.max > 0 {
+            VScrollbar::from_counts(
+                list_r.x + list_r.w - sb_w - inset,
+                list_r.y + inset,
+                sb_w,
+                list_r.h - 2 * inset,
+                r.page,
+                total_rows,
+                r.pos,
+                min_thumb,
+                min_hit,
+            )
+        } else {
+            None
+        };
+        self.sr_mut(id).sb = sb;
+        if let Some(sb) = sb {
+            widgets::draw_scroll_thumb(
+                &mut self.surface,
+                sb.track_x,
+                sb.thumb_y,
+                sb.track_w,
+                sb.thumb_h,
+                &pal.tok,
+                r.hover || r.drag.is_some(),
+                self.scale,
+            );
+        }
+    }
+
     // -----------------------------------------------------------------------
     // NFUA 5.0 Primitive Widget Drawing Helpers
     // -----------------------------------------------------------------------
@@ -5585,8 +6553,10 @@ impl Configurator {
         label: &str,
         is_default: bool,
         enabled: bool,
-        hovered: bool,
+        hit: HitId,
     ) {
+        let hovered = self.hover_hit == Some(hit);
+        let pressed = self.pressed_hit == Some(hit);
         let kind = if is_default {
             ButtonKind::Primary
         } else {
@@ -5602,7 +6572,7 @@ impl Configurator {
             kind,
             WidgetState {
                 hovered,
-                pressed: false,
+                pressed,
                 focused: false,
                 disabled: !enabled,
             },
@@ -5695,31 +6665,101 @@ impl Configurator {
             self.scale,
         );
         let pad = self.px(10.0);
-        let show = if val.is_empty() && !focused {
-            placeholder
+        let tx = r.x + pad;
+        let max_x = r.x + r.w - pad;
+        let sel = if focused && enabled {
+            text_sel_range(self.caret, self.sel_anchor, val.chars().count())
         } else {
-            val
+            None
         };
-        let fg = if !enabled || (val.is_empty() && !focused) {
-            fg_muted
+
+        if let (Some((sel_s, sel_e)), Some(eng)) = (sel, text.as_mut()) {
+            let bs = byte_idx_for_char(val, sel_s);
+            let be = byte_idx_for_char(val, sel_e);
+            let pre = &val[..bs];
+            let mid = &val[bs..be];
+            let post = &val[be..];
+            let (asc, _desc, lh) = eng.line_metrics(UI_LPX, self.scale, FontRole::UiRegular);
+            let by = r.y + (r.h - lh) / 2 + asc;
+            let w_pre = eng.measure_width(pre, UI_LPX, self.scale, FontRole::UiRegular);
+            let w_mid = eng.measure_width(mid, UI_LPX, self.scale, FontRole::UiRegular);
+            let sel_x = (tx + w_pre).min(max_x);
+            let sel_w = w_mid.min((max_x - sel_x).max(0));
+            if sel_w > 0 {
+                self.surface.fill_rect(
+                    sel_x,
+                    r.y + self.px(4.0),
+                    sel_w,
+                    (r.h - self.px(8.0)).max(2),
+                    pal.accent,
+                );
+            }
+            if !pre.is_empty() {
+                self.surface.draw_text(
+                    eng,
+                    tx,
+                    by,
+                    max_x,
+                    pre,
+                    UI_LPX,
+                    self.scale,
+                    FontRole::UiRegular,
+                    fg_text,
+                );
+            }
+            if !mid.is_empty() && sel_x < max_x {
+                self.surface.draw_text(
+                    eng,
+                    sel_x,
+                    by,
+                    max_x,
+                    mid,
+                    UI_LPX,
+                    self.scale,
+                    FontRole::UiRegular,
+                    pal.accent_text,
+                );
+            }
+            if !post.is_empty() && sel_x + w_mid < max_x {
+                self.surface.draw_text(
+                    eng,
+                    sel_x + w_mid,
+                    by,
+                    max_x,
+                    post,
+                    UI_LPX,
+                    self.scale,
+                    FontRole::UiRegular,
+                    fg_text,
+                );
+            }
         } else {
-            fg_text
-        };
-        self.draw_left_text(
-            text,
-            Rect::new(r.x + pad, r.y, (r.w - 2 * pad).max(4), r.h),
-            show,
-            UI_LPX,
-            FontRole::UiRegular,
-            fg,
-        );
+            let show = if val.is_empty() && !focused {
+                placeholder
+            } else {
+                val
+            };
+            let fg = if !enabled || (val.is_empty() && !focused) {
+                fg_muted
+            } else {
+                fg_text
+            };
+            self.draw_left_text(
+                text,
+                Rect::new(tx, r.y, (r.w - 2 * pad).max(4), r.h),
+                show,
+                UI_LPX,
+                FontRole::UiRegular,
+                fg,
+            );
+        }
         if focused && enabled {
             let prefix: String = val.chars().take(self.caret).collect();
             let cw = text
                 .as_mut()
                 .map(|e| e.measure_width(&prefix, UI_LPX, self.scale, FontRole::UiRegular))
                 .unwrap_or(0);
-            let cx = (r.x + pad + cw).min(r.x + r.w - pad);
+            let cx = (tx + cw).min(max_x);
             self.surface.fill_rect(
                 cx,
                 r.y + self.px(5.0),
@@ -6163,8 +7203,196 @@ pub fn sanitize_logo_tricolor_inversion(
     true
 }
 
+fn byte_idx_for_char(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(s.len())
+}
+
+fn text_sel_range(caret: usize, anchor: Option<usize>, char_len: usize) -> Option<(usize, usize)> {
+    let a = anchor?.min(char_len);
+    let c = caret.min(char_len);
+    if a == c {
+        None
+    } else {
+        Some((a.min(c), a.max(c)))
+    }
+}
+
+fn text_word_bounds_at(val: &str, idx: usize) -> (usize, usize) {
+    let chars: Vec<char> = val.chars().collect();
+    let n = chars.len();
+    if n == 0 {
+        return (0, 0);
+    }
+    let pos = idx.min(n - 1);
+    let cls_of = |c: char| -> u8 {
+        if c.is_alphanumeric() || c == '_' {
+            0
+        } else if c.is_whitespace() {
+            1
+        } else {
+            2
+        }
+    };
+    let cls = cls_of(chars[pos]);
+    let mut start = pos;
+    while start > 0 && cls_of(chars[start - 1]) == cls {
+        start -= 1;
+    }
+    let mut end = pos + 1;
+    while end < n && cls_of(chars[end]) == cls {
+        end += 1;
+    }
+    (start, end)
+}
+
+fn text_char_index_at_x(
+    val: &str,
+    rel_x: i32,
+    text: &mut Option<TextEngine>,
+    scale: f32,
+) -> usize {
+    let len = val.chars().count();
+    let Some(eng) = text.as_mut() else {
+        return if rel_x <= 0 { 0 } else { len };
+    };
+    let mut best = 0usize;
+    let mut best_dist = rel_x.abs();
+    for i in 1..=len {
+        let prefix = &val[..byte_idx_for_char(val, i)];
+        let w = eng.measure_width(prefix, UI_LPX, scale, FontRole::UiRegular);
+        let d = (rel_x - w).abs();
+        if d <= best_dist {
+            best_dist = d;
+            best = i;
+        }
+    }
+    best
+}
+
+fn text_delete_selection(
+    s: &mut String,
+    caret: &mut usize,
+    anchor: &mut Option<usize>,
+) -> bool {
+    let len = s.chars().count();
+    let Some((ss, se)) = text_sel_range(*caret, *anchor, len) else {
+        *anchor = None;
+        return false;
+    };
+    let bs = byte_idx_for_char(s, ss);
+    let be = byte_idx_for_char(s, se);
+    s.replace_range(bs..be, "");
+    *caret = ss;
+    *anchor = None;
+    true
+}
+
+fn text_move_cursor(
+    caret: &mut usize,
+    anchor: &mut Option<usize>,
+    next: usize,
+    len: usize,
+    shift: bool,
+) {
+    let clamped = next.min(len);
+    if shift {
+        if anchor.is_none() {
+            *anchor = Some((*caret).min(len));
+        }
+    } else {
+        *anchor = None;
+    }
+    *caret = clamped;
+}
+
+fn text_replace_or_insert(
+    s: &mut String,
+    caret: &mut usize,
+    anchor: &mut Option<usize>,
+    max_len: usize,
+    ins: &str,
+) -> bool {
+    let had_sel = text_delete_selection(s, caret, anchor);
+    let clean: Vec<char> = ins.chars().filter(|c| !c.is_control()).collect();
+    let mut chars: Vec<char> = s.chars().collect();
+    let pos = (*caret).min(chars.len());
+    let room = max_len.saturating_sub(chars.len());
+    let take_chars: Vec<char> = clean.into_iter().take(room).collect();
+    let add = take_chars.len();
+    if add == 0 {
+        return had_sel;
+    }
+    chars.splice(pos..pos, take_chars);
+    *s = chars.into_iter().collect();
+    *caret = pos + add;
+    *anchor = None;
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn text_mouse_press(
+    val: &str,
+    focus: FocusField,
+    idx: usize,
+    rel_x: i32,
+    scale: f32,
+    shift: bool,
+    now: Instant,
+    caret: &mut usize,
+    anchor: &mut Option<usize>,
+    dragging: &mut bool,
+    last_click: &mut Option<(Instant, i32, FocusField, u8)>,
+) {
+    let len = val.chars().count();
+    let idx = idx.min(len);
+    let slop = (8.0 * scale).round().max(4.0) as i32;
+    let count = if !shift {
+        match *last_click {
+            Some((t, prev_x, prev_focus, prev_count))
+                if prev_focus == focus
+                    && now.saturating_duration_since(t) <= Duration::from_millis(400)
+                    && (rel_x - prev_x).abs() <= slop =>
+            {
+                (prev_count % 3) + 1
+            }
+            _ => 1,
+        }
+    } else {
+        1
+    };
+    *last_click = Some((now, rel_x, focus, count));
+
+    if shift {
+        text_move_cursor(caret, anchor, idx, len, true);
+        *dragging = true;
+        return;
+    }
+    match count {
+        2 if !val.is_empty() => {
+            let (ws, we) = text_word_bounds_at(val, idx);
+            *anchor = Some(ws);
+            *caret = we;
+            *dragging = false;
+        }
+        3 if !val.is_empty() => {
+            *anchor = Some(0);
+            *caret = len;
+            *dragging = false;
+        }
+        _ => {
+            *caret = idx;
+            *anchor = Some(idx);
+            *dragging = true;
+        }
+    }
+}
+
 /// Insert one typed character at `pos` (in chars) when the field has room; returns the new
 /// caret. Lengths are counted in characters, so Cyrillic text gets the same room as Latin.
+#[cfg(test)]
 fn insert_typed(s: &mut String, pos: usize, max_len: usize, ch: char) -> Option<usize> {
     let mut chars: Vec<char> = s.chars().collect();
     if chars.len() >= max_len || ch.is_control() {
@@ -6174,6 +7402,26 @@ fn insert_typed(s: &mut String, pos: usize, max_len: usize, ch: char) -> Option<
     chars.insert(pos, ch);
     *s = chars.into_iter().collect();
     Some(pos + 1)
+}
+
+/// Next free `(id, name)` for a new custom preset. `pbase` is the already translated
+/// "Preset" word, so the name check matches what the user actually sees (the old
+/// check compared against English and created duplicate names in other languages).
+/// Skips any `n` whose display name or `preset-{n}` id is taken.
+pub(crate) fn next_custom_preset_slot(items: &[Preset], pbase: &str) -> (String, String) {
+    let mut n = 1usize;
+    loop {
+        let name = format!("{pbase} {n}");
+        let id = format!("preset-{n}");
+        let folded = fold_name(&name);
+        let taken = items
+            .iter()
+            .any(|p| p.id == id || fold_name(p.name.trim()) == folded);
+        if !taken {
+            return (id, name);
+        }
+        n += 1;
+    }
 }
 
 /// Case-insensitive key for names and the list filter (Unicode-aware, so "Тиша" and
@@ -6212,6 +7460,89 @@ mod typing_regression_tests {
         assert_eq!(fold_name("Тиша ҐАНОК"), fold_name("тиша ґанок"));
         assert!(fold_name("Їжак").contains(&fold_name("ЖА")));
     }
+
+    #[test]
+    fn test_presets_text_selection_mouse_clicks_drag_and_replace() {
+        let mut eng = TextEngine::new(None);
+        let mut s = String::from("Тиша_1 Gaming");
+        let mut caret = 0usize;
+        let mut anchor = None;
+        let mut dragging = false;
+        let mut last_click = None;
+        let t0 = Instant::now();
+
+        // 1x click at char 3 places caret and starts drag
+        text_mouse_press(
+            &s,
+            FocusField::PresetName,
+            3,
+            40,
+            2.0,
+            false,
+            t0,
+            &mut caret,
+            &mut anchor,
+            &mut dragging,
+            &mut last_click,
+        );
+        assert_eq!(caret, 3);
+        assert!(dragging);
+        // Simulate drag to char 6
+        caret = 6;
+        assert_eq!(text_sel_range(caret, anchor, s.chars().count()), Some((3, 6)));
+
+        // 2x click selects Ukrainian word "Тиша_1" (0..6)
+        text_mouse_press(
+            &s,
+            FocusField::PresetName,
+            2,
+            40,
+            2.0,
+            false,
+            t0 + Duration::from_millis(100),
+            &mut caret,
+            &mut anchor,
+            &mut dragging,
+            &mut last_click,
+        );
+        assert_eq!(text_sel_range(caret, anchor, s.chars().count()), Some((0, 6)));
+        assert!(!dragging);
+
+        // 3x click selects all (0..13)
+        text_mouse_press(
+            &s,
+            FocusField::PresetName,
+            2,
+            40,
+            2.0,
+            false,
+            t0 + Duration::from_millis(200),
+            &mut caret,
+            &mut anchor,
+            &mut dragging,
+            &mut last_click,
+        );
+        assert_eq!(text_sel_range(caret, anchor, s.chars().count()), Some((0, 13)));
+
+        // Shift+Left shrinks selection by 1
+        let prev = caret - 1;
+        text_move_cursor(&mut caret, &mut anchor, prev, s.chars().count(), true);
+        assert_eq!(text_sel_range(caret, anchor, s.chars().count()), Some((0, 12)));
+
+        // Typing replaces selection even when field is at max_len!
+        assert!(text_replace_or_insert(&mut s, &mut caret, &mut anchor, 13, "Кіно"));
+        assert_eq!(s, "Кіноg");
+        assert_eq!(caret, 4);
+        assert_eq!(anchor, None);
+
+        // Glyph measurement finds exact boundary inside Ukrainian text
+        if let Some(ref mut e) = eng {
+            let w2 = e.measure_width("Кі", UI_LPX, 2.0, FontRole::UiRegular);
+            let mut opt = Some(std::mem::replace(e, TextEngine::new(None).unwrap()));
+            let idx = text_char_index_at_x(&s, w2, &mut opt, 2.0);
+            assert_eq!(idx, 2);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -6249,7 +7580,36 @@ mod layout_tests {
         const {
             assert!(DEFAULT_H_LOGICAL <= 1040.0);
             assert!(DEFAULT_H_LOGICAL >= MIN_H_LOGICAL);
+            assert!(DEFAULT_H_LOGICAL == 740.0);
         }
+    }
+
+    #[test]
+    fn wheel_tab_cards_and_snapshot_fit_at_default_height_without_clipping() {
+        // Compute exact logical heights of Wheel tab at DEFAULT_H_LOGICAL (740.0)
+        let pane_h = DEFAULT_H_LOGICAL
+            - 2.0 * CHROME_PAD_LOGICAL
+            - CHROME_TAB_H_LOGICAL
+            - CHROME_FOOTER_H_LOGICAL
+            - CHROME_FOOTER_GAP_LOGICAL;
+        let cols_h = pane_h - 24.0;
+        // Left card: header (14+26) + wheel (10+356) + hint (8+24) + actions (28) + div (12) = 478
+        let left_div_y = 14.0 + 26.0 + 10.0 + 356.0 + 8.0 + 24.0 + 28.0 + 12.0;
+        let snap_top = cols_h - 38.0;
+        assert!(
+            snap_top > left_div_y + 20.0,
+            "snapshot line ({snap_top}) must sit well below left-card action buttons ({left_div_y})"
+        );
+        // Right card 2: bar (38+10) + Card 1 (200+10) = 258
+        let c2_h = cols_h - (38.0 + 10.0 + 200.0 + 10.0);
+        let c2_usable = c2_h - (10.0 + 28.0) - 8.0;
+        // All 7 settings: FPS (2 rows: 28+6+28+8=70) + 5 rows*(28+8) + GPU Limit (28+6) = 284
+        let rows7_h = 70.0 + 5.0 * 36.0 + 34.0;
+        assert!(
+            rows7_h + 24.0 <= c2_usable,
+            "all 7 Card 2 rows + bottom note ({}) must fit inside Card 2 usable height ({c2_usable})",
+            rows7_h + 24.0
+        );
     }
 }
 
@@ -6421,5 +7781,222 @@ mod tricolor_inversion_tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn buttons_arm_on_press_and_fire_on_release() {
+        for id in [
+            HitId::BtnDefaults,
+            HitId::BtnApply,
+            HitId::BtnSave,
+            HitId::BtnSaveApply,
+            HitId::BtnClose,
+            HitId::PresetAdd,
+            HitId::PresetRemove,
+            HitId::PresetUp,
+            HitId::PresetDown,
+            HitId::PatNew,
+            HitId::PatDup,
+            HitId::PatDel,
+            HitId::RuleAdd,
+            HitId::RuleDel,
+        ] {
+            assert!(Configurator::hit_fires_on_release(id), "{id:?} must fire on release");
+        }
+        assert!(!Configurator::hit_fires_on_release(HitId::InputPresetName));
+        assert!(!Configurator::hit_fires_on_release(HitId::PresetRow(0)));
+        assert_eq!(crate::wheel_render::EDIT_PILL_H, 22.0);
+    }
+}
+
+/// Throttled, cache-busting re-read of the display refresh rate: once [`HZ_POLL_INTERVAL`] has
+/// passed since `*last`, drop `ctx`'s cached rate, read it again and store it in `*hz`. Returns
+/// whether the stored rate changed.
+fn poll_refresh_rate(ctx: &mut Ctx, hz: &mut Option<u32>, last: &mut Instant, now: Instant) -> bool {
+    if now.saturating_duration_since(*last) < HZ_POLL_INTERVAL {
+        return false;
+    }
+    *last = now;
+    ctx.forget_refresh();
+    let fresh = ctx.refresh();
+    if fresh == *hz {
+        return false;
+    }
+    *hz = fresh;
+    true
+}
+
+#[cfg(test)]
+mod polish_tests {
+    use super::*;
+
+    fn custom(id: &str, name: &str) -> Preset {
+        Preset {
+            id: id.into(),
+            name: name.into(),
+            colour: "#8764b8".into(),
+            icon: "presets.custom".into(),
+            icon_file: None,
+            show_text: true,
+            restore: false,
+            settings: PresetSettings::default(),
+        }
+    }
+
+    #[test]
+    fn display_rate_is_re_read_instead_of_cached() {
+        let mut env = std::collections::HashMap::new();
+        env.insert("NFUA_PRESETS_REFRESH".to_string(), "60".to_string());
+        let mut ctx = Ctx::from_env(env);
+        let t0 = Instant::now();
+        let mut hz = ctx.refresh();
+        let mut last = t0;
+        assert_eq!(hz, Some(60));
+        // The user switches the monitor to 144 Hz while the configurator is open.
+        ctx.env.insert("NFUA_PRESETS_REFRESH".to_string(), "144".to_string());
+        assert_eq!(ctx.refresh(), Some(60), "Ctx caches the first read");
+        // Throttled: no re-read before the interval elapses.
+        assert!(!poll_refresh_rate(&mut ctx, &mut hz, &mut last, t0 + HZ_POLL_INTERVAL / 2));
+        assert_eq!(hz, Some(60));
+        // After the interval the cache is dropped and the new rate is picked up.
+        assert!(poll_refresh_rate(&mut ctx, &mut hz, &mut last, t0 + HZ_POLL_INTERVAL));
+        assert_eq!(hz, Some(144));
+        assert_eq!(model::auto_cap_for_hz(hz, false), model::auto_cap_for_hz(Some(144), false));
+        // Unchanged rate: polled again but reports no change (no needless repaint).
+        assert!(!poll_refresh_rate(&mut ctx, &mut hz, &mut last, t0 + HZ_POLL_INTERVAL * 2));
+        assert_eq!(hz, Some(144));
+    }
+
+    #[test]
+    fn add_preset_twice_in_ukrainian_gives_unique_names_and_ids() {
+        let _g = crate::test_locale_guard("uk");
+        let pbase = crate::l10n::ts("Preset");
+        assert_eq!(pbase, "Набір");
+        let mut items = model::default_presets();
+        for _ in 0..3 {
+            let (id, name) = next_custom_preset_slot(&items, pbase);
+            items.push(custom(&id, &name));
+        }
+        let names: Vec<&str> = items.iter().map(|p| p.name.as_str()).collect();
+        assert!(names.contains(&"Набір 1") && names.contains(&"Набір 2") && names.contains(&"Набір 3"));
+        let mut ids: Vec<&str> = items.iter().map(|p| p.id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), items.len(), "ids must stay unique");
+        let mut folded: Vec<String> = items.iter().map(|p| fold_name(&p.name)).collect();
+        folded.sort();
+        folded.dedup();
+        assert_eq!(folded.len(), items.len(), "names must stay unique");
+    }
+
+    #[test]
+    fn add_preset_skips_taken_ids_and_case_folded_names() {
+        // `preset-1` is taken by a renamed preset, "набір 2" by a differently cased name.
+        let items = vec![custom("preset-1", "Моя гра"), custom("x", "набір 2")];
+        assert_eq!(
+            next_custom_preset_slot(&items, "Набір"),
+            ("preset-3".to_string(), "Набір 3".to_string())
+        );
+        assert_eq!(
+            next_custom_preset_slot(&[], "Preset"),
+            ("preset-1".to_string(), "Preset 1".to_string())
+        );
+    }
+
+    fn sb() -> VScrollbar {
+        // 10 visible rows of 40, track 100 px tall at y = 50.
+        VScrollbar::from_counts(200, 50, 10, 100, 10, 40, 0, 10, 14).unwrap()
+    }
+
+    #[test]
+    fn list_scrollbar_drag_follows_pointer_and_clamps_off_track() {
+        let sb = sb();
+        assert_eq!(sb.max_scroll, 30);
+        let (grab, jump) = sb.on_press(205, sb.thumb_y + 2).unwrap();
+        assert_eq!(jump, None, "pressing the thumb must not jump");
+        // Far above / below the track (pointer left the strip): clamps to the ends.
+        assert_eq!(sb.drag_scroll(-500, grab), 0);
+        assert_eq!(sb.drag_scroll(5000, grab), 30);
+        let mid = sb.drag_scroll(100, grab);
+        assert!(mid > 0 && mid < 30);
+        assert!(sb.drag_scroll(110, grab) >= mid);
+    }
+
+    #[test]
+    fn list_scrollbar_track_click_jumps_toward_the_click() {
+        let sb = sb();
+        let (_, jump) = sb.on_press(205, 145).unwrap();
+        assert!(jump.unwrap() > 20, "click near the bottom pages down: {jump:?}");
+        assert!(sb.on_press(100, 145).is_none(), "outside the hit strip");
+    }
+
+    #[test]
+    fn scroll_region_wheel_and_reveal() {
+        let mut r = ScrollRegion::default();
+        r.set_bounds(5, 3, 1, Rect::new(0, 0, 10, 10));
+        assert!(!r.wheel(1), "already at the top");
+        assert!(r.wheel(-2));
+        assert_eq!(r.pos, 2);
+        assert!(r.wheel(-10));
+        assert_eq!(r.pos, 5);
+        // A row added at the end (index 7, 8 rows, 3 visible) scrolls into view.
+        r.pos = 0;
+        r.reveal_row(7);
+        assert_eq!(r.pos, 5);
+        r.reveal_row(1);
+        assert_eq!(r.pos, 1);
+        r.reveal_row(2);
+        assert_eq!(r.pos, 1, "already visible: no move");
+        // Shrinking content clamps the offset and drops the drag.
+        r.drag = Some(3);
+        r.set_bounds(0, 3, 1, Rect::default());
+        assert_eq!((r.pos, r.drag), (0, None));
+    }
+
+    #[test]
+    fn horizontal_tilt_never_scrolls_vertically() {
+        assert_eq!(vertical_wheel_dir(4), Some(1));
+        assert_eq!(vertical_wheel_dir(5), Some(-1));
+        assert_eq!(vertical_wheel_dir(6), None);
+        assert_eq!(vertical_wheel_dir(7), None);
+        assert_eq!(vertical_wheel_dir(1), None);
+    }
+
+    #[test]
+    fn keyboard_paging_moves_one_view_and_jumps_to_ends() {
+        assert_eq!(page_key_target(PageKey::PageDown, 0, 900, 400), 400);
+        assert_eq!(page_key_target(PageKey::PageDown, 700, 900, 400), 900);
+        assert_eq!(page_key_target(PageKey::PageUp, 300, 900, 400), 0);
+        assert_eq!(page_key_target(PageKey::PageUp, 850, 900, 400), 450);
+        assert_eq!(page_key_target(PageKey::Home, 850, 900, 400), 0);
+        assert_eq!(page_key_target(PageKey::End, 10, 900, 400), 900);
+        assert_eq!(page_key_target(PageKey::End, 0, 0, 400), 0);
+    }
+
+    #[test]
+    fn wheel_tab_scrolls_at_min_height_and_fits_at_default() {
+        let pane_at = |win_h: f32| {
+            win_h
+                - (CHROME_PAD_LOGICAL + CHROME_TAB_H_LOGICAL)
+                - CHROME_FOOTER_H_LOGICAL
+                - CHROME_FOOTER_GAP_LOGICAL
+                - CHROME_PAD_LOGICAL
+        };
+        assert_eq!(pane_at(DEFAULT_H_LOGICAL), wheel_tab_pane_h_logical());
+        assert!(wheel_tab_pane_h_logical() > pane_at(MIN_H_LOGICAL));
+    }
+
+    #[test]
+    fn local_ukrainian_strings_resolve() {
+        {
+            let _g = crate::test_locale_guard("uk");
+            assert_eq!(crate::l10n::ts("Reset all presets to defaults?"), "Скинути всі набори до типових?");
+            assert_eq!(i18n::tr("Shaded"), "Затінені");
+            assert_eq!(i18n::tr("Not drawn"), "Не показувати");
+            assert_eq!(i18n::tr("+ Add Slice"), "+ Додати сектор");
+            assert_eq!(i18n::tr("the wheel"), "колесо");
+        }
+        let _g = crate::test_locale_guard("en");
+        assert_eq!(crate::l10n::ts("Reset all presets to defaults?"), "Reset all presets to defaults?");
     }
 }

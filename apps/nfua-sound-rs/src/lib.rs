@@ -15,6 +15,7 @@
 
 pub mod bt_stereo;
 mod icons;
+pub mod micfx;
 mod pa;
 mod routing;
 mod sounds;
@@ -26,9 +27,11 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::RawFd;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,6 +47,8 @@ use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, InstanceLock};
+use nfua_common_rs::monitor_scale::WindowScale;
+use nfua_common_rs::paths;
 use nfua_common_rs::shm_surface::{
     self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DOWN, XK_ESCAPE, XK_RETURN, XK_SPACE,
     XK_TAB, XK_UP,
@@ -52,7 +57,7 @@ use nfua_common_rs::text::{TextEngine, TextMode};
 use nfua_common_rs::theme::{self as shell_theme, FontSmoothing, ThemeCache, UiStyle};
 use serde_json::{json, Map, Value};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConnectionExt, KeyButMask, Window};
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, KeyButMask, PropMode, Window};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
@@ -75,6 +80,65 @@ use crate::x11_util::{
 
 const APP: &str = "nfua-sound";
 const TITLE: &str = "Sound — Audio Center";
+const MAX_IPC_LINE_BYTES: u64 = 64 * 1024;
+const MAX_IPC_ACCEPTS_PER_TICK: usize = 32;
+
+fn bind_private_unix_listener(path: &Path) -> Option<UnixListener> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        let _ = fs::remove_file(path);
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            paths::create_dir_0700(parent).ok()?;
+        }
+    }
+    let path_bytes = path.as_os_str().as_bytes();
+    let max_sun =
+        std::mem::size_of_val(&unsafe { std::mem::zeroed::<libc::sockaddr_un>() }.sun_path) - 1;
+    if path_bytes.is_empty() || path_bytes.len() > max_sun || path_bytes.contains(&0) {
+        return None;
+    }
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return None;
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    if unsafe { libc::fchmod(owned.as_raw_fd(), 0o600) } != 0 {
+        return None;
+    }
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (i, &b) in path_bytes.iter().enumerate() {
+        addr.sun_path[i] = b as libc::c_char;
+    }
+    let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
+        as libc::socklen_t;
+    if unsafe {
+        libc::bind(
+            owned.as_raw_fd(),
+            (&addr as *const libc::sockaddr_un).cast(),
+            addr_len,
+        )
+    } != 0
+    {
+        return None;
+    }
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    if unsafe { libc::listen(owned.as_raw_fd(), 32) } != 0 {
+        let _ = fs::remove_file(path);
+        return None;
+    }
+    let listener = unsafe { UnixListener::from_raw_fd(owned.into_raw_fd()) };
+    let _ = listener.set_nonblocking(true);
+    Some(listener)
+}
+
+fn ipc_peer_uid_ok(stream: &UnixStream) -> bool {
+    ipc::peer_cred(stream).is_ok_and(|c| c.uid == paths::effective_uid())
+}
 const WHEEL_BURST_MS: u128 = 45;
 const XK_BACKSPACE: u32 = 0xff08;
 const XK_F1: u32 = 0xffbe;
@@ -464,6 +528,8 @@ struct PropsWin {
     gc: u32,
     surf: ShmSurface,
     cursors: ThemedCursors,
+    scale: f32,
+    win_scale: WindowScale,
     state: PropsState,
     layout: PropsLayout,
     vol_debounce: Option<Instant>,
@@ -757,6 +823,7 @@ struct AppRuntime {
     root_depth: u8,
     atoms: X11Atoms,
     scale: f32,
+    main_win_scale: WindowScale,
     pkeys: PhysicalKeys,
     text: TextEngine,
     icons: SoundIconCache,
@@ -1182,7 +1249,7 @@ impl AppRuntime {
             self.snap.as_ref(),
             dm_ok,
             &self.pal,
-            self.scale,
+            pw.scale,
         );
         let _ = pw.surf.present(&self.conn, pw.win, pw.gc, self.root_depth);
         let _ = self.conn.flush();
@@ -1227,10 +1294,31 @@ impl AppRuntime {
             ps.balance_open = true;
         }
         let title = tr_props_title(&ps.title);
-        let def_w = ((PROPS_DEFAULT_W as f32) * self.scale).round() as u32;
-        let def_h = ((PROPS_DEFAULT_H as f32) * self.scale).round() as u32;
-        let min_w = ((PROPS_MIN_W as f32) * self.scale).round() as u32;
-        let min_h = ((PROPS_MIN_H as f32) * self.scale).round() as u32;
+        let fallback_def_w = ((PROPS_DEFAULT_W as f32) * self.scale).round() as u32;
+        let fallback_def_h = ((PROPS_DEFAULT_H as f32) * self.scale).round() as u32;
+        let fallback_min_w = ((PROPS_MIN_W as f32) * self.scale).round() as u32;
+        let fallback_min_h = ((PROPS_MIN_H as f32) * self.scale).round() as u32;
+        let saved_hint = load_saved_geom(
+            &self.conn,
+            self.screen_num,
+            "properties",
+            fallback_def_w,
+            fallback_def_h,
+            fallback_min_w,
+            fallback_min_h,
+        );
+        let pscale = WindowScale::guess(
+            &self.conn,
+            self.screen_num,
+            Some((
+                saved_hint.x + saved_hint.w as i32 / 2,
+                saved_hint.y + saved_hint.h as i32 / 2,
+            )),
+        );
+        let def_w = ((PROPS_DEFAULT_W as f32) * pscale).round() as u32;
+        let def_h = ((PROPS_DEFAULT_H as f32) * pscale).round() as u32;
+        let min_w = ((PROPS_MIN_W as f32) * pscale).round() as u32;
+        let min_h = ((PROPS_MIN_H as f32) * pscale).round() as u32;
         let geom = load_saved_geom(&self.conn, self.screen_num, "properties", def_w, def_h, min_w, min_h);
         let Ok((win, gc)) = create_managed_window(
             &self.conn,
@@ -1244,6 +1332,7 @@ impl AppRuntime {
         ) else {
             return false;
         };
+        let win_scale = WindowScale::attach(&self.conn, self.root, win, pscale);
         let mut surf = ShmSurface::new(&self.conn);
         surf.ensure_size(&self.conn, geom.w, geom.h);
         let dm_ok = self.devmgr_bin.is_some();
@@ -1256,7 +1345,7 @@ impl AppRuntime {
             self.snap.as_ref(),
             dm_ok,
             &self.pal,
-            self.scale,
+            pscale,
         );
         // Zero-flash: present initial pixels BEFORE map_window!
         let _ = surf.present(&self.conn, win, gc, self.root_depth);
@@ -1265,12 +1354,14 @@ impl AppRuntime {
         let _ = self.conn.flush();
         raise_window(&self.conn, self.root, win, &self.atoms);
 
-        let cursors = ThemedCursors::load(&self.conn, self.screen_num, self.scale);
+        let cursors = ThemedCursors::load(&self.conn, self.screen_num, pscale);
         self.props_wins.push(PropsWin {
             win,
             gc,
             surf,
             cursors,
+            scale: pscale,
+            win_scale,
             state: ps,
             layout,
             vol_debounce: None,
@@ -1637,19 +1728,13 @@ impl AppRuntime {
                 Some(t) => t,
                 None => {
                     let dt = dev.title(&sn.cards);
-                    self.main_state.message = if crate::ui::is_uk() {
-                        format!(
-                            "Не вдалося увімкнути {}: немає доступного профілю в {}.",
-                            tr_sound(&dt),
-                            card.description
-                        )
-                    } else {
-                        format!(
-                            "Could not enable {}: no available profile of {} has it.",
-                            dt,
-                            card.description
-                        )
-                    };
+                    let dt_tr = tr_sound(&dt);
+                    self.main_state.message = crate::ui::tr_tpl(
+                        "Could not enable {0}: no available profile of {1} has it.",
+                        "Не вдалося увімкнути {0}: немає доступного профілю в {1}.",
+                    )
+                    .replace("{0}", &dt_tr)
+                    .replace("{1}", &card.description);
                     self.main_dirty = true;
                     return;
                 }
@@ -2215,6 +2300,45 @@ impl AppRuntime {
     }
 
     fn handle_main_event(&mut self, ev: Event) {
+        if let Some(ch) = self.main_win_scale.on_event(&self.conn, &ev) {
+            let ratio = if ch.old > 0.0 { ch.new / ch.old } else { 1.0 };
+            self.scale = ch.new;
+            self.icons.clear();
+            self.ctx_icons.clear();
+            self.main_cursors.release(&self.conn);
+            self.main_cursors = ThemedCursors::load(&self.conn, self.screen_num, self.scale);
+            let min_w = ((MAIN_MIN_W as f32) * self.scale).round() as u32;
+            let min_h = ((MAIN_MIN_H as f32) * self.scale).round() as u32;
+            let mut hints = [0u32; 18];
+            hints[0] = 1 << 4; // PMinSize
+            hints[5] = min_w;
+            hints[6] = min_h;
+            let _ = self.conn.change_property32(
+                PropMode::REPLACE,
+                self.main_win,
+                AtomEnum::WM_NORMAL_HINTS,
+                AtomEnum::WM_SIZE_HINTS,
+                &hints,
+            );
+            self.main_state.scroll_playback =
+                ((self.main_state.scroll_playback as f32) * ratio).round().max(0.0) as i32;
+            self.main_state.scroll_recording =
+                ((self.main_state.scroll_recording as f32) * ratio).round().max(0.0) as i32;
+            self.main_state.scroll_mixer =
+                ((self.main_state.scroll_mixer as f32) * ratio).round().max(0.0) as i32;
+            self.main_state.scroll_profiles =
+                ((self.main_state.scroll_profiles as f32) * ratio).round().max(0.0) as i32;
+            self.main_state.scroll_events =
+                ((self.main_state.scroll_events as f32) * ratio).round().max(0.0) as i32;
+            self.main_state.hover_hit = None;
+            self.main_state.dragging_device_vol = None;
+            self.main_state.dragging_stream_vol = None;
+            self.drag_dev_scroll = None;
+            self.drag_mixer_scroll = None;
+            self.drag_profiles_scroll = None;
+            self.drag_ev_scroll = None;
+            self.main_dirty = true;
+        }
         match ev {
             Event::Expose(e) if e.count == 0 => {
                 self.main_dirty = true;
@@ -2495,11 +2619,11 @@ impl AppRuntime {
                                         };
                                     }
                                     Err(e) => {
-                                        self.main_state.message = if crate::ui::is_uk() {
-                                            format!("Фіксація стерео Bluetooth: {e}")
-                                        } else {
-                                            format!("Bluetooth stereo lock: {e}")
-                                        };
+                                        self.main_state.message = crate::ui::tr_tpl(
+                                            "Bluetooth stereo lock: {0}",
+                                            "Фіксація стерео Bluetooth: {0}",
+                                        )
+                                        .replace("{0}", &e);
                                     }
                                 }
                             }
@@ -2978,6 +3102,31 @@ impl AppRuntime {
             return;
         }
         let win = self.props_wins[idx].win;
+        if let Some(ch) = self.props_wins[idx].win_scale.on_event(&self.conn, &ev) {
+            self.props_wins[idx].scale = ch.new;
+            self.icons.clear();
+            self.props_wins[idx].cursors.release(&self.conn);
+            self.props_wins[idx].cursors =
+                ThemedCursors::load(&self.conn, self.screen_num, ch.new);
+            let min_w = ((PROPS_MIN_W as f32) * ch.new).round() as u32;
+            let min_h = ((PROPS_MIN_H as f32) * ch.new).round() as u32;
+            let mut hints = [0u32; 18];
+            hints[0] = 1 << 4; // PMinSize
+            hints[5] = min_w;
+            hints[6] = min_h;
+            let _ = self.conn.change_property32(
+                PropMode::REPLACE,
+                win,
+                AtomEnum::WM_NORMAL_HINTS,
+                AtomEnum::WM_SIZE_HINTS,
+                &hints,
+            );
+            self.props_wins[idx].state.hover_hit = None;
+            self.props_wins[idx].state.dragging_master = false;
+            self.props_wins[idx].state.dragging_chan = None;
+            self.props_wins[idx].dirty_paint = true;
+        }
+        let pscale = self.props_wins[idx].scale;
         match ev {
             Event::Expose(e) if e.count == 0 => {
                 self.props_wins[idx].dirty_paint = true;
@@ -3011,7 +3160,7 @@ impl AppRuntime {
                 let (px, py) = (m.event_x as i32, m.event_y as i32);
                 if self.props_wins[idx].state.dragging_master {
                     if let Some(r) = self.props_wins[idx].layout.master_slider_rect {
-                        let nv = slider_value_from_x(r, px, self.scale);
+                        let nv = slider_value_from_x(r, px, pscale);
                         if nv != self.props_wins[idx].state.slider_val {
                             let bal = self.props_wins[idx].state.balanced_for_master(nv);
                             self.props_wins[idx].state.slider_val = nv;
@@ -3032,7 +3181,7 @@ impl AppRuntime {
                         .find(|(c, _)| *c == ci)
                         .copied()
                     {
-                        let nv = slider_value_from_x(r, px, self.scale);
+                        let nv = slider_value_from_x(r, px, pscale);
                         if let Some(slot) = self.props_wins[idx].state.real_levels.get_mut(ci) {
                             if *slot != nv {
                                 *slot = nv;
@@ -3268,7 +3417,7 @@ impl AppRuntime {
                     }
                     Some(PropsHit::MasterSlider) if !gone => {
                         if let Some(r) = self.props_wins[idx].layout.master_slider_rect {
-                            let nv = slider_value_from_x(r, px, self.scale);
+                            let nv = slider_value_from_x(r, px, pscale);
                             let bal = self.props_wins[idx].state.balanced_for_master(nv);
                             self.props_wins[idx].state.dragging_master = true;
                             self.props_wins[idx].state.slider_val = nv;
@@ -3287,7 +3436,7 @@ impl AppRuntime {
                             .find(|(c, _)| *c == ci)
                             .copied()
                         {
-                            let nv = slider_value_from_x(r, px, self.scale);
+                            let nv = slider_value_from_x(r, px, pscale);
                             self.props_wins[idx].state.dragging_chan = Some(ci);
                             if let Some(slot) = self.props_wins[idx].state.real_levels.get_mut(ci) {
                                 *slot = nv;
@@ -3584,7 +3733,21 @@ fn run_gui(opts: LaunchOpts, keys: &KeyTable) -> i32 {
     let screen = &conn.setup().roots[screen_num];
     let root = screen.root;
     let root_depth = screen.root_depth;
-    let scale = detect_scale_strict(Some(&conn), screen_num);
+    let fallback_scale = detect_scale_strict(Some(&conn), screen_num);
+    let fallback_geom = load_saved_geom(
+        &conn,
+        screen_num,
+        "main",
+        ((MAIN_DEFAULT_W as f32) * fallback_scale).round() as u32,
+        ((MAIN_DEFAULT_H as f32) * fallback_scale).round() as u32,
+        ((MAIN_MIN_W as f32) * fallback_scale).round() as u32,
+        ((MAIN_MIN_H as f32) * fallback_scale).round() as u32,
+    );
+    let place_hint = Some((
+        fallback_geom.x + fallback_geom.w as i32 / 2,
+        fallback_geom.y + fallback_geom.h as i32 / 2,
+    ));
+    let scale = WindowScale::guess(&conn, screen_num, place_hint);
     let pkeys = PhysicalKeys::from_connection(&conn);
 
     let mut text = match TextEngine::new(None) {
@@ -3627,6 +3790,7 @@ fn run_gui(opts: LaunchOpts, keys: &KeyTable) -> i32 {
             return 1;
         }
     };
+    let main_win_scale = WindowScale::attach(&conn, root, main_win, scale);
 
     let wake = match WakePipe::new() {
         Ok(w) => w,
@@ -3658,13 +3822,7 @@ fn run_gui(opts: LaunchOpts, keys: &KeyTable) -> i32 {
     // Bind Unix socket unless --standalone / --shot
     let sock_path = socket_path();
     let sock_listener: Option<UnixListener> = if !opts.standalone && opts.shot.is_none() {
-        let _ = fs::remove_file(&sock_path);
-        if let Some(p) = sock_path.parent() {
-            let _ = fs::create_dir_all(p);
-        }
-        UnixListener::bind(&sock_path).ok().inspect(|l| {
-            let _ = l.set_nonblocking(true);
-        })
+        bind_private_unix_listener(&sock_path)
     } else {
         None
     };
@@ -3685,6 +3843,7 @@ fn run_gui(opts: LaunchOpts, keys: &KeyTable) -> i32 {
         root_depth,
         atoms,
         scale,
+        main_win_scale,
         pkeys,
         text,
         icons: SoundIconCache::new(),
@@ -3854,12 +4013,21 @@ fn run_gui(opts: LaunchOpts, keys: &KeyTable) -> i32 {
         wake.drain();
         app.handle_bg_events();
 
-        // 3. Accept Unix IPC socket commands
+        // 3. Accept Unix IPC socket commands (SO_PEERCRED UID verified + bounded line read)
         if let Some(ref listener) = sock_listener {
-            while let Ok((mut stream, _)) = listener.accept() {
+            let mut accepted = 0usize;
+            while accepted < MAX_IPC_ACCEPTS_PER_TICK {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                accepted += 1;
+                if !ipc_peer_uid_ok(&stream) {
+                    continue;
+                }
+                let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                 let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-                let mut reader = BufReader::new(&stream);
+                let mut reader = BufReader::new(&stream).take(MAX_IPC_LINE_BYTES);
                 let mut line = String::new();
                 if reader.read_line(&mut line).is_ok() && !line.is_empty() {
                     let reply = app.handle_ipc_line(&line, keys);
@@ -4006,6 +4174,76 @@ fn run_gui(opts: LaunchOpts, keys: &KeyTable) -> i32 {
     0
 }
 
+/// `--mic-filter gate|suppression|off|status`: one filter at a time; switching modes stops the
+/// other first and restores the microphone the user had chosen.
+fn mic_filter_cli(what: &str) -> Result<String, String> {
+    use nfua_common_rs::pulse::{Reply, Request};
+    let dir = micfx::config_dir();
+    let mut st = micfx::load(&dir);
+    let mut client = pa::native().ok_or("the sound server is not reachable")?;
+    let snap = client.snapshot().map_err(|e| e.to_string())?;
+    let running: Vec<micfx::Mode> = [micfx::Mode::Gate, micfx::Mode::Suppression]
+        .into_iter()
+        .filter(|m| snap.sources.iter().any(|s| s.name == m.source_node()))
+        .collect();
+    let describe = |m: micfx::Mode| match m {
+        micfx::Mode::Gate => "noise gate",
+        micfx::Mode::Suppression => "noise suppression",
+    };
+    if what == "status" {
+        let state = running.first().map_or("off", |m| describe(*m));
+        let avail = |m| if micfx::installed(m) { "available" } else { "not installed" };
+        return Ok(format!(
+            "microphone filter: {state}
+noise gate: {}
+noise suppression: {}
+rnnoise: {}",
+            avail(micfx::Mode::Gate),
+            avail(micfx::Mode::Suppression),
+            if micfx::rnnoise_installed() { "available" } else { "not installed" }
+        ));
+    }
+    let runner = micfx::Runner::find(true).ok_or("starting filters is disabled in this session")?;
+    // Stop whatever runs (by unit name, also one whose input never showed up) and give the
+    // user's microphone back.
+    if !running.is_empty() {
+        if let Some(prev) = st.previous_source.clone().filter(|p| snap.sources.iter().any(|s| &s.name == p)) {
+            client.act(Request::SetDefaultSource(prev)).map_err(|e| e.to_string())?;
+        }
+    }
+    runner.stop_all(&running)?;
+    let mode = match what {
+        "off" => return Ok("microphone filter: off".into()),
+        "gate" => micfx::Mode::Gate,
+        "suppression" => micfx::Mode::Suppression,
+        other => return Err(format!("unknown filter {other} (gate, suppression, off, status)")),
+    };
+    if !micfx::installed(mode) {
+        return Err(format!("{} is not installed", describe(mode)));
+    }
+    let mic = match client.call(Request::ServerInfo).map_err(|e| e.to_string())? {
+        Reply::ServerInfo(i) => i.default_source,
+        _ => String::new(),
+    };
+    let mic = if running.iter().any(|m| m.source_node() == mic) {
+        st.previous_source.clone().unwrap_or_default()
+    } else {
+        mic
+    };
+    if mic.is_empty() || mic.ends_with(".monitor") {
+        return Err("there is no microphone to filter".into());
+    }
+    st.mode = mode;
+    st.previous_source = Some(mic.clone());
+    micfx::save(&dir, &st).map_err(|e| e.to_string())?;
+    // The filter's input appears within a moment; then it becomes the default. If it does not,
+    // the unit is stopped again.
+    runner
+        .start_ready(&dir, &st, &mic, &mut client, micfx::READY_TRIES, micfx::READY_PAUSE)
+        .map_err(|e| format!("{} did not start ({e})", describe(mode)))?;
+    Ok(format!("microphone filter: {} on {mic}", describe(mode)))
+}
+
 fn print_help() {
     println!(
         "\
@@ -4022,6 +4260,8 @@ NFUA OS Audio Center for PipeWire / PulseAudio.
     nfua-sound --get KEY / --set KEY=VALUE / --keys
                                        theme, show_disabled, show_disconnected,
                                        enable_event_sounds, sound_scheme
+    nfua-sound --mic-filter gate|suppression|off|status
+                                       microphone noise gate / WebRTC noise suppression
     nfua-sound --quit                  close the open window
     nfua-sound --standalone            open an isolated instance without IPC hand-over"
     );
@@ -4060,6 +4300,16 @@ fn __nfua_orig_main() {
     }
     if args.first().map(String::as_str) == Some("--quit") {
         let _ = ask_open_instance("QUIT", Duration::from_secs(3));
+        return;
+    }
+    if args.first().map(String::as_str) == Some("--mic-filter") {
+        match mic_filter_cli(args.get(1).map(String::as_str).unwrap_or("status")) {
+            Ok(msg) => println!("{msg}"),
+            Err(e) => {
+                eprintln!("{APP}: {e}");
+                std::process::exit(1);
+            }
+        }
         return;
     }
 
@@ -4602,6 +4852,111 @@ mod tests {
         }
     }
 
+    /// String literals passed to `call(` in `src`, unescaped (`\n`, `\"`, `\\`, `\u{..}`).
+    /// With `pairs`, the first two literals of each call.
+    fn literal_args(src: &str, call: &str, pairs: bool) -> Vec<(String, Option<String>)> {
+        fn lit(rest: &str) -> Option<(String, &str)> {
+            let rest = rest.trim_start().strip_prefix('"')?;
+            let mut out = String::new();
+            let mut it = rest.char_indices();
+            while let Some((i, c)) = it.next() {
+                match c {
+                    '"' => return Some((out, &rest[i + 1..])),
+                    '\\' => match it.next()?.1 {
+                        'n' => out.push('\n'),
+                        'u' => {
+                            let tail = &rest[i + 2..];
+                            let end = tail.find('}')?;
+                            out.push(char::from_u32(u32::from_str_radix(&tail[1..end], 16).ok()?)?);
+                            for _ in 0..=end {
+                                it.next();
+                            }
+                        }
+                        other => out.push(other),
+                    },
+                    c => out.push(c),
+                }
+            }
+            None
+        }
+        let mut found = Vec::new();
+        for (pos, _) in src.match_indices(call) {
+            let before = src[..pos].chars().next_back();
+            if before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                continue;
+            }
+            let Some((a, rest)) = lit(&src[pos + call.len()..]) else { continue };
+            let b = if pairs { rest.trim_start().strip_prefix(',').and_then(lit).map(|(b, _)| b) } else { None };
+            found.push((a, b));
+        }
+        found
+    }
+
+    const RUSSIAN_ONLY: [char; 8] = ['\u{44b}', '\u{44d}', '\u{451}', '\u{44a}', '\u{42b}', '\u{42d}', '\u{401}', '\u{42a}'];
+    const SOURCES: [(&str, &str); 6] = [
+        ("lib.rs", include_str!("lib.rs")),
+        ("ui.rs", include_str!("ui.rs")),
+        ("micfx.rs", include_str!("micfx.rs")),
+        ("routing.rs", include_str!("routing.rs")),
+        ("pa.rs", include_str!("pa.rs")),
+        ("sounds.rs", include_str!("sounds.rs")),
+    ];
+
+    #[test]
+    fn test_every_ui_literal_has_ukrainian() {
+        let _lg = LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lr = LocaleReset(i18n::active_locale());
+        i18n::set_active_locale("uk").unwrap();
+        // Key names, the same in every language.
+        let same = ["1 \u{2013} 5 / Ctrl+Tab", "F1 / Esc"];
+        let mut checked = 0;
+        for (file, src) in SOURCES {
+            // Only the program's own text, not the tests.
+            let src = src.split("\n#[cfg(test)]\nmod tests {").next().unwrap_or(src);
+            for (en, _) in literal_args(src, "tr_sound(", false) {
+                checked += 1;
+                if !same.contains(&en.as_str()) {
+                    assert_ne!(tr_sound(&en), en.as_str(), "{file}: tr_sound({en:?}) has no Ukrainian");
+                }
+            }
+            for (en, _) in literal_args(src, "i18n::tr(", false) {
+                checked += 1;
+                assert_ne!(i18n::tr_dyn_locale("uk", &en), en.as_str(), "{file}: tr({en:?}) has no Ukrainian");
+            }
+            for (en, uk) in literal_args(src, "tr_tpl(", true) {
+                checked += 1;
+                let uk = uk.unwrap_or_else(|| panic!("{file}: tr_tpl({en:?}) without a Ukrainian text"));
+                assert!(uk.chars().any(|c| ('\u{400}'..='\u{4ff}').contains(&c)), "{file}: {en:?} -> {uk:?}");
+                // Placeholders stay identical.
+                for ph in ["{0}", "{1}", "{2}"] {
+                    assert_eq!(en.contains(ph), uk.contains(ph), "{file}: {en:?} -> {uk:?}");
+                }
+            }
+        }
+        assert!(checked > 100, "the scan found only {checked} literals");
+        for m in [crate::micfx::Mode::Gate, crate::micfx::Mode::Suppression] {
+            assert_eq!(tr_sound(m.device_description()), m.device_label("uk"));
+        }
+        assert_eq!(crate::ui::tr_err_detail("pactl is not installed"), "pactl не встановлено");
+        assert_eq!(
+            crate::ui::tr_err_detail("the sound server does not answer (Connection refused)"),
+            "звуковий сервер не відповідає (Connection refused)"
+        );
+        assert_eq!(
+            tr_action_err("change volume", "no such stream"),
+            "Не вдалося змінити гучність: такого потоку немає"
+        );
+    }
+
+    #[test]
+    fn test_no_russian_letters_anywhere_in_the_sources() {
+        for (file, src) in SOURCES {
+            for (n, line) in src.lines().enumerate() {
+                assert!(!line.chars().any(|c| RUSSIAN_ONLY.contains(&c)), "{file}:{}: {line}", n + 1);
+            }
+        }
+    }
+
     #[test]
     fn test_i18n_ukrainian_render_all_tabs_and_props() {
         let _lg = LOCALE_LOCK.lock().unwrap();
@@ -4609,7 +4964,7 @@ mod tests {
         i18n::set_active_locale("uk").unwrap();
 
         assert_eq!(tr_sound("Sound — Audio Center"), "Звук — Аудіоцентр");
-        assert_eq!(tr_props_title("Speakers"), "Властивості: Динаміки");
+        assert_eq!(tr_props_title("Speakers"), "Динаміки — Властивості");
 
         let sn = qa_snapshot();
         let Some(mut text) = TextEngine::new(None) else {
@@ -4692,5 +5047,76 @@ mod tests {
             assert!(pl.hits.iter().any(|(_, h)| *h == PropsHit::CancelBtn));
             assert!(pl.hits.iter().any(|(_, h)| *h == PropsHit::ApplyBtn));
         }
+    }
+
+    #[test]
+    fn test_unix_socket_enforces_0600_refuses_symlink_and_checks_peercred() {
+        let dir = env::temp_dir().join(format!("nfua-sound-sock-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sock = dir.join("sound.sock");
+        let l = bind_private_unix_listener(&sock).expect("bind");
+        let mode = fs::symlink_metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let client = UnixStream::connect(&sock).unwrap();
+        let (server_stream, _) = l.accept().unwrap();
+        assert!(ipc_peer_uid_ok(&server_stream));
+        drop(client);
+        drop(server_stream);
+        drop(l);
+        let _ = fs::remove_file(&sock);
+
+        let decoy = dir.join("decoy");
+        fs::write(&decoy, "x").unwrap();
+        std::os::unix::fs::symlink(&decoy, &sock).unwrap();
+        assert!(bind_private_unix_listener(&sock).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scale_change_renders_crisp_and_preserves_tab_state() {
+        use nfua_common_rs::monitor_scale::{WindowScale, WindowScaleValue};
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut icons = SoundIconCache::new();
+        let pal = Palette::for_mode_style(true, "#0067c0", UiStyle::Modern);
+        let settings = SoundSettings::default();
+        let scheme = sounds::read_scheme(&settings);
+        let mut state = MainViewState {
+            tab: MainTab::Recording,
+            ..Default::default()
+        };
+        let mut ws = WindowScale::detached(1, 2.0);
+        for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+            let ch = ws
+                .apply(WindowScaleValue { pct, gen: 1, monitor: 1 })
+                .expect("scale change");
+            assert!((ch.new - want).abs() < 1e-4);
+            icons.clear();
+            let w = ((MAIN_DEFAULT_W as f32) * ch.new).round() as u32;
+            let h = ((MAIN_DEFAULT_H as f32) * ch.new).round() as u32;
+            let mut surf = ShmSurface::new_offscreen(w, h);
+            let lay = render_main_dialog(
+                &mut surf,
+                &mut text,
+                &mut icons,
+                &state,
+                None,
+                &settings,
+                &scheme,
+                true,
+                &pal,
+                ch.new,
+            );
+            assert!(surf.pixels().iter().any(|&b| b != 0));
+            assert!(!lay.hits.is_empty());
+            assert_eq!(state.tab, MainTab::Recording);
+        }
+        state.tab = MainTab::Playback;
+        let src = include_str!("lib.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        assert!(code.contains("WindowScale::attach(&conn, root, main_win, scale)"));
+        assert!(code.contains("self.main_win_scale.on_event(&self.conn, &ev)"));
     }
 }

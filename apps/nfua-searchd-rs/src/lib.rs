@@ -4,6 +4,7 @@ mod calc;
 mod catalog;
 mod config;
 mod index;
+mod mounts;
 mod power_cmd;
 mod query;
 mod server;

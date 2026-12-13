@@ -32,6 +32,8 @@ fn file_card_note(extra: usize, cut: bool) -> Option<Cow<'static, str>> {
 }
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
+#[cfg(test)]
 use std::fs;
 
 use nfua_common_rs::i18n;
@@ -194,6 +196,7 @@ impl FilterTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HitTarget {
     Clear,
+    SearchBox,
     SearchClear,
     Tab(FilterTab),
     Scrollbar,
@@ -201,6 +204,462 @@ pub enum HitTarget {
     Pin(usize),
     Delete(usize),
     More(usize),
+}
+
+/// Full native single-line text editing & mouse selection state for filter boxes.
+#[derive(Debug, Clone, Default)]
+pub struct FilterEditState {
+    pub cursor: usize,
+    pub anchor: Option<usize>,
+    pub dragging: bool,
+    last_click: Option<(Instant, i32, u8)>,
+}
+
+impl FilterEditState {
+    pub fn reset(&mut self) {
+        self.cursor = 0;
+        self.anchor = None;
+        self.dragging = false;
+        self.last_click = None;
+    }
+
+    pub fn byte_idx(text: &str, char_idx: usize) -> usize {
+        text.char_indices()
+            .nth(char_idx)
+            .map(|(b, _)| b)
+            .unwrap_or(text.len())
+    }
+
+    pub fn sel_range(&self, text: &str) -> Option<(usize, usize)> {
+        let len = text.chars().count();
+        let a = self.anchor?.min(len);
+        let c = self.cursor.min(len);
+        if a == c {
+            None
+        } else {
+            Some((a.min(c), a.max(c)))
+        }
+    }
+
+    pub fn selected_text(&self, text: &str) -> Option<String> {
+        let (s, e) = self.sel_range(text)?;
+        Some(text[Self::byte_idx(text, s)..Self::byte_idx(text, e)].to_string())
+    }
+
+    pub fn select_all(&mut self, text: &str) {
+        let len = text.chars().count();
+        self.anchor = if len > 0 { Some(0) } else { None };
+        self.cursor = len;
+    }
+
+    pub fn delete_selection(&mut self, text: &mut String) -> bool {
+        if let Some((s, e)) = self.sel_range(text) {
+            let bs = Self::byte_idx(text, s);
+            let be = Self::byte_idx(text, e);
+            text.replace_range(bs..be, "");
+            self.cursor = s;
+            self.anchor = None;
+            true
+        } else {
+            self.anchor = None;
+            false
+        }
+    }
+
+    pub fn insert_str(&mut self, text: &mut String, s: &str) -> bool {
+        let clean: String = s.chars().filter(|c| !c.is_control()).collect();
+        let had_sel = self.delete_selection(text);
+        if clean.is_empty() {
+            return had_sel;
+        }
+        let len = text.chars().count();
+        let pos = self.cursor.min(len);
+        let b = Self::byte_idx(text, pos);
+        text.insert_str(b, &clean);
+        self.cursor = pos + clean.chars().count();
+        self.anchor = None;
+        true
+    }
+
+    pub fn backspace(&mut self, text: &mut String) -> bool {
+        if self.delete_selection(text) {
+            return true;
+        }
+        let len = text.chars().count();
+        let pos = self.cursor.min(len);
+        if pos > 0 {
+            let bs = Self::byte_idx(text, pos - 1);
+            let be = Self::byte_idx(text, pos);
+            text.replace_range(bs..be, "");
+            self.cursor = pos - 1;
+            self.anchor = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn delete_forward(&mut self, text: &mut String) -> bool {
+        if self.delete_selection(text) {
+            return true;
+        }
+        let len = text.chars().count();
+        let pos = self.cursor.min(len);
+        if pos < len {
+            let bs = Self::byte_idx(text, pos);
+            let be = Self::byte_idx(text, pos + 1);
+            text.replace_range(bs..be, "");
+            self.anchor = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn move_cursor(&mut self, text: &str, next: usize, shift: bool) {
+        let len = text.chars().count();
+        let cur = self.cursor.min(len);
+        if shift {
+            if self.anchor.is_none() {
+                self.anchor = Some(cur);
+            }
+        } else {
+            self.anchor = None;
+        }
+        self.cursor = next.min(len);
+    }
+
+    pub fn move_left(&mut self, text: &str, shift: bool) {
+        if !shift {
+            if let Some((s, _)) = self.sel_range(text) {
+                self.cursor = s;
+                self.anchor = None;
+                return;
+            }
+        }
+        let cur = self.cursor.min(text.chars().count());
+        self.move_cursor(text, cur.saturating_sub(1), shift);
+    }
+
+    pub fn move_right(&mut self, text: &str, shift: bool) {
+        if !shift {
+            if let Some((_, e)) = self.sel_range(text) {
+                self.cursor = e;
+                self.anchor = None;
+                return;
+            }
+        }
+        let cur = self.cursor.min(text.chars().count());
+        self.move_cursor(text, cur + 1, shift);
+    }
+
+    pub fn move_home(&mut self, text: &str, shift: bool) {
+        self.move_cursor(text, 0, shift);
+    }
+
+    pub fn move_end(&mut self, text: &str, shift: bool) {
+        let len = text.chars().count();
+        self.move_cursor(text, len, shift);
+    }
+
+    pub fn word_bounds_at(text: &str, idx: usize) -> (usize, usize) {
+        let chars: Vec<char> = text.chars().collect();
+        let n = chars.len();
+        if n == 0 {
+            return (0, 0);
+        }
+        let pos = idx.min(n - 1);
+        let cls_of = |c: char| -> u8 {
+            if c.is_alphanumeric() || c == '_' {
+                0
+            } else if c.is_whitespace() {
+                1
+            } else {
+                2
+            }
+        };
+        let cls = cls_of(chars[pos]);
+        let mut start = pos;
+        while start > 0 && cls_of(chars[start - 1]) == cls {
+            start -= 1;
+        }
+        let mut end = pos + 1;
+        while end < n && cls_of(chars[end]) == cls {
+            end += 1;
+        }
+        (start, end)
+    }
+
+    /// Horizontal pixel scroll offset so `cursor` stays inside `max_w`.
+    pub fn scroll_x(
+        text: &str,
+        cursor: usize,
+        max_w: i32,
+        eng: &mut TextEngine,
+        lpx: f32,
+        scale: f32,
+    ) -> i32 {
+        let len = text.chars().count();
+        let cur = cursor.min(len);
+        let cw = eng.measure_width(&text[..Self::byte_idx(text, cur)], lpx, scale, FontRole::UiRegular);
+        let avail = (max_w - sc(4, scale)).max(8);
+        if cw > avail {
+            cw - avail
+        } else {
+            0
+        }
+    }
+
+    pub fn char_index_at_x(
+        text: &str,
+        rel_x: i32,
+        scroll_x: i32,
+        eng: &mut TextEngine,
+        lpx: f32,
+        scale: f32,
+    ) -> usize {
+        let target_x = rel_x + scroll_x;
+        let len = text.chars().count();
+        let mut best = 0usize;
+        let mut best_dist = target_x.abs();
+        for i in 1..=len {
+            let prefix = &text[..Self::byte_idx(text, i)];
+            let w = eng.measure_width(prefix, lpx, scale, FontRole::UiRegular);
+            let d = (target_x - w).abs();
+            if d <= best_dist {
+                best_dist = d;
+                best = i;
+            }
+        }
+        best
+    }
+
+    pub fn mouse_press_at(
+        &mut self,
+        text: &str,
+        idx: usize,
+        rel_x: i32,
+        scale: f32,
+        shift: bool,
+        now: Instant,
+    ) {
+        let len = text.chars().count();
+        let idx = idx.min(len);
+        let slop = (8.0 * scale).round().max(4.0) as i32;
+        let count = if !shift {
+            match self.last_click {
+                Some((t, prev_x, prev_count))
+                    if now.saturating_duration_since(t) <= Duration::from_millis(400)
+                        && (rel_x - prev_x).abs() <= slop =>
+                {
+                    (prev_count % 3) + 1
+                }
+                _ => 1,
+            }
+        } else {
+            1
+        };
+        self.last_click = Some((now, rel_x, count));
+
+        if shift {
+            self.move_cursor(text, idx, true);
+            self.dragging = true;
+            return;
+        }
+        match count {
+            2 if !text.is_empty() => {
+                let (s, e) = Self::word_bounds_at(text, idx);
+                self.anchor = Some(s);
+                self.cursor = e;
+                self.dragging = false;
+            }
+            3 if !text.is_empty() => {
+                self.select_all(text);
+                self.dragging = false;
+            }
+            _ => {
+                self.cursor = idx;
+                self.anchor = Some(idx);
+                self.dragging = true;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mouse_press_x(
+        &mut self,
+        text: &str,
+        rel_x: i32,
+        max_w: i32,
+        eng: &mut TextEngine,
+        lpx: f32,
+        scale: f32,
+        shift: bool,
+        now: Instant,
+    ) {
+        let sx = Self::scroll_x(text, self.cursor, max_w, eng, lpx, scale);
+        let idx = Self::char_index_at_x(text, rel_x, sx, eng, lpx, scale);
+        self.mouse_press_at(text, idx, rel_x, scale, shift, now);
+    }
+
+    pub fn mouse_drag_x(
+        &mut self,
+        text: &str,
+        rel_x: i32,
+        max_w: i32,
+        eng: &mut TextEngine,
+        lpx: f32,
+        scale: f32,
+    ) -> bool {
+        if !self.dragging {
+            return false;
+        }
+        let sx = Self::scroll_x(text, self.cursor, max_w, eng, lpx, scale);
+        let idx = Self::char_index_at_x(text, rel_x, sx, eng, lpx, scale);
+        if idx != self.cursor {
+            self.cursor = idx;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn mouse_release(&mut self) {
+        self.dragging = false;
+        if self.anchor == Some(self.cursor) {
+            self.anchor = None;
+        }
+    }
+}
+
+/// Draw single-line filter text with selection highlight fill, contrasting selected ink, and caret.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_filter_text_with_sel(
+    surface: &mut ShmSurface,
+    eng: &mut TextEngine,
+    tx: i32,
+    box_y: i32,
+    box_h: i32,
+    right_x: i32,
+    text: &str,
+    cursor: usize,
+    sel: Option<(usize, usize)>,
+    lpx: f32,
+    scale: f32,
+    text_col: (u8, u8, u8),
+    accent_col: (u8, u8, u8),
+    on_accent_col: (u8, u8, u8),
+    caret_col: (u8, u8, u8),
+) {
+    let max_w = (right_x - tx).max(sc(12, scale));
+    let clip = IRect::new(tx, box_y, max_w, box_h);
+    let sx = FilterEditState::scroll_x(text, cursor, max_w, eng, lpx, scale);
+    let draw_x = tx - sx;
+    let (asc, _, lh) = eng.line_metrics(lpx, scale, FontRole::UiRegular);
+    let base_y = box_y + (box_h - lh) / 2 + asc;
+
+    if let Some((sel_s, sel_e)) = sel {
+        let len = text.chars().count();
+        let ss = sel_s.min(len);
+        let se = sel_e.min(len);
+        let bs = FilterEditState::byte_idx(text, ss);
+        let be = FilterEditState::byte_idx(text, se);
+        let pre = &text[..bs];
+        let mid = &text[bs..be];
+        let post = &text[be..];
+        let w_pre = eng.measure_width(pre, lpx, scale, FontRole::UiRegular);
+        let w_mid = eng.measure_width(mid, lpx, scale, FontRole::UiRegular);
+        let sel_x0 = (draw_x + w_pre).max(tx);
+        let sel_x1 = (draw_x + w_pre + w_mid).min(right_x);
+        let sel_h = (lh + sc(4, scale)).min(box_h - sc(4, scale)).max(sc(12, scale));
+        if sel_x1 > sel_x0 {
+            surface.fill_rect(
+                sel_x0,
+                box_y + (box_h - sel_h) / 2,
+                sel_x1 - sel_x0,
+                sel_h,
+                accent_col,
+            );
+        }
+        if !pre.is_empty() {
+            draw_text_clipped(
+                surface,
+                eng,
+                draw_x,
+                base_y,
+                right_x,
+                pre,
+                lpx,
+                scale,
+                FontRole::UiRegular,
+                text_col,
+                clip,
+            );
+        }
+        if !mid.is_empty() {
+            draw_text_clipped(
+                surface,
+                eng,
+                draw_x + w_pre,
+                base_y,
+                right_x,
+                mid,
+                lpx,
+                scale,
+                FontRole::UiRegular,
+                on_accent_col,
+                clip,
+            );
+        }
+        if !post.is_empty() {
+            draw_text_clipped(
+                surface,
+                eng,
+                draw_x + w_pre + w_mid,
+                base_y,
+                right_x,
+                post,
+                lpx,
+                scale,
+                FontRole::UiRegular,
+                text_col,
+                clip,
+            );
+        }
+    } else if !text.is_empty() {
+        draw_text_clipped(
+            surface,
+            eng,
+            draw_x,
+            base_y,
+            right_x,
+            text,
+            lpx,
+            scale,
+            FontRole::UiRegular,
+            text_col,
+            clip,
+        );
+    }
+
+    let len = text.chars().count();
+    let cur = cursor.min(len);
+    let cw = eng.measure_width(
+        &text[..FilterEditState::byte_idx(text, cur)],
+        lpx,
+        scale,
+        FontRole::UiRegular,
+    );
+    let caret_w = sc(1, scale).max(1);
+    let caret_x = (draw_x + cw).clamp(tx, (right_x - caret_w).max(tx));
+    let caret_h = (lh + sc(2, scale)).min(box_h - sc(6, scale)).max(sc(12, scale));
+    surface.fill_rect(
+        caret_x,
+        box_y + (box_h - caret_h) / 2,
+        caret_w,
+        caret_h,
+        caret_col,
+    );
 }
 
 #[derive(Debug, Clone)]
@@ -263,16 +722,10 @@ impl ThumbCache {
             if self.entries.len() >= 32 {
                 self.entries.clear();
             }
+            // The small thumbnail first; a stored picture only when it fits the decode budget.
             let decoded = store
-                .thumb_path(item)
-                .and_then(|p| fs::read(p).ok())
-                .or_else(|| {
-                    store
-                        .read_formats(item)
-                        .into_iter()
-                        .find(|(m, _)| m.starts_with("image/"))
-                        .map(|(_, b)| b)
-                })
+                .thumb_bytes(item)
+                .or_else(|| store.preview_source(item))
                 .and_then(|bytes| decode_png_thumb(&bytes));
             self.entries.insert(item.id.clone(), decoded);
         }
@@ -303,6 +756,7 @@ pub fn thumb_phys_size(item_w: u32, item_h: u32, max_w_phys: i32, scale: f32) ->
 }
 
 /// Elide `text` from the left (`…tail`) so its width fits `max_w_phys`.
+#[allow(dead_code)]
 pub fn elide_left(
     eng: &mut TextEngine,
     text: &str,
@@ -581,7 +1035,12 @@ impl PopupLayout {
                 clear_w,
                 clear_h,
             );
-            (cr, IRect::new(0, 0, 0, 0), None, Vec::new())
+            let sr = if !filter.is_empty() {
+                IRect::new(pad, 0, (cr.x - pad - sc(4, scale)).max(0), head_h)
+            } else {
+                IRect::new(0, 0, 0, 0)
+            };
+            (cr, sr, None, Vec::new())
         };
 
         let body_fpx = if modern { 13.5 } else { 14.0 };
@@ -801,11 +1260,16 @@ impl PopupLayout {
                 if self.search_clear_rect.is_some_and(|r| r.contains(px, py)) {
                     return Some(HitTarget::SearchClear);
                 }
+                if self.search_rect.contains(px, py) {
+                    return Some(HitTarget::SearchBox);
+                }
                 for &(tab, tr) in &self.tab_rects {
                     if tr.contains(px, py) {
                         return Some(HitTarget::Tab(tab));
                     }
                 }
+            } else if self.search_rect.w > 0 && self.search_rect.contains(px, py) {
+                return Some(HitTarget::SearchBox);
             }
             return None;
         }
@@ -1354,6 +1818,8 @@ pub struct RenderState<'a> {
     pub store: &'a ClipStore,
     pub layout: &'a PopupLayout,
     pub filter: &'a str,
+    pub filter_cursor: usize,
+    pub filter_sel: Option<(usize, usize)>,
     pub tab: FilterTab,
     pub selected: usize,
     pub kb_focus: bool,
@@ -1706,24 +2172,24 @@ pub fn render_popup(
         );
         if let Some(eng) = text.as_mut() {
             let tx = pad + sc(22, scale);
-            let max_w = (cr.x - pad - sc(34, scale)).max(sc(20, scale));
-            let elided = elide_left(eng, st.filter, max_w, 15.0, scale, FontRole::UiRegular);
-            let (asc, _, lh) = eng.line_metrics(15.0, scale, FontRole::UiRegular);
-            let tw = surface.draw_text(
+            let right_x = cr.x - sc(6, scale);
+            draw_filter_text_with_sel(
+                surface,
                 eng,
                 tx,
-                (head_h - lh) / 2 + asc,
-                cr.x - sc(6, scale),
-                &elided,
+                0,
+                head_h,
+                right_x,
+                st.filter,
+                st.filter_cursor,
+                st.filter_sel,
                 15.0,
                 scale,
-                FontRole::UiRegular,
+                pal.text,
+                pal.focus,
+                (255, 255, 255),
                 pal.text,
             );
-            let caret_x = tx + tw + sc(2, scale);
-            let caret_h = sc(18, scale);
-            let caret_w = sc(1, scale).max(1);
-            surface.fill_rect(caret_x, (head_h - caret_h) / 2, caret_w, caret_h, pal.text);
         }
     }
 
@@ -2521,27 +2987,21 @@ fn render_popup_modern(
                 tok.muted,
             );
         } else {
-            let max_w = (search_right - search_tx - sc(6, scale)).max(sc(20, scale));
-            let elided = elide_left(eng, st.filter, max_w, 12.5, scale, FontRole::UiRegular);
-            let tw = surface.draw_text(
+            draw_filter_text_with_sel(
+                surface,
                 eng,
                 search_tx,
-                base_y,
+                sr.y,
+                sr.h,
                 search_right,
-                &elided,
+                st.filter,
+                st.filter_cursor,
+                st.filter_sel,
                 12.5,
                 scale,
-                FontRole::UiRegular,
                 tok.text,
-            );
-            let caret_x = search_tx + tw + sc(2, scale);
-            let caret_h = sc(16, scale);
-            let caret_w = sc(2, scale).max(1);
-            surface.fill_rect(
-                caret_x,
-                sr.y + (sr.h - caret_h) / 2,
-                caret_w,
-                caret_h,
+                tok.accent,
+                tok.accent_ink,
                 tok.accent,
             );
         }

@@ -10,7 +10,11 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-const AUTOMATION_PREFIXES: &[&str] = &["CLAUDE", "ANTHROPIC_AGENT", "CODEX_SANDBOX", "ANTIGRAVITY"];
+/// Agent-session, vendor-agent or tool-family key (hashed prefixes, see `agent_gate`).
+fn is_automation_key(key: &[u8]) -> bool {
+    use nfua_common_rs::agent_gate::{is_family_env_key, is_secret_env_key};
+    is_secret_env_key(key) || is_family_env_key(key)
+}
 const HARNESS_VARS: &[&str] = &[
     "NFUA_HARNESS",
     "NFUA_COMMON_RESTART_TEST",
@@ -23,8 +27,8 @@ fn has_automation_key_in_env() -> bool {
         if v.is_empty() {
             return false;
         }
-        let ks = k.to_string_lossy();
-        AUTOMATION_PREFIXES.iter().any(|p| ks.starts_with(p))
+        is_automation_key(k.as_encoded_bytes())
+            || nfua_common_rs::agent_gate::is_agent_env_pair(k.as_encoded_bytes(), v.as_encoded_bytes())
     })
 }
 
@@ -37,10 +41,10 @@ fn has_automation_key_in_raw(raw: &[u8]) -> bool {
             if eq + 1 >= entry.len() {
                 continue;
             }
-            if let Ok(key) = std::str::from_utf8(&entry[..eq]) {
-                if AUTOMATION_PREFIXES.iter().any(|p| key.starts_with(p)) {
-                    return true;
-                }
+            if is_automation_key(&entry[..eq])
+                || nfua_common_rs::agent_gate::is_agent_env_pair(&entry[..eq], &entry[eq + 1..])
+            {
+                return true;
             }
         }
     }
@@ -173,9 +177,8 @@ pub fn check(fake: bool) -> Option<String> {
     }
     if let Some(who) = automation_in_chain(None, Path::new("/proc")) {
         return Some(format!(
-            "started from an agent session ({} variables in process {who}): this window only shows \
-             devices there; open Devices and Printers from the desktop to change something",
-            AUTOMATION_PREFIXES.join("/")
+            "started from an agent session (agent-session variables in process {who}): this window \
+             only shows devices there; open Devices and Printers from the desktop to change something"
         ));
     }
     if in_harness() {

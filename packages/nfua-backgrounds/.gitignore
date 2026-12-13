@@ -1,0 +1,16 @@
+# --- added 2026-11-14 (local history repo) ---
+__pycache__/
+*.pyc
+build/
+shots/
+*.log
+*.sock
+.env
+*.env
+*.key
+*.pem
+*token*
+*secret*
+*.bak
+*.bak-*
+tmp/

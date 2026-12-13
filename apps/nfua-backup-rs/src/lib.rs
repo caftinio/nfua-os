@@ -13,16 +13,18 @@ mod notify;
 mod profile_sync;
 mod repo;
 mod restore;
+mod restore_fs;
 mod runner;
 mod safety;
 mod schedule;
+mod secret;
 mod settings;
 mod theme;
 mod ui;
 
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
@@ -388,9 +390,10 @@ fn dispatch(args: &[String]) -> i32 {
                 return 1;
             }
         };
-        let mut line = String::new();
-        let _ = io::stdin().lock().read_line(&mut line);
-        let pw = line.trim_end_matches(&['\n', '\r'][..]);
+        // Read straight into a wipe-on-drop buffer.
+        let pw = secret::Secret::read_line(&mut io::stdin().lock(), 1024 * 1024)
+            .unwrap_or_default();
+        let pw = pw.as_str();
         if pw.is_empty() {
             return fail(
                 "--set-password reads the password from the first line of standard input",
@@ -731,6 +734,8 @@ enum WorkerMsg {
         result: Map<String, Value>,
     },
     RestoreDone(Result<Map<String, Value>, String>),
+    RestoreProgress(String),
+    RestorePrepared(Box<PreparedRestore>),
     DeleteDone(Result<(), String>),
     FilterResults {
         ver_name: String,
@@ -821,12 +826,18 @@ fn run_gui(
 
     if safety::gate().is_none() {
         let _ = schedule::migrate_legacy(&settings::load());
+        // A restore that died half-way (crash, power loss) is put back before anything else.
+        let _ = restore::recover_interrupted(&settings::state_dir());
     }
 
     UI_QUIT.store(false, Ordering::SeqCst);
     unsafe {
-        libc::signal(libc::SIGTERM, on_ui_sigterm as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGINT, on_ui_sigterm as *const () as libc::sighandler_t);
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_ui_sigterm as *const () as libc::sighandler_t;
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
     }
 
     let (conn, screen_num) = match RustConnection::connect(None) {
@@ -1133,9 +1144,7 @@ fn run_gui(
                     phys_keys = PhysicalKeys::from_connection(&conn);
                     tkeys = CoreKeymap::from_connection(&conn);
                 }
-                Event::Unknown(ref raw)
-                    if xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) =>
-                {
+                ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
                     phys_keys = PhysicalKeys::from_connection(&conn);
                     tkeys = CoreKeymap::from_connection(&conn);
                 }
@@ -1215,9 +1224,34 @@ fn run_gui(
                     );
                     need_paint = true;
                 }
+                WorkerMsg::RestoreProgress(line) => {
+                    if state.restore_job {
+                        state.restore_status = line;
+                        need_paint = true;
+                    }
+                }
+                WorkerMsg::RestorePrepared(prep) => {
+                    confirm_prepared_restore(
+                        &conn,
+                        screen_num,
+                        &win,
+                        &mut surf,
+                        &mut text,
+                        &mut state,
+                        &pal,
+                        scale,
+                        *prep,
+                        &wtx,
+                        wake_fd,
+                    );
+                    need_paint = true;
+                }
                 WorkerMsg::RestoreDone(res) => {
-                    state.busy_restore = false;
+                    end_restore_job(&mut state);
                     let msg = match res {
+                        Ok(r) if r.get("rolled_back").and_then(Value::as_bool) == Some(true) => {
+                            restore_rollback_message(&r)
+                        }
                         Ok(r) => {
                             let new_n = r.get("new").and_then(Value::as_u64).unwrap_or(0);
                             let rep_n = r.get("replaced").and_then(Value::as_u64).unwrap_or(0);
@@ -1243,6 +1277,8 @@ fn run_gui(
                                     t.push_str(&format!(
                                         " The settings files that were replaced are kept in {sv}."
                                     ));
+                                } else if let Some(u) = r.get("undo_dir").and_then(Value::as_str) {
+                                    t.push_str(&format!(" The files that were replaced are kept in {u}."));
                                 }
                                 t
                             } else {
@@ -1259,6 +1295,14 @@ fn run_gui(
                                 }
                                 if let Some(sv) = saved_to {
                                     t.push_str(&format!(" ({sv})"));
+                                } else if let Some(u) = r.get("undo_dir").and_then(Value::as_str) {
+                                    t.push_str(&format!(
+                                        " {} {u}.",
+                                        restore::say(
+                                            "Замінені файли збережено в",
+                                            "The files that were replaced are kept in"
+                                        )
+                                    ));
                                 }
                                 t
                             }
@@ -1468,9 +1512,9 @@ fn run_gui(
         }
     }
 
-    // Persist outer window geometry cleanly on exit (zero drift!)
+    // Persist outer window geometry cleanly on exit (zero drift!); read-only mode writes nothing.
     if let Some(ref store) = geom_store {
-        if safety::check_write(store.path()).is_ok() {
+        if safety::gate().is_none() && safety::check_write(store.path()).is_ok() {
             if let Some((ox, oy, ow, oh)) = window_geom::query_outer_geometry(&conn, win.root, win.window) {
                 let _ = store.save("main", SavedGeom::new(ox, oy, ow, oh, false, scale));
             }
@@ -2099,7 +2143,7 @@ fn ask_password_flow(
         ) else {
             return false;
         };
-        match rr.set_password(&pw) {
+        match rr.set_password(pw.as_str()) {
             Ok(()) => return true,
             Err(e) if e.is_need_password() => {
                 let msg = format!("{}", i18n::tr_dyn(e.message()));
@@ -2868,6 +2912,12 @@ fn handle_click(
         UiHit::BtnRestoreSettingsDate => {
             run_restore_settings_action(conn, screen_num, win, surf, text, state, pal, scale, false, wtx, wake_fd);
         }
+        UiHit::BtnCancelRestore => {
+            if state.restore_job {
+                RESTORE_STOP.store(true, Ordering::SeqCst);
+                state.restore_status = restore::say("Зупинка...", "Stopping...").to_string();
+            }
+        }
         // Page: Versions
         UiHit::VersionsSearchInput => {
             state.versions_filter_focused = true;
@@ -2999,6 +3049,9 @@ fn run_restore_files_action(
     wtx: &Sender<WorkerMsg>,
     wake_fd: RawFd,
 ) {
+    if state.busy_restore {
+        return;
+    }
     if let Some(ref gate) = state.gate_text.clone() {
         show_warn(conn, screen_num, win, surf, text, state, pal, scale, gate);
         return;
@@ -3056,30 +3109,75 @@ fn run_restore_files_action(
         show_warn(conn, screen_num, win, surf, text, state, pal, scale, i18n::tr("Backup drive is not connected."));
         return;
     };
-    let mut rp = Repo::open(state.settings.clone(), target.clone());
-    let opened = match rp.opened(&sn, &items) {
-        Ok(o) => o,
-        Err(e) => {
-            show_warn(conn, screen_num, win, surf, text, state, pal, scale, e.message());
+    // Unpacking an encrypted backup and planning can take minutes: both run on a worker
+    // with progress and Cancel; the confirmation follows in `confirm_prepared_restore`.
+    let settings_now = state.settings.clone();
+    begin_restore_job(state);
+    let tx = wtx.clone();
+    thread::spawn(move || {
+        let mut rp = Repo::open(settings_now, target);
+        let mut ticker = ProgressTicker::default();
+        let mut unpack = |f: f64| {
+            if let Some(msg) = ticker.unpack(f) {
+                send_worker(&tx, wake_fd, WorkerMsg::RestoreProgress(msg));
+            }
+        };
+        let dest_hint = to_dir.clone().unwrap_or_else(settings::home);
+        let opened = match rp.opened_with(&sn, &items, &dest_hint, &mut unpack, &restore_stop_requested) {
+            Ok(o) => o,
+            Err(e) => {
+                send_worker(&tx, wake_fd, WorkerMsg::RestoreDone(Err(e.message().to_string())));
+                return;
+            }
+        };
+        let mut o = restore::Opts::new(&conflict, true);
+        o.to = to_dir.as_deref();
+        let plan = match restore::run_opts(&opened.view_path, &items, o) {
+            Ok(p) => p,
+            Err(e) => {
+                send_worker(&tx, wake_fd, WorkerMsg::RestoreDone(Err(e)));
+                return;
+            }
+        };
+        if restore_stop_requested() {
+            send_worker(&tx, wake_fd, WorkerMsg::RestoreDone(Err(restore::cancelled_text())));
             return;
         }
-    };
-    let plan = match restore::run(
-        &opened.view_path,
-        &items,
-        to_dir.as_deref(),
-        &conflict,
-        None,
-        true,
-        None,
-        None,
-    ) {
-        Ok(p) => p,
-        Err(e) => {
-            show_warn(conn, screen_num, win, surf, text, state, pal, scale, &e);
-            return;
-        }
-    };
+        let prep = PreparedRestore {
+            opened,
+            plan,
+            items,
+            to_dir,
+            conflict,
+            sn,
+        };
+        send_worker(&tx, wake_fd, WorkerMsg::RestorePrepared(Box::new(prep)));
+    });
+}
+
+/// Ask before a prepared restore, then run it on a worker (or drop the staging copy).
+#[allow(clippy::too_many_arguments)]
+fn confirm_prepared_restore(
+    conn: &RustConnection,
+    screen_num: usize,
+    win: &window_geom::ZeroFlickerWindow,
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    state: &mut AppState,
+    pal: &Palette,
+    scale: f32,
+    prep: PreparedRestore,
+    wtx: &Sender<WorkerMsg>,
+    wake_fd: RawFd,
+) {
+    let PreparedRestore {
+        opened,
+        plan,
+        items,
+        to_dir,
+        conflict,
+        sn,
+    } = prep;
     let dest_label = to_dir
         .as_ref()
         .map(|p| p.to_string_lossy().to_string())
@@ -3124,26 +3222,94 @@ fn run_restore_files_action(
         &mut repaint,
     );
     if !ok {
+        drop(opened);
+        end_restore_job(state);
+        state.restore_status = format_version_status(&sn);
         return;
     }
 
-    state.busy_restore = true;
     state.restore_status = i18n::tr("Restoring...").to_string();
     let tx = wtx.clone();
     thread::spawn(move || {
-        let res = restore::run(
-            &opened.view_path,
-            &items,
-            to_dir.as_deref(),
-            &conflict,
-            None,
-            false,
-            None,
-            None,
-        );
+        let mut ticker = ProgressTicker::default();
+        let mut step = |done: u64, total: u64| {
+            if let Some(msg) = ticker.copy(done, total) {
+                send_worker(&tx, wake_fd, WorkerMsg::RestoreProgress(msg));
+            }
+        };
+        let mut o = restore::Opts::new(&conflict, false);
+        o.to = to_dir.as_deref();
+        o.stop = Some(&restore_stop_requested);
+        o.progress = Some(&mut step);
+        let res = restore::run_opts(&opened.view_path, &items, o);
         drop(opened);
         send_worker(&tx, wake_fd, WorkerMsg::RestoreDone(res));
     });
+}
+
+/// Cancel flag of the running restore job (staging, planning or copying).
+static RESTORE_STOP: AtomicBool = AtomicBool::new(false);
+
+fn restore_stop_requested() -> bool {
+    RESTORE_STOP.load(Ordering::SeqCst)
+}
+
+fn begin_restore_job(state: &mut AppState) {
+    RESTORE_STOP.store(false, Ordering::SeqCst);
+    state.busy_restore = true;
+    state.restore_job = true;
+    state.restore_status = restore::say("Підготовка до відновлення...", "Getting the restore ready...")
+        .to_string();
+}
+
+fn end_restore_job(state: &mut AppState) {
+    state.busy_restore = false;
+    state.restore_job = false;
+}
+
+/// A restore whose files are unpacked and planned, waiting for the user's answer.
+struct PreparedRestore {
+    opened: crate::repo::OpenedView,
+    plan: Map<String, Value>,
+    items: Vec<String>,
+    to_dir: Option<PathBuf>,
+    conflict: String,
+    sn: VersionRow,
+}
+
+/// Turns progress callbacks into at most a few status lines per second.
+#[derive(Default)]
+struct ProgressTicker {
+    last: Option<Instant>,
+    last_text: String,
+}
+
+impl ProgressTicker {
+    fn emit(&mut self, text: String, last_step: bool) -> Option<String> {
+        let due = self
+            .last
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(200));
+        if text == self.last_text || !(due || last_step) {
+            return None;
+        }
+        self.last = Some(Instant::now());
+        self.last_text = text.clone();
+        Some(text)
+    }
+
+    fn unpack(&mut self, frac: f64) -> Option<String> {
+        let pct = (frac * 100.0).floor() as u32;
+        let text = format!(
+            "{} {pct}%",
+            restore::say("Розпакування зашифрованої копії...", "Unpacking the encrypted backup...")
+        );
+        self.emit(text, pct >= 100)
+    }
+
+    fn copy(&mut self, done: u64, total: u64) -> Option<String> {
+        let text = format!("{} {done} / {total}", i18n::tr("Restoring..."));
+        self.emit(text, done >= total)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3160,6 +3326,9 @@ fn run_restore_settings_action(
     wtx: &Sender<WorkerMsg>,
     wake_fd: RawFd,
 ) {
+    if state.busy_restore {
+        return;
+    }
     if let Some(ref gate) = state.gate_text.clone() {
         show_warn(conn, screen_num, win, surf, text, state, pal, scale, gate);
         return;
@@ -3252,27 +3421,34 @@ fn run_restore_settings_action(
     if !ok {
         return;
     }
-    let opened = match rp.opened(&sn, &items) {
-        Ok(o) => o,
-        Err(e) => {
-            show_warn(conn, screen_num, win, surf, text, state, pal, scale, e.message());
-            return;
-        }
-    };
-    state.busy_restore = true;
-    state.restore_status = i18n::tr("Restoring...").to_string();
+    begin_restore_job(state);
     let tx = wtx.clone();
     thread::spawn(move || {
-        let res = restore::run(
-            &opened.view_path,
-            &items,
-            None,
-            "replace",
-            None,
-            false,
-            None,
-            Some(&save_to),
-        );
+        let mut ticker = ProgressTicker::default();
+        let mut unpack = |f: f64| {
+            if let Some(msg) = ticker.unpack(f) {
+                send_worker(&tx, wake_fd, WorkerMsg::RestoreProgress(msg));
+            }
+        };
+        let opened =
+            match rp.opened_with(&sn, &items, &settings::home(), &mut unpack, &restore_stop_requested) {
+                Ok(o) => o,
+                Err(e) => {
+                    send_worker(&tx, wake_fd, WorkerMsg::RestoreDone(Err(e.message().to_string())));
+                    return;
+                }
+            };
+        let mut ticker = ProgressTicker::default();
+        let mut step = |done: u64, total: u64| {
+            if let Some(msg) = ticker.copy(done, total) {
+                send_worker(&tx, wake_fd, WorkerMsg::RestoreProgress(msg));
+            }
+        };
+        let mut o = restore::Opts::new("replace", false);
+        o.save_to = Some(&save_to);
+        o.stop = Some(&restore_stop_requested);
+        o.progress = Some(&mut step);
+        let res = restore::run_opts(&opened.view_path, &items, o);
         drop(opened);
         send_worker(&tx, wake_fd, WorkerMsg::RestoreDone(res));
     });
@@ -3306,6 +3482,37 @@ fn restore_plan_summary(plan: &Map<String, Value>, conflict: &str) -> String {
         "{new} {} back, {what}, {same} {} the same already.",
         if new == 1 { "file comes" } else { "files come" },
         if same == 1 { "is" } else { "are" },
+    )
+}
+
+/// Message for a restore that could not finish and was put back.
+fn restore_rollback_message(r: &Map<String, Value>) -> String {
+    let first_err = r
+        .get("errors")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if r.get("cancelled").and_then(Value::as_bool) == Some(true) {
+        return restore::cancelled_text();
+    }
+    let undo = r.get("undo_dir").and_then(Value::as_str).unwrap_or("");
+    if r.get("rollback_incomplete").and_then(Value::as_bool) == Some(true) {
+        return format!(
+            "{} {undo}\n\n{first_err}",
+            restore::say(
+                "Відновлення не вдалося, і деякі файли не вдалося повернути. Їхні попередні копії збережено в",
+                "The restore could not finish and some files could not be put back. Their earlier copies are kept in"
+            )
+        );
+    }
+    format!(
+        "{}\n\n{}",
+        restore::say(
+            "Відновлення не вдалося, тому всі зміни скасовано: файли такі самі, як були.",
+            "The restore could not finish, so every change was undone: your files are as they were."
+        ),
+        i18n::tr_dyn(first_err)
     )
 }
 

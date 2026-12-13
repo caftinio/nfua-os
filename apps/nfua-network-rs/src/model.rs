@@ -1,7 +1,7 @@
 //! NetworkManager state snapshot model (`model.py` 1:1 parity).
 
 use crate::consts as K;
-use crate::linkinfo::{self, LinkStats};
+use crate::linkinfo::{self, LinkStats, UsbTetherInfo, UsbTetherKind};
 use crate::nm::{
     self, val_bool, val_bytes_vec, val_dict_str, val_dict_vec, val_i32, val_i64, val_path,
     val_path_vec, val_str, val_str_vec, val_u32, val_u32_vec, val_u8_vec, NmClient, RawProfile,
@@ -135,6 +135,8 @@ pub struct Device {
     pub dhcp6: HashMap<String, String>,
     pub stats: LinkStats,
     pub age: Option<f64>,
+    #[serde(default)]
+    pub usb_tether: Option<UsbTetherInfo>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -190,6 +192,8 @@ pub struct NetworkSnapshot {
     pub actives: Vec<ActiveConn>,
     pub checkpoints: Vec<String>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub usb_iphone_present: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -557,7 +561,7 @@ fn summarize_profile(path: &str, raw: &RawProfile) -> ProfileSummary {
     let mut server = String::new();
     let mut full_tunnel = false;
     let mut dns_leak = false;
-    let mut allow_lan = true;
+    let mut allow_lan = false;
 
     if prof_type == "wireguard" {
         vpn_kind = Some("wireguard".to_string());
@@ -610,18 +614,32 @@ fn summarize_profile(path: &str, raw: &RawProfile) -> ProfileSummary {
     }
 
     if prof_type == "vpn" || prof_type == "wireguard" {
-        let prio = raw
-            .get("ipv4")
-            .and_then(|m| m.get("dns-priority"))
-            .and_then(val_i32)
-            .unwrap_or(0);
-        dns_leak = prio < 0;
-        allow_lan = !raw
-            .get("ipv4")
-            .and_then(|m| m.get("never-default"))
-            .and_then(val_bool)
-            .unwrap_or(false)
-            || true;
+        let has_dns_leak = |fam: &str| -> bool {
+            let Some(sec) = raw.get(fam) else {
+                return false;
+            };
+            let prio = sec.get("dns-priority").and_then(val_i32).unwrap_or(0);
+            let searches = sec.get("dns-search").map(val_str_vec).unwrap_or_default();
+            prio < 0 && searches.iter().any(|s| s == "~.")
+        };
+        let ipv6_method = raw
+            .get("ipv6")
+            .and_then(|m| m.get("method"))
+            .and_then(val_str)
+            .unwrap_or_else(|| "auto".to_string());
+        let ipv6_active = !matches!(ipv6_method.as_str(), "disabled" | "ignore");
+        dns_leak = has_dns_leak("ipv4") && (!ipv6_active || has_dns_leak("ipv6"));
+
+        let user_allow_lan = raw
+            .get("user")
+            .and_then(|u| u.get("data"))
+            .map(val_dict_str)
+            .and_then(|d| d.get("nfua.allow-lan").cloned());
+        allow_lan = match user_allow_lan.as_deref() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => false,
+        };
     }
 
     let needs_secret = raw.contains_key("802-1x")
@@ -1019,13 +1037,21 @@ pub fn snapshot(client: &mut NmClient) -> NetworkSnapshot {
                 && ac_path.is_none();
             let primary = snap.primary.is_some() && snap.primary == ac_path;
 
+            let driver = d.get("Driver").and_then(val_str).unwrap_or_default();
+            let usb_tether = if kind == "ethernet" {
+                linkinfo::detect_usb_tether(&iface)
+                    .or_else(|| linkinfo::detect_usb_tether_from_driver(&driver))
+            } else {
+                None
+            };
+
             snap.devices.push(Device {
                 path: dpath,
                 iface: iface.clone(),
                 ip_iface,
                 kind,
                 dev_type,
-                driver: d.get("Driver").and_then(val_str).unwrap_or_default(),
+                driver,
                 hw: d.get("HwAddress").and_then(val_str).unwrap_or_default(),
                 perm_hw,
                 state,
@@ -1066,6 +1092,7 @@ pub fn snapshot(client: &mut NmClient) -> NetworkSnapshot {
                 dhcp6,
                 stats,
                 age,
+                usb_tether,
             });
         }
     }
@@ -1137,6 +1164,8 @@ pub fn snapshot(client: &mut NmClient) -> NetworkSnapshot {
             .then_with(|| ka.cmp(&kb))
             .then_with(|| a.iface.cmp(&b.iface))
     });
+
+    snap.usb_iphone_present = linkinfo::detect_unpaired_usb_iphone();
 
     snap
 }
@@ -1371,7 +1400,44 @@ pub fn ip_connectivity_text(dev: &Device, fam: u8) -> &'static str {
     }
 }
 
+pub fn usb_tether_devices(snap: &NetworkSnapshot) -> Vec<&Device> {
+    let mut devs: Vec<&Device> = snap
+        .devices
+        .iter()
+        .filter(|d| d.usb_tether.is_some())
+        .collect();
+    devs.sort_by(|a, b| {
+        let a_on = a.state == K::ACTIVATED;
+        let b_on = b.state == K::ACTIVATED;
+        let a_ip = a
+            .usb_tether
+            .as_ref()
+            .is_some_and(|u| u.kind == UsbTetherKind::IPhone);
+        let b_ip = b
+            .usb_tether
+            .as_ref()
+            .is_some_and(|u| u.kind == UsbTetherKind::IPhone);
+        b_on.cmp(&a_on)
+            .then_with(|| b_ip.cmp(&a_ip))
+            .then_with(|| a.iface.cmp(&b.iface))
+    });
+    devs
+}
+
+pub fn display_conn_name(d: &Device) -> String {
+    if let Some(ref ut) = d.usb_tether {
+        return ut.display_title().to_string();
+    }
+    if !d.connection_id.is_empty() {
+        return d.connection_id.clone();
+    }
+    d.iface.clone()
+}
+
 pub fn tile_name(snap: &NetworkSnapshot, d: &Device) -> String {
+    if let Some(ref ut) = d.usb_tether {
+        return ut.display_title().to_string();
+    }
     if !d.connection_id.is_empty() {
         return d.connection_id.clone();
     }
@@ -1742,5 +1808,46 @@ mod tests {
             ..Default::default()
         };
         assert!(is_tunnel_device(&wg_dev));
+    }
+
+    #[test]
+    fn test_vpn_allow_lan_safe_by_default_and_dns_leak_checks_v4_v6_and_search() {
+        use std::collections::HashMap;
+        use zbus::zvariant::{OwnedValue, Value};
+
+        let mut raw: RawProfile = HashMap::new();
+        let mut conn = HashMap::new();
+        conn.insert("id".into(), OwnedValue::try_from(Value::from("Work VPN")).unwrap());
+        conn.insert("uuid".into(), OwnedValue::try_from(Value::from("vpn-uuid-1")).unwrap());
+        conn.insert("type".into(), OwnedValue::try_from(Value::from("wireguard")).unwrap());
+        raw.insert("connection".into(), conn);
+
+        // Safe-by-default: no user.data["nfua.allow-lan"] => allow_lan == false, dns_leak == false.
+        let s0 = summarize_profile("/p/vpn", &raw);
+        assert!(!s0.allow_lan, "allow_lan must default to false");
+        assert!(!s0.dns_leak, "dns_leak must default to false");
+
+        // Explicit user.data["nfua.allow-lan"] = "1" => true, "0" => false.
+        crate::actions::apply_vpn_allow_lan_raw(&mut raw, true);
+        assert!(summarize_profile("/p/vpn", &raw).allow_lan);
+        crate::actions::apply_vpn_allow_lan_raw(&mut raw, false);
+        assert!(!summarize_profile("/p/vpn", &raw).allow_lan);
+
+        // IPv4 dns-priority < 0 alone WITHOUT "~." search or IPv6 must NOT claim dns_leak == true.
+        let mut v4 = HashMap::new();
+        v4.insert("dns-priority".into(), OwnedValue::try_from(Value::from(-50i32)).unwrap());
+        raw.insert("ipv4".into(), v4);
+        assert!(!summarize_profile("/p/vpn", &raw).dns_leak);
+
+        // Full DNS leak protection via apply_vpn_dns_leak_raw sets both ipv4 & ipv6 + "~.".
+        crate::actions::apply_vpn_dns_leak_raw(&mut raw, true);
+        assert!(summarize_profile("/p/vpn", &raw).dns_leak);
+
+        // Disabling IPv6 still counts as protected when IPv4 has prio < 0 and "~.".
+        raw.remove("ipv6");
+        let mut v6_off = HashMap::new();
+        v6_off.insert("method".into(), OwnedValue::try_from(Value::from("disabled")).unwrap());
+        raw.insert("ipv6".into(), v6_off);
+        assert!(summarize_profile("/p/vpn", &raw).dns_leak);
     }
 }

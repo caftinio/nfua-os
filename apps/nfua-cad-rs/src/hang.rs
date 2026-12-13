@@ -738,6 +738,12 @@ impl PingTracker {
     }
 }
 
+impl Default for PingTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 fn begin_round(
     conn: &RustConnection,
     root: Window,
@@ -752,6 +758,7 @@ fn begin_round(
         .into_iter()
         .filter(|w| !own_windows.contains(w))
         .collect();
+    let mut seen_clients: HashSet<Window> = clients.iter().copied().collect();
     let token = next_token();
     let t0 = Instant::now();
     let mut pinged = HashSet::new();
@@ -810,15 +817,36 @@ fn begin_round(
     let _ = conn.sync();
 
     for w in x11_cad::overrides(conn, root, own_windows) {
-        let (pid, sure) = x11_cad::window_pid(conn, atoms, xres_ok, w);
+        let target = x11_cad::client_of(conn, atoms, w);
+        let is_wrapped_client = target != w;
+        if is_wrapped_client
+            && (own_windows.contains(&target) || !seen_clients.insert(target)) {
+                continue;
+            }
+        let (mut pid, mut sure) = x11_cad::window_pid(conn, atoms, xres_ok, target);
+        let mut owner = pid;
+        if is_wrapped_client {
+            let claimed = x11_cad::claimed_pid(conn, atoms, target);
+            if claimed != 0 && claimed != pid {
+                let (rp, ro) = procs::resolve(if sure { pid } else { 0 }, claimed);
+                pid = rp;
+                owner = ro;
+                sure = sure && owner != 0;
+            }
+            let info = x11_cad::window_info(conn, atoms, target);
+            if !considered(info, pid, target == active) {
+                continue;
+            }
+        }
         if pid != 0 && matches!(procs::protection(pid), Protection::Critical | Protection::Session) {
             continue;
         }
-        let (title, _name, class) = x11_cad::window_text(conn, atoms, w);
-        let geo = x11_cad::geometry(conn, root, w);
+        let (title, _name, class) = x11_cad::window_text(conn, atoms, target);
+        let geo = x11_cad::geometry(conn, root, if is_wrapped_client { target } else { w })
+            .or_else(|| x11_cad::geometry(conn, root, w));
         let cov = covers(geo, mon);
         cands.push(Candidate {
-            win: w,
+            win: target,
             title,
             class,
             app: String::new(),
@@ -826,15 +854,15 @@ fn begin_round(
             pid,
             pid_start: None,
             sure,
-            owner: pid,
+            owner,
             geo,
-            override_redirect: true,
+            override_redirect: !is_wrapped_client,
             pinged: false,
             answered: false,
             hung: false,
             checking: false,
             miss_age: 0.0,
-            win_type: "override",
+            win_type: if is_wrapped_client { "normal" } else { "override" },
             covers: cov,
             hint: String::new(),
             window_hidden: false,

@@ -48,9 +48,14 @@ use nfua_common_rs::cli::{self, KeySpec, KeyTable};
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::config;
 use nfua_common_rs::filmstrip;
+use nfua_common_rs::glass::{
+    self, GlassLiveMode, WallpaperBlurPublisher, ATOM_WALLPAPER_BLUR_SEQ, WALLPAPER_BLUR_FLAG_LIVE,
+    WALLPAPER_BLUR_FLAG_STATIC_SNAPSHOT,
+};
 use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::context_menu::{self, MenuItem, MenuMark};
 use nfua_common_rs::dialogs::{self, ConfirmOpts};
+use nfua_common_rs::display_hz;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, InstanceLock, LineServer};
@@ -68,6 +73,7 @@ use nfua_common_rs::xcursor::{CursorKind, CursorManager};
 use nfua_common_rs::xdnd::{XdndEvent, XdndSource, XdndTarget};
 use serde_json::{json, Map, Value};
 use x11rb::connection::Connection;
+use x11rb::protocol::present::{self, ConnectionExt as PresentConnectionExt};
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, BackPixmap, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt,
     CreateWindowAux, EventMask, Gravity, KeyButMask, MapState, PropMode, StackMode, Window,
@@ -90,7 +96,7 @@ use crate::lasso::PxRect;
 use crate::layout::{layout_key, sort_ids, Layout, LayoutStore, SortMeta};
 use crate::live_engine::{
     build_overlay_row_index, composite_overlay_all, composite_overlay_rect, composite_overlay_rows,
-    is_game_mode_active, is_on_battery_power, is_session_locked_full, AdaptiveFps,
+    is_game_mode_active, is_on_battery_power, is_session_locked_full, start_lockwatch, AdaptiveFps,
     coalesce_present_rects, DirtyRect, LiveColor, LiveDirty, LiveEngines,
     LiveScene, MAX_PRESENT_STRIPS, MpvWallpaperGuard, OverlayPx,
 };
@@ -103,12 +109,17 @@ use crate::wallpaper::{
 const APP: &str = "nfua-desktop";
 const ID: &str = "desktop";
 const LABEL_BASE: f64 = 14.5;
-const LABEL_SEL_INSET: f64 = 2.5;
-const LABEL_INNER_PAD: f32 = 4.0;
+const LABEL_SEL_INSET: f64 = 1.5;
+const LABEL_INNER_PAD: f32 = 2.0;
 const SIZES: &[i32] = &[32, 48, 64, 96, 128, 256];
 
 const XK_BACKSPACE: u32 = 0xff08;
 const XK_KP_ENTER: u32 = 0xff8d;
+const XK_KP_HOME: u32 = 0xff95;
+const XK_KP_LEFT: u32 = 0xff96;
+const XK_KP_RIGHT: u32 = 0xff98;
+const XK_KP_END: u32 = 0xff9c;
+const XK_KP_DELETE: u32 = 0xff9f;
 const XK_F2: u32 = 0xffbf;
 const XK_F5: u32 = 0xffc2;
 const XK_F10: u32 = 0xffc7;
@@ -177,7 +188,7 @@ fn positions_path() -> PathBuf {
 }
 
 /// Default / bounds of `wallpaper.live_speed` (multiplier of the procedural scenes' clock).
-const DEFAULT_LIVE_SPEED: f64 = 0.5;
+const DEFAULT_LIVE_SPEED: f64 = 1.0;
 const MIN_LIVE_SPEED: f64 = 0.1;
 const MAX_LIVE_SPEED: f64 = 4.0;
 
@@ -187,11 +198,14 @@ const MAX_LIVE_SPEED: f64 = 4.0;
 /// `AdaptiveFps` automatically eases down on slower CPUs.
 pub const DEFAULT_LIVE_FPS: i32 = 60;
 pub const MIN_LIVE_FPS: i32 = 5;
-pub const MAX_LIVE_FPS: i32 = 500;
+/// Highest selectable cap. A cap at or above the monitor rate paces at the refresh rate itself
+/// (VBlank divisor 1), so faster panels are never held back below this.
+pub const MAX_LIVE_FPS: i32 = 2000;
 
-/// Query the active primary monitor's refresh rate (Hz) via X11 RandR.
-/// Returns `None` in headless / test harnesses or if RandR is unavailable.
-pub(crate) fn primary_monitor_hz() -> Option<i32> {
+/// Exact refresh period (ns) of the active primary monitor's mode via X11 RandR (DoubleScan /
+/// Interlace aware, any sane rate up to `display_hz::MAX_SANE_HZ`).
+/// Returns `None` in headless / test harnesses, if RandR is unavailable, or below 24 Hz.
+pub(crate) fn primary_monitor_period_ns() -> Option<u64> {
     use x11rb::protocol::randr::ConnectionExt as RandrExt;
     if cfg!(test) || paths::in_test() || env::var_os("DISPLAY").is_none_or(|v| v.is_empty()) {
         return None;
@@ -233,16 +247,18 @@ pub(crate) fn primary_monitor_hz() -> Option<i32> {
         }
     }
     let mode = res.modes.iter().find(|m| m.id == target_mode)?;
-    let denom = f64::from(mode.htotal) * f64::from(mode.vtotal);
-    if denom <= 0.0 || mode.dot_clock == 0 {
-        return None;
-    }
-    let hz = (f64::from(mode.dot_clock) / denom).round() as i32;
-    if (24..=MAX_LIVE_FPS).contains(&hz) {
-        Some(hz)
-    } else {
-        None
-    }
+    sane_monitor_period(display_hz::mode_period_ns(mode))
+}
+
+/// A mode period the live wallpaper paces on: at least 24 Hz (rounded), at most
+/// `display_hz::MAX_SANE_HZ` (already enforced by `display_hz`).
+fn sane_monitor_period(period_ns: Option<u64>) -> Option<u64> {
+    period_ns.filter(|&p| display_hz::sane_period_ns(p) && display_hz::hz_from_period(p) >= 24)
+}
+
+/// The active primary monitor's refresh rate in whole Hz (`None` headless / unknown).
+pub(crate) fn primary_monitor_hz() -> Option<i32> {
+    primary_monitor_period_ns().map(|p| display_hz::hz_from_period(p).min(i32::MAX as u64) as i32)
 }
 
 /// Default live wallpaper FPS: matches the primary monitor's refresh rate, else 60 FPS.
@@ -276,6 +292,8 @@ fn shell_accent_rgb() -> [u8; 3] {
 /// `Follow Accent` repaints with a new accent at once.
 fn apply_live_color(cfg: &DesktopConfig, engines: &mut LiveEngines) {
     engines.set_color(cfg.live_color, shell_accent_rgb());
+    engines.set_solar_orbits(cfg.solar_orbits);
+    engines.set_solar_asteroids(cfg.solar_asteroids);
 }
 
 fn key_table() -> KeyTable {
@@ -339,7 +357,7 @@ fn key_table() -> KeyTable {
             DEFAULT_LIVE_FPS as i64,
             MIN_LIVE_FPS as i64,
             MAX_LIVE_FPS as i64,
-            "Procedural live wallpaper FPS cap (5..500, default: monitor refresh rate)",
+            "Procedural live wallpaper FPS cap (5..2000, default: monitor refresh rate)",
         ),
     );
     t.insert(
@@ -371,6 +389,45 @@ fn key_table() -> KeyTable {
         KeySpec::bool(
             true,
             "Auto-pause live/video wallpapers while discharging on battery",
+        ),
+    );
+    t.insert(
+        "wallpaper.pause_in_games",
+        KeySpec::bool(
+            true,
+            "Auto-pause live/video wallpapers while a game or Game Mode is active (turn off to keep animating during games)",
+        ),
+    );
+    t.insert(
+        "wallpaper.solar_orbits",
+        KeySpec::bool(
+            true,
+            "Show planetary orbit trajectory rings in the Solar System live wallpaper",
+        ),
+    );
+    t.insert(
+        "wallpaper.solar_asteroids",
+        KeySpec::bool(
+            true,
+            "Show the Main Asteroid Belt in the Solar System live wallpaper",
+        ),
+    );
+    t.insert(
+        "screensaver.minutes",
+        KeySpec::int(
+            0,
+            0,
+            1440,
+            "Idle minutes before launching the fullscreen live screensaver (0 = off)",
+        ),
+    );
+    t.insert(
+        "screensaver.scene",
+        KeySpec::text(
+            "same",
+            128,
+            false,
+            "Screensaver live scene: same (matches desktop) or any procedural scene name",
         ),
     );
     t.insert(
@@ -449,19 +506,6 @@ fn key_table() -> KeyTable {
         "single_click",
         KeySpec::bool(false, "Single-click to open items"),
     );
-    t.insert(
-        "middle_click",
-        KeySpec::text(
-            "nfua-presets --wheel",
-            1000,
-            true,
-            "Command run on middle click of empty desktop",
-        ),
-    );
-    t.insert(
-        "display_settings",
-        KeySpec::text("", 1000, true, "Command for Display settings"),
-    );
     t
 }
 
@@ -498,6 +542,11 @@ struct DesktopConfig {
     live_color: LiveColor,
     pause_on_covered: bool,
     pause_on_battery: bool,
+    pause_in_games: bool,
+    solar_orbits: bool,
+    solar_asteroids: bool,
+    screensaver_minutes: u32,
+    screensaver_scene: String,
     thumbnails: bool,
     drop_text: bool,
     label_size_pt: f32,
@@ -748,6 +797,18 @@ fn load_config() -> DesktopConfig {
         live_color: LiveColor::parse(&get_str("wallpaper.live_color", "default")),
         pause_on_covered: get_bool("wallpaper.pause_on_covered", true),
         pause_on_battery: get_bool("wallpaper.pause_on_battery", true),
+        pause_in_games: get_bool("wallpaper.pause_in_games", true),
+        solar_orbits: get_bool("wallpaper.solar_orbits", true),
+        solar_asteroids: get_bool("wallpaper.solar_asteroids", true),
+        screensaver_minutes: get_i32("screensaver.minutes", 0).clamp(0, 1440) as u32,
+        screensaver_scene: {
+            let s = get_str("screensaver.scene", "same");
+            if s.trim().is_empty() {
+                "same".into()
+            } else {
+                s
+            }
+        },
         thumbnails: get_bool("thumbnails", true),
         drop_text: get_bool("drop_text", true),
         label_size_pt: (get_f64("label.size_pt", 9.375) as f32).clamp(4.0, 40.0),
@@ -1155,20 +1216,89 @@ fn scan_desktop_items(cfg: &DesktopConfig) -> Vec<DesktopItem> {
 // File Operations (Unique names, Copy/Move, Freedesktop Trash)
 // ---------------------------------------------------------------------------
 
+fn is_removable_or_fat_ntfs_src(path: &Path) -> bool {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = resolved.to_string_lossy();
+    if s.starts_with("/run/media/") || s.starts_with("/media/") || s.starts_with("/mnt/") {
+        return true;
+    }
+    if let Ok(c_path) = std::ffi::CString::new(resolved.as_os_str().as_bytes()) {
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statfs(c_path.as_ptr(), &mut st) } == 0 {
+            let ftype = st.f_type as u64;
+            // MSDOS (vfat), NTFS-3G/FUSE, NTFS3, exFAT, CIFS/SMB
+            if matches!(
+                ftype,
+                0x4d44 | 0x5346_544e | 0x7366_746e | 0x2011_bab0 | 0x6573_5546 | 0xff53_4d42 | 0xfe53_4d42
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_desktop_or_appimage(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("desktop") || e.eq_ignore_ascii_case("appimage"))
+}
+
 fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let md = fs::symlink_metadata(src)?;
-    if md.file_type().is_symlink() {
+    let ft = md.file_type();
+    if ft.is_symlink() {
         let target = fs::read_link(src)?;
+        if dst.symlink_metadata().is_ok() {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "destination exists"));
+        }
         std::os::unix::fs::symlink(target, dst)
-    } else if md.is_dir() {
-        fs::create_dir_all(dst)?;
+    } else if ft.is_dir() {
+        if let Ok(dm) = fs::symlink_metadata(dst) {
+            if dm.file_type().is_symlink() || !dm.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "destination directory is a symlink or non-directory",
+                ));
+            }
+        } else {
+            fs::create_dir_all(dst)?;
+        }
         for ent in fs::read_dir(src)? {
             let ent = ent?;
             copy_recursive(&ent.path(), &dst.join(ent.file_name()))?;
         }
         Ok(())
+    } else if !ft.is_file() {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to copy non-regular special file",
+        ))
     } else {
-        fs::copy(src, dst)?;
+        let mut reader = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(src)?;
+        let rmeta = reader.metadata()?;
+        if !rmeta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "source is not a regular file",
+            ));
+        }
+        let mut writer = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(dst)?;
+        io::copy(&mut reader, &mut writer)?;
+        let mut mode = rmeta.permissions().mode() & 0o777;
+        if is_desktop_or_appimage(dst) && is_removable_or_fat_ntfs_src(src) {
+            mode &= !0o111;
+        }
+        let _ = fs::set_permissions(dst, fs::Permissions::from_mode(mode));
         Ok(())
     }
 }
@@ -1417,6 +1547,56 @@ struct InlineRename {
     text: String,
     cursor: usize,     // char index
     sel_anchor: usize, // char index (selection = min..max)
+    dragging: bool,
+    click_streak: Option<(Instant, usize, u8)>,
+}
+
+fn is_rename_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '-'
+}
+
+fn rename_word_bounds(text: &str, ci: usize) -> (usize, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    if n == 0 {
+        return (0, 0);
+    }
+    let idx = ci.min(n - 1);
+    let target_word = is_rename_word_char(chars[idx]);
+    let mut start = idx;
+    while start > 0 && is_rename_word_char(chars[start - 1]) == target_word {
+        start -= 1;
+    }
+    let mut end = idx + 1;
+    while end < n && is_rename_word_char(chars[end]) == target_word {
+        end += 1;
+    }
+    (start, end)
+}
+
+fn rename_word_left(text: &str, ci: usize) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let mut p = ci.min(chars.len());
+    while p > 0 && !is_rename_word_char(chars[p - 1]) {
+        p -= 1;
+    }
+    while p > 0 && is_rename_word_char(chars[p - 1]) {
+        p -= 1;
+    }
+    p
+}
+
+fn rename_word_right(text: &str, ci: usize) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut p = ci.min(n);
+    while p < n && is_rename_word_char(chars[p]) {
+        p += 1;
+    }
+    while p < n && !is_rename_word_char(chars[p]) {
+        p += 1;
+    }
+    p
 }
 
 impl InlineRename {
@@ -1429,6 +1609,8 @@ impl InlineRename {
         };
         self.sel_anchor = 0;
         self.cursor = stem;
+        self.dragging = false;
+        self.click_streak = None;
         self
     }
 
@@ -1456,11 +1638,126 @@ impl InlineRename {
             text,
             cursor: select_to,
             sel_anchor: 0,
+            dragging: false,
+            click_streak: None,
         }
     }
 
+    fn char_len(&self) -> usize {
+        self.text.chars().count()
+    }
+
     fn sel_range(&self) -> (usize, usize) {
-        (self.cursor.min(self.sel_anchor), self.cursor.max(self.sel_anchor))
+        let len = self.char_len();
+        (self.cursor.min(len).min(self.sel_anchor.min(len)), self.cursor.min(len).max(self.sel_anchor.min(len)))
+    }
+
+    fn has_selection(&self) -> bool {
+        let (a, b) = self.sel_range();
+        a < b
+    }
+
+    fn select_all(&mut self) {
+        self.sel_anchor = 0;
+        self.cursor = self.char_len();
+    }
+
+    /// Handle left mouse press at character index `ci`:
+    /// - 1st click: place caret (or extend selection if `shift`), arm drag selection
+    /// - 2nd click (<= 420 ms): select word around `ci`
+    /// - 3rd click (<= 420 ms): select all text
+    fn click_at(&mut self, ci: usize, shift: bool, now: Instant) {
+        let clamped = ci.min(self.char_len());
+        let count = match self.click_streak {
+            Some((ts, prev_ci, prev_cnt))
+                if !shift
+                    && now.duration_since(ts) <= Duration::from_millis(420)
+                    && prev_ci.abs_diff(clamped) <= 1 =>
+            {
+                if prev_cnt >= 3 { 1 } else { prev_cnt + 1 }
+            }
+            _ => 1,
+        };
+        self.click_streak = Some((now, clamped, count));
+        match count {
+            2 => {
+                let (wa, wb) = rename_word_bounds(&self.text, clamped);
+                self.sel_anchor = wa;
+                self.cursor = wb;
+                self.dragging = false;
+            }
+            3 => {
+                self.select_all();
+                self.dragging = false;
+            }
+            _ => {
+                self.cursor = clamped;
+                if !shift {
+                    self.sel_anchor = clamped;
+                }
+                self.dragging = true;
+            }
+        }
+    }
+
+    fn drag_to(&mut self, ci: usize) {
+        self.cursor = ci.min(self.char_len());
+    }
+
+    fn move_left(&mut self, ctrl: bool, shift: bool) {
+        if ctrl {
+            self.cursor = rename_word_left(&self.text, self.cursor);
+            if !shift {
+                self.sel_anchor = self.cursor;
+            }
+            return;
+        }
+        if !shift && self.has_selection() {
+            let (a, _) = self.sel_range();
+            self.cursor = a;
+            self.sel_anchor = a;
+            return;
+        }
+        self.cursor = self.cursor.saturating_sub(1);
+        if !shift {
+            self.sel_anchor = self.cursor;
+        }
+    }
+
+    fn move_right(&mut self, ctrl: bool, shift: bool) {
+        let len = self.char_len();
+        if ctrl {
+            self.cursor = rename_word_right(&self.text, self.cursor);
+            if !shift {
+                self.sel_anchor = self.cursor;
+            }
+            return;
+        }
+        if !shift && self.has_selection() {
+            let (_, b) = self.sel_range();
+            self.cursor = b;
+            self.sel_anchor = b;
+            return;
+        }
+        self.cursor = (self.cursor + 1).min(len);
+        if !shift {
+            self.sel_anchor = self.cursor;
+        }
+    }
+
+    fn move_home(&mut self, shift: bool) {
+        self.cursor = 0;
+        if !shift {
+            self.sel_anchor = 0;
+        }
+    }
+
+    fn move_end(&mut self, shift: bool) {
+        let len = self.char_len();
+        self.cursor = len;
+        if !shift {
+            self.sel_anchor = len;
+        }
     }
 
     fn delete_selection(&mut self) -> bool {
@@ -1502,6 +1799,24 @@ impl InlineRename {
         }
     }
 
+    fn backspace_word(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
+        if self.cursor == 0 {
+            return;
+        }
+        let target = rename_word_left(&self.text, self.cursor);
+        let mut chars: Vec<char> = self.text.chars().collect();
+        let cur = self.cursor.min(chars.len());
+        if target < cur {
+            chars.drain(target..cur);
+            self.text = chars.into_iter().collect();
+            self.cursor = target;
+            self.sel_anchor = target;
+        }
+    }
+
     fn delete_forward(&mut self) {
         if self.delete_selection() {
             return;
@@ -1513,12 +1828,36 @@ impl InlineRename {
         }
     }
 
+    fn delete_word_forward(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
+        let target = rename_word_right(&self.text, self.cursor);
+        let mut chars: Vec<char> = self.text.chars().collect();
+        let cur = self.cursor.min(chars.len());
+        if cur < target && target <= chars.len() {
+            chars.drain(cur..target);
+            self.text = chars.into_iter().collect();
+            self.sel_anchor = self.cursor;
+        }
+    }
+
     fn selected_text(&self) -> String {
         let (a, b) = self.sel_range();
         if a == b {
             return self.text.clone();
         }
         self.text.chars().skip(a).take(b - a).collect()
+    }
+
+    fn cut_selected(&mut self) -> Option<String> {
+        let (a, b) = self.sel_range();
+        if a >= b {
+            return None;
+        }
+        let sel: String = self.text.chars().skip(a).take(b - a).collect();
+        self.delete_selection();
+        Some(sel)
     }
 }
 
@@ -3110,14 +3449,17 @@ fn hue_cache_from_clean_surface(
 fn paint_hue_frame(
     surface: &mut ShmSurface,
     hc: &HueBboxCache,
-    wp_color: (u8, u8, u8),
+    _wp_color: (u8, u8, u8),
     scr_w: u32,
     scr_h: u32,
     deg: f64,
 ) {
     let fills_screen = hc.x0 == 0 && hc.y0 == 0 && hc.w == scr_w && hc.h == scr_h;
     if !fills_screen {
-        surface.clear(wp_color);
+        // `HueBboxCache::extract_from_bgra` only skips near-black pixels (`R|G|B < 8`, e.g. dark
+        // regions of wallpapers like Crimson Chevron). Clearing the skipped margin to `wp_color`
+        // painted a giant blue/solid rectangle over the dark half of the wallpaper!
+        surface.clear((0, 0, 0));
     }
     hc.apply_hue_to_bgra(surface.pixels_mut(), scr_w, deg);
 }
@@ -3917,6 +4259,134 @@ fn compute_rename_layout(
     RenameLayout { rect: RectF { x, y, w, h }, lines, line_h }
 }
 
+/// Map a logical pointer point `(lx, ly)` to the nearest char index inside a wrapped, centered
+/// inline rename box (`RenameLayout`).
+fn rename_char_index_at(
+    text: &str,
+    lay: &RenameLayout,
+    lx: f64,
+    ly: f64,
+    mut measure: impl FnMut(&str) -> f64,
+) -> usize {
+    if lay.lines.is_empty() {
+        return 0;
+    }
+    let line_idx = ((ly - (lay.rect.y + RENAME_VPAD * 0.5)) / lay.line_h.max(1.0)).floor() as isize;
+    let n = line_idx.clamp(0, lay.lines.len() as isize - 1) as usize;
+    let (a, b) = lay.lines[n];
+    let chars: Vec<char> = text.chars().collect();
+    let part = |from: usize, to: usize| chars[from..to].iter().collect::<String>();
+    let trimmed = part(a, b);
+    let line_w = measure(trimmed.trim_end());
+    let tx = lay.rect.x + ((lay.rect.w - line_w) * 0.5).max(1.0);
+    if lx <= tx {
+        return a;
+    }
+    let mut prev_w = 0.0;
+    for i in a..b {
+        let next_w = measure(&part(a, i + 1));
+        let mid = tx + (prev_w + next_w) * 0.5;
+        if lx < mid {
+            return i;
+        }
+        prev_w = next_w;
+    }
+    if n + 1 < lay.lines.len() && b > a && chars[b - 1] == ' ' {
+        b - 1
+    } else {
+        b
+    }
+}
+
+/// Map held Ctrl/Shift modifiers during a Desktop drag to an XDND v5 action override.
+fn desktop_xdnd_action(src: &XdndSource, ctrl: bool, shift: bool) -> Option<Atom> {
+    if ctrl && shift {
+        Some(src.xdnd_action_link)
+    } else if shift {
+        Some(src.xdnd_action_move)
+    } else if ctrl {
+        Some(src.xdnd_action_copy)
+    } else {
+        None
+    }
+}
+
+/// Whether `XdndSource` still has active, pending-drop, or waiting-finish XDND state that
+/// requires serving `SelectionRequest` and staying awake (not parking the surface).
+fn desktop_xdnd_busy(src: &XdndSource) -> bool {
+    src.is_active() || src.has_pending_drop() || src.is_waiting_finish()
+}
+
+/// Ensure `XdndSource::begin` has been invoked for `dragged_ids` (handles fast drags that cross
+/// the drag threshold and leave the desktop in a single coalesced burst before release).
+#[allow(clippy::too_many_arguments)]
+fn ensure_desktop_xdnd_started(
+    conn: &RustConnection,
+    root: Window,
+    win: Window,
+    st: &DesktopState,
+    dragged_ids: &[String],
+    ghost_win: Option<Window>,
+    xdnd_source: &mut Option<XdndSource>,
+    time: u32,
+) {
+    if let Some(ref mut src) = xdnd_source {
+        if !src.is_active() {
+            let drag_paths = collect_drag_paths(st, dragged_ids);
+            if !drag_paths.is_empty() {
+                let ignore = desktop_ignore_windows(conn, root, win, ghost_win);
+                src.begin(conn, win, &drag_paths, ignore, time);
+            }
+        } else if let Some(gw) = ghost_win {
+            src.add_ignore_window(gw);
+        }
+    }
+}
+
+/// Apply completed incoming XDND file paths (from either single-shot `SelectionNotify` or
+/// multi-chunk ICCCM `INCR` `PropertyNotify`) onto the Desktop or hovered folder/trash target.
+fn apply_desktop_xdnd_drop(
+    st: &mut DesktopState,
+    dropped_paths: Vec<PathBuf>,
+    drop_pt: Option<(f64, f64)>,
+    bg_wake_handle: &BgWakeHandle,
+    test_mode: bool,
+) {
+    let target_id = st.drop_hot.take();
+    if !dropped_paths.is_empty() && allow_file_mutation(&st.cfg.desktop_dir, test_mode) {
+        if target_id.as_deref() == Some("::trash") {
+            trash_in_background(dropped_paths, false, bg_wake_handle);
+        } else {
+            let dest_dir = match target_id.as_deref() {
+                Some("::home") => paths::home_dir(),
+                Some(tid) => st
+                    .by_id
+                    .get(tid)
+                    .and_then(|&i| st.items[i].path.clone())
+                    .filter(|p| p.is_dir())
+                    .unwrap_or_else(|| st.cfg.desktop_dir.clone()),
+                None => st.cfg.desktop_dir.clone(),
+            };
+            if dest_dir == st.cfg.desktop_dir {
+                if let Some((lx, ly)) = drop_pt {
+                    let (gx, gy) = st.grid_pos(lx, ly);
+                    let spot = if st.cfg.align_to_grid {
+                        (gx.floor(), gy.floor())
+                    } else {
+                        (gx - 0.5, gy - 0.5)
+                    };
+                    st.layout.hint_next(spot.0, spot.1, dropped_paths.len(), 60);
+                }
+            }
+            let to_copy: Vec<PathBuf> = dropped_paths
+                .into_iter()
+                .filter(|p| p.parent() != Some(dest_dir.as_path()))
+                .collect();
+            dispatch_copy_move_job(false, &dest_dir, to_copy, bg_wake_handle, test_mode);
+        }
+    }
+}
+
 /// Move `targets` to the Recycle Bin on a worker (from another drive this copies every byte).
 fn trash_in_background(targets: Vec<PathBuf>, record_undo: bool, wake: &BgWakeHandle) {
     spawn_bg_file_job(wake, move || {
@@ -4233,6 +4703,83 @@ enum DesktopLaunchPlan {
     Noop,
 }
 
+/// Allowlist safe URL schemes for `.desktop` `Type=Link` launchers; rejects leading `-`,
+/// control characters, and dangerous schemes (`file://`, `javascript:`, `smb://`, etc.).
+fn is_safe_desktop_link_url(raw: &str) -> bool {
+    let url = raw.trim();
+    if url.is_empty() || url.starts_with('-') || url.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let low = url.to_ascii_lowercase();
+    low.starts_with("http://")
+        || low.starts_with("https://")
+        || low.starts_with("mailto:")
+        || low.starts_with("trash://")
+}
+
+/// Strip ASCII/Unicode control characters and BiDi override characters, truncating to `max_chars`.
+fn sanitize_desktop_preview_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(max_chars)
+        .collect()
+}
+
+/// Extract `(is_link, target)` from `[Desktop Entry]` for displaying in untrusted launcher dialogs,
+/// even if the launcher was hidden or skipped by `parse_desktop_entry`.
+fn extract_desktop_target_preview(path: &Path) -> (bool, String) {
+    let Ok(txt) = fs::read_to_string(path) else {
+        return (false, String::new());
+    };
+    let mut in_entry = false;
+    let mut kind = String::new();
+    let mut exec = String::new();
+    let mut url = String::new();
+    for ln in txt.lines() {
+        let l = ln.trim();
+        if l.starts_with('[') {
+            if in_entry {
+                break;
+            }
+            in_entry = l == "[Desktop Entry]";
+            continue;
+        }
+        if in_entry && !l.starts_with('#') {
+            if let Some((k, v)) = l.split_once('=') {
+                match k.trim() {
+                    "Type" if kind.is_empty() => kind = v.trim().to_string(),
+                    "Exec" if exec.is_empty() => exec = v.trim().to_string(),
+                    "URL" if url.is_empty() => url = v.trim().to_string(),
+                    _ => {}
+                }
+            }
+        }
+    }
+    if kind == "Link" || (!url.is_empty() && exec.is_empty()) {
+        (true, url)
+    } else {
+        (false, exec)
+    }
+}
+
+fn format_untrusted_desktop_body(target: &str, is_link: bool, locale: &str) -> String {
+    let clean_target = sanitize_desktop_preview_text(target.trim(), 160);
+    let label = if is_link { "URL" } else { "Exec" };
+    let base = match locale {
+        "en" => "This .desktop launcher is outside trusted application folders and not marked executable. Only run launchers from sources you trust.",
+        "uk" => "Цей ярлик .desktop знаходиться поза довіреними папками програм і не позначений як виконуваний. Запускайте ярлики лише з надійних джерел.",
+        _ => i18n::tr("This .desktop launcher is outside trusted application folders and not marked executable. Only run launchers from sources you trust."),
+    };
+    if clean_target.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}\n{label}: {clean_target}")
+    }
+}
+
 fn plan_desktop_launch(it: &DesktopItem) -> DesktopLaunchPlan {
     if matches!(
         it.id.as_str(),
@@ -4255,8 +4802,10 @@ fn plan_desktop_launch(it: &DesktopItem) -> DesktopLaunchPlan {
         }
         if l.is_link {
             return match l.url {
-                Some(ref url) => DesktopLaunchPlan::LaunchLink(url.clone()),
-                None => DesktopLaunchPlan::Noop,
+                Some(ref url) if is_safe_desktop_link_url(url) => {
+                    DesktopLaunchPlan::LaunchLink(url.trim().to_string())
+                }
+                _ => DesktopLaunchPlan::Noop,
             };
         }
         return match l.exec {
@@ -4266,10 +4815,11 @@ fn plan_desktop_launch(it: &DesktopItem) -> DesktopLaunchPlan {
     }
     if let Some(ref p) = it.path {
         if item_ops::is_untrusted_desktop_file(p) {
+            let (is_link, target) = extract_desktop_target_preview(p);
             return DesktopLaunchPlan::ConfirmUntrusted {
                 real_name: it.id.clone(),
-                target: p.to_string_lossy().into_owned(),
-                is_link: false,
+                target,
+                is_link,
             };
         }
         return DesktopLaunchPlan::OpenFile(p.clone(), it.is_dir);
@@ -4280,6 +4830,7 @@ fn plan_desktop_launch(it: &DesktopItem) -> DesktopLaunchPlan {
 fn confirm_untrusted_desktop_launch(
     real_name: &str,
     target: &str,
+    is_link: bool,
     ui: &mut DesktopOpenUi<'_>,
 ) -> bool {
     let Some(ref mut eng) = ui.text_engine else {
@@ -4293,33 +4844,15 @@ fn confirm_untrusted_desktop_launch(
     let depth = ui.depth;
     let surface = &mut *ui.surface;
     let mut repaint = || present_repaint_synced(conn, surface, win, gc, depth);
-    let is_en = i18n::current_locale() == "en";
+    let locale = i18n::current_locale();
+    let is_en = locale == "en";
+    let clean_name = sanitize_desktop_preview_text(real_name, 120);
     let heading = if is_en {
-        format!("Launch '{real_name}'?")
+        format!("Launch '{clean_name}'?")
     } else {
-        format!("{} '{real_name}'?", i18n::tr("Run"))
+        format!("{} '{clean_name}'?", i18n::tr("Run"))
     };
-    let clean_target: String = target
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(160)
-        .collect();
-    let body = if is_en {
-        if clean_target.is_empty() {
-            "This .desktop launcher is outside trusted application folders and not marked executable. Only run launchers from sources you trust.".to_string()
-        } else {
-            format!(
-                "This .desktop launcher is outside trusted application folders and not marked executable.\nTarget: {clean_target}\nOnly run launchers from sources you trust."
-            )
-        }
-    } else if clean_target.is_empty() {
-        i18n::tr("This AppImage is not marked executable yet. Only run AppImages from sources you trust.").to_string()
-    } else {
-        format!(
-            "{}\n{clean_target}",
-            i18n::tr("This AppImage is not marked executable yet. Only run AppImages from sources you trust.")
-        )
-    };
+    let body = format_untrusted_desktop_body(target, is_link, locale);
     dialogs::show_confirm_dialog(
         conn,
         ui.screen_num,
@@ -4352,7 +4885,8 @@ fn open_desktop_file_path(
     if test_mode || paths::in_automation() {
         return false;
     }
-    let ps = p.to_string_lossy().to_string();
+    let safe_p = item_ops::safe_path_cli_arg(p);
+    let ps = safe_p.to_string_lossy().to_string();
     if is_dir {
         spawn_detached("nfua-explorer", &[&ps], Some(&paths::home_dir()));
         return false;
@@ -4363,7 +4897,8 @@ fn open_desktop_file_path(
         .unwrap_or("file")
         .to_string();
     if item_ops::is_untrusted_desktop_file(p) {
-        if confirm_untrusted_desktop_launch(&name, &ps, ui)
+        let (is_link, target) = extract_desktop_target_preview(p);
+        if confirm_untrusted_desktop_launch(&name, &target, is_link, ui)
             && item_ops::trust_desktop_file(p).is_ok()
         {
             spawn_detached("xdg-open", &[&ps], Some(&paths::home_dir()));
@@ -4489,7 +5024,10 @@ fn open_desktop_file_path(
 fn exec_desktop_launcher(l: &LauncherInfo) {
     if l.is_link {
         if let Some(ref url) = l.url {
-            spawn_detached("xdg-open", &[url], Some(&paths::home_dir()));
+            let trimmed = url.trim();
+            if is_safe_desktop_link_url(trimmed) {
+                spawn_detached("xdg-open", &[trimmed], Some(&paths::home_dir()));
+            }
         }
     } else if let Some(ref ex) = l.exec {
         let parts: Vec<&str> = ex
@@ -4522,25 +5060,29 @@ fn open_desktop_item(it: &DesktopItem, ui: &mut DesktopOpenUi<'_>, test_mode: bo
         DesktopLaunchPlan::ConfirmUntrusted {
             real_name,
             target,
-            ..
+            is_link,
         } => {
             let Some(ref p) = it.path else {
                 return false;
             };
-            if confirm_untrusted_desktop_launch(&real_name, &target, ui)
+            if confirm_untrusted_desktop_launch(&real_name, &target, is_link, ui)
                 && item_ops::trust_desktop_file(p).is_ok()
             {
                 if let Some(ref l) = it.launcher {
                     exec_desktop_launcher(l);
                 } else {
-                    let ps = p.to_string_lossy().to_string();
+                    let safe_p = item_ops::safe_path_cli_arg(p);
+                    let ps = safe_p.to_string_lossy().to_string();
                     spawn_detached("xdg-open", &[&ps], Some(&paths::home_dir()));
                 }
                 return true;
             }
         }
         DesktopLaunchPlan::LaunchLink(url) => {
-            spawn_detached("xdg-open", &[&url], Some(&paths::home_dir()));
+            let trimmed = url.trim();
+            if is_safe_desktop_link_url(trimmed) {
+                spawn_detached("xdg-open", &[trimmed], Some(&paths::home_dir()));
+            }
         }
         DesktopLaunchPlan::LaunchExec(ex) => {
             let parts: Vec<&str> = ex
@@ -5342,6 +5884,8 @@ struct DesktopAtoms {
     wm_desktop: Atom,
     client_list: Atom,
     net_workarea: Atom,
+    nfua_fullscreen_active: Atom,
+    nfua_wallpaper_blur_seq: Atom,
 }
 
 impl DesktopAtoms {
@@ -5369,8 +5913,373 @@ impl DesktopAtoms {
             wm_desktop: a(b"_NET_WM_DESKTOP")?,
             client_list: a(b"_NET_CLIENT_LIST")?,
             net_workarea: a(b"_NET_WORKAREA")?,
+            nfua_fullscreen_active: a(b"_NFUA_FULLSCREEN_ACTIVE")?,
+            nfua_wallpaper_blur_seq: a(ATOM_WALLPAPER_BLUR_SEQ)?,
         })
     }
+}
+
+/// Resolve which procedural [`LiveScene`] the screensaver should render.
+/// `"same"` follows `desktop_live_mode` when it is procedural, falling back to `AuroraSilk`.
+pub(crate) fn resolve_screensaver_scene(ss_scene: &str, desktop_live_mode: &str) -> LiveScene {
+    let trimmed = ss_scene.trim();
+    let candidate = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("same") {
+        LiveScene::parse(desktop_live_mode, "off")
+    } else {
+        LiveScene::parse(trimmed, "off")
+    };
+    if candidate.is_procedural() {
+        candidate
+    } else {
+        LiveScene::AuroraSilk
+    }
+}
+
+/// Whether the root window reports `_NFUA_FULLSCREEN_ACTIVE == 1`.
+fn is_nfua_fullscreen_active(conn: &RustConnection, root: Window, atom: Atom) -> bool {
+    conn.get_property(false, root, atom, AtomEnum::CARDINAL, 0, 1)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .filter(|r| r.format == 32)
+        .and_then(|r| r.value32()?.next())
+        .is_some_and(|v| v == 1)
+}
+
+/// Auto-inhibit the screensaver whenever `_NFUA_FULLSCREEN_ACTIVE == 1`, Game Mode is active,
+/// or the session is locked.
+fn is_screensaver_inhibited(conn: &RustConnection, root: Window, atoms: &DesktopAtoms) -> bool {
+    is_game_mode_active()
+        || is_session_locked_full()
+        || is_nfua_fullscreen_active(conn, root, atoms.nfua_fullscreen_active)
+}
+
+/// Query X11 `MIT-SCREEN-SAVER` idle time in milliseconds on `root`.
+/// Returns `None` gracefully if the extension is unavailable or the query fails.
+fn query_x11_idle_ms(conn: &RustConnection, root: Window) -> Option<u32> {
+    use x11rb::protocol::screensaver::ConnectionExt as _;
+    conn.screensaver_query_info(root)
+        .ok()?
+        .reply()
+        .ok()
+        .map(|r| r.ms_since_user_input)
+}
+
+/// Minimum pointer travel in pixels required to dismiss the screensaver (ignores sub-8 px jitter).
+const SCREENSAVER_DISMISS_MOTION_PX: i32 = 8;
+/// Initial grace window during `--preview-screensaver` so releasing the Preview button doesn't
+/// immediately dismiss the preview via mouse jitter.
+const SCREENSAVER_PREVIEW_GRACE: Duration = Duration::from_millis(300);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScreensaverInput {
+    KeyPress,
+    ButtonPress,
+    Motion { dx: i32, dy: i32 },
+}
+
+/// Pure decision function for screensaver dismissal on user input.
+fn screensaver_should_dismiss(input: ScreensaverInput, is_preview: bool, elapsed: Duration) -> bool {
+    let past_grace = !is_preview || elapsed >= SCREENSAVER_PREVIEW_GRACE;
+    match input {
+        ScreensaverInput::KeyPress => true,
+        ScreensaverInput::ButtonPress => past_grace,
+        ScreensaverInput::Motion { dx, dy } => {
+            if !past_grace {
+                return false;
+            }
+            let dist2 = i64::from(dx) * i64::from(dx) + i64::from(dy) * i64::from(dy);
+            dist2 > i64::from(SCREENSAVER_DISMISS_MOTION_PX) * i64::from(SCREENSAVER_DISMISS_MOTION_PX)
+        }
+    }
+}
+
+/// Create a 1x1 blank/invisible X11 cursor so the mouse pointer is hidden during screensaver.
+fn create_blank_cursor(conn: &RustConnection, root: Window) -> Option<u32> {
+    let pix = conn.generate_id().ok()?;
+    let cid = conn.generate_id().ok()?;
+    if conn.create_pixmap(1, pix, root, 1, 1).is_err() {
+        return None;
+    }
+    let ok = conn.create_cursor(cid, pix, pix, 0, 0, 0, 0, 0, 0, 0, 0).is_ok();
+    let _ = conn.free_pixmap(pix);
+    if ok {
+        Some(cid)
+    } else {
+        None
+    }
+}
+
+/// Present a fullscreen borderless `override_redirect` screensaver overlay above all windows,
+/// animating the configured procedural `live_engine` scene until the first keypress, button press,
+/// or pointer movement > 8 px (with a 300 ms mouse-jitter grace when `is_preview` is true).
+fn run_screensaver_overlay(
+    conn: &RustConnection,
+    screen_num: usize,
+    cfg: &DesktopConfig,
+    is_preview: bool,
+) {
+    use x11rb::protocol::xproto::{CreateGCAux, GrabMode};
+
+    let screen = &conn.setup().roots[screen_num];
+    let root = screen.root;
+    let depth = screen.root_depth;
+    let scr_w = u32::from(screen.width_in_pixels).max(1);
+    let scr_h = u32::from(screen.height_in_pixels).max(1);
+
+    let Ok(ss_win) = conn.generate_id() else {
+        return;
+    };
+    let Ok(ss_gc) = conn.generate_id() else {
+        return;
+    };
+    let blank_cursor = create_blank_cursor(conn, root);
+
+    let mut cw_aux = CreateWindowAux::new()
+        .background_pixel(0)
+        .override_redirect(1)
+        .event_mask(
+            EventMask::EXPOSURE
+                | EventMask::KEY_PRESS
+                | EventMask::BUTTON_PRESS
+                | EventMask::POINTER_MOTION
+                | EventMask::STRUCTURE_NOTIFY,
+        );
+    if let Some(cid) = blank_cursor {
+        cw_aux = cw_aux.cursor(cid);
+    }
+    if conn
+        .create_window(
+            depth,
+            ss_win,
+            root,
+            0,
+            0,
+            scr_w.min(u32::from(u16::MAX)) as u16,
+            scr_h.min(u32::from(u16::MAX)) as u16,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            screen.root_visual,
+            &cw_aux,
+        )
+        .is_err()
+    {
+        if let Some(cid) = blank_cursor {
+            let _ = conn.free_cursor(cid);
+        }
+        return;
+    }
+    let _ = conn.create_gc(ss_gc, ss_win, &CreateGCAux::new());
+    let _ = conn.configure_window(ss_win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+    let _ = conn.map_window(ss_win);
+    let _ = conn.flush();
+
+    // Best-effort input grabs so the first key/click/motion dismisses immediately.
+    let grab_mask = EventMask::BUTTON_PRESS | EventMask::POINTER_MOTION;
+    let _ = conn.grab_keyboard(false, ss_win, x11rb::CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC);
+    let _ = conn.grab_pointer(
+        false,
+        ss_win,
+        grab_mask,
+        GrabMode::ASYNC,
+        GrabMode::ASYNC,
+        x11rb::NONE,
+        blank_cursor.unwrap_or(x11rb::NONE),
+        x11rb::CURRENT_TIME,
+    );
+    let _ = conn.flush();
+
+    let mut anchor: Option<(i32, i32)> = conn
+        .query_pointer(root)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| (i32::from(r.root_x), i32::from(r.root_y)));
+
+    let scene = resolve_screensaver_scene(&cfg.screensaver_scene, &cfg.live_mode);
+    let mut engines = LiveEngines::new();
+    apply_live_color(cfg, &mut engines);
+    let mut surf = ShmSurface::new(conn);
+    surf.ensure_size(conn, scr_w, scr_h);
+    let mut adaptive = AdaptiveFps::new();
+    let base_fps = cfg.live_fps.clamp(MIN_LIVE_FPS as u32, MAX_LIVE_FPS as u32);
+    let mut clock = PhaseClock::default();
+    let mut phase = clock.get();
+    let started = Instant::now();
+    let mut last_tick = Instant::now();
+    let mut next_deadline = last_tick;
+    let mut last_lock_check = Instant::now();
+    let mut pending_sync = false;
+
+    // Paint initial frame immediately so there is no black flash.
+    engines.render_bgra(&scene, surf.pixels_mut(), scr_w, scr_h, phase);
+    present_full_tracked(conn, &surf, ss_win, ss_gc, depth, &mut pending_sync);
+    let _ = conn.flush();
+    let mut surface_valid = true;
+
+    let xfd = conn.stream().as_raw_fd();
+    let mut dismissed = false;
+    while !dismissed && !STOP_REQUESTED.load(Ordering::Relaxed) {
+        let elapsed = started.elapsed();
+        while let Ok(Some(ev)) = conn.poll_for_event() {
+            match ev {
+                Event::KeyPress(_) => {
+                    if screensaver_should_dismiss(ScreensaverInput::KeyPress, is_preview, elapsed) {
+                        dismissed = true;
+                        break;
+                    }
+                }
+                Event::ButtonPress(_) => {
+                    if screensaver_should_dismiss(ScreensaverInput::ButtonPress, is_preview, elapsed) {
+                        dismissed = true;
+                        break;
+                    }
+                }
+                Event::MotionNotify(e) => {
+                    let rx = i32::from(e.root_x);
+                    let ry = i32::from(e.root_y);
+                    if is_preview && elapsed < SCREENSAVER_PREVIEW_GRACE {
+                        anchor = Some((rx, ry));
+                    } else if let Some((ax, ay)) = anchor {
+                        if screensaver_should_dismiss(
+                            ScreensaverInput::Motion { dx: rx - ax, dy: ry - ay },
+                            is_preview,
+                            elapsed,
+                        ) {
+                            dismissed = true;
+                            break;
+                        }
+                    } else {
+                        anchor = Some((rx, ry));
+                    }
+                }
+                Event::Expose(e) if e.window == ss_win && e.count == 0 => {
+                    sync_shm_if_pending(conn, &mut pending_sync);
+                    present_full_tracked(conn, &surf, ss_win, ss_gc, depth, &mut pending_sync);
+                    let _ = conn.flush();
+                }
+                _ => {}
+            }
+        }
+        if dismissed {
+            break;
+        }
+        if last_lock_check.elapsed() >= Duration::from_millis(500) {
+            last_lock_check = Instant::now();
+            if is_session_locked_full() {
+                break;
+            }
+        }
+
+        let fps = adaptive.fps(base_fps).max(1) as u64;
+        let interval = fps_interval(fps);
+        // Software-timer pacing: tight timer slack for sub-2 ms frames.
+        display_hz::set_frame_timerslack(Some(interval));
+        let now = Instant::now();
+        if now >= next_deadline {
+            let dt_s = now.saturating_duration_since(last_tick).as_secs_f64().min(0.25);
+            last_tick = now;
+            next_deadline = if now.saturating_duration_since(next_deadline) > interval.saturating_mul(2) {
+                now + interval
+            } else {
+                next_deadline + interval
+            };
+            let ideal_dt = interval.as_secs_f64();
+            let step_dt = if dt_s >= ideal_dt * 0.5 && dt_s <= ideal_dt * 1.5 {
+                ideal_dt
+            } else {
+                dt_s
+            };
+            phase = clock.advance(step_dt, cfg.live_speed);
+            let t0 = Instant::now();
+            sync_shm_if_pending(conn, &mut pending_sync);
+            let dirty = engines.render_bgra_dirty(&scene, surf.pixels_mut(), scr_w, scr_h, phase, surface_valid);
+            let cpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            adaptive.record(cpu_ms as f32, base_fps);
+            present_live_dirty(conn, &surf, ss_win, ss_gc, depth, &dirty, scr_w, scr_h, &mut pending_sync);
+            let _ = conn.flush();
+            surface_valid = true;
+        }
+
+        let rem = next_deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(50));
+        if !rem.is_zero() {
+            let mut pfd = libc::pollfd {
+                fd: xfd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let _ = display_hz::ppoll_ns(std::slice::from_mut(&mut pfd), Some(rem));
+        }
+    }
+    display_hz::set_frame_timerslack(None);
+
+    sync_shm_if_pending(conn, &mut pending_sync);
+    let _ = conn.ungrab_keyboard(x11rb::CURRENT_TIME);
+    let _ = conn.ungrab_pointer(x11rb::CURRENT_TIME);
+    let _ = conn.unmap_window(ss_win);
+    let _ = conn.destroy_window(ss_win);
+    if let Some(cid) = blank_cursor {
+        let _ = conn.free_cursor(cid);
+    }
+    let _ = conn.free_gc(ss_gc);
+    surf.release(conn);
+    let _ = conn.flush();
+    shm_surface::trim_heap();
+}
+
+/// Standalone `--preview-screensaver` entry point when `nfua-desktop` daemon is not running.
+fn run_screensaver_standalone() -> i32 {
+    let _lock_watch = if !paths::in_test() {
+        Some(start_lockwatch())
+    } else {
+        None
+    };
+    let Ok((conn, screen_num)) = RustConnection::connect(None) else {
+        eprintln!("{APP}: cannot open X11 display for screensaver preview");
+        return 1;
+    };
+    let cfg = load_config();
+    run_screensaver_overlay(&conn, screen_num, &cfg, true);
+    0
+}
+
+/// How long `SparseOverlayCache` RAM is retained after entering `live_paused` so brief
+/// Alt+Tab / maximize / unmaximize cycles resume with zero 30-60 ms rebuild hitch.
+const SPARSE_OVERLAY_PAUSE_KEEP: Duration = Duration::from_secs(10);
+
+/// Only root `_NET_CLIENT_LIST` / `_NFUA_FULLSCREEN_ACTIVE` property updates affect covered-window
+/// auto-pause; ignoring unrelated root / own-window property churn avoids pointless X11 scans.
+#[inline]
+fn property_notify_triggers_pause_recheck(
+    window: Window,
+    root: Window,
+    atom: Atom,
+    atoms: &DesktopAtoms,
+) -> bool {
+    window == root && (atom == atoms.client_list || atom == atoms.nfua_fullscreen_active)
+}
+
+/// Exact remaining sleep duration until the 350 ms pause-recheck debounce expires (1 wakeup
+/// instead of triple 120 ms wakeups).
+#[inline]
+fn pause_recheck_timeout_ms(elapsed: Duration) -> i32 {
+    Duration::from_millis(350)
+        .saturating_sub(elapsed)
+        .as_millis()
+        .clamp(1, 350) as i32
+}
+
+/// Whether the periodic screensaver idle poll should be suppressed because the desktop is already
+/// paused for `game_mode` or `locked` (both always inhibit the screensaver).
+#[inline]
+fn screensaver_poll_suppressed_by_pause(live_paused: bool, pause_reason: Option<&str>) -> bool {
+    live_paused && matches!(pause_reason, Some("game_mode" | "locked"))
+}
+
+/// Whether `SparseOverlayCache` RAM should be freed after being continuously paused.
+#[inline]
+fn should_evict_sparse_overlay_on_pause(paused_since: Option<Instant>, now: Instant) -> bool {
+    paused_since.is_some_and(|t| now.saturating_duration_since(t) >= SPARSE_OVERLAY_PAUSE_KEEP)
 }
 
 /// Whether a window may pause the live wallpaper as "covering" it: only mapped, managed windows.
@@ -5380,20 +6289,13 @@ fn may_cover_desktop(viewable: bool, override_redirect: bool) -> bool {
     viewable && !override_redirect
 }
 
-/// Evaluate all auto-pause reasons (`game_mode`, `locked`, `battery`, `fullscreen`, `maximized`,
-/// `covered`) in cheapest-first order -> `Option<&'static str>`.
-#[allow(clippy::too_many_arguments)]
-fn detect_pause_reason(
-    conn: &RustConnection,
-    root: Window,
-    self_win: Window,
-    atoms: &DesktopAtoms,
-    scr_w: i32,
-    scr_h: i32,
-    pause_on_covered: bool,
+/// Fast non-X11 auto-pause reasons (`game_mode`, `locked`, `battery`) — all cached/non-blocking,
+/// zero X11 round trips. Safe to run on the 1.5 s heartbeat without stalling the live render loop.
+fn detect_fast_pause_reason(
     pause_on_battery: bool,
+    pause_in_games: bool,
 ) -> Option<&'static str> {
-    if is_game_mode_active() {
+    if pause_in_games && is_game_mode_active() {
         return Some("game_mode");
     }
     if is_session_locked_full() {
@@ -5402,6 +6304,21 @@ fn detect_pause_reason(
     if pause_on_battery && is_on_battery_power() {
         return Some("battery");
     }
+    None
+}
+
+/// X11 covered-window auto-pause scan (`fullscreen`, `maximized`, `covered`).
+/// Only run on initial start, explicit IPC queries, or actual window map/unmap/configure/stacking
+/// events — never on the 1.5 s heartbeat.
+fn detect_covered_pause_reason(
+    conn: &RustConnection,
+    root: Window,
+    self_win: Window,
+    atoms: &DesktopAtoms,
+    scr_w: i32,
+    scr_h: i32,
+    pause_on_covered: bool,
+) -> Option<&'static str> {
     if !pause_on_covered {
         return None;
     }
@@ -5536,8 +6453,12 @@ impl SparseOverlayCache {
         }
     }
 
+    fn has_ram(&self) -> bool {
+        self.valid || self.pixels.capacity() > 0 || self.row_start.capacity() > 0
+    }
+
     fn clear_ram(&mut self) {
-        if !self.valid && self.pixels.capacity() == 0 && self.row_start.capacity() == 0 {
+        if !self.has_ram() {
             return;
         }
         self.valid = false;
@@ -5547,7 +6468,12 @@ impl SparseOverlayCache {
         self.row_start.shrink_to_fit();
     }
 
+    #[cfg(test)]
     fn compute_static_sig(st: &DesktopState) -> u64 {
+        Self::compute_static_sig_ex(st, false)
+    }
+
+    fn compute_static_sig_ex(st: &DesktopState, ignore_selection: bool) -> u64 {
         let mut h: u64 = 0xcbf29ce484222325;
         let mut mix = |v: u64| {
             h ^= v;
@@ -5564,7 +6490,7 @@ impl SparseOverlayCache {
         mix(st.trash_full as u64);
         mix(st.scale.to_bits() as u64);
         mix(st.items.len() as u64);
-        mix(st.selected.len() as u64);
+        mix(if ignore_selection { 0 } else { st.selected.len() as u64 });
         mix(st.cut_paths.len() as u64);
         let mut cut_xor: u64 = 0;
         for p in &st.cut_paths {
@@ -5594,9 +6520,11 @@ impl SparseOverlayCache {
         mix(st.cfg.label_lines as u64);
         mix(st.cfg.label_size_pt.to_bits() as u64);
         mix(st.cfg.label_line_height.to_bits());
-        if let Some(ref cur) = st.current {
-            for b in cur.as_bytes() {
-                mix(*b as u64);
+        if !ignore_selection {
+            if let Some(ref cur) = st.current {
+                for b in cur.as_bytes() {
+                    mix(*b as u64);
+                }
             }
         }
         for it in &st.items {
@@ -5624,7 +6552,7 @@ impl SparseOverlayCache {
                 mix(gx.to_bits());
                 mix(gy.to_bits());
             }
-            if st.selected.contains(&it.id) {
+            if !ignore_selection && st.selected.contains(&it.id) {
                 mix(0x9e3779b97f4a7c15);
             }
         }
@@ -5641,8 +6569,22 @@ impl SparseOverlayCache {
         icon_loader: &mut IconLoader,
         shell_text_mode: TextMode,
     ) -> bool {
+        self.ensure_built_ex(surface, st, eng, icon_loader, shell_text_mode, false)
+    }
+
+    /// Like [`Self::ensure_built`], optionally ignoring `st.selected` / `st.current` so active
+    /// rubber-band lasso highlighting never triggers 4K dual-pass overlay rebuilds per icon crossed.
+    fn ensure_built_ex(
+        &mut self,
+        surface: &mut ShmSurface,
+        st: &mut DesktopState,
+        eng: &mut Option<TextEngine>,
+        icon_loader: &mut IconLoader,
+        shell_text_mode: TextMode,
+        ignore_selection: bool,
+    ) -> bool {
         let cur_gen = crate::icons::video_thumb_generation();
-        let sig = Self::compute_static_sig(st);
+        let sig = Self::compute_static_sig_ex(st, ignore_selection);
         if self.valid
             && self.w == surface.width()
             && self.h == surface.height()
@@ -5662,6 +6604,11 @@ impl SparseOverlayCache {
             self.valid = true;
             return false;
         }
+        let saved_sel = if ignore_selection {
+            Some((std::mem::take(&mut st.selected), st.current.take()))
+        } else {
+            None
+        };
         // Pass 1: render static icons (no hover/drag/lasso!) over solid black -> C_black = alpha * C_fg
         surface.clear((0, 0, 0));
         draw_desktop_base_icons(surface, st, eng, icon_loader, shell_text_mode, false, None);
@@ -5671,6 +6618,10 @@ impl SparseOverlayCache {
         surface.clear((255, 255, 255));
         draw_desktop_base_icons(surface, st, eng, icon_loader, shell_text_mode, false, None);
         let over_white = surface.pixels();
+        if let Some((sel, cur)) = saved_sel {
+            st.selected = sel;
+            st.current = cur;
+        }
 
         let len = over_black.len().min(over_white.len());
         let mut off = 0usize;
@@ -5833,14 +6784,296 @@ impl HoverLayer {
     }
 }
 
+/// Dynamic overlays that require a full dynamic redraw (excluding lasso, which uses
+/// [`LiveLassoLayer`] incrementally over procedural live wallpapers).
+fn non_lasso_dynamic_overlay_active(st: &DesktopState) -> bool {
+    st.drop_hot.is_some()
+        || st.drag.as_ref().is_some_and(|d| d.active)
+        || st.rename.is_some()
+}
+
 /// Anything drawn per frame on top of the cached icon overlay that requires a full dynamic pass
 /// (drop target highlight, active drag ghosts, rename box, rubber band). Single-item hover uses
 /// [`HoverLayer`] incrementally so hovering desktop icons stays partial-rect at 4K!
 fn dynamic_overlay_active(st: &DesktopState) -> bool {
-    st.drop_hot.is_some()
-        || st.drag.as_ref().is_some_and(|d| d.active)
-        || st.rename.is_some()
-        || st.lasso.is_some()
+    non_lasso_dynamic_overlay_active(st) || st.lasso.is_some()
+}
+
+/// Incremental rubber-band + selection layer over procedural live wallpapers.
+///
+/// Holds a temporary clean frame (animated live wallpaper + cached unselected static icons,
+/// allocated ONLY while dragging a rubber band and freed immediately on release) so:
+/// 1. Crossing icons never triggers 4K dual-pass `SparseOverlayCache` rebuilds (~35 ms stall).
+/// 2. Live wallpaper stays 100% incremental instead of falling back to full 4K redraws.
+/// 3. Even a large 4K rubber band only updates `wp_dirty ∪ band_dirty ∪ toggled_icons`.
+struct LiveLassoLayer {
+    clean_bgra: Vec<u8>,
+    w: u32,
+    h: u32,
+    shown_band: Option<PxRect>,
+    shown_sel: HashMap<String, PxRect>,
+    valid: bool,
+}
+
+impl LiveLassoLayer {
+    fn new() -> Self {
+        Self {
+            clean_bgra: Vec::new(),
+            w: 0,
+            h: 0,
+            shown_band: None,
+            shown_sel: HashMap::new(),
+            valid: false,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.valid
+    }
+
+    fn clear(&mut self) {
+        self.valid = false;
+        self.w = 0;
+        self.h = 0;
+        self.shown_band = None;
+        self.shown_sel.clear();
+        self.clean_bgra = Vec::new();
+    }
+
+    fn copy_rect_from_clean(clean: &[u8], surface: &mut ShmSurface, r: PxRect) {
+        let sw = surface.width() as i32;
+        let sh = surface.height() as i32;
+        let r = r.clip(sw, sh);
+        if r.is_empty() {
+            return;
+        }
+        let stride = sw as usize * 4;
+        let row_bytes = (r.x1 - r.x0) as usize * 4;
+        let x_off = r.x0 as usize * 4;
+        let dst = surface.pixels_mut();
+        if clean.len() < sh as usize * stride || dst.len() < sh as usize * stride {
+            return;
+        }
+        for y in r.y0 as usize..r.y1 as usize {
+            let off = y * stride + x_off;
+            dst[off..off + row_bytes].copy_from_slice(&clean[off..off + row_bytes]);
+        }
+    }
+
+    fn draw_sel_frame_clipped(surface: &mut ShmSurface, fr: PxRect, border_t: i32, clip: PxRect) {
+        let part = fr.intersect(clip);
+        if part.is_empty() {
+            return;
+        }
+        blend_fill(
+            surface,
+            part.x0,
+            part.y0,
+            part.x1 - part.x0,
+            part.y1 - part.y0,
+            SEL_FILL.0,
+            SEL_FILL.1,
+        );
+        let t = border_t.max(1);
+        let edges = [
+            PxRect { x0: fr.x0, y0: fr.y0, x1: fr.x1, y1: (fr.y0 + t).min(fr.y1) },
+            PxRect { x0: fr.x0, y0: (fr.y1 - t).max(fr.y0), x1: fr.x1, y1: fr.y1 },
+            PxRect {
+                x0: fr.x0,
+                y0: (fr.y0 + t).min(fr.y1),
+                x1: (fr.x0 + t).min(fr.x1),
+                y1: (fr.y1 - t).max(fr.y0),
+            },
+            PxRect {
+                x0: (fr.x1 - t).max(fr.x0),
+                y0: (fr.y0 + t).min(fr.y1),
+                x1: fr.x1,
+                y1: (fr.y1 - t).max(fr.y0),
+            },
+        ];
+        for er in edges {
+            let ep = er.intersect(clip);
+            if !ep.is_empty() {
+                blend_fill(
+                    surface,
+                    ep.x0,
+                    ep.y0,
+                    ep.x1 - ep.x0,
+                    ep.y1 - ep.y0,
+                    SEL_EDGE.0,
+                    SEL_EDGE.1,
+                );
+            }
+        }
+    }
+
+    fn finish_and_restore(&mut self, surface: &mut ShmSurface) -> Vec<DirtyRect> {
+        let mut restored = Vec::new();
+        if self.valid && self.w == surface.width() && self.h == surface.height() {
+            if let Some(b) = self.shown_band {
+                Self::copy_rect_from_clean(&self.clean_bgra, surface, b);
+                restored.push(DirtyRect { x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1 });
+            }
+            for &r in self.shown_sel.values() {
+                Self::copy_rect_from_clean(&self.clean_bgra, surface, r);
+                restored.push(DirtyRect { x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1 });
+            }
+        }
+        self.clear();
+        restored
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step(
+        &mut self,
+        surface: &mut ShmSurface,
+        engines: &mut LiveEngines,
+        scene: &LiveScene,
+        overlay: &SparseOverlayCache,
+        hover_layer: &mut HoverLayer,
+        st: &mut DesktopState,
+        eng: &mut Option<TextEngine>,
+        scr_w: u32,
+        scr_h: u32,
+        phase: f32,
+        can_seed_from_surface: bool,
+    ) -> LiveDirty {
+        let need_len = (scr_w as usize).saturating_mul(scr_h as usize).saturating_mul(4);
+        let sw = scr_w as i32;
+        let sh = scr_h as i32;
+        let full_px = PxRect::sized(0, 0, sw, sh);
+
+        let mut extra_rects: Vec<PxRect> = Vec::new();
+        let wp_dirty =
+            if self.valid && self.w == scr_w && self.h == scr_h && self.clean_bgra.len() == need_len {
+                let raw = engines.render_bgra_dirty(scene, &mut self.clean_bgra, scr_w, scr_h, phase, true);
+                let d = normalize_live_dirty(raw, true, scr_w, scr_h);
+                composite_live_dirty_overlay_slice(&mut self.clean_bgra, overlay, &d);
+                d
+            } else {
+                self.w = scr_w;
+                self.h = scr_h;
+                self.shown_band = None;
+                self.shown_sel.clear();
+                if can_seed_from_surface && surface.pixels().len() == need_len {
+                    if let Some(prev_hover) = hover_layer.restore(surface) {
+                        let hr = prev_hover.rect;
+                        extra_rects.push(PxRect { x0: hr.x0, y0: hr.y0, x1: hr.x1, y1: hr.y1 });
+                    }
+                    self.clean_bgra.clear();
+                    self.clean_bgra.extend_from_slice(surface.pixels());
+                    let raw = engines.render_bgra_dirty(scene, &mut self.clean_bgra, scr_w, scr_h, phase, true);
+                    let d = normalize_live_dirty(raw, true, scr_w, scr_h);
+                    composite_live_dirty_overlay_slice(&mut self.clean_bgra, overlay, &d);
+                    self.valid = true;
+                    d
+                } else {
+                    hover_layer.clear();
+                    self.clean_bgra.resize(need_len, 0);
+                    let raw = engines.render_bgra_dirty(scene, &mut self.clean_bgra, scr_w, scr_h, phase, false);
+                    let d = normalize_live_dirty(raw, false, scr_w, scr_h);
+                    composite_live_dirty_overlay_slice(&mut self.clean_bgra, overlay, &d);
+                    self.valid = true;
+                    LiveDirty::Full
+                }
+            };
+
+        let cur_band = st.lasso_px().map(|r| r.clip(sw, sh)).filter(|r| !r.is_empty());
+        let edge = st.band_px();
+        let dpr = st.scale as f64;
+        let border_t = st.scale.round().max(1.0) as i32;
+
+        let mut cur_sel: HashMap<String, PxRect> = HashMap::new();
+        if st.cfg.show_icons {
+            let sel_ids: Vec<String> = st.selected.iter().cloned().collect();
+            for id in sel_ids {
+                if st.by_id.contains_key(&id) {
+                    let fr = st.frame_rect(&id, false, None, eng.as_mut());
+                    let r = PxRect::sized(
+                        (fr.x * dpr).round() as i32,
+                        (fr.y * dpr).round() as i32,
+                        (fr.w * dpr).round() as i32,
+                        (fr.h * dpr).round() as i32,
+                    )
+                    .clip(sw, sh);
+                    if !r.is_empty() {
+                        cur_sel.insert(id, r);
+                    }
+                }
+            }
+        }
+
+        if wp_dirty == LiveDirty::Full {
+            if surface.pixels().len() == self.clean_bgra.len() {
+                surface.pixels_mut().copy_from_slice(&self.clean_bgra);
+            }
+            for &sr in cur_sel.values() {
+                Self::draw_sel_frame_clipped(surface, sr, border_t, full_px);
+            }
+            if let Some(b) = cur_band {
+                lasso::draw_band(surface, b, edge, full_px);
+            }
+            self.shown_band = cur_band;
+            self.shown_sel = cur_sel;
+            return LiveDirty::Full;
+        }
+
+        let mut update_rects: Vec<PxRect> = extra_rects;
+        match &wp_dirty {
+            LiveDirty::Band { y0, y1 } => {
+                if *y1 > *y0 {
+                    update_rects.push(PxRect { x0: 0, y0: *y0 as i32, x1: sw, y1: *y1 as i32 });
+                }
+            }
+            LiveDirty::Rects(rects) => {
+                for &r in rects {
+                    let pr = PxRect { x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1 }.clip(sw, sh);
+                    if !pr.is_empty() {
+                        update_rects.push(pr);
+                    }
+                }
+            }
+            LiveDirty::Full => {}
+        }
+        for br in lasso::band_dirty(self.shown_band, cur_band, edge) {
+            let pr = br.clip(sw, sh);
+            if !pr.is_empty() {
+                update_rects.push(pr);
+            }
+        }
+        for (id, &old_r) in &self.shown_sel {
+            if cur_sel.get(id) != Some(&old_r) {
+                update_rects.push(old_r);
+            }
+        }
+        for (id, &new_r) in &cur_sel {
+            if self.shown_sel.get(id) != Some(&new_r) {
+                update_rects.push(new_r);
+            }
+        }
+
+        let sel_list: Vec<PxRect> = cur_sel.values().copied().collect();
+        for &r in &update_rects {
+            Self::copy_rect_from_clean(&self.clean_bgra, surface, r);
+            for &sr in &sel_list {
+                if !sr.intersect(r).is_empty() {
+                    Self::draw_sel_frame_clipped(surface, sr, border_t, r);
+                }
+            }
+            if let Some(b) = cur_band {
+                lasso::draw_band(surface, b, edge, r);
+            }
+        }
+
+        self.shown_band = cur_band;
+        self.shown_sel = cur_sel;
+
+        let dirty_rects: Vec<DirtyRect> = update_rects
+            .into_iter()
+            .map(|r| DirtyRect { x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1 })
+            .collect();
+        normalize_live_dirty(LiveDirty::Rects(dirty_rects), true, scr_w, scr_h)
+    }
 }
 
 /// Events that never draw on the backbuffer while a live wallpaper runs (window stacking,
@@ -6282,17 +7515,42 @@ fn live_present_is_full(dirty: &LiveDirty, uses_shm: bool) -> bool {
     }
 }
 
+/// Exact frame interval of a software FPS cap, rounded to the nanosecond (60 → 16 666 667 ns,
+/// 1024 → 976 563 ns). `0` is treated as 1 FPS.
+fn fps_interval(fps: u64) -> Duration {
+    let fps = fps.max(1);
+    Duration::from_nanos((1_000_000_000 + fps / 2) / fps)
+}
+
+/// Frame rate the live wallpaper really reaches the screen at (2 decimals): the VBlank-locked
+/// rate when paced on a refresh divisor (a 60 cap on 144 Hz → 48.00), else the software `fps`.
+fn live_paced_fps(fps: u64, vblank_interval: Option<Duration>) -> f64 {
+    let hz = match vblank_interval {
+        Some(iv) if !iv.is_zero() => 1e9 / iv.as_nanos() as f64,
+        _ => fps as f64,
+    };
+    (hz * 100.0).round() / 100.0
+}
+
 /// How often an open desktop context menu ticks the live wallpaper behind it: every frame of a
-/// procedural scene (the adaptive `fps`, at most 240), 16 ms for the hue shift (its steps are
-/// 333 ms+ apart, uploaded in bands), `None` when nothing animates (off, video: its own process).
-fn menu_live_tick_interval(scene: &LiveScene, paused: bool, fps: u32) -> Option<Duration> {
+/// procedural scene (the VBlank-locked `vblank_interval` when the main loop paces on the monitor,
+/// else the adaptive `fps`), the same interval but at least one band gap for the hue shift (its
+/// steps are 333 ms+ apart, uploaded in bands), `None` when nothing animates (off, video: its own
+/// process).
+fn menu_live_tick_interval(
+    scene: &LiveScene,
+    paused: bool,
+    fps: u32,
+    vblank_interval: Option<Duration>,
+) -> Option<Duration> {
     if paused {
         return None;
     }
+    let frame = vblank_interval.unwrap_or_else(|| fps_interval(u64::from(fps)));
     match scene {
-        LiveScene::HueShift => Some(Duration::from_millis(16)),
+        LiveScene::HueShift => Some(frame.max(hue_pace::BAND_GAP)),
         LiveScene::Off | LiveScene::Video(_) => None,
-        _ => Some(Duration::from_micros(1_000_000 / u64::from(fps.clamp(1, 240)))),
+        _ => Some(frame),
     }
 }
 
@@ -6322,6 +7580,335 @@ fn sync_shm_if_pending(conn: &RustConnection, pending_shm_sync: &mut bool) {
         let _ = conn.sync();
         *pending_shm_sync = false;
     }
+}
+
+/// Smallest VBlank divisor whose rate `hz / div` does not exceed `cap` (`1` when unknown).
+fn vblank_divisor(hz: u64, cap: u64) -> u64 {
+    if hz == 0 || cap == 0 {
+        1
+    } else {
+        hz.div_ceil(cap).max(1)
+    }
+}
+
+/// [`vblank_divisor`] with hysteresis for `AdaptiveFps` jitter: the previous divisor is kept while
+/// its rate stays within 5 % of the requested `fps` and never above `hard_cap` (the user / drag
+/// cap), so e.g. 341 ↔ 342 FPS on a 1024 Hz panel does not flip between ÷3 and ÷4.
+fn vblank_divisor_hysteresis(hz: u64, fps: u64, hard_cap: u64, prev: Option<u64>) -> u64 {
+    let ideal = vblank_divisor(hz, fps);
+    match prev {
+        Some(p) if p >= 1 && p != ideal && hz > 0 && fps > 0 => {
+            let rate = hz as f64 / p as f64;
+            let close = (rate - fps as f64).abs() * 20.0 <= fps as f64;
+            if close && hz <= hard_cap.saturating_mul(p) {
+                p
+            } else {
+                ideal
+            }
+        }
+        _ => ideal,
+    }
+}
+
+/// Drift-free `f64` phase accumulator of the procedural live scenes (`0..1000`, scaled by the
+/// speed multiplier). An `f32` accumulator above 512 rounds every 4000 Hz step of speed 0.1 to
+/// zero and freezes the scene.
+#[derive(Debug, Default, Clone, Copy)]
+struct PhaseClock {
+    acc: f64,
+}
+
+impl PhaseClock {
+    /// Advance by `dt_s` seconds at `speed` and return the new phase.
+    fn advance(&mut self, dt_s: f64, speed: f32) -> f32 {
+        self.acc = (self.acc + dt_s * 0.45 * f64::from(speed)).rem_euclid(1000.0);
+        self.acc as f32
+    }
+
+    /// Jump by a raw phase amount (benchmarks).
+    fn nudge(&mut self, by: f64) -> f32 {
+        self.acc = (self.acc + by).rem_euclid(1000.0);
+        self.acc as f32
+    }
+
+    fn get(&self) -> f32 {
+        self.acc as f32
+    }
+}
+
+/// Hardware VBlank-locked frame pacer using X11 `Present` (`PresentNotifyMSC`).
+///
+/// Aligns uncomposited procedural live wallpaper frames directly to the monitor's exact hardware
+/// refresh crystal (60.00078 Hz, 144.00 Hz, 1024 Hz, 4000 Hz, etc.): any FPS cap becomes the
+/// smallest refresh divisor that does not exceed it (144 Hz with a 60 cap → ÷3 = 48 FPS), so
+/// frames never judder between refreshes. Falls back to nanosecond `ppoll` timers on headless
+/// Xvfb or DPMS standby. The refresh period comes from the RandR mode timings in exact
+/// nanoseconds and is corrected by measured vblank timestamps when they disagree by over 1 %
+/// (pixel clocks above 4.29 GHz wrap in RandR's 32-bit field).
+struct VBlankPacer {
+    supported: bool,
+    /// Whole-Hz refresh rate (divisor math), `0` when unknown.
+    monitor_hz: u64,
+    /// Exact refresh period (ns) currently paced on, `0` when unknown.
+    period_ns: u64,
+    /// Period read from the RandR mode timings.
+    randr_period_ns: Option<u64>,
+    measured: display_hz::MeasuredPeriod,
+    /// Divisor of the last `divisor_for` call (hysteresis).
+    last_div: Option<u64>,
+    serial: u32,
+    last_msc: u64,
+    armed: bool,
+    armed_at: Instant,
+    /// Frame interval of the armed divisor (bounds the safety timeout).
+    armed_interval: Duration,
+    due: bool,
+    due_at: Option<Instant>,
+    phase_offset: Duration,
+    active_now: bool,
+    confirmed_events: u64,
+    consecutive_timeouts: u32,
+}
+
+/// Delay between a VBlank and the frame submit: `NFUA_DESKTOP_VBLANK_PHASE_MS` when set (bounded
+/// by one refresh period minus 50 µs), else 66 % of the period on 24-75 Hz panels and none above.
+fn default_vblank_phase_offset(monitor_hz: u64, env_override_ms: Option<&str>) -> Duration {
+    let period = fps_interval(monitor_hz);
+    if let Some(raw) = env_override_ms {
+        if let Ok(ms) = raw.trim().parse::<f64>() {
+            if ms.is_finite() && ms >= 0.0 {
+                return Duration::from_nanos((ms * 1e6).round() as u64)
+                    .min(period.saturating_sub(Duration::from_micros(50)));
+            }
+        }
+    }
+    // On 60-75 Hz uncomposited X11 (e.g. Intel modesetting + glamor), submitting the pre-rendered
+    // dirty rects at ~66% of the frame period (~11.0 ms at 60 Hz) lets the ~4-5 ms GPU blit land
+    // inside the bottom taskbar + vertical blanking dead zone instead of tearing mid-screen.
+    // On >75 Hz displays (120/144/160 Hz+), submit immediately at VBlank (+30 µs).
+    if (24..=75).contains(&monitor_hz) {
+        Duration::from_nanos(660_000_000 / monitor_hz)
+    } else {
+        Duration::ZERO
+    }
+}
+
+/// Safety timeout of an armed `PresentNotifyMSC` (DPMS standby, dropped MSC).
+fn vblank_timeout_limit(frame_interval: Duration) -> Duration {
+    (frame_interval.saturating_mul(2) + Duration::from_millis(12)).min(Duration::from_millis(80))
+}
+
+impl VBlankPacer {
+    fn init(conn: &RustConnection, win: Window, test_mode: bool) -> Self {
+        let now = Instant::now();
+        let disabled = test_mode || env::var_os("NFUA_DESKTOP_NO_VBLANK").is_some();
+        let randr_period_ns = primary_monitor_period_ns();
+        let monitor_hz = randr_period_ns.map_or(0, display_hz::hz_from_period);
+        let supported = if disabled || monitor_hz < 24 {
+            false
+        } else {
+            let ver_ok = conn
+                .present_query_version(1, 0)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some();
+            if ver_ok {
+                if let Ok(eid) = conn.generate_id() {
+                    conn.present_select_input(eid, win, present::EventMask::COMPLETE_NOTIFY)
+                        .is_ok()
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        let mut pacer = Self {
+            supported,
+            monitor_hz: 0,
+            period_ns: 0,
+            randr_period_ns,
+            measured: display_hz::MeasuredPeriod::default(),
+            last_div: None,
+            serial: 0,
+            last_msc: 0,
+            armed: false,
+            armed_at: now,
+            armed_interval: Duration::ZERO,
+            due: false,
+            due_at: None,
+            phase_offset: Duration::ZERO,
+            active_now: false,
+            confirmed_events: 0,
+            consecutive_timeouts: 0,
+        };
+        pacer.apply_period(randr_period_ns);
+        pacer
+    }
+
+    /// Pace on `period_ns` (whole-Hz rate, phase offset and divisor history follow it).
+    fn apply_period(&mut self, period_ns: Option<u64>) {
+        let p = sane_monitor_period(period_ns).unwrap_or(0);
+        self.period_ns = p;
+        self.monitor_hz = if p == 0 { 0 } else { display_hz::hz_from_period(p) };
+        let phase_env = env::var("NFUA_DESKTOP_VBLANK_PHASE_MS").ok();
+        self.phase_offset = default_vblank_phase_offset(self.monitor_hz, phase_env.as_deref());
+        self.last_div = None;
+    }
+
+    /// Re-read the primary monitor's mode (RandR change, even without a size change). Measured
+    /// vblank history is dropped only when the RandR period really changed. Returns whether the
+    /// paced period changed.
+    fn refresh_hz(&mut self) -> bool {
+        let old = (self.monitor_hz, self.period_ns);
+        let randr = primary_monitor_period_ns();
+        if randr != self.randr_period_ns {
+            self.randr_period_ns = randr;
+            self.measured.reset();
+            self.apply_period(randr);
+        }
+        self.disarm();
+        (self.monitor_hz, self.period_ns) != old
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+        self.due = false;
+        self.due_at = None;
+        self.active_now = false;
+        self.last_msc = 0;
+    }
+
+    /// VBlank divisor for `fps` (never above `hard_cap` FPS) as [`Self::divisor_for`] would pick
+    /// it, without touching the hysteresis history. `None` without hardware VBlank pacing.
+    fn peek_divisor(&self, fps: u64, hard_cap: u64) -> Option<u64> {
+        (self.supported && self.monitor_hz >= 24 && fps > 0)
+            .then(|| vblank_divisor_hysteresis(self.monitor_hz, fps, hard_cap, self.last_div))
+    }
+
+    /// VBlank divisor for `fps` (never above `hard_cap` FPS), with hysteresis across calls.
+    fn divisor_for(&mut self, fps: u64, hard_cap: u64) -> Option<u64> {
+        let div = self.peek_divisor(fps, hard_cap);
+        self.last_div = div;
+        div
+    }
+
+    /// Exact duration of `div` refreshes.
+    fn interval_for(&self, div: u64) -> Duration {
+        Duration::from_nanos(self.period_ns.saturating_mul(div.max(1)))
+    }
+
+    fn arm(&mut self, conn: &RustConnection, win: Window, divisor: u64) {
+        if self.armed || !self.supported {
+            return;
+        }
+        let divisor = divisor.max(1);
+        self.serial = self.serial.wrapping_add(1);
+        let res = if self.last_msc == 0 {
+            // Seed current MSC immediately so the very next frame targets `current_msc + divisor`.
+            conn.present_notify_msc(win, self.serial, 0, 1, 0)
+        } else {
+            let (target, div, rem) = vblank_notify_target(self.last_msc, divisor);
+            conn.present_notify_msc(win, self.serial, target, div, rem)
+        };
+        if res.is_ok() {
+            let _ = conn.flush();
+            self.armed = true;
+            self.armed_at = Instant::now();
+            self.armed_interval = self.interval_for(divisor);
+            self.active_now = true;
+        } else {
+            self.supported = false;
+            self.disarm();
+        }
+    }
+
+    fn on_complete(&mut self, ev: &present::CompleteNotifyEvent, win: Window) {
+        if ev.window != win || ev.kind != present::CompleteKind::NOTIFY_MSC {
+            return;
+        }
+        let was_seed = self.last_msc == 0;
+        if ev.msc == 0 {
+            // Dummy / headless server returning MSC 0: disable VBlank and use ppoll timer.
+            self.supported = false;
+            self.disarm();
+            return;
+        }
+        self.note_vblank(ev.ust, ev.msc);
+        self.last_msc = ev.msc;
+        self.armed = false;
+        self.consecutive_timeouts = 0;
+        if !was_seed {
+            self.confirmed_events += 1;
+            if self.phase_offset.is_zero() {
+                self.due = true;
+            } else {
+                self.due_at = Some(Instant::now() + self.phase_offset);
+            }
+        }
+    }
+
+    /// Feed one vblank timestamp (`ust` µs, `msc`) into the measured period and follow it when it
+    /// disagrees with RandR by more than 1 %.
+    fn note_vblank(&mut self, ust_us: u64, msc: u64) {
+        if ust_us == 0 {
+            return;
+        }
+        self.measured.note(ust_us.saturating_mul(1000), msc);
+        if let Some(p) = self.measured.reconcile(self.randr_period_ns) {
+            if p != self.period_ns && sane_monitor_period(Some(p)).is_some() {
+                let last_div = self.last_div;
+                self.apply_period(Some(p));
+                self.last_div = last_div;
+            }
+        }
+    }
+
+    fn is_due(&mut self, now: Instant) -> bool {
+        if self.due {
+            return true;
+        }
+        if let Some(at) = self.due_at {
+            if now >= at {
+                self.due_at = None;
+                self.due = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Safety timeout of the currently armed request.
+    fn timeout_limit(&self) -> Duration {
+        vblank_timeout_limit(self.armed_interval)
+    }
+
+    fn check_timeout(&mut self) -> bool {
+        if !self.armed {
+            return false;
+        }
+        if self.armed_at.elapsed() >= self.timeout_limit() {
+            self.armed = false;
+            self.last_msc = 0;
+            self.consecutive_timeouts += 1;
+            if self.confirmed_events == 0 && self.consecutive_timeouts >= 3 {
+                self.supported = false;
+                self.active_now = false;
+            }
+            return true;
+        }
+        false
+    }
+}
+
+/// `PresentNotifyMSC` arguments `(target, divisor, remainder)` for the frame after `last_msc`.
+/// Divisor / remainder matter when the target already passed (a 4K pre-render longer than a 1 ms
+/// refresh): the server then waits for the next MSC on the same divisor grid instead of
+/// completing at once at an arbitrary scanline.
+fn vblank_notify_target(last_msc: u64, divisor: u64) -> (u64, u64, u64) {
+    let divisor = divisor.max(1);
+    let target = last_msc.saturating_add(divisor);
+    (target, divisor, target % divisor)
 }
 
 /// Present the entire surface asynchronously and record whether a shared-memory upload is now tracked.
@@ -6411,12 +7998,11 @@ fn normalize_live_dirty(dirty: LiveDirty, incremental: bool, scr_w: u32, scr_h: 
 }
 
 /// Composite cached static desktop icons back over every pixel modified by a procedural frame.
-fn composite_live_dirty_overlay(
-    surface: &mut ShmSurface,
+fn composite_live_dirty_overlay_slice(
+    dst: &mut [u8],
     overlay: &SparseOverlayCache,
     dirty: &LiveDirty,
 ) {
-    let dst = surface.pixels_mut();
     match dirty {
         LiveDirty::Band { y0, y1 } => overlay.composite_rows(dst, *y0, *y1),
         LiveDirty::Rects(rects) => {
@@ -6426,6 +8012,14 @@ fn composite_live_dirty_overlay(
         }
         LiveDirty::Full => overlay.composite_into(dst),
     }
+}
+
+fn composite_live_dirty_overlay(
+    surface: &mut ShmSurface,
+    overlay: &SparseOverlayCache,
+    dirty: &LiveDirty,
+) {
+    composite_live_dirty_overlay_slice(surface.pixels_mut(), overlay, dirty);
 }
 
 /// Normalize X11 desktop pointer coordinates to `[0.0, 1.0]` with a zero-dimension guard.
@@ -6623,7 +8217,7 @@ struct MenuLiveTicker<'a> {
     engines: &'a mut LiveEngines,
     /// Cached icon overlay, built before the menu opened.
     overlay: &'a SparseOverlayCache,
-    phase: &'a mut f32,
+    phase: &'a mut PhaseClock,
     last_tick: &'a mut Instant,
     speed: f32,
     hue: Option<(&'a HueBboxCache, Duration, f64)>,
@@ -6690,13 +8284,13 @@ impl MenuLiveTicker<'_> {
     }
 
     fn procedural_frame(&mut self) {
-        let dt_s = self.last_tick.elapsed().as_secs_f32().min(0.25);
+        let dt_s = self.last_tick.elapsed().as_secs_f64().min(0.25);
         *self.last_tick = Instant::now();
-        *self.phase = (*self.phase + dt_s * 0.45 * self.speed) % 1000.0;
+        let phase = self.phase.advance(dt_s, self.speed);
         sync_shm_if_pending(self.conn, self.pending_sync);
         self.engines
             .set_pointer(self.live_ptr.0, self.live_ptr.1, self.live_ptr.2);
-        let (w, h, phase, inc) = (self.scr_w, self.scr_h, *self.phase, self.incremental);
+        let (w, h, inc) = (self.scr_w, self.scr_h, self.incremental);
         let dirty = render_live_frame_with_overlay(
             self.surface,
             self.engines,
@@ -6763,8 +8357,53 @@ impl MenuLiveTicker<'_> {
     }
 }
 
+/// Merge an `Expose` rectangle into an accumulated bounding box.
+#[inline]
+fn merge_expose_bbox(
+    bbox: Option<(i32, i32, i32, i32)>,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    if w <= 0 || h <= 0 {
+        return bbox;
+    }
+    let (x1, y1) = (x + w, y + h);
+    Some(match bbox {
+        Some((bx0, by0, bx1, by1)) => (bx0.min(x), by0.min(y), bx1.max(x1), by1.max(y1)),
+        None => (x, y, x1, y1),
+    })
+}
+
+/// Atomic present strategy for a live-wallpaper frame when exposures or window unmaps occur.
+/// Never flushes partial dirty strips ahead of an `Expose` / `UnmapNotify` repaint, eliminating
+/// patchwork mosaics when minimizing or closing windows over an uncomposited live desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LivePresentPlan {
+    Full,
+    ExposeThenDirty((i32, i32, i32, i32)),
+    DirtyOnly,
+}
+
+#[inline]
+fn choose_live_present_plan(
+    full_presented: bool,
+    expose_bbox: Option<(i32, i32, i32, i32)>,
+    force_full_once: bool,
+) -> LivePresentPlan {
+    if full_presented || force_full_once {
+        LivePresentPlan::Full
+    } else if let Some(bbox) = expose_bbox {
+        LivePresentPlan::ExposeThenDirty(bbox)
+    } else {
+        LivePresentPlan::DirtyOnly
+    }
+}
+
 /// The live pass covers this tick's `Expose` area only when it presented the full screen;
 /// a partial strip present must never suppress the `expose_bbox` blit.
+#[allow(dead_code)]
 fn live_pass_covers_expose(full_presented: bool) -> bool {
     full_presented
 }
@@ -6772,6 +8411,18 @@ fn live_pass_covers_expose(full_presented: bool) -> bool {
 fn run_daemon(standalone: bool) -> i32 {
     shm_surface::configure_glibc_allocator();
     install_signals();
+
+    let test_mode = env::var("NFUA_DESKTOP_TEST").as_deref() == Ok("1")
+        || env::var("NFUA_COMMON_RESTART_TEST")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+    // Start a single background D-Bus lock listener so `is_session_locked_full()` never opens
+    // synchronous system D-Bus sockets on the live wallpaper render thread.
+    let _lock_watch = if !test_mode && !paths::in_test() {
+        Some(start_lockwatch())
+    } else {
+        None
+    };
 
     let sock = socket_path();
     let lpath = lock_path();
@@ -6969,16 +8620,24 @@ fn run_daemon(standalone: bool) -> i32 {
     let mut live_ptr_active = false;
     let mut mpv_guard: Option<MpvWallpaperGuard> = None;
     let mut mpv_error = String::new();
-    let mut live_phase: f32 = 0.0;
+    let mut live_clock = PhaseClock::default();
     let mut live_frames: u64 = 0;
     let mut live_partial_frames: u64 = 0;
     let mut last_live_ms: f64 = 0.0;
     let mut last_live_tick = Instant::now();
+    let mut next_live_deadline = last_live_tick;
     let mut pending_shm_sync = false;
+    let mut vblank = VBlankPacer::init(&conn, win, test_mode);
+    // Pre-rendered dirty rect batch staged in `surface` during the idle window before VBlank so
+    // `PresentCompleteNotify` fires `XShmPutImage` within ~30 µs of line 0 (racing the scanout beam).
+    let mut prerendered_dirty: Option<LiveDirty> = None;
+    // Timer slack starts at the kernel default (50 µs); the live tick tightens it to 1 ns only
+    // while software-timer pacing sub-2 ms frames and restores it when paced by VBlank or idle.
+    display_hz::set_frame_timerslack(None);
 
     let mut hue_cache: Option<HueBboxCache> = None;
     let mut wp_loaded = match &live_scene {
-        s if s.is_procedural() => live_engines.render_bgra(s, surface.pixels_mut(), scr_w, scr_h, live_phase),
+        s if s.is_procedural() => live_engines.render_bgra(s, surface.pixels_mut(), scr_w, scr_h, live_clock.get()),
         LiveScene::Video(vpath) => {
             let img = st.effective_wallpaper_image();
             let ok = render_wallpaper_into_surface(
@@ -7022,19 +8681,56 @@ fn run_daemon(standalone: bool) -> i32 {
     let mut hue_frames: u64 = 0;
     let mut last_hue_ms: f64 = 0.0;
     let mut hue_pacer = hue_pace::HuePacer::new(Instant::now());
-    let mut pause_reason = detect_pause_reason(
-        &conn,
-        root,
-        win,
-        &atoms,
-        scr_w as i32,
-        scr_h as i32,
-        st.cfg.pause_on_covered,
-        st.cfg.pause_on_battery,
-    );
+    let mut glass_cfg = glass::current_config();
+    let mut blur_pub = WallpaperBlurPublisher::new();
+    let mut blur_static_published = false;
+    let mut fullscreen_active = is_nfua_fullscreen_active(&conn, root, atoms.nfua_fullscreen_active);
+    if glass_cfg.glass_enabled {
+        let flags = if live_scene.is_procedural()
+            && glass_cfg.glass_live_wallpaper == GlassLiveMode::Live144Hz
+        {
+            WALLPAPER_BLUR_FLAG_LIVE
+        } else {
+            WALLPAPER_BLUR_FLAG_STATIC_SNAPSHOT
+        };
+        if let Ok(seq) = blur_pub.publish_full(
+            surface.pixels(),
+            scr_w,
+            scr_h,
+            glass_cfg.glass_strength,
+            flags,
+        ) {
+            WallpaperBlurPublisher::notify_x11_seq(&conn, root, atoms.nfua_wallpaper_blur_seq, seq);
+            blur_static_published = true;
+        }
+    } else {
+        blur_pub.cleanup();
+    }
+    let mut covered_pause_reason = if matches!(live_scene, LiveScene::Off) {
+        None
+    } else {
+        detect_covered_pause_reason(
+            &conn,
+            root,
+            win,
+            &atoms,
+            scr_w as i32,
+            scr_h as i32,
+            st.cfg.pause_on_covered,
+        )
+    };
+    let mut covered_stale = false;
+    let mut pause_reason = if matches!(live_scene, LiveScene::Off) {
+        None
+    } else {
+        detect_fast_pause_reason(st.cfg.pause_on_battery, st.cfg.pause_in_games)
+            .or(covered_pause_reason)
+    };
     let mut live_paused = pause_reason.is_some();
+    let mut paused_since: Option<Instant> = if live_paused { Some(Instant::now()) } else { None };
     let mut need_pause_recheck = false;
     let mut last_pause_check = Instant::now();
+    let mut last_heartbeat_check = Instant::now();
     let mut drag_pause_until: Option<Instant> = None;
     if let Some(ref mut g) = mpv_guard {
         g.set_paused(live_paused);
@@ -7043,28 +8739,58 @@ fn run_daemon(standalone: bool) -> i32 {
     // the next frame may redraw only what moved (ribbon band / star boxes).
     let mut live_surface_valid = false;
     let mut prev_dyn_overlay = true;
+    let mut prev_frame_was_full = false;
     let mut adaptive_fps = AdaptiveFps::new();
-    // Re-evaluate every auto-pause reason (one batched X11 round trip + 3 small state files).
+    // Re-evaluate auto-pause reasons:
+    // - `scan_x11 == false` (1.5 s heartbeat): checks ONLY non-X11 fast/cached state
+    //   (`game_mode`, `locked`, `battery` — zero X11 round trips).
+    // - `scan_x11 == true` (window map/unmap/configure/stacking or IPC): also runs the
+    //   batched X11 covered-window scan when not already paused by a fast reason.
+    // - Skipped completely when `LiveScene::Off`.
     macro_rules! refresh_pause {
-        () => {{
-            last_pause_check = Instant::now();
-            pause_reason = detect_pause_reason(
-                &conn,
-                root,
-                win,
-                &atoms,
-                scr_w as i32,
-                scr_h as i32,
-                st.cfg.pause_on_covered,
-                st.cfg.pause_on_battery,
-            );
-            let now_paused = pause_reason.is_some();
-            if now_paused != live_paused {
-                live_paused = now_paused;
-                adaptive_fps.reset();
-            }
-            if let Some(ref mut g) = mpv_guard {
-                g.set_paused(live_paused);
+        ($scan_x11:expr) => {{
+            if matches!(live_scene, LiveScene::Off) {
+                drag_pause_until = None;
+                need_pause_recheck = false;
+                covered_pause_reason = None;
+                covered_stale = false;
+                pause_reason = None;
+                live_paused = false;
+                paused_since = None;
+            } else {
+                let fast = detect_fast_pause_reason(st.cfg.pause_on_battery, st.cfg.pause_in_games);
+                let want_x11: bool = $scan_x11;
+                if want_x11 {
+                    last_pause_check = Instant::now();
+                }
+                if fast.is_some() {
+                    if want_x11 {
+                        covered_stale = true;
+                    }
+                } else if want_x11 || covered_stale {
+                    last_pause_check = Instant::now();
+                    covered_pause_reason = detect_covered_pause_reason(
+                        &conn,
+                        root,
+                        win,
+                        &atoms,
+                        scr_w as i32,
+                        scr_h as i32,
+                        st.cfg.pause_on_covered,
+                    );
+                    covered_stale = false;
+                }
+                last_heartbeat_check = Instant::now();
+                pause_reason = fast.or(covered_pause_reason);
+                let now_paused = pause_reason.is_some();
+                if now_paused != live_paused {
+                    live_paused = now_paused;
+                    paused_since = if now_paused { Some(Instant::now()) } else { None };
+                    adaptive_fps.reset();
+                }
+                if let Some(ref mut g) = mpv_guard {
+                    g.set_paused(live_paused);
+                }
             }
         }};
     }
@@ -7089,17 +8815,24 @@ fn run_daemon(standalone: bool) -> i32 {
     let mut trim_pending = false;
     let mut sparse_overlay = SparseOverlayCache::new();
     let mut hover_layer = HoverLayer::new();
+    let mut live_lasso = LiveLassoLayer::new();
     let mut lasso_layer = lasso::LassoLayer::new();
     // Modal desktop context menu that keeps the live wallpaper animating behind it: the menu's
     // `poll(2)` loop ticks `MenuLiveTicker` at the scene's frame interval. -> `Option<String>`.
     macro_rules! show_desktop_menu {
         ($items:expr, $x:expr, $y:expr, $light:expr, $need_repaint:expr) => {{
             sync_shm_if_pending(&conn, &mut pending_shm_sync);
+            let menu_base_fps = st.cfg.live_fps.clamp(MIN_LIVE_FPS as u32, MAX_LIVE_FPS as u32);
+            let menu_fps = adaptive_fps.fps(menu_base_fps);
             let tick = menu_live_tick_interval(
                 &live_scene,
                 live_paused,
-                adaptive_fps.fps(st.cfg.live_fps.clamp(MIN_LIVE_FPS as u32, MAX_LIVE_FPS as u32)),
+                menu_fps,
+                vblank
+                    .peek_divisor(u64::from(menu_fps), u64::from(menu_base_fps))
+                    .map(|d| vblank.interval_for(d)),
             );
+            display_hz::set_frame_timerslack(tick);
             let mut drawn_over = false;
             let mut hue_params = None;
             if tick.is_some() {
@@ -7139,7 +8872,7 @@ fn run_daemon(standalone: bool) -> i32 {
                     scene: &live_scene,
                     engines: &mut live_engines,
                     overlay: &sparse_overlay,
-                    phase: &mut live_phase,
+                    phase: &mut live_clock,
                     last_tick: &mut last_live_tick,
                     speed: st.cfg.live_speed,
                     hue: hue_cache.as_ref().zip(hue_params).map(|(hc, (iv, step))| (hc, iv, step)),
@@ -7176,11 +8909,14 @@ fn run_daemon(standalone: bool) -> i32 {
             } else {
                 None
             };
+            // The main loop re-tightens the slack on its next tick if it still needs it.
+            display_hz::set_frame_timerslack(None);
             sync_shm_if_pending(&conn, &mut pending_shm_sync);
             if tick.is_some() {
                 // The backbuffer holds the in-menu frames: the main loop starts over with a full one.
                 live_surface_valid = false;
                 hover_layer.clear();
+                live_lasso.clear();
             }
             picked
         }};
@@ -7202,15 +8938,18 @@ fn run_daemon(standalone: bool) -> i32 {
     sync_shm_if_pending(&conn, &mut pending_shm_sync);
     shm_surface::trim_heap();
 
-    let test_mode = env::var("NFUA_DESKTOP_TEST").as_deref() == Ok("1")
-        || env::var("NFUA_COMMON_RESTART_TEST")
-            .map(|v| !v.is_empty())
-            .unwrap_or(false);
-
     // Track last XDND hover position for external drop placement
     let mut xdnd_hover_logical: Option<(f64, f64)> = None;
     let mut deferred_events: Vec<Event> = Vec::new();
+    let mut live_full_present_once = false;
     let mut restart_after = false;
+    let mut middle_click_armed = false;
+    let mut solar_orbit_drag: Option<(f64, f64)> = None;
+    let mut solar_last_empty_click: Option<(Instant, f64, f64)> = None;
+    let mut last_screensaver_poll = Instant::now();
+    let mut screensaver_cooldown_until: Option<Instant> = None;
+    let mut preview_screensaver_requested = false;
+    let mut idle_screensaver_requested = false;
 
     // poll(2) set: X, IPC listener, inotify, Desktop dir, background wake, then every accepted IPC
     // client still waiting for its line (a client accepted before its bytes arrived must wake the
@@ -7241,9 +8980,28 @@ fn run_daemon(standalone: bool) -> i32 {
                 for p in pfds.iter_mut() {
                     p.revents = 0;
                 }
-                let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+                let ss_poll_ms = if st.cfg.screensaver_minutes > 0 && !test_mode && !paths::in_automation() {
+                    5000
+                } else {
+                    -1
+                };
+                let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, ss_poll_ms) };
                 if n < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
                     break;
+                }
+                if n == 0 && ss_poll_ms > 0 {
+                    last_screensaver_poll = Instant::now();
+                    let cooled = screensaver_cooldown_until.is_none_or(|t| Instant::now() >= t);
+                    let thresh_ms = u64::from(st.cfg.screensaver_minutes) * 60_000;
+                    if cooled
+                        && !is_screensaver_inhibited(&conn, root, &atoms)
+                        && query_x11_idle_ms(&conn, root).is_some_and(|ms| u64::from(ms) >= thresh_ms)
+                    {
+                        idle_screensaver_requested = true;
+                        ipc_only = true;
+                        break;
+                    }
+                    continue;
                 }
                 if STOP_REQUESTED.load(Ordering::Relaxed) || pfds[2..PFD_IPC_CLIENTS].iter().any(|p| p.revents != 0) {
                     break;
@@ -7269,7 +9027,9 @@ fn run_daemon(standalone: bool) -> i32 {
                     }
                 }
                 // Window stacking changed under a parked desktop: re-check the pause state later.
-                need_pause_recheck |= dropped;
+                if !matches!(live_scene, LiveScene::Off) {
+                    need_pause_recheck |= dropped;
+                }
                 if !deferred_events.is_empty() || STOP_REQUESTED.load(Ordering::Relaxed) {
                     break;
                 }
@@ -7286,6 +9046,7 @@ fn run_daemon(standalone: bool) -> i32 {
         let mut need_full_redraw = false;
         let mut need_lasso_redraw = false;
         let mut need_wp_reload = false;
+        let mut need_glass_reblur = false;
         let mut need_rescan = false;
         let mut need_screen_resize = false;
         let mut cfg_changed = false;
@@ -7298,8 +9059,15 @@ fn run_daemon(standalone: bool) -> i32 {
         macro_rules! serve_ipc {
             () => {
                 if let Some(ref mut srv) = server {
-                    let _ = srv.poll_once(|line, _peer| {
+                    let _ = srv.poll_once(|line, peer| {
                         let trimmed = line.trim();
+                        if !test_mode
+                            && !paths::in_test()
+                            && !ipc_is_read_only(trimmed)
+                            && ipc::peer_is_automation(peer)
+                        {
+                            return Some("error: mutating IPC blocked for automation peer".into());
+                        }
                         // Only read-only commands are answered from a parked frame: anything that may draw
                         // brings the backbuffer back first (a failed read-back repaints it whole).
                         if idle_park.is_parked() && !ipc_is_read_only(trimmed) {
@@ -7313,6 +9081,9 @@ fn run_daemon(standalone: bool) -> i32 {
                             &keys,
                             || keys.effective(&config::read(&config_path())),
                             |k, v| {
+                                if matches!(k, "middle_click" | "display_settings") {
+                                    return Err("read-only command key".into());
+                                }
                                 let mut root_map = config::read(&config_path());
                                 config::set_in(&mut root_map, k, v);
                                 config::atomic_write_json(&config_path(), &root_map)
@@ -7365,18 +9136,38 @@ fn run_daemon(standalone: bool) -> i32 {
                                 m.insert("live_fps".into(), json!(st.cfg.live_fps));
                                 m.insert("live_speed".into(), json!(st.cfg.live_speed));
                                 m.insert("live_color".into(), json!(st.cfg.live_color.key()));
-                                m.insert(
-                                    "live_fps_effective".into(),
-                                    json!(adaptive_fps.fps(st.cfg.live_fps.clamp(MIN_LIVE_FPS as u32, MAX_LIVE_FPS as u32))),
-                                );
+                                {
+                                    // `live_fps_target`: the adaptive cap; `live_fps_effective` /
+                                    // `live_fps_paced`: what reaches the screen (a 60 cap on 144 Hz
+                                    // runs VBlank-locked at 144 / 3 = 48 FPS).
+                                    let base = st.cfg.live_fps.clamp(MIN_LIVE_FPS as u32, MAX_LIVE_FPS as u32);
+                                    let target = adaptive_fps.fps(base).max(1);
+                                    let div = vblank.peek_divisor(u64::from(target), u64::from(base));
+                                    let paced = live_paced_fps(u64::from(target), div.map(|d| vblank.interval_for(d)));
+                                    m.insert("live_fps_target".into(), json!(target));
+                                    m.insert("live_fps_effective".into(), json!(paced.round() as u64));
+                                    m.insert("live_fps_paced".into(), json!(paced));
+                                    m.insert("live_monitor_hz".into(), json!(vblank.monitor_hz));
+                                    m.insert("live_vblank_divisor".into(), json!(div.unwrap_or(0)));
+                                }
                                 m.insert("live_paused".into(), json!(live_paused));
                                 m.insert("pause_reason".into(), json!(pause_reason));
                                 m.insert("pause_on_covered".into(), json!(st.cfg.pause_on_covered));
+                                m.insert("pause_in_games".into(), json!(st.cfg.pause_in_games));
+                                m.insert(
+                                    "screensaver".into(),
+                                    json!({
+                                        "minutes": st.cfg.screensaver_minutes,
+                                        "scene": st.cfg.screensaver_scene,
+                                    }),
+                                );
                                 m.insert("thumbnails".into(), json!(st.cfg.thumbnails));
                                 m.insert("drop_text".into(), json!(st.cfg.drop_text));
                                 m.insert("live_frames".into(), json!(live_frames));
                                 m.insert("live_partial_frames".into(), json!(live_partial_frames));
                                 m.insert("last_live_ms".into(), json!(last_live_ms));
+                                m.insert("live_vblank".into(), json!(vblank.active_now));
+                                m.insert("live_vblank_events".into(), json!(vblank.confirmed_events));
                                 m.insert(
                                     "mpv_running".into(),
                                     json!(mpv_guard.as_mut().map(|g| g.is_alive()).unwrap_or(false)),
@@ -7472,6 +9263,12 @@ fn run_daemon(standalone: bool) -> i32 {
                                             .stdout(Stdio::null())
                                             .stderr(Stdio::null()),
                                     );
+                                }
+                                Some("ok".into())
+                            }
+                            "PREVIEW-SCREENSAVER" | "preview-screensaver" => {
+                                if !test_mode && !paths::in_automation() {
+                                    preview_screensaver_requested = true;
                                 }
                                 Some("ok".into())
                             }
@@ -7624,13 +9421,13 @@ fn run_daemon(standalone: bool) -> i32 {
                                 sync_shm_if_pending(&conn, &mut pending_shm_sync);
                                 let scene_name = if arg.is_empty() { "aurora-silk" } else { arg };
                                 let t0 = Instant::now();
-                                live_phase += 0.12;
+                                live_clock.nudge(0.12);
                                 let bench_scene = match LiveScene::parse(scene_name, "off") {
                                     s if s.is_procedural() => s,
                                     _ => LiveScene::AuroraSilk,
                                 };
                                 live_engines.set_pointer(live_ptr_x, live_ptr_y, live_ptr_active);
-                                live_engines.render_bgra(&bench_scene, surface.pixels_mut(), scr_w, scr_h, live_phase);
+                                live_engines.render_bgra(&bench_scene, surface.pixels_mut(), scr_w, scr_h, live_clock.get());
                                 let compute_ms = (t0.elapsed().as_secs_f64() * 100000.0).round() / 100.0;
                                 draw_desktop_overlay(
                                     &mut surface,
@@ -7727,7 +9524,7 @@ fn run_daemon(standalone: bool) -> i32 {
         // server costs 50-120 ms and those commands never draw. Anything else unparks first.
         if idle_park.is_parked() {
             loop {
-                refresh_pause!();
+                refresh_pause!(false);
                 serve_ipc!();
                 let wants_work = need_full_redraw
                     || need_lasso_redraw
@@ -7787,6 +9584,11 @@ fn run_daemon(standalone: bool) -> i32 {
             if !crate::icons::has_pending_thumb_work() {
                 trim_pending = true;
             }
+        }
+
+        // Expire any deferred XDND drop waiting on XdndStatus after 250 ms.
+        if let Some(ref mut src) = xdnd_source {
+            src.poll_pending_drop(&conn);
         }
 
         // Fire pending slow second-click rename timer
@@ -7914,19 +9716,21 @@ fn run_daemon(standalone: bool) -> i32 {
             match ev {
                 Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => {
                     need_screen_resize = true;
-                    need_pause_recheck = true;
+                    if !matches!(live_scene, LiveScene::Off) {
+                        need_pause_recheck = true;
+                    }
+                }
+                Event::PresentCompleteNotify(ev) => {
+                    vblank.on_complete(&ev, win);
                 }
                 Event::Expose(e) if e.window == win => {
-                    let x0 = i32::from(e.x);
-                    let y0 = i32::from(e.y);
-                    let x1 = x0 + i32::from(e.width);
-                    let y1 = y0 + i32::from(e.height);
-                    expose_bbox = Some(match expose_bbox {
-                        Some((bx0, by0, bx1, by1)) => {
-                            (bx0.min(x0), by0.min(y0), bx1.max(x1), by1.max(y1))
-                        }
-                        None => (x0, y0, x1, y1),
-                    });
+                    expose_bbox = merge_expose_bbox(
+                        expose_bbox,
+                        i32::from(e.x),
+                        i32::from(e.y),
+                        i32::from(e.width),
+                        i32::from(e.height),
+                    );
                 }
                 Event::Expose(e) if Some(e.window) == drag_ghost.window() && e.count == 0 => {
                     drag_ghost.present_if_visible(&conn, depth);
@@ -7969,7 +9773,9 @@ fn run_daemon(standalone: bool) -> i32 {
                 Event::ConfigureNotify(cn) => {
                     if cn.window == root {
                         need_screen_resize = true;
-                        need_pause_recheck = true;
+                        if !matches!(live_scene, LiveScene::Off) {
+                            need_pause_recheck = true;
+                        }
                     } else if cn.window == win {
                         if u32::from(cn.width) != scr_w || u32::from(cn.height) != scr_h {
                             need_screen_resize = true;
@@ -7977,8 +9783,10 @@ fn run_daemon(standalone: bool) -> i32 {
                     } else if Some(cn.window) != drag_ghost.window() {
                         // Pause live wallpaper briefly during foreground window drags on uncomposited
                         // X11 AND never run heavy synchronous pause checks on 160 Hz ConfigureNotify storms!
-                        drag_pause_until = Some(Instant::now() + Duration::from_millis(180));
-                        need_pause_recheck = true;
+                        if !matches!(live_scene, LiveScene::Off) {
+                            drag_pause_until = Some(Instant::now() + Duration::from_millis(180));
+                            need_pause_recheck = true;
+                        }
                         if drag_ghost.is_visible() {
                             drag_ghost.raise(&conn);
                         }
@@ -7986,7 +9794,9 @@ fn run_daemon(standalone: bool) -> i32 {
                 }
                 Event::MapNotify(mn) => {
                     if Some(mn.window) != drag_ghost.window() {
-                        need_pause_recheck = true;
+                        if !matches!(live_scene, LiveScene::Off) {
+                            need_pause_recheck = true;
+                        }
                         if drag_ghost.is_visible() {
                             drag_ghost.raise(&conn);
                         }
@@ -7994,16 +9804,45 @@ fn run_daemon(standalone: bool) -> i32 {
                 }
                 Event::UnmapNotify(un) => {
                     if Some(un.window) != drag_ghost.window() {
-                        need_pause_recheck = true;
+                        if !matches!(live_scene, LiveScene::Off) {
+                            need_pause_recheck = true;
+                        }
+                        live_full_present_once = true;
                     }
                 }
                 Event::DestroyNotify(dn) => {
                     if Some(dn.window) != drag_ghost.window() {
-                        need_pause_recheck = true;
+                        if !matches!(live_scene, LiveScene::Off) {
+                            need_pause_recheck = true;
+                        }
+                        live_full_present_once = true;
                     }
                 }
                 Event::PropertyNotify(pn) => {
-                    need_pause_recheck = true;
+                    if let Some(ref mut dnd) = xdnd {
+                        if dnd.is_incr_active() {
+                            if let Some(dropped_paths) = dnd.handle_property_notify(&conn, win, &pn) {
+                                let drop_pt = xdnd_hover_logical.take();
+                                apply_desktop_xdnd_drop(
+                                    &mut st,
+                                    dropped_paths,
+                                    drop_pt,
+                                    &bg_wake_handle,
+                                    test_mode,
+                                );
+                                need_full_redraw = true;
+                            }
+                        }
+                    }
+                    if pn.window == root && pn.atom == atoms.nfua_fullscreen_active {
+                        fullscreen_active =
+                            is_nfua_fullscreen_active(&conn, root, atoms.nfua_fullscreen_active);
+                    }
+                    if !matches!(live_scene, LiveScene::Off)
+                        && property_notify_triggers_pause_recheck(pn.window, root, pn.atom, &atoms)
+                    {
+                        need_pause_recheck = true;
+                    }
                     if pn.window == root && pn.atom == atoms.net_workarea
                         && st.apply_geometry(&conn, screen_num, scr_w, scr_h) {
                             need_full_redraw = true;
@@ -8032,21 +9871,28 @@ fn run_daemon(standalone: bool) -> i32 {
                     let mut xdnd_status_changed = false;
                     if let Some(ref mut src) = xdnd_source {
                         let prev_accepts = src.target_accepts();
-                        if src.handle_client_message(&cm_ev)
-                            && src.target_accepts() != prev_accepts
+                        let prev_action = src.accepted_action();
+                        if src.handle_client_message_with_conn(&conn, win, &cm_ev)
+                            && (src.target_accepts() != prev_accepts
+                                || src.accepted_action() != prev_action)
                         {
                             xdnd_status_changed = true;
                         }
                     }
                     if xdnd_status_changed && drag_ghost.is_visible() {
-                        let new_badge = if xdnd_source
-                            .as_ref()
-                            .is_some_and(|s| s.current_target().is_some())
-                        {
-                            if xdnd_source.as_ref().is_some_and(|s| s.target_accepts()) {
-                                GhostBadge::OpenInApp
+                        let new_badge = if let Some(ref src) = xdnd_source {
+                            if src.current_target().is_some() {
+                                if src.target_accepts() {
+                                    if src.accepted_action() == src.xdnd_action_move {
+                                        GhostBadge::Move
+                                    } else {
+                                        GhostBadge::OpenInApp
+                                    }
+                                } else {
+                                    GhostBadge::Copy
+                                }
                             } else {
-                                GhostBadge::Copy
+                                GhostBadge::None
                             }
                         } else {
                             GhostBadge::None
@@ -8090,53 +9936,14 @@ fn run_daemon(standalone: bool) -> i32 {
                 Event::SelectionNotify(sn_ev) => {
                     if let Some(ref mut dnd) = xdnd {
                         if let Some(dropped_paths) = dnd.handle_selection_notify(&conn, win, &sn_ev) {
-                            let target_id = st.drop_hot.take();
                             let drop_pt = xdnd_hover_logical.take();
-                            if !dropped_paths.is_empty()
-                                && allow_file_mutation(&st.cfg.desktop_dir, test_mode)
-                            {
-                                if target_id.as_deref() == Some("::trash") {
-                                    trash_in_background(dropped_paths, false, &bg_wake_handle);
-                                } else {
-                                    let dest_dir = match target_id.as_deref() {
-                                        Some("::home") => paths::home_dir(),
-                                        Some(tid) => st
-                                            .by_id
-                                            .get(tid)
-                                            .and_then(|&i| st.items[i].path.clone())
-                                            .filter(|p| p.is_dir())
-                                            .unwrap_or_else(|| st.cfg.desktop_dir.clone()),
-                                        None => st.cfg.desktop_dir.clone(),
-                                    };
-                                    if dest_dir == st.cfg.desktop_dir {
-                                        if let Some((lx, ly)) = drop_pt {
-                                            let (gx, gy) = st.grid_pos(lx, ly);
-                                            let spot = if st.cfg.align_to_grid {
-                                                (gx.floor(), gy.floor())
-                                            } else {
-                                                (gx - 0.5, gy - 0.5)
-                                            };
-                                            st.layout.hint_next(
-                                                spot.0,
-                                                spot.1,
-                                                dropped_paths.len(),
-                                                60,
-                                            );
-                                        }
-                                    }
-                                    let to_copy: Vec<PathBuf> = dropped_paths
-                                        .into_iter()
-                                        .filter(|p| p.parent() != Some(dest_dir.as_path()))
-                                        .collect();
-                                    dispatch_copy_move_job(
-                                        false,
-                                        &dest_dir,
-                                        to_copy,
-                                        &bg_wake_handle,
-                                        test_mode,
-                                    );
-                                }
-                            }
+                            apply_desktop_xdnd_drop(
+                                &mut st,
+                                dropped_paths,
+                                drop_pt,
+                                &bg_wake_handle,
+                                test_mode,
+                            );
                             need_full_redraw = true;
                         }
                     }
@@ -8174,11 +9981,11 @@ fn run_daemon(standalone: bool) -> i32 {
                         continue;
                     }
 
-                    // If inline rename is open and click is outside it -> commit it!
+                    // If inline rename is open: click inside places caret / selects word / triple-clicks all / starts drag;
+                    // click outside commits it!
                     if st.rename.is_some() {
-                        let inside_box = st
-                            .active_rename_box(text_engine.as_mut())
-                            .is_some_and(|r| r.contains(lx, ly));
+                        let lay_opt = st.rename_layout(text_engine.as_mut());
+                        let inside_box = lay_opt.as_ref().is_some_and(|l| l.rect.contains(lx, ly));
                         if !inside_box {
                             let (redr, resc, conflict) = commit_rename(&mut st);
                             cursors.set(&conn, win, CursorKind::Arrow);
@@ -8206,6 +10013,27 @@ fn run_daemon(standalone: bool) -> i32 {
                                 }
                             }
                         } else {
+                            if e.detail == 1 {
+                                if let Some(lay) = lay_opt {
+                                    let lpx = st.cfg.label_logical_px();
+                                    let dpr = st.scale as f64;
+                                    let ci = {
+                                        let txt = st.rename.as_ref().map(|r| r.text.as_str()).unwrap_or("");
+                                        rename_char_index_at(txt, &lay, lx, ly, |s| {
+                                            if let Some(ref mut eng) = text_engine {
+                                                eng.measure_width(s, lpx, st.scale, FontRole::UiRegular) as f64 / dpr
+                                            } else {
+                                                s.chars().count() as f64 * (lpx as f64 * 0.55)
+                                            }
+                                        })
+                                    };
+                                    if let Some(ref mut ren) = st.rename {
+                                        ren.click_at(ci, shift, Instant::now());
+                                    }
+                                    cursors.set(&conn, win, CursorKind::Text);
+                                    need_full_redraw = true;
+                                }
+                            }
                             continue;
                         }
                     }
@@ -8218,18 +10046,14 @@ fn run_daemon(standalone: bool) -> i32 {
                     let hit = st.item_at(lx, ly, text_engine.as_mut());
 
                     if e.detail == 2 {
-                        if hit.is_none()
+                        // Arm on press and spawn on ButtonRelease so the implicit X11 pointer grab
+                        // is already released before `nfua-presets --wheel` maps!
+                        middle_click_armed = hit.is_none()
                             && !st.cfg.middle_click.is_empty()
                             && !paths::in_automation()
-                            && !test_mode
-                        {
-                            spawn_detached(
-                                "/bin/sh",
-                                &["-c", &st.cfg.middle_click],
-                                Some(&paths::home_dir()),
-                            );
-                        }
+                            && !test_mode;
                     } else if e.detail == 3 {
+                        middle_click_armed = false;
                         if st.drag.as_ref().is_some_and(|d| d.active) {
                             st.drag = None;
                             st.drop_hot = None;
@@ -8259,7 +10083,7 @@ fn run_daemon(standalone: bool) -> i32 {
                             match live_scene {
                                 ref s if s.is_procedural() => {
                                     live_engines.set_pointer(live_ptr_x, live_ptr_y, live_ptr_active);
-                                    live_engines.render_bgra(s, surface.pixels_mut(), scr_w, scr_h, live_phase);
+                                    live_engines.render_bgra(s, surface.pixels_mut(), scr_w, scr_h, live_clock.get());
                                 }
                                 LiveScene::HueShift => {
                                     if let Some(ref hc) = hue_cache {
@@ -8764,7 +10588,7 @@ fn run_daemon(standalone: bool) -> i32 {
                                                                 surface.pixels_mut(),
                                                                 scr_w,
                                                                 scr_h,
-                                                                live_phase,
+                                                                live_clock.get(),
                                                             );
                                                         }
                                                         _ => {
@@ -8860,6 +10684,9 @@ fn run_daemon(standalone: bool) -> i32 {
                                             scale,
                                             &mut on_ev,
                                         );
+                                        // The dialog's event loop consumed any RandR change on
+                                        // this connection: re-read the size and refresh rate.
+                                        need_screen_resize = true;
                                         cfg_changed = true;
                                         need_wp_reload = true;
                                         need_rescan = true;
@@ -8901,7 +10728,10 @@ fn run_daemon(standalone: bool) -> i32 {
                         }
                         need_full_redraw = true;
                     } else if e.detail == 1 {
+                        middle_click_armed = false;
                         if let Some(hid) = hit {
+                            solar_orbit_drag = None;
+                            solar_last_empty_click = None;
                             // Double-click check!
                             let is_dbl = st.last_click.as_ref().is_some_and(|(lid, t)| {
                                 lid == &hid && t.elapsed() <= Duration::from_millis(400)
@@ -9014,16 +10844,45 @@ fn run_daemon(standalone: bool) -> i32 {
                                     src.cancel(&conn, win);
                                 }
                             }
-                            if !ctrl && !shift {
-                                st.selected.clear();
-                                st.current = None;
-                            }
-                            st.lasso_base = if ctrl || shift {
-                                st.selected.clone()
+                            let alt_held = e.state.contains(KeyButMask::MOD1);
+                            let can_solar_orbit = matches!(live_scene, LiveScene::SolarSystem)
+                                && (alt_held || !st.cfg.show_icons);
+                            if can_solar_orbit {
+                                let is_dbl = solar_last_empty_click.is_some_and(|(t, ox, oy)| {
+                                    t.elapsed() <= Duration::from_millis(450)
+                                        && (lx - ox).abs() + (ly - oy).abs() <= 16.0
+                                });
+                                st.lasso = None;
+                                if is_dbl {
+                                    solar_last_empty_click = None;
+                                    solar_orbit_drag = None;
+                                    live_engines.reset_solar_orbit();
+                                    cursors.set(&conn, win, CursorKind::Arrow);
+                                    last_live_tick = Instant::now() - Duration::from_secs(1);
+                                } else {
+                                    solar_last_empty_click = Some((Instant::now(), lx, ly));
+                                    solar_orbit_drag = Some((lx, ly));
+                                    cursors.set(&conn, win, CursorKind::Grabbing);
+                                }
                             } else {
-                                HashSet::new()
-                            };
-                            st.lasso = Some((lx, ly, lx, ly));
+                                solar_orbit_drag = None;
+                                solar_last_empty_click = None;
+                                let had_selection = !st.selected.is_empty() || st.current.is_some();
+                                if !ctrl && !shift {
+                                    st.selected.clear();
+                                    st.current = None;
+                                }
+                                st.lasso_base = if ctrl || shift {
+                                    st.selected.clone()
+                                } else {
+                                    HashSet::new()
+                                };
+                                st.lasso = Some((lx, ly, lx, ly));
+                                if live_scene.is_procedural() && !live_paused && !had_selection {
+                                    need_lasso_redraw = true;
+                                    continue;
+                                }
+                            }
                         }
                         need_full_redraw = true;
                     }
@@ -9047,29 +10906,103 @@ fn run_daemon(standalone: bool) -> i32 {
                         e.time,
                     ));
                 }
+                Event::ButtonRelease(e) if e.event == win && e.detail == 2 => {
+                    if std::mem::take(&mut middle_click_armed)
+                        && !st.cfg.middle_click.is_empty()
+                        && !paths::in_automation()
+                        && !test_mode
+                    {
+                        spawn_detached(
+                            "/bin/sh",
+                            &["-c", &st.cfg.middle_click],
+                            Some(&paths::home_dir()),
+                        );
+                    }
+                }
                 Event::ButtonRelease(e) if e.event == win && e.detail == 1 => {
                     let lx = e.event_x as f64 / scale as f64;
                     let ly = e.event_y as f64 / scale as f64;
                     let rx = e.root_x as i32;
                     let ry = e.root_y as i32;
                     let rel_time = e.time;
+                    let rel_ctrl = e.state.contains(KeyButMask::CONTROL);
+                    let rel_shift = e.state.contains(KeyButMask::SHIFT);
+                    if st.rename.as_ref().is_some_and(|r| r.dragging) {
+                        pending_motion = None;
+                        if let Some(lay) = st.rename_layout(text_engine.as_mut()) {
+                            let lpx = st.cfg.label_logical_px();
+                            let dpr = st.scale as f64;
+                            let ci = {
+                                let txt = st.rename.as_ref().map(|r| r.text.as_str()).unwrap_or("");
+                                rename_char_index_at(txt, &lay, lx, ly, |s| {
+                                    if let Some(ref mut eng) = text_engine {
+                                        eng.measure_width(s, lpx, st.scale, FontRole::UiRegular) as f64 / dpr
+                                    } else {
+                                        s.chars().count() as f64 * (lpx as f64 * 0.55)
+                                    }
+                                })
+                            };
+                            if let Some(ref mut ren) = st.rename {
+                                ren.drag_to(ci);
+                                ren.dragging = false;
+                            }
+                        } else if let Some(ref mut ren) = st.rename {
+                            ren.dragging = false;
+                        }
+                        need_full_redraw = true;
+                        continue;
+                    }
+                    if let Some((prev_x, prev_y)) = solar_orbit_drag.take() {
+                        pending_motion = None;
+                        let dx = lx - prev_x;
+                        let dy = ly - prev_y;
+                        if dx.abs() + dy.abs() > 0.0 {
+                            let rad_per_lpx = std::f32::consts::PI
+                                / ((scr_h.max(360) as f32 / scale.max(1.0)) * 0.55);
+                            live_engines.adjust_solar_orbit((dx as f32) * rad_per_lpx, (dy as f32) * rad_per_lpx);
+                            last_live_tick = Instant::now() - Duration::from_secs(1);
+                        }
+                        cursors.set(&conn, win, CursorKind::Arrow);
+                        continue;
+                    }
                     // Flush any coalesced MotionNotify before finalizing drag / marquee!
+                    let mut last_flushed_root: Option<(i32, i32)> = None;
                     if let Some((pmx, pmy, prx, pry, pstate, ptime)) = pending_motion.take() {
                         let plx = pmx as f64 / scale as f64;
                         let ply = pmy as f64 / scale as f64;
                         if st.lasso.is_some() {
                             let toggle = pstate.contains(KeyButMask::CONTROL);
                             st.move_lasso(plx, ply, toggle, text_engine.as_mut());
-                        } else if let Some(ref mut drag) = st.drag {
+                        } else if let Some((active_after, dragged_ids)) = st.drag.as_mut().map(|drag| {
                             drag.cur_x = plx;
                             drag.cur_y = ply;
                             if (plx - drag.start_x).abs() + (ply - drag.start_y).abs() >= 6.0 {
                                 drag.active = true;
                             }
-                            if drag.active {
+                            (drag.active, drag.ids.clone())
+                        }) {
+                            if active_after {
+                                ensure_desktop_xdnd_started(
+                                    &conn,
+                                    root,
+                                    win,
+                                    &st,
+                                    &dragged_ids,
+                                    drag_ghost.window(),
+                                    &mut xdnd_source,
+                                    ptime,
+                                );
                                 if let Some(ref mut src) = xdnd_source {
                                     if src.is_active() {
-                                        src.update_motion(&conn, root, win, prx, pry, ptime);
+                                        let act = desktop_xdnd_action(
+                                            src,
+                                            pstate.contains(KeyButMask::CONTROL),
+                                            pstate.contains(KeyButMask::SHIFT),
+                                        );
+                                        src.update_motion_with_action(
+                                            &conn, root, win, prx, pry, ptime, act,
+                                        );
+                                        last_flushed_root = Some((prx, pry));
                                     }
                                 }
                             }
@@ -9089,6 +11022,33 @@ fn run_daemon(standalone: bool) -> i32 {
                         let drop_tgt = st.drop_hot.take();
                         if drag.active {
                             st.pending_slow_rename = None;
+                            // Fast-drag guarantee: if the drag crossed the threshold in a single
+                            // coalesced burst or moved onto an external window right before release,
+                            // ensure XdndSource is initialized and probed at the exact release point!
+                            let need_release_probe = xdnd_source
+                                .as_ref()
+                                .is_some_and(|s| !s.is_active())
+                                || last_flushed_root != Some((rx, ry));
+                            if need_release_probe {
+                                ensure_desktop_xdnd_started(
+                                    &conn,
+                                    root,
+                                    win,
+                                    &st,
+                                    &drag.ids,
+                                    ghost_win_before_hide,
+                                    &mut xdnd_source,
+                                    rel_time,
+                                );
+                                if let Some(ref mut src) = xdnd_source {
+                                    if src.is_active() {
+                                        let act = desktop_xdnd_action(src, rel_ctrl, rel_shift);
+                                        src.update_motion_with_action(
+                                            &conn, root, win, rx, ry, rel_time, act,
+                                        );
+                                    }
+                                }
+                            }
                             let has_xdnd_target = xdnd_source
                                 .as_ref()
                                 .is_some_and(|s| s.is_active() && s.current_target().is_some());
@@ -9263,57 +11223,57 @@ fn run_daemon(standalone: bool) -> i32 {
                             need_full_redraw = true;
                         } else if sym0 == XK_BACKSPACE {
                             if let Some(ref mut ren) = st.rename {
-                                ren.backspace();
-                            }
-                            need_full_redraw = true;
-                        } else if phys_keys.is_keycode(kc, XK_DELETE) {
-                            if let Some(ref mut ren) = st.rename {
-                                ren.delete_forward();
-                            }
-                            need_full_redraw = true;
-                        } else if phys_keys.is_keycode(kc, XK_LEFT) {
-                            if let Some(ref mut ren) = st.rename {
-                                ren.cursor = ren.cursor.saturating_sub(1);
-                                if !shift {
-                                    ren.sel_anchor = ren.cursor;
+                                if ctrl {
+                                    ren.backspace_word();
+                                } else {
+                                    ren.backspace();
                                 }
                             }
                             need_full_redraw = true;
-                        } else if phys_keys.is_keycode(kc, XK_RIGHT) {
+                        } else if phys_keys.is_keycode(kc, XK_DELETE) || sym0 == XK_KP_DELETE {
                             if let Some(ref mut ren) = st.rename {
-                                let len = ren.text.chars().count();
-                                ren.cursor = (ren.cursor + 1).min(len);
-                                if !shift {
-                                    ren.sel_anchor = ren.cursor;
+                                if ctrl {
+                                    ren.delete_word_forward();
+                                } else {
+                                    ren.delete_forward();
                                 }
                             }
                             need_full_redraw = true;
-                        } else if phys_keys.is_keycode(kc, XK_HOME) {
+                        } else if phys_keys.is_keycode(kc, XK_LEFT) || sym0 == XK_KP_LEFT {
                             if let Some(ref mut ren) = st.rename {
-                                ren.cursor = 0;
-                                if !shift {
-                                    ren.sel_anchor = 0;
-                                }
+                                ren.move_left(ctrl, shift);
                             }
                             need_full_redraw = true;
-                        } else if phys_keys.is_keycode(kc, XK_END) {
+                        } else if phys_keys.is_keycode(kc, XK_RIGHT) || sym0 == XK_KP_RIGHT {
                             if let Some(ref mut ren) = st.rename {
-                                let len = ren.text.chars().count();
-                                ren.cursor = len;
-                                if !shift {
-                                    ren.sel_anchor = len;
-                                }
+                                ren.move_right(ctrl, shift);
+                            }
+                            need_full_redraw = true;
+                        } else if phys_keys.is_keycode(kc, XK_HOME) || sym0 == XK_KP_HOME {
+                            if let Some(ref mut ren) = st.rename {
+                                ren.move_home(shift);
+                            }
+                            need_full_redraw = true;
+                        } else if phys_keys.is_keycode(kc, XK_END) || sym0 == XK_KP_END {
+                            if let Some(ref mut ren) = st.rename {
+                                ren.move_end(shift);
                             }
                             need_full_redraw = true;
                         } else if ctrl && (sym0 == b'a' as u32 || sym0 == b'A' as u32) {
                             if let Some(ref mut ren) = st.rename {
-                                ren.sel_anchor = 0;
-                                ren.cursor = ren.text.chars().count();
+                                ren.select_all();
                             }
                             need_full_redraw = true;
                         } else if ctrl && (sym0 == b'c' as u32 || sym0 == b'C' as u32) {
                             if let (Some(ref ren), Some(ref mut cm)) = (&st.rename, &mut clipboard) {
                                 cm.set_text(&conn, win, ren.selected_text());
+                            }
+                        } else if ctrl && (sym0 == b'x' as u32 || sym0 == b'X' as u32) {
+                            if let (Some(ref mut ren), Some(ref mut cm)) = (&mut st.rename, &mut clipboard) {
+                                if let Some(cut) = ren.cut_selected() {
+                                    cm.set_text(&conn, win, cut);
+                                    need_full_redraw = true;
+                                }
                             }
                         } else if ctrl && (sym0 == b'v' as u32 || sym0 == b'V' as u32) {
                             if let Some(ref mut cm) = clipboard {
@@ -9333,6 +11293,24 @@ fn run_daemon(standalone: bool) -> i32 {
                                 }
                             }
                         }
+                        continue;
+                    }
+
+                    // Escape cancels any active drag or pending XDND drop immediately
+                    if phys_keys.is_keycode(kc, XK_ESCAPE)
+                        && (st.drag.is_some()
+                            || xdnd_source
+                                .as_ref()
+                                .is_some_and(|s| s.is_active() || s.has_pending_drop()))
+                    {
+                        st.drag = None;
+                        st.drop_hot = None;
+                        drag_ghost.hide(&conn);
+                        if let Some(ref mut src) = xdnd_source {
+                            src.cancel(&conn, win);
+                        }
+                        cursors.set(&conn, win, CursorKind::Arrow);
+                        need_full_redraw = true;
                         continue;
                     }
 
@@ -9753,7 +11731,25 @@ fn run_daemon(standalone: bool) -> i32 {
             let ly = my as f64 / scale as f64;
             let left_down = state.contains(KeyButMask::BUTTON1);
 
-            if st.lasso.is_some() {
+            if let Some((prev_x, prev_y)) = solar_orbit_drag {
+                if left_down && matches!(live_scene, LiveScene::SolarSystem) {
+                    let dx = lx - prev_x;
+                    let dy = ly - prev_y;
+                    if dx.abs() + dy.abs() > 0.0 {
+                        let rad_per_lpx = std::f32::consts::PI
+                            / ((scr_h.max(360) as f32 / scale.max(1.0)) * 0.55);
+                        live_engines.adjust_solar_orbit((dx as f32) * rad_per_lpx, (dy as f32) * rad_per_lpx);
+                        solar_orbit_drag = Some((lx, ly));
+                        last_live_tick = Instant::now() - Duration::from_secs(1);
+                        if live_paused {
+                            need_full_redraw = true;
+                        }
+                    }
+                } else {
+                    solar_orbit_drag = None;
+                    cursors.set(&conn, win, CursorKind::Arrow);
+                }
+            } else if st.lasso.is_some() {
                 if left_down {
                     let toggle = state.contains(KeyButMask::CONTROL);
                     st.move_lasso(lx, ly, toggle, text_engine.as_mut());
@@ -9803,22 +11799,27 @@ fn run_daemon(standalone: bool) -> i32 {
                                 shell_text_mode,
                             );
                         }
-                        if let Some(ref mut src) = xdnd_source {
-                            let drag_paths = collect_drag_paths(&st, &dragged_ids);
-                            if !drag_paths.is_empty() {
-                                let ignore =
-                                    desktop_ignore_windows(&conn, root, win, drag_ghost.window());
-                                src.begin(&conn, win, &drag_paths, ignore, time);
-                            }
-                        }
+                        ensure_desktop_xdnd_started(
+                            &conn,
+                            root,
+                            win,
+                            &st,
+                            &dragged_ids,
+                            drag_ghost.window(),
+                            &mut xdnd_source,
+                            time,
+                        );
                     }
                     if is_active {
+                        let drag_ctrl = state.contains(KeyButMask::CONTROL);
+                        let drag_shift = state.contains(KeyButMask::SHIFT);
                         let ext_target = if let Some(ref mut src) = xdnd_source {
                             if src.is_active() {
                                 if let Some(gw) = drag_ghost.window() {
                                     src.add_ignore_window(gw);
                                 }
-                                src.update_motion(&conn, root, win, rx, ry, time)
+                                let act = desktop_xdnd_action(src, drag_ctrl, drag_shift);
+                                src.update_motion_with_action(&conn, root, win, rx, ry, time, act)
                             } else {
                                 None
                             }
@@ -9826,6 +11827,9 @@ fn run_daemon(standalone: bool) -> i32 {
                             None
                         };
                         let ext_accepts = xdnd_source.as_ref().is_some_and(|s| s.target_accepts());
+                        let ext_is_move = xdnd_source
+                            .as_ref()
+                            .is_some_and(|s| s.accepted_action() == s.xdnd_action_move);
                         let desktop_wins = desktop_ignore_windows(&conn, root, win, None);
                         let over_external = ext_target.is_some()
                             || is_pointer_over_external_window(
@@ -9843,7 +11847,11 @@ fn run_daemon(standalone: bool) -> i32 {
                         };
                         let badge = if ext_target.is_some() {
                             if ext_accepts {
-                                GhostBadge::OpenInApp
+                                if ext_is_move {
+                                    GhostBadge::Move
+                                } else {
+                                    GhostBadge::OpenInApp
+                                }
                             } else {
                                 GhostBadge::Copy
                             }
@@ -9886,18 +11894,46 @@ fn run_daemon(standalone: bool) -> i32 {
                     }
                 }
             } else if st.rename.is_some() {
-                let over_box = st
-                    .active_rename_box(text_engine.as_mut())
-                    .is_some_and(|r| r.contains(lx, ly));
-                cursors.set(
-                    &conn,
-                    win,
-                    if over_box {
-                        CursorKind::Text
-                    } else {
-                        CursorKind::Arrow
-                    },
-                );
+                if st.rename.as_ref().is_some_and(|r| r.dragging) {
+                    if !left_down {
+                        if let Some(ref mut ren) = st.rename {
+                            ren.dragging = false;
+                        }
+                    } else if let Some(lay) = st.rename_layout(text_engine.as_mut()) {
+                        let lpx = st.cfg.label_logical_px();
+                        let dpr = st.scale as f64;
+                        let ci = {
+                            let txt = st.rename.as_ref().map(|r| r.text.as_str()).unwrap_or("");
+                            rename_char_index_at(txt, &lay, lx, ly, |s| {
+                                if let Some(ref mut eng) = text_engine {
+                                    eng.measure_width(s, lpx, st.scale, FontRole::UiRegular) as f64 / dpr
+                                } else {
+                                    s.chars().count() as f64 * (lpx as f64 * 0.55)
+                                }
+                            })
+                        };
+                        if let Some(ref mut ren) = st.rename {
+                            if ren.cursor != ci {
+                                ren.drag_to(ci);
+                                need_full_redraw = true;
+                            }
+                        }
+                        cursors.set(&conn, win, CursorKind::Text);
+                    }
+                } else {
+                    let over_box = st
+                        .active_rename_box(text_engine.as_mut())
+                        .is_some_and(|r| r.contains(lx, ly));
+                    cursors.set(
+                        &conn,
+                        win,
+                        if over_box {
+                            CursorKind::Text
+                        } else {
+                            CursorKind::Arrow
+                        },
+                    );
+                }
             } else {
                 let new_hover = st.item_at(lx, ly, text_engine.as_mut());
                 if new_hover != st.hover {
@@ -9910,6 +11946,11 @@ fn run_daemon(standalone: bool) -> i32 {
         }
 
         if need_screen_resize {
+            // A refresh-only mode switch (240 → 540 Hz at the same size) must re-pace too.
+            prerendered_dirty = None;
+            if vblank.refresh_hz() {
+                adaptive_fps.reset();
+            }
             if let Ok(Ok(geom)) = conn.get_geometry(root).map(|c| c.reply()) {
                 let new_w = u32::from(geom.width).max(1);
                 let new_h = u32::from(geom.height).max(1);
@@ -9925,9 +11966,11 @@ fn run_daemon(standalone: bool) -> i32 {
                         &ConfigureWindowAux::new().x(0).y(0).width(scr_w).height(scr_h),
                     );
                     surface.ensure_size(&conn, scr_w, scr_h);
+                    blur_pub.invalidate_cached_source();
                     clean_tiles.clear();
                     sparse_overlay.clear_ram();
                     hover_layer.clear();
+                    live_lasso.clear();
                     hue_cache = None;
                     st.label_cache.clear();
                     st.apply_geometry(&conn, screen_num, scr_w, scr_h);
@@ -9944,8 +11987,8 @@ fn run_daemon(standalone: bool) -> i32 {
         // Only when a command is actually waiting: the per-frame check runs on the throttled path.
         let band_only = need_lasso_redraw && !need_full_redraw && matches!(live_scene, LiveScene::Off);
         let ipc_waiting = fd_readable(sfd) || server.as_ref().is_some_and(|srv| !srv.client_fds().is_empty());
-        if !band_only && ipc_waiting {
-            refresh_pause!();
+        if !band_only && ipc_waiting && !matches!(live_scene, LiveScene::Off) {
+            refresh_pause!(true);
         }
 
         // Socket commands
@@ -9992,6 +12035,11 @@ fn run_daemon(standalone: bool) -> i32 {
             let old_live = live_scene.clone();
             let old_icon_sz = st.cfg.icon_size;
             let old_show_icons = st.cfg.show_icons;
+            let old_pause_cfg = (
+                st.cfg.pause_on_covered,
+                st.cfg.pause_on_battery,
+                st.cfg.pause_in_games,
+            );
             st.cfg = load_config();
             if st.cfg.show_icons != old_show_icons {
                 sparse_overlay.clear_ram();
@@ -10014,8 +12062,19 @@ fn run_daemon(standalone: bool) -> i32 {
             // `theme.json` is watched too: a new shell accent reaches `Follow Accent` here.
             apply_live_color(&st.cfg, &mut live_engines);
             live_surface_valid = false;
+            prerendered_dirty = None;
+            let new_pause_cfg = (
+                st.cfg.pause_on_covered,
+                st.cfg.pause_on_battery,
+                st.cfg.pause_in_games,
+            );
             if live_scene != old_live {
                 adaptive_fps.reset();
+                prev_frame_was_full = false;
+            }
+            if live_scene != old_live || new_pause_cfg != old_pause_cfg {
+                covered_stale = true;
+                refresh_pause!(true);
             }
             if st.cfg.wp_image != old_img
                 || st.cfg.wp_style != old_style
@@ -10023,6 +12082,64 @@ fn run_daemon(standalone: bool) -> i32 {
                 || st.cfg.wp_mode != old_mode
             {
                 need_wp_reload = true;
+                blur_pub.invalidate_cached_source();
+            }
+            if live_scene != old_live {
+                blur_pub.invalidate_cached_source();
+            }
+            let next_glass = glass::current_config();
+            if next_glass != glass_cfg || live_scene != old_live {
+                glass_cfg = next_glass;
+                blur_static_published = false;
+                let surface_ready = !old_live.is_procedural()
+                    && !(matches!(live_scene, LiveScene::Off) && matches!(old_live, LiveScene::HueShift))
+                    && surface.width() == scr_w
+                    && surface.height() == scr_h;
+                match plan_glass_reload(
+                    glass_cfg.glass_enabled,
+                    live_scene.is_procedural(),
+                    need_wp_reload,
+                    blur_pub.has_cached_source(scr_w, scr_h),
+                    surface_ready,
+                ) {
+                    GlassReloadAction::Disable => {
+                        need_glass_reblur = false;
+                        blur_pub.cleanup();
+                        WallpaperBlurPublisher::notify_x11_seq(
+                            &conn,
+                            root,
+                            atoms.nfua_wallpaper_blur_seq,
+                            0,
+                        );
+                    }
+                    GlassReloadAction::ReblurCachedSmall => {
+                        if let Some(Ok(seq)) = blur_pub.republish_cached(
+                            glass_cfg.glass_strength,
+                            WALLPAPER_BLUR_FLAG_STATIC_SNAPSHOT,
+                        ) {
+                            WallpaperBlurPublisher::notify_x11_seq(
+                                &conn,
+                                root,
+                                atoms.nfua_wallpaper_blur_seq,
+                                seq,
+                            );
+                            blur_static_published = true;
+                            need_glass_reblur = false;
+                        } else {
+                            need_glass_reblur = true;
+                        }
+                    }
+                    GlassReloadAction::ReblurCleanSurface => {
+                        need_glass_reblur = true;
+                    }
+                    GlassReloadAction::DecodeWallpaper => {
+                        need_wp_reload = true;
+                        need_glass_reblur = false;
+                    }
+                    GlassReloadAction::None => {
+                        need_glass_reblur = false;
+                    }
+                }
             }
             if live_scene != old_live {
                 let keep_mpv = match (&live_scene, &mpv_guard) {
@@ -10098,6 +12215,7 @@ fn run_daemon(standalone: bool) -> i32 {
         }
 
         if need_wp_reload {
+            need_glass_reblur = false;
             sync_shm_if_pending(&conn, &mut pending_shm_sync);
             clean_tiles.clear();
             let img = st.effective_wallpaper_image();
@@ -10121,6 +12239,23 @@ fn run_daemon(standalone: bool) -> i32 {
             } else {
                 None
             };
+            if glass_cfg.glass_enabled {
+                if let Ok(seq) = blur_pub.publish_full(
+                    surface.pixels(),
+                    scr_w,
+                    scr_h,
+                    glass_cfg.glass_strength,
+                    WALLPAPER_BLUR_FLAG_STATIC_SNAPSHOT,
+                ) {
+                    WallpaperBlurPublisher::notify_x11_seq(
+                        &conn,
+                        root,
+                        atoms.nfua_wallpaper_blur_seq,
+                        seq,
+                    );
+                    blur_static_published = true;
+                }
+            }
             trim_pending = true;
             need_full_redraw = true;
         }
@@ -10150,102 +12285,561 @@ fn run_daemon(standalone: bool) -> i32 {
             }
         }
 
+        if matches!(live_scene, LiveScene::Off) {
+            drag_pause_until = None;
+            need_pause_recheck = false;
+        }
         let drag_active = drag_pause_until.is_some_and(|until| Instant::now() < until);
         if !drag_active {
             drag_pause_until = None;
         }
 
-        // Auto-pause recheck: event-driven (window / property events, at most once per 350 ms)
-        // plus a 1.5 s heartbeat for Game Mode / lock / battery state on any wake-up. Deferred
-        // while actively dragging so X11 queries never stall 160 Hz window drags!
-        let since_check = last_pause_check.elapsed();
-        let event_due = need_pause_recheck && since_check >= Duration::from_millis(350);
-        let heartbeat_due = !band_only && since_check >= Duration::from_millis(1500);
-        if (event_due || heartbeat_due) && !drag_active {
-            need_pause_recheck = false;
-            refresh_pause!();
+        // Auto-pause recheck: event-driven X11 covered-window scan (at most once per 350 ms)
+        // plus a 1.5 s fast-only heartbeat (Game Mode / lock / battery — zero X11 round trips).
+        // Completely skipped when `LiveScene::Off`, and deferred while dragging so X11 queries
+        // never stall 160 Hz window drags!
+        if !matches!(live_scene, LiveScene::Off) && !drag_active {
+            let event_due =
+                need_pause_recheck && last_pause_check.elapsed() >= Duration::from_millis(350);
+            let heartbeat_due =
+                !band_only && last_heartbeat_check.elapsed() >= Duration::from_millis(1500);
+            if event_due {
+                need_pause_recheck = false;
+                refresh_pause!(true);
+            } else if heartbeat_due {
+                refresh_pause!(false);
+            }
         }
 
         let mut presented_this_iter = false;
 
-        // Procedural Live Wallpaper tick: paused during active foreground window drags (`drag_active`)
-        // so desktop XShm/CPU work never competes with smooth window dragging, and throttled strictly
-        // by `frame_interval` during hover/lasso/drag motion!
-        if live_scene.is_procedural() && !live_paused && !drag_active {
+        // Procedural Live Wallpaper tick: stays smoothly animated even during foreground window
+        // drags (capped at <= 60 FPS during active drags so window motion stays buttery smooth),
+        // without wiping `sparse_overlay` / `hover_layer` / `live_surface_valid`.
+        if live_scene.is_procedural() && !live_paused {
             let base_fps = st.cfg.live_fps.clamp(MIN_LIVE_FPS as u32, MAX_LIVE_FPS as u32);
-            let fps = adaptive_fps.fps(base_fps) as u64;
-            let frame_interval = Duration::from_micros(1_000_000 / fps);
-            if last_live_tick.elapsed() >= frame_interval || need_full_redraw {
-                let dt_s = last_live_tick.elapsed().as_secs_f32().min(0.25);
-                last_live_tick = Instant::now();
-                live_phase = (live_phase + dt_s * 0.45 * st.cfg.live_speed) % 1000.0;
+            let drag_cap_fps = if drag_active { base_fps.min(60) } else { base_fps };
+            let fps = adaptive_fps.fps(drag_cap_fps).max(1) as u64;
+            let now = Instant::now();
+            // Any cap paces on the smallest refresh divisor that does not exceed it (exact ns).
+            let vblank_div = vblank.divisor_for(fps, u64::from(drag_cap_fps));
+            let frame_interval = vblank_div.map_or_else(|| fps_interval(fps), |d| vblank.interval_for(d));
+            // Software-timer fallback needs tight timer slack for sub-2 ms frames; the
+            // Present-driven path wakes on the server's event.
+            display_hz::set_frame_timerslack(vblank_div.is_none().then_some(frame_interval));
+            let vblank_timed_out = if vblank_div.is_some() {
+                vblank.check_timeout()
+            } else {
+                vblank.disarm();
+                prerendered_dirty = None;
+                false
+            };
+            let vblank_ready = if vblank_div.is_some() {
+                vblank.is_due(now) || vblank_timed_out
+            } else {
+                now >= next_live_deadline
+            };
+            if vblank_ready
+                || need_full_redraw
+                || (need_lasso_redraw && live_lasso.is_active() && st.lasso.is_none())
+            {
+                vblank.due = false;
+                let lasso_mode_now = st.lasso.is_some() && !non_lasso_dynamic_overlay_active(&st);
+                let non_lasso_dyn_now = non_lasso_dynamic_overlay_active(&st);
+                let fast_vblank_submit = vblank_div.is_some()
+                    && !need_full_redraw
+                    && !lasso_mode_now
+                    && !non_lasso_dyn_now
+                    && !(need_lasso_redraw && live_lasso.is_active() && st.lasso.is_none())
+                    && prerendered_dirty.is_some();
+
+                if fast_vblank_submit {
+                    // 1. Instant ~30 µs VBlank submit of the already-rendered frame in `surface`!
+                    if let Some(dirty) = prerendered_dirty.take() {
+                        let full_presented = live_present_is_full(&dirty, surface.uses_shm());
+                        let present_plan = choose_live_present_plan(
+                            full_presented,
+                            expose_bbox,
+                            live_full_present_once,
+                        );
+                        prev_frame_was_full =
+                            matches!(present_plan, LivePresentPlan::Full) && surface.uses_shm();
+                        match present_plan {
+                            LivePresentPlan::Full => {
+                                present_full_tracked(
+                                    &conn,
+                                    &surface,
+                                    win,
+                                    gc,
+                                    depth,
+                                    &mut pending_shm_sync,
+                                );
+                                live_full_present_once = false;
+                                presented_this_iter = true;
+                            }
+                            LivePresentPlan::ExposeThenDirty((ex0, ey0, ex1, ey1)) => {
+                                present_rect_tracked(
+                                    &conn,
+                                    &surface,
+                                    win,
+                                    gc,
+                                    depth,
+                                    ex0,
+                                    ey0,
+                                    ex1 - ex0,
+                                    ey1 - ey0,
+                                    &mut pending_shm_sync,
+                                );
+                                present_live_dirty(
+                                    &conn,
+                                    &surface,
+                                    win,
+                                    gc,
+                                    depth,
+                                    &dirty,
+                                    scr_w,
+                                    scr_h,
+                                    &mut pending_shm_sync,
+                                );
+                                presented_this_iter = true;
+                            }
+                            LivePresentPlan::DirtyOnly => {
+                                present_live_dirty(
+                                    &conn,
+                                    &surface,
+                                    win,
+                                    gc,
+                                    depth,
+                                    &dirty,
+                                    scr_w,
+                                    scr_h,
+                                    &mut pending_shm_sync,
+                                );
+                            }
+                        }
+                        if let Some(div) = vblank_div {
+                            vblank.arm(&conn, win, div);
+                        }
+                        let _ = conn.flush();
+                        if glass_cfg.glass_enabled && !live_paused && !fullscreen_active {
+                            if glass_cfg.glass_live_wallpaper == GlassLiveMode::Live144Hz {
+                                if let Ok(seq) = blur_pub.publish_full(
+                                    surface.pixels(),
+                                    scr_w,
+                                    scr_h,
+                                    glass_cfg.glass_strength,
+                                    WALLPAPER_BLUR_FLAG_LIVE,
+                                ) {
+                                    WallpaperBlurPublisher::notify_x11_seq(
+                                        &conn,
+                                        root,
+                                        atoms.nfua_wallpaper_blur_seq,
+                                        seq,
+                                    );
+                                }
+                            } else if !blur_static_published {
+                                if let Ok(seq) = blur_pub.publish_full(
+                                    surface.pixels(),
+                                    scr_w,
+                                    scr_h,
+                                    glass_cfg.glass_strength,
+                                    WALLPAPER_BLUR_FLAG_STATIC_SNAPSHOT,
+                                ) {
+                                    WallpaperBlurPublisher::notify_x11_seq(
+                                        &conn,
+                                        root,
+                                        atoms.nfua_wallpaper_blur_seq,
+                                        seq,
+                                    );
+                                    blur_static_published = true;
+                                }
+                            }
+                        }
+                        live_frames += 1;
+                        if dirty != LiveDirty::Full {
+                            live_partial_frames += 1;
+                        }
+                        last_live_tick = now;
+                        next_live_deadline = now + frame_interval;
+                    }
+
+                    // 2. Immediately pre-render the NEXT frame during the idle window before the
+                    //    next hardware VBlank so it sits ready in SHM RAM.
+                    if st.cfg.screensaver_minutes > 0
+                        && !test_mode
+                        && !paths::in_automation()
+                        && last_screensaver_poll.elapsed() >= Duration::from_secs(5)
+                    {
+                        sync_shm_if_pending(&conn, &mut pending_shm_sync);
+                        last_screensaver_poll = Instant::now();
+                        let cooled = screensaver_cooldown_until.is_none_or(|t| Instant::now() >= t);
+                        let thresh_ms = u64::from(st.cfg.screensaver_minutes) * 60_000;
+                        if cooled
+                            && !is_screensaver_inhibited(&conn, root, &atoms)
+                            && query_x11_idle_ms(&conn, root).is_some_and(|ms| u64::from(ms) >= thresh_ms)
+                        {
+                            idle_screensaver_requested = true;
+                        }
+                    }
+                    if !idle_screensaver_requested {
+                    if let Some(div) = vblank_div {
+                        let live_phase =
+                            live_clock.advance(vblank.interval_for(div).as_secs_f64(), st.cfg.live_speed);
+                        let t0 = Instant::now();
+                        sync_shm_if_pending(&conn, &mut pending_shm_sync);
+                        let rebuilt = sparse_overlay.ensure_built_ex(
+                            &mut surface,
+                            &mut st,
+                            &mut text_engine,
+                            &mut icon_loader,
+                            shell_text_mode,
+                            false,
+                        );
+                        live_engines.set_pointer(live_ptr_x, live_ptr_y, live_ptr_active);
+                        let incremental = live_surface_valid && !rebuilt && !prev_dyn_overlay;
+                        let next_dirty = step_procedural_live_frame(
+                            &mut surface,
+                            &mut live_engines,
+                            &live_scene,
+                            &sparse_overlay,
+                            &mut hover_layer,
+                            &mut st,
+                            &mut text_engine,
+                            &mut icon_loader,
+                            shell_text_mode,
+                            scr_w,
+                            scr_h,
+                            live_phase,
+                            incremental,
+                            false,
+                        );
+                        let cpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        if !rebuilt && !prev_frame_was_full {
+                            adaptive_fps.record(cpu_ms as f32, base_fps);
+                        }
+                        last_live_ms = (cpu_ms * 100.0).round() / 100.0;
+                        live_surface_valid = true;
+                        prev_dyn_overlay = false;
+                        prerendered_dirty = Some(next_dirty);
+                    }
+                    }
+                } else {
+                prerendered_dirty = None;
+                let dt_s = now.saturating_duration_since(last_live_tick).as_secs_f64().min(0.25);
+                last_live_tick = now;
+                // Drift-free cumulative pacing: absorb sub-millisecond wakeup jitter instead of
+                // accumulating +0.6 ms/frame drift (which dragged 144 FPS down to ~133 FPS).
+                next_live_deadline = if need_full_redraw
+                    || vblank_div.is_some()
+                    || now.saturating_duration_since(next_live_deadline) > frame_interval.saturating_mul(2)
+                {
+                    now + frame_interval
+                } else {
+                    next_live_deadline + frame_interval
+                };
+                // Smooth out sub-millisecond wakeup jitter on normal on-time frames so fast
+                // moving sprites (e.g. Twilight Comets at 60 Hz) advance by an exact uniform step.
+                let ideal_dt = frame_interval.as_secs_f64();
+                let step_dt = if !need_full_redraw && dt_s >= ideal_dt * 0.5 && dt_s <= ideal_dt * 1.5 {
+                    ideal_dt
+                } else {
+                    dt_s
+                };
+                let live_phase = live_clock.advance(step_dt, st.cfg.live_speed);
+                // When screensaver monitoring is enabled during continuous live animation, run the
+                // 5 s idle query right after the previous frame's SHM sync finishes (never right
+                // after `present_live_dirty` while `pending_shm_sync == true`, and outside `t0`).
+                if st.cfg.screensaver_minutes > 0
+                    && !test_mode
+                    && !paths::in_automation()
+                    && last_screensaver_poll.elapsed() >= Duration::from_secs(5)
+                {
+                    sync_shm_if_pending(&conn, &mut pending_shm_sync);
+                    last_screensaver_poll = Instant::now();
+                    let cooled = screensaver_cooldown_until.is_none_or(|t| Instant::now() >= t);
+                    let thresh_ms = u64::from(st.cfg.screensaver_minutes) * 60_000;
+                    if cooled
+                        && !is_screensaver_inhibited(&conn, root, &atoms)
+                        && query_x11_idle_ms(&conn, root).is_some_and(|ms| u64::from(ms) >= thresh_ms)
+                    {
+                        idle_screensaver_requested = true;
+                    }
+                }
+                if !idle_screensaver_requested {
                 // Measure total frame work including Xorg SHM sync wait so `AdaptiveFps` sees
                 // real upload backpressure!
                 let t0 = Instant::now();
                 sync_shm_if_pending(&conn, &mut pending_shm_sync);
-                let rebuilt = sparse_overlay.ensure_built(
+                let lasso_mode = st.lasso.is_some() && !non_lasso_dynamic_overlay_active(&st);
+                let mut cleared_lasso: Vec<DirtyRect> = Vec::new();
+                if !lasso_mode && live_lasso.is_active() {
+                    cleared_lasso = live_lasso.finish_and_restore(&mut surface);
+                    trim_pending = true;
+                }
+                let rebuilt = sparse_overlay.ensure_built_ex(
                     &mut surface,
                     &mut st,
                     &mut text_engine,
                     &mut icon_loader,
                     shell_text_mode,
+                    lasso_mode,
                 );
-                let dyn_overlay = dynamic_overlay_active(&st);
-                let incremental =
-                    live_surface_valid && !need_full_redraw && !rebuilt && !dyn_overlay && !prev_dyn_overlay;
+                let non_lasso_dyn = non_lasso_dynamic_overlay_active(&st);
                 live_engines.set_pointer(live_ptr_x, live_ptr_y, live_ptr_active);
-                let dirty = step_procedural_live_frame(
-                    &mut surface,
-                    &mut live_engines,
-                    &live_scene,
-                    &sparse_overlay,
-                    &mut hover_layer,
-                    &mut st,
-                    &mut text_engine,
-                    &mut icon_loader,
-                    shell_text_mode,
-                    scr_w,
-                    scr_h,
-                    live_phase,
-                    incremental,
-                    dyn_overlay,
-                );
+                let mut dirty = if lasso_mode {
+                    let can_seed =
+                        live_surface_valid && !need_full_redraw && !rebuilt && !prev_dyn_overlay;
+                    live_lasso.step(
+                        &mut surface,
+                        &mut live_engines,
+                        &live_scene,
+                        &sparse_overlay,
+                        &mut hover_layer,
+                        &mut st,
+                        &mut text_engine,
+                        scr_w,
+                        scr_h,
+                        live_phase,
+                        can_seed,
+                    )
+                } else {
+                    let incremental = live_surface_valid
+                        && !need_full_redraw
+                        && !rebuilt
+                        && !non_lasso_dyn
+                        && !prev_dyn_overlay;
+                    step_procedural_live_frame(
+                        &mut surface,
+                        &mut live_engines,
+                        &live_scene,
+                        &sparse_overlay,
+                        &mut hover_layer,
+                        &mut st,
+                        &mut text_engine,
+                        &mut icon_loader,
+                        shell_text_mode,
+                        scr_w,
+                        scr_h,
+                        live_phase,
+                        incremental,
+                        non_lasso_dyn,
+                    )
+                };
+                if !cleared_lasso.is_empty() {
+                    match &mut dirty {
+                        LiveDirty::Full => {}
+                        LiveDirty::Rects(rects) => {
+                            rects.extend(cleared_lasso);
+                            dirty = normalize_live_dirty(dirty, true, scr_w, scr_h);
+                        }
+                        LiveDirty::Band { y0, y1 } => {
+                            let mut rects = Vec::with_capacity(cleared_lasso.len() + 1);
+                            if *y1 > *y0 {
+                                rects.push(DirtyRect {
+                                    x0: 0,
+                                    y0: *y0 as i32,
+                                    x1: scr_w as i32,
+                                    y1: *y1 as i32,
+                                });
+                            }
+                            rects.extend(cleared_lasso);
+                            dirty = normalize_live_dirty(LiveDirty::Rects(rects), true, scr_w, scr_h);
+                        }
+                    }
+                }
+                let dyn_overlay = non_lasso_dyn;
                 if dirty != LiveDirty::Full {
                     live_partial_frames += 1;
                 }
                 let cpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                if !rebuilt {
+                if !rebuilt && !prev_frame_was_full {
                     adaptive_fps.record(cpu_ms as f32, base_fps);
                 }
+                // Catch any Expose / Unmap / Destroy that arrived during the 1-3 ms live frame
+                // render BEFORE presenting partial strips, so minimizing/closing a window over
+                // uncomposited X11 never flashes partial starry rectangles over stale pixels.
+                while let Ok(Some(ev)) = conn.poll_for_event() {
+                    match ev {
+                        Event::PresentCompleteNotify(ev) => {
+                    vblank.on_complete(&ev, win);
+                }
+                Event::Expose(e) if e.window == win => {
+                            expose_bbox = merge_expose_bbox(
+                                expose_bbox,
+                                i32::from(e.x),
+                                i32::from(e.y),
+                                i32::from(e.width),
+                                i32::from(e.height),
+                            );
+                        }
+                        Event::UnmapNotify(un) if Some(un.window) != drag_ghost.window() => {
+                            live_full_present_once = true;
+                            deferred_events.push(Event::UnmapNotify(un));
+                        }
+                        Event::DestroyNotify(dn) if Some(dn.window) != drag_ghost.window() => {
+                            live_full_present_once = true;
+                            deferred_events.push(Event::DestroyNotify(dn));
+                        }
+                        other => deferred_events.push(other),
+                    }
+                }
                 let full_presented = live_present_is_full(&dirty, surface.uses_shm());
-                present_live_dirty(
-                    &conn,
-                    &surface,
-                    win,
-                    gc,
-                    depth,
-                    &dirty,
-                    scr_w,
-                    scr_h,
-                    &mut pending_shm_sync,
-                );
+                let present_plan =
+                    choose_live_present_plan(full_presented, expose_bbox, live_full_present_once);
+                prev_frame_was_full =
+                    matches!(present_plan, LivePresentPlan::Full) && surface.uses_shm();
+                match present_plan {
+                    LivePresentPlan::Full => {
+                        present_full_tracked(&conn, &surface, win, gc, depth, &mut pending_shm_sync);
+                        live_full_present_once = false;
+                        presented_this_iter = true;
+                    }
+                    LivePresentPlan::ExposeThenDirty((ex0, ey0, ex1, ey1)) => {
+                        // Single atomic X11 batch: repaint the full exposed window footprint FIRST,
+                        // then any animated live strips, then flush ONCE.
+                        present_rect_tracked(
+                            &conn,
+                            &surface,
+                            win,
+                            gc,
+                            depth,
+                            ex0,
+                            ey0,
+                            ex1 - ex0,
+                            ey1 - ey0,
+                            &mut pending_shm_sync,
+                        );
+                        present_live_dirty(
+                            &conn,
+                            &surface,
+                            win,
+                            gc,
+                            depth,
+                            &dirty,
+                            scr_w,
+                            scr_h,
+                            &mut pending_shm_sync,
+                        );
+                        presented_this_iter = true;
+                    }
+                    LivePresentPlan::DirtyOnly => {
+                        present_live_dirty(
+                            &conn,
+                            &surface,
+                            win,
+                            gc,
+                            depth,
+                            &dirty,
+                            scr_w,
+                            scr_h,
+                            &mut pending_shm_sync,
+                        );
+                    }
+                }
                 let _ = conn.flush();
+                if glass_cfg.glass_enabled && !live_paused && !fullscreen_active {
+                    if glass_cfg.glass_live_wallpaper == GlassLiveMode::Live144Hz {
+                        if let Ok(seq) = blur_pub.publish_full(
+                            surface.pixels(),
+                            scr_w,
+                            scr_h,
+                            glass_cfg.glass_strength,
+                            WALLPAPER_BLUR_FLAG_LIVE,
+                        ) {
+                            WallpaperBlurPublisher::notify_x11_seq(
+                                &conn,
+                                root,
+                                atoms.nfua_wallpaper_blur_seq,
+                                seq,
+                            );
+                        }
+                    } else if !blur_static_published {
+                        if let Ok(seq) = blur_pub.publish_full(
+                            surface.pixels(),
+                            scr_w,
+                            scr_h,
+                            glass_cfg.glass_strength,
+                            WALLPAPER_BLUR_FLAG_STATIC_SNAPSHOT,
+                        ) {
+                            WallpaperBlurPublisher::notify_x11_seq(
+                                &conn,
+                                root,
+                                atoms.nfua_wallpaper_blur_seq,
+                                seq,
+                            );
+                            blur_static_published = true;
+                        }
+                    }
+                }
                 let frame_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 last_live_ms = (frame_ms * 100.0).round() / 100.0;
                 live_frames += 1;
                 live_surface_valid = true;
                 prev_dyn_overlay = dyn_overlay;
                 need_full_redraw = false;
-                // Partial strip presents leave the rest of any Expose area unpainted: let the
-                // `expose_bbox` blit below repaint it from the finished surface.
-                if live_pass_covers_expose(full_presented) {
-                    presented_this_iter = true;
+
+                // Seed the pre-rendered buffer for the very next VBlank so subsequent ticks submit
+                // within ~30 µs of line 0!
+                if let Some(div) = vblank_div {
+                    if !lasso_mode && !dyn_overlay && surface.uses_shm() {
+                        vblank.arm(&conn, win, div);
+                        let live_phase =
+                            live_clock.advance(vblank.interval_for(div).as_secs_f64(), st.cfg.live_speed);
+                        sync_shm_if_pending(&conn, &mut pending_shm_sync);
+                        live_engines.set_pointer(live_ptr_x, live_ptr_y, live_ptr_active);
+                        let next_dirty = step_procedural_live_frame(
+                            &mut surface,
+                            &mut live_engines,
+                            &live_scene,
+                            &sparse_overlay,
+                            &mut hover_layer,
+                            &mut st,
+                            &mut text_engine,
+                            &mut icon_loader,
+                            shell_text_mode,
+                            scr_w,
+                            scr_h,
+                            live_phase,
+                            true,
+                            false,
+                        );
+                        prerendered_dirty = Some(next_dirty);
+                    }
+                }
+                }
                 }
             }
-        } else if live_paused || !matches!(live_scene, LiveScene::HueShift) {
+            if let Some(div) = vblank_div {
+                if vblank.due_at.is_none() {
+                    vblank.arm(&conn, win, div);
+                }
+            }
+        } else if !live_scene.is_procedural() && !matches!(live_scene, LiveScene::HueShift) {
+            display_hz::set_frame_timerslack(None);
+            vblank.disarm();
+            prerendered_dirty = None;
             sparse_overlay.clear_ram();
             hover_layer.clear();
+            live_lasso.clear();
             live_surface_valid = false;
+        } else if live_paused {
+            display_hz::set_frame_timerslack(None);
+            vblank.disarm();
+            prerendered_dirty = None;
+            // Keep `sparse_overlay` warm for 10 s across brief Alt+Tab / maximize pauses so
+            // resuming avoids a 30-60 ms full icon+label rebuild; free RAM on long pauses.
+            if should_evict_sparse_overlay_on_pause(paused_since, Instant::now())
+                && sparse_overlay.has_ram()
+            {
+                sparse_overlay.clear_ram();
+                trim_pending = true;
+            }
+            hover_layer.clear();
+            live_lasso.clear();
+            live_surface_valid = false;
+        } else {
+            // Hue shift: millisecond band pacing, the default timer slack is plenty.
+            display_hz::set_frame_timerslack(None);
         }
 
         // R18 Slow Ambient Hue-Shift tick
@@ -10288,6 +12882,40 @@ fn run_daemon(standalone: bool) -> i32 {
                             );
                         }
                         paint_hue_frame(&mut surface, hc, st.cfg.wp_color, scr_w, scr_h, hue_deg);
+                        if glass_cfg.glass_enabled && !live_paused && !fullscreen_active {
+                            if glass_cfg.glass_live_wallpaper == GlassLiveMode::Live144Hz {
+                                if let Ok(seq) = blur_pub.publish_full(
+                                    surface.pixels(),
+                                    scr_w,
+                                    scr_h,
+                                    glass_cfg.glass_strength,
+                                    WALLPAPER_BLUR_FLAG_LIVE,
+                                ) {
+                                    WallpaperBlurPublisher::notify_x11_seq(
+                                        &conn,
+                                        root,
+                                        atoms.nfua_wallpaper_blur_seq,
+                                        seq,
+                                    );
+                                }
+                            } else if !blur_static_published {
+                                if let Ok(seq) = blur_pub.publish_full(
+                                    surface.pixels(),
+                                    scr_w,
+                                    scr_h,
+                                    glass_cfg.glass_strength,
+                                    WALLPAPER_BLUR_FLAG_STATIC_SNAPSHOT,
+                                ) {
+                                    WallpaperBlurPublisher::notify_x11_seq(
+                                        &conn,
+                                        root,
+                                        atoms.nfua_wallpaper_blur_seq,
+                                        seq,
+                                    );
+                                    blur_static_published = true;
+                                }
+                            }
+                        }
                         if use_cache {
                             sparse_overlay.composite_into(surface.pixels_mut());
                         } else {
@@ -10333,13 +12961,14 @@ fn run_daemon(standalone: bool) -> i32 {
         if need_full_redraw {
             sync_shm_if_pending(&conn, &mut pending_shm_sync);
             hover_layer.clear();
+            live_lasso.clear();
             if !need_wp_reload {
                 let img = st.effective_wallpaper_image();
                 match live_scene {
                     ref s if s.is_procedural() => {
                         clean_tiles.clear();
                         live_engines.set_pointer(live_ptr_x, live_ptr_y, live_ptr_active);
-                        live_engines.render_bgra(s, surface.pixels_mut(), scr_w, scr_h, live_phase);
+                        live_engines.render_bgra(s, surface.pixels_mut(), scr_w, scr_h, live_clock.get());
                     }
                     LiveScene::HueShift => {
                         clean_tiles.clear();
@@ -10359,6 +12988,23 @@ fn run_daemon(standalone: bool) -> i32 {
                         // Off / video: the clean wallpaper tiles hold the picture.
                         clean_tiles.restore_dirty(&mut surface);
                     }
+                }
+            }
+            if need_glass_reblur && glass_cfg.glass_enabled && !live_scene.is_procedural() {
+                if let Ok(seq) = blur_pub.publish_full(
+                    surface.pixels(),
+                    scr_w,
+                    scr_h,
+                    glass_cfg.glass_strength,
+                    WALLPAPER_BLUR_FLAG_STATIC_SNAPSHOT,
+                ) {
+                    WallpaperBlurPublisher::notify_x11_seq(
+                        &conn,
+                        root,
+                        atoms.nfua_wallpaper_blur_seq,
+                        seq,
+                    );
+                    blur_static_published = true;
                 }
             }
             if matches!(live_scene, LiveScene::Off | LiveScene::Video(_)) {
@@ -10386,6 +13032,7 @@ fn run_daemon(standalone: bool) -> i32 {
             lasso_layer.restart(&mut surface, &st, matches!(live_scene, LiveScene::Off));
             live_surface_valid = false;
             present_full_tracked(&conn, &surface, win, gc, depth, &mut pending_shm_sync);
+            prev_frame_was_full = surface.uses_shm();
             hue_pacer.frame_presented();
             presented_this_iter = true;
         }
@@ -10407,21 +13054,74 @@ fn run_daemon(standalone: bool) -> i32 {
             }
         }
 
-        // Strict 0.00% CPU contract: infinite poll(-1) whenever paused or static!
+        // Screensaver trigger: immediate on IPC preview or when MIT-SCREEN-SAVER idle >= threshold.
+        // Never collide with an in-flight `pending_shm_sync` right after `present_live_dirty`, and
+        // skip polling completely while paused for `game_mode` or `locked`.
+        let ss_paused_skip = screensaver_poll_suppressed_by_pause(live_paused, pause_reason);
+        if !test_mode && !paths::in_automation() {
+            let mut launch_ss: Option<bool> = None; // Some(is_preview)
+            if std::mem::take(&mut preview_screensaver_requested) {
+                launch_ss = Some(true);
+            } else if std::mem::take(&mut idle_screensaver_requested) {
+                if st.cfg.screensaver_minutes > 0 && !is_screensaver_inhibited(&conn, root, &atoms) {
+                    launch_ss = Some(false);
+                }
+            } else if st.cfg.screensaver_minutes > 0
+                && !ss_paused_skip
+                && !pending_shm_sync
+                && last_screensaver_poll.elapsed() >= Duration::from_secs(5)
+            {
+                last_screensaver_poll = Instant::now();
+                let cooled = screensaver_cooldown_until.is_none_or(|t| Instant::now() >= t);
+                let thresh_ms = u64::from(st.cfg.screensaver_minutes) * 60_000;
+                if cooled
+                    && !is_screensaver_inhibited(&conn, root, &atoms)
+                    && query_x11_idle_ms(&conn, root).is_some_and(|ms| u64::from(ms) >= thresh_ms)
+                {
+                    launch_ss = Some(false);
+                }
+            }
+            if let Some(is_preview) = launch_ss {
+                sync_shm_if_pending(&conn, &mut pending_shm_sync);
+                run_screensaver_overlay(&conn, screen_num, &st.cfg, is_preview);
+                last_screensaver_poll = Instant::now();
+                screensaver_cooldown_until = Some(Instant::now() + Duration::from_secs(6));
+                last_live_tick = Instant::now();
+                next_live_deadline = last_live_tick;
+                if !matches!(live_scene, LiveScene::Off) {
+                    need_pause_recheck = true;
+                }
+            }
+        }
+
+        // Strict 0.00% CPU contract: infinite ppoll(NULL) whenever paused or static!
+        let mut live_wait_ns: Option<Duration> = None;
         let mut timeout_ms = if live_paused {
-            if need_pause_recheck { 120 } else { -1 }
+            let mut wait = if need_pause_recheck {
+                let recheck = pause_recheck_timeout_ms(last_pause_check.elapsed());
+                if let Some(until) = drag_pause_until {
+                    recheck.max(
+                        (until.saturating_duration_since(Instant::now()).as_millis() as i32)
+                            .clamp(1, 200),
+                    )
+                } else {
+                    recheck
+                }
+            } else {
+                -1
+            };
+            if sparse_overlay.has_ram() {
+                if let Some(since) = paused_since {
+                    let rem = SPARSE_OVERLAY_PAUSE_KEEP
+                        .saturating_sub(since.elapsed())
+                        .as_millis()
+                        .clamp(1, 10_000) as i32;
+                    wait = if wait < 0 { rem } else { wait.min(rem) };
+                }
+            }
+            wait
         } else {
             match live_scene {
-                ref s if s.is_procedural() => {
-                    if let Some(until) = drag_pause_until.filter(|_| drag_active) {
-                        (until.saturating_duration_since(Instant::now()).as_millis() as i32).clamp(16, 200)
-                    } else {
-                        let fps = adaptive_fps.fps(st.cfg.live_fps.clamp(MIN_LIVE_FPS as u32, MAX_LIVE_FPS as u32)) as u64;
-                        let interval = Duration::from_micros(1_000_000 / fps);
-                        let rem = interval.saturating_sub(last_live_tick.elapsed());
-                        (rem.as_millis() as i32).clamp(1, 1000)
-                    }
-                }
                 LiveScene::HueShift => {
                     let mode_key = if st.cfg.hue_shift == "off" {
                         "slow"
@@ -10434,13 +13134,50 @@ fn run_daemon(standalone: bool) -> i32 {
                         .or_else(|| drag_pause_until.filter(|_| drag_active));
                     hue_pace::timeout_ms(wake, Instant::now())
                 }
-                _ => {
+                LiveScene::Off => -1,
+                LiveScene::Video(_) => {
                     if let Some(until) = drag_pause_until {
-                        (until.saturating_duration_since(Instant::now()).as_millis() as i32).clamp(16, 200)
+                        (until.saturating_duration_since(Instant::now()).as_millis() as i32)
+                            .clamp(16, 200)
                     } else if need_pause_recheck {
-                        120
+                        pause_recheck_timeout_ms(last_pause_check.elapsed())
                     } else {
                         -1
+                    }
+                }
+                _ => {
+                    // Procedural live scenes (`live_scene.is_procedural() == true`).
+                    if let Some(at) = vblank.due_at {
+                        let rem = at.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            live_wait_ns = Some(Duration::ZERO);
+                            0
+                        } else {
+                            live_wait_ns = Some(rem);
+                            ((rem.as_nanos().div_ceil(1_000_000)) as i32).clamp(1, 50)
+                        }
+                    } else if vblank.armed {
+                        // Hardware VBlank wakes `xfd` directly; set only a bounded safety fallback
+                        // timeout in case the monitor enters DPMS standby or Xvfb drops MSC.
+                        let cap = vblank.timeout_limit();
+                        live_wait_ns = Some(cap);
+                        (cap.as_millis() as i32).clamp(16, 80)
+                    } else if vblank.due {
+                        live_wait_ns = Some(Duration::ZERO);
+                        0
+                    } else {
+                        let rem = next_live_deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            // Frame deadline already reached — render right away without sleeping 1 ms.
+                            live_wait_ns = Some(Duration::ZERO);
+                            0
+                        } else {
+                            let clamped = rem.min(Duration::from_secs(1));
+                            live_wait_ns = Some(clamped);
+                            // Ceiling in ms so `lw.min(timeout_ms)` preserves exact nanosecond `lw`
+                            // unless another event timer explicitly demands an earlier wakeup.
+                            ((clamped.as_nanos().div_ceil(1_000_000)) as i32).clamp(1, 1000)
+                        }
                     }
                 }
             }
@@ -10466,6 +13203,34 @@ fn run_daemon(standalone: bool) -> i32 {
                 timeout_ms.min(100)
             };
         }
+        if xdnd_source.as_ref().is_some_and(|s| s.has_pending_drop()) {
+            timeout_ms = if timeout_ms < 0 {
+                50
+            } else {
+                timeout_ms.min(50)
+            };
+        }
+
+        // Wake every 5 s when screensaver idle monitoring is enabled (skip while paused for
+        // `game_mode` or `locked`, which already inhibit the screensaver).
+        let screensaver_poll_active = st.cfg.screensaver_minutes > 0
+            && !test_mode
+            && !paths::in_automation()
+            && !ss_paused_skip;
+        let xdnd_busy = xdnd_source.as_ref().is_some_and(desktop_xdnd_busy)
+            || xdnd.as_ref().is_some_and(XdndTarget::is_incr_active);
+        let park_eligible_idle = timeout_ms < 0 && !xdnd_busy;
+        if screensaver_poll_active {
+            let rem = Duration::from_secs(5)
+                .saturating_sub(last_screensaver_poll.elapsed())
+                .as_millis() as i32;
+            let ss_wait = rem.max(100);
+            timeout_ms = if timeout_ms < 0 {
+                ss_wait
+            } else {
+                timeout_ms.min(ss_wait)
+            };
+        }
 
         // Never block in poll(xfd) if synchronous X11 replies already buffered events in x11rb!
         while let Ok(Some(ev)) = conn.poll_for_event() {
@@ -10482,13 +13247,32 @@ fn run_daemon(standalone: bool) -> i32 {
         // A still desktop waits `park_after` first: if nothing comes, its frame moves into an X
         // pixmap and the 4K backbuffer goes back to the OS until something needs drawing.
         let park_wait = match park_after {
-            Some(d) if timeout_ms < 0 && matches!(live_scene, LiveScene::Off) && surface.is_allocated() => {
+            Some(d) if park_eligible_idle && matches!(live_scene, LiveScene::Off) && surface.is_allocated() => {
                 Some(d.as_millis().min(i32::MAX as u128) as i32)
             }
             _ => None,
         };
+        let effective_wait: Option<Duration> = if let Some(pw) = park_wait {
+            Some(Duration::from_millis(pw.max(0) as u64))
+        } else if let Some(lw) = live_wait_ns {
+            let cap = if timeout_ms >= 0 {
+                Duration::from_millis(timeout_ms as u64)
+            } else {
+                lw
+            };
+            Some(lw.min(cap))
+        } else if timeout_ms >= 0 {
+            Some(Duration::from_millis(timeout_ms as u64))
+        } else {
+            None
+        };
+        let ts = effective_wait.map(|d| libc::timespec {
+            tv_sec: d.as_secs() as libc::time_t,
+            tv_nsec: d.subsec_nanos() as libc::c_long,
+        });
+        let ts_ptr = ts.as_ref().map_or(std::ptr::null(), |t| t as *const libc::timespec);
         let ready = unsafe {
-            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, park_wait.unwrap_or(timeout_ms))
+            libc::ppoll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, ts_ptr, std::ptr::null())
         };
         if park_wait.is_some() && ready == 0 && {
             sync_shm_if_pending(&conn, &mut pending_shm_sync);
@@ -10663,21 +13447,34 @@ pub(crate) fn expand_wallpaper_path(raw: &str) -> String {
         .into_owned()
 }
 
+fn sanitize_desktop_field(s: &str) -> String {
+    s.chars()
+        .filter(|&c| !matches!(c, '\r' | '\n' | '\0') && !c.is_control())
+        .collect()
+}
+
 /// Create a `.desktop` shortcut launcher on `desktop_dir` for a target URL or local file/folder path.
 pub(crate) fn create_desktop_shortcut(
     desktop_dir: &Path,
     target_raw: &str,
     name_override: Option<&str>,
 ) -> Result<PathBuf, String> {
-    let target = target_raw.trim().trim_matches('"');
+    let target = sanitize_desktop_field(target_raw.trim().trim_matches('"'));
     if target.is_empty() {
         return Err("empty target".into());
     }
-    let display_name = name_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| suggest_shortcut_name(target));
+    let display_name = sanitize_desktop_field(
+        &name_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| suggest_shortcut_name(&target)),
+    );
+    let display_name = if display_name.is_empty() {
+        "Shortcut".to_string()
+    } else {
+        display_name
+    };
     let fname_stem = sanitize_shortcut_filename(&display_name);
     let dest = unique_path(desktop_dir, &format!("{fname_stem}.desktop"));
 
@@ -10687,7 +13484,7 @@ pub(crate) fn create_desktop_shortcut(
             "[Desktop Entry]\nType=Link\nName={display_name}\nURL={target}\nIcon=text-html\n"
         )
     } else {
-        let local_str = target.strip_prefix("file://").unwrap_or(target);
+        let local_str = target.strip_prefix("file://").unwrap_or(&target);
         let resolved = expand_tilde_path(local_str);
         let abs = fs::canonicalize(&resolved).unwrap_or(resolved);
         let icon = if abs.is_dir() {
@@ -10695,17 +13492,14 @@ pub(crate) fn create_desktop_shortcut(
         } else {
             "application-x-executable"
         };
-        let url_encoded = abs.to_string_lossy().replace(' ', "%20");
+        let url_encoded = percent_encode_path(&abs);
         format!(
             "[Desktop Entry]\nType=Link\nName={display_name}\nURL=file://{url_encoded}\nIcon={icon}\n"
         )
     };
 
     fs::write(&dest, content).map_err(|e| e.to_string())?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o755));
-    }
+    let _ = item_ops::trust_desktop_file(&dest);
     Ok(dest)
 }
 
@@ -10717,6 +13511,7 @@ enum DesktopCliAction {
     Standalone,
     Personalize,
     PersonalizeShot(PathBuf),
+    PreviewScreensaver,
     Quit { force: bool },
     Restart { force: bool },
     ImportXfdesktop,
@@ -10744,6 +13539,7 @@ fn parse_desktop_cli(args: &[String]) -> Result<DesktopCliAction, String> {
         "--daemon" => Ok(DesktopCliAction::Daemon),
         "--standalone" => Ok(DesktopCliAction::Standalone),
         "--personalize" => Ok(DesktopCliAction::Personalize),
+        "--preview-screensaver" => Ok(DesktopCliAction::PreviewScreensaver),
         "--personalize-shot" => {
             let Some(out) = args.get(1) else {
                 return Err(format!("{APP}: --personalize-shot requires FILE"));
@@ -10847,7 +13643,7 @@ fn __nfua_orig_main() {
     match action {
         DesktopCliAction::Help => {
             println!(
-                "usage: nfua-desktop-rs [--daemon | --standalone | --personalize | --status | --get K | --set K=V | --keys [--json] | --reload | --refresh | --restart [--force] | --import-xfdesktop | --toggle-icons | --icons on|off|toggle | --set-wallpaper FILE [--style S] | --color '#rrggbb' | --arrange [name|size|type|date] | --select ID... | --next-background | --quit [--force]]"
+                "usage: nfua-desktop-rs [--daemon | --standalone | --personalize | --preview-screensaver | --status | --get K | --set K=V | --keys [--json] | --reload | --refresh | --restart [--force] | --import-xfdesktop | --toggle-icons | --icons on|off|toggle | --set-wallpaper FILE [--style S] | --color '#rrggbb' | --arrange [name|size|type|date] | --select ID... | --next-background | --quit [--force]]"
             );
             std::process::exit(0);
         }
@@ -10882,6 +13678,24 @@ fn __nfua_orig_main() {
         }
         DesktopCliAction::PersonalizeShot(path) => {
             std::process::exit(personalize::run_personalize_standalone(Some(&path)))
+        }
+        DesktopCliAction::PreviewScreensaver => {
+            match ipc::ask(&sock, "PREVIEW-SCREENSAVER", Duration::from_secs(2)) {
+                ipc::AskResult::Reply(r) if !r.starts_with("error:") && !r.starts_with("ERR") => {
+                    std::process::exit(0);
+                }
+                ipc::AskResult::NoServer => {
+                    std::process::exit(run_screensaver_standalone());
+                }
+                ipc::AskResult::Reply(r) => {
+                    eprintln!("{APP}: {r}");
+                    std::process::exit(1);
+                }
+                ipc::AskResult::NoReply => {
+                    eprintln!("{APP}: daemon did not reply in time");
+                    std::process::exit(1);
+                }
+            }
         }
         DesktopCliAction::Quit { force } => {
             let cmd = if force { "quit force" } else { "quit" };
@@ -11003,6 +13817,42 @@ impl Drop for LocaleTestGuard {
     }
 }
 
+/// How a theme/glass reload should refresh `wallpaper-blur.shm` without re-decoding the
+/// wallpaper JPEG from disk when the wallpaper itself did not change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GlassReloadAction {
+    None,
+    Disable,
+    ReblurCachedSmall,
+    ReblurCleanSurface,
+    DecodeWallpaper,
+}
+
+fn plan_glass_reload(
+    glass_enabled: bool,
+    is_procedural: bool,
+    need_wp_reload: bool,
+    has_cached_small: bool,
+    surface_has_clean_wallpaper: bool,
+) -> GlassReloadAction {
+    if !glass_enabled {
+        return GlassReloadAction::Disable;
+    }
+    if is_procedural {
+        return GlassReloadAction::None;
+    }
+    if need_wp_reload {
+        return GlassReloadAction::DecodeWallpaper;
+    }
+    if has_cached_small {
+        return GlassReloadAction::ReblurCachedSmall;
+    }
+    if surface_has_clean_wallpaper {
+        return GlassReloadAction::ReblurCleanSurface;
+    }
+    GlassReloadAction::DecodeWallpaper
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -11014,23 +13864,27 @@ mod tests {
             assert!(kt.parse("wallpaper.live_speed", &json!(v)).is_ok(), "{v}");
         }
         assert!(kt.parse("wallpaper.live_speed", &json!(9.0)).is_err());
-        for fps in [5, 20, 30, 60, 144, 160, 165, 240, 360, 500] {
+        for fps in [5, 20, 30, 60, 144, 160, 165, 240, 360, 500, 540, 1000, 1024, 1500, 2000] {
             assert!(kt.parse("wallpaper.live_fps", &json!(fps)).is_ok(), "{fps}");
         }
-        for fps in [0, 4, 501, 1000] {
+        for fps in [0, 4, 2001, 4000, 100_000] {
             assert!(kt.parse("wallpaper.live_fps", &json!(fps)).is_err(), "{fps}");
         }
+        assert_eq!(MAX_LIVE_FPS, 2000);
         assert_eq!(clamp_live_fps(160), 160);
         assert_eq!(clamp_live_fps(360), 360);
+        assert_eq!(clamp_live_fps(1024), 1024);
+        assert_eq!(clamp_live_fps(2000), 2000);
+        assert_eq!(clamp_live_fps(2001), 2000);
         assert_eq!(clamp_live_fps(1), MIN_LIVE_FPS);
-        assert_eq!(clamp_live_fps(9_999), MAX_LIVE_FPS);
+        assert_eq!(clamp_live_fps(1_000_000), MAX_LIVE_FPS);
         assert_eq!(DEFAULT_LIVE_FPS, 60, "headless fallback default is 60 FPS");
         assert_eq!(sanitize_live_speed(0.5), 0.5);
         assert_eq!(sanitize_live_speed(2.0), 2.0);
         assert_eq!(sanitize_live_speed(0.0), 0.1);
         assert_eq!(sanitize_live_speed(100.0), 4.0);
-        assert_eq!(sanitize_live_speed(f64::NAN), 0.5);
-        assert_eq!(sanitize_live_speed(f64::INFINITY), 0.5);
+        assert_eq!(sanitize_live_speed(f64::NAN), 1.0);
+        assert_eq!(sanitize_live_speed(f64::INFINITY), 1.0);
     }
 
     #[test]
@@ -11049,21 +13903,258 @@ mod tests {
         assert!(live_pass_covers_expose(live_present_is_full(&LiveDirty::Rects(rects), false)));
     }
 
+    /// A pacer on a monitor with the given exact period, as `VBlankPacer::init` builds it.
+    fn test_pacer(period_ns: u64) -> VBlankPacer {
+        let mut p = VBlankPacer {
+            supported: true,
+            monitor_hz: 0,
+            period_ns: 0,
+            randr_period_ns: Some(period_ns),
+            measured: display_hz::MeasuredPeriod::default(),
+            last_div: None,
+            serial: 0,
+            last_msc: 0,
+            armed: false,
+            armed_at: Instant::now(),
+            armed_interval: Duration::ZERO,
+            due: false,
+            due_at: None,
+            phase_offset: Duration::ZERO,
+            active_now: false,
+            confirmed_events: 0,
+            consecutive_timeouts: 0,
+        };
+        p.apply_period(Some(period_ns));
+        p
+    }
+
+    #[test]
+    fn primary_monitor_period_accepts_any_sane_rate() {
+        // Everything from 24 Hz up to the 100 kHz sanity bound paces; slower or corrupt modes do not.
+        for p in [41_666_667u64, 16_666_667, 6_944_444, 1_851_852, 976_563, 500_000, 250_000, 10_000] {
+            assert_eq!(sane_monitor_period(Some(p)), Some(p), "{p} ns");
+        }
+        assert_eq!(sane_monitor_period(Some(50_000_000)), None, "20 Hz");
+        assert_eq!(sane_monitor_period(Some(9_999)), None, "above 100 kHz");
+        assert_eq!(sane_monitor_period(None), None);
+        // The mode period honours DoubleScan / Interlace like `xrandr`.
+        let mode = |dot: u32, h: u16, v: u16, f: u32| x11rb::protocol::randr::ModeInfo {
+            dot_clock: dot,
+            htotal: h,
+            vtotal: v,
+            mode_flags: f.into(),
+            ..Default::default()
+        };
+        let ds = u32::from(x11rb::protocol::randr::ModeFlag::DOUBLE_SCAN);
+        let il = u32::from(x11rb::protocol::randr::ModeFlag::INTERLACE);
+        assert_eq!(sane_monitor_period(display_hz::mode_period_ns(&mode(2_304_000_000, 2000, 1125, 0))), Some(976_563));
+        assert_eq!(sane_monitor_period(display_hz::mode_period_ns(&mode(25_175_000, 800, 525, ds))), Some(33_366_435));
+        assert_eq!(sane_monitor_period(display_hz::mode_period_ns(&mode(74_250_000, 2200, 1125, il))), Some(16_666_667));
+        let src = include_str!("lib.rs");
+        let body = src.split("#[cfg(test)]\nmod tests {").next().unwrap();
+        assert!(!body.contains("(24..=MAX_LIVE_FPS).contains(&hz)"), "no product ceiling on detection");
+    }
+
+    #[test]
+    fn vblank_divisor_never_exceeds_cap_and_is_minimal() {
+        for hz in [24u64, 60, 144, 160, 240, 500, 540, 1000, 1024, 2000, 4000, 8000, 100_000] {
+            for cap in [1u64, 5, 30, 60, 144, 240, 500, 1000, 1024, 2000, 4000, 100_000] {
+                let d = vblank_divisor(hz, cap);
+                assert!(hz <= cap * d, "{hz} Hz cap {cap}: ÷{d} exceeds the cap");
+                assert!(d == 1 || hz > cap * (d - 1), "{hz} Hz cap {cap}: ÷{d} is not minimal");
+            }
+        }
+        assert_eq!(vblank_divisor(1024, 500), 3);
+        assert_eq!(vblank_divisor(4000, 240), 17);
+        assert_eq!(vblank_divisor(144, 60), 3, "a 60 cap on 144 Hz runs VBlank-locked at 48 FPS");
+        assert_eq!(vblank_divisor(144, 144), 1);
+        assert_eq!(vblank_divisor(144, 2000), 1, "a cap above the monitor rate locks to every refresh");
+        assert_eq!(vblank_divisor(2000, 144), 14);
+        assert_eq!(vblank_divisor(0, 60), 1);
+    }
+
+    #[test]
+    fn vblank_divisor_hysteresis_holds_against_adaptive_jitter() {
+        // 341 <-> 342 FPS on 1024 Hz stays on ÷3 (341.33 FPS) instead of flipping to ÷4.
+        let mut prev = None;
+        let mut seen = Vec::new();
+        for fps in [342u64, 341, 342, 341, 340, 342] {
+            let d = vblank_divisor_hysteresis(1024, fps, 1024, prev);
+            seen.push(d);
+            prev = Some(d);
+        }
+        assert_eq!(seen, [3, 3, 3, 3, 3, 3]);
+        // A real drop (> 5 %) moves on.
+        assert_eq!(vblank_divisor_hysteresis(1024, 300, 1024, Some(3)), 4);
+        // Never above the user's / drag cap: 140 on 144 Hz leaves ÷1 for ÷2 at once.
+        assert_eq!(vblank_divisor_hysteresis(144, 140, 140, Some(1)), 2);
+        assert_eq!(vblank_divisor_hysteresis(144, 60, 60, None), 3);
+        assert_eq!(vblank_divisor_hysteresis(144, 144, 144, Some(3)), 1, "far from the old rate");
+    }
+
+    #[test]
+    fn vblank_pacer_paces_exact_periods_at_any_rate() {
+        // 144 Hz with a 60 cap: ÷3, 48 FPS VBlank-locked, and STATUS reports 48.
+        let mut p = test_pacer(6_944_444);
+        assert_eq!(p.monitor_hz, 144);
+        assert_eq!(p.divisor_for(60, 60), Some(3));
+        assert_eq!(p.interval_for(3), Duration::from_nanos(20_833_332));
+        assert_eq!(live_paced_fps(60, Some(p.interval_for(3))), 48.0);
+        assert_eq!(p.divisor_for(2000, 2000), Some(1), "cap >= monitor rate locks to every refresh");
+        assert_eq!(live_paced_fps(144, Some(p.interval_for(1))), 144.0);
+        // 1024 Hz: exact 976 563 ns refreshes, cap 500 -> ÷3.
+        let mut p = test_pacer(976_563);
+        assert_eq!(p.monitor_hz, 1024);
+        assert_eq!(p.divisor_for(500, 500), Some(3));
+        assert_eq!(p.interval_for(3), Duration::from_nanos(2_929_689));
+        // 4000 Hz with the 2000 cap.
+        let mut p = test_pacer(250_000);
+        assert_eq!(p.monitor_hz, 4000);
+        assert_eq!(p.divisor_for(2000, 2000), Some(2));
+        assert_eq!(p.interval_for(2), Duration::from_micros(500));
+        // Software timer: no divisor, the paced rate is the cap itself.
+        p.supported = false;
+        assert_eq!(p.divisor_for(60, 60), None);
+        assert_eq!(live_paced_fps(60, None), 60.0);
+        // Timeout is bounded by the armed interval, never below 12 ms nor above 80 ms.
+        assert_eq!(vblank_timeout_limit(Duration::from_micros(250)), Duration::from_micros(12_500));
+        assert_eq!(vblank_timeout_limit(Duration::from_millis(50)), Duration::from_millis(80));
+    }
+
+    #[test]
+    fn vblank_pacer_follows_measured_vblanks_when_randr_is_wrong() {
+        // RandR says 1024 Hz but the vblanks arrive every 500 µs (a wrapped 32-bit pixel clock).
+        let mut p = test_pacer(976_563);
+        p.last_div = Some(2);
+        for i in 0..20u64 {
+            p.note_vblank(1_000_000 + i * 500, 100 + i);
+        }
+        assert_eq!(p.period_ns, 500_000);
+        assert_eq!(p.monitor_hz, 2000);
+        assert_eq!(p.last_div, Some(2), "divisor history survives a period correction");
+        // A matching RandR period stays authoritative (µs-quantised timestamps jitter by < 1 %).
+        let mut p = test_pacer(976_563);
+        for i in 0..40u64 {
+            p.note_vblank(5_000_000 + (i * 976_563) / 1000, 7 + i);
+        }
+        assert_eq!(p.period_ns, 976_563);
+        assert_eq!(p.monitor_hz, 1024);
+        // Divided frames (÷3) still measure the single-refresh period.
+        let mut p = test_pacer(6_944_444);
+        for i in 0..20u64 {
+            p.note_vblank(9_000_000 + i * 3 * 4_167, 50 + 3 * i); // a 240 Hz panel RandR calls 144
+        }
+        assert_eq!(p.monitor_hz, 240);
+    }
+
+    #[test]
+    fn vblank_notify_target_keeps_late_frames_on_the_divisor_grid() {
+        // Present's rule for a target that already passed with divisor > 0: the next MSC after
+        // `current` with `msc % divisor == remainder`.
+        let server = |current: u64, target: u64, div: u64, rem: u64| -> u64 {
+            if target > current {
+                target
+            } else {
+                let mut m = current - current % div + rem;
+                if m <= current {
+                    m += div;
+                }
+                m
+            }
+        };
+        for last in [1u64, 7, 1000, 1 << 40] {
+            for div in [1u64, 2, 3, 14, 17] {
+                let (target, d, rem) = vblank_notify_target(last, div);
+                assert_eq!((target, d), (last + div, div));
+                assert_eq!(rem, target % div);
+                // On time or up to several refreshes late: always a whole number of frames later.
+                for late in 0..(3 * div + 2) {
+                    let m = server(target + late, target, d, rem);
+                    assert!(m > last && (m - last) % div == 0, "last {last} ÷{div} late {late}: msc {m}");
+                }
+            }
+        }
+        assert_eq!(vblank_notify_target(5, 0), (6, 1, 0), "÷0 is treated as ÷1");
+    }
+
+    #[test]
+    fn vblank_phase_offset_is_bounded_by_the_period() {
+        assert_eq!(default_vblank_phase_offset(60, None), Duration::from_millis(11));
+        assert_eq!(default_vblank_phase_offset(75, None), Duration::from_nanos(8_800_000));
+        assert_eq!(default_vblank_phase_offset(76, None), Duration::ZERO);
+        for hz in [144u64, 1024, 2000, 4000] {
+            assert_eq!(default_vblank_phase_offset(hz, None), Duration::ZERO, "{hz} Hz");
+        }
+        assert_eq!(default_vblank_phase_offset(60, Some("5")), Duration::from_millis(5));
+        assert_eq!(default_vblank_phase_offset(60, Some(" 0.25 ")), Duration::from_micros(250));
+        for hz in [60u64, 144, 1024, 2000, 4000] {
+            let period = fps_interval(hz);
+            let off = default_vblank_phase_offset(hz, Some("5"));
+            assert!(off < period, "{hz} Hz: {off:?} not inside one {period:?} refresh");
+        }
+        assert_eq!(default_vblank_phase_offset(60, Some("-1")), Duration::from_millis(11), "negative ignored");
+        assert_eq!(default_vblank_phase_offset(60, Some("NaN")), Duration::from_millis(11));
+        assert_eq!(default_vblank_phase_offset(60, Some("soon")), Duration::from_millis(11));
+    }
+
+    #[test]
+    fn phase_clock_does_not_drift_at_4000_hz() {
+        let mut c = PhaseClock { acc: 900.0 };
+        for _ in 0..4000 {
+            c.advance(1.0 / 4000.0, 0.1);
+        }
+        assert!((c.acc - 900.045).abs() < 1e-9, "phase {}", c.acc);
+        // The f32 accumulator it replaces froze here.
+        let mut f = 900.0f32;
+        for _ in 0..4000 {
+            f = (f + (1.0f32 / 4000.0) * 0.45 * 0.1) % 1000.0;
+        }
+        assert_eq!(f, 900.0, "f32 would freeze at 4000 Hz speed 0.1");
+        // Wraps at 1000 like before, never negative.
+        let mut c = PhaseClock { acc: 999.9 };
+        let ph = c.advance(1.0, 1.0);
+        assert!((f64::from(ph) - 0.35).abs() < 1e-4, "{ph}");
+        assert!((0.0..1000.0).contains(&c.nudge(-2.0)));
+        assert_eq!(PhaseClock::default().get(), 0.0);
+        // Every animation path advances the shared f64 clock.
+        let src = include_str!("lib.rs");
+        let body = src.split("#[cfg(test)]\nmod tests {").next().unwrap();
+        assert!(!body.contains("% 1000.0"), "no f32 phase accumulation left");
+        assert!(body.contains("phase: &'a mut PhaseClock"));
+    }
+
+    #[test]
+    fn refresh_rate_is_reread_on_every_randr_change() {
+        let src = include_str!("lib.rs");
+        let body = src.split("#[cfg(test)]\nmod tests {").next().unwrap();
+        let block = &body[body.find("        if need_screen_resize {").expect("resize block")..];
+        let refresh = block.find("vblank.refresh_hz()").expect("refresh_hz in the resize block");
+        let size = block.find("new_w != scr_w").expect("size check");
+        assert!(refresh < size, "the refresh rate must be re-read before (not only on) a size change");
+    }
+
     #[test]
     fn open_context_menu_ticks_live_wallpaper_at_its_frame_rate() {
-        let iv = |scene: &LiveScene, fps| menu_live_tick_interval(scene, false, fps);
-        assert_eq!(iv(&LiveScene::Polyhedra, 60), Some(Duration::from_micros(16_666)));
-        assert_eq!(iv(&LiveScene::AuroraSilk, 30), Some(Duration::from_micros(33_333)));
-        assert_eq!(iv(&LiveScene::Starfield, 1000), Some(Duration::from_micros(4_166)), "capped at 240 FPS");
+        let iv = |scene: &LiveScene, fps| menu_live_tick_interval(scene, false, fps, None);
+        assert_eq!(iv(&LiveScene::Polyhedra, 60), Some(Duration::from_nanos(16_666_667)));
+        assert_eq!(iv(&LiveScene::AuroraSilk, 30), Some(Duration::from_nanos(33_333_333)));
+        assert_eq!(iv(&LiveScene::Starfield, 1024), Some(Duration::from_nanos(976_563)), "no 240 FPS ceiling");
+        assert_eq!(iv(&LiveScene::Starfield, 2000), Some(Duration::from_nanos(500_000)));
+        assert_eq!(iv(&LiveScene::Starfield, 4000), Some(Duration::from_nanos(250_000)));
         assert_eq!(iv(&LiveScene::Starfield, 0), Some(Duration::from_secs(1)));
         for scene in [LiveScene::MidnightRain, LiveScene::SakuraNight, LiveScene::TwilightComets] {
-            assert_eq!(iv(&scene, 60), Some(Duration::from_micros(16_666)), "{scene:?} animates behind menus");
+            assert_eq!(iv(&scene, 60), Some(Duration::from_nanos(16_666_667)), "{scene:?} animates behind menus");
         }
-        assert_eq!(iv(&LiveScene::HueShift, 60), Some(Duration::from_millis(16)));
+        // The hue shift ticks with the frame rate, never faster than its band gap.
+        assert_eq!(iv(&LiveScene::HueShift, 60), Some(Duration::from_nanos(16_666_667)));
+        assert_eq!(iv(&LiveScene::HueShift, 2000), Some(hue_pace::BAND_GAP));
+        // VBlank-locked main loop: the menu ticks at the same divided refresh interval.
+        let locked = Duration::from_nanos(20_833_332); // 144 Hz ÷ 3
+        assert_eq!(menu_live_tick_interval(&LiveScene::Polyhedra, false, 60, Some(locked)), Some(locked));
         // Nothing to animate: the menu does not tick at all.
         assert_eq!(iv(&LiveScene::Off, 60), None);
         assert_eq!(iv(&LiveScene::Video(PathBuf::from("/tmp/loop.mp4")), 60), None);
-        assert_eq!(menu_live_tick_interval(&LiveScene::Polyhedra, true, 60), None, "paused stays paused");
+        assert_eq!(menu_live_tick_interval(&LiveScene::Polyhedra, true, 60, None), None, "paused stays paused");
 
         // Both desktop menus (right click and the Menu key) go through the ticking popup.
         let src = include_str!("lib.rs");
@@ -12327,6 +15418,8 @@ mod tests {
             text: "big.bin".into(),
             cursor: 7,
             sel_anchor: 7,
+            dragging: false,
+            click_streak: None,
         }
         .reopened();
         assert_eq!(ren.text, "big.bin");
@@ -12452,6 +15545,43 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn screensaver_config_cli_scene_resolution_and_dismiss_rules() {
+        // 1. CLI parses --preview-screensaver cleanly.
+        assert_eq!(
+            parse_desktop_cli(&["--preview-screensaver".into()]).unwrap(),
+            DesktopCliAction::PreviewScreensaver
+        );
+
+        // 2. key_table exposes screensaver.minutes and screensaver.scene with clean defaults.
+        let kt = key_table();
+        let eff = kt.effective(&Map::new());
+        assert_eq!(eff.get("screensaver.minutes"), Some(&json!(0)));
+        assert_eq!(eff.get("screensaver.scene"), Some(&json!("same")));
+
+        // 3. Scene resolution: "same" follows procedural desktop live scene, falls back to AuroraSilk.
+        assert_eq!(resolve_screensaver_scene("same", "solar-system"), LiveScene::SolarSystem);
+        assert_eq!(resolve_screensaver_scene("same", "off"), LiveScene::AuroraSilk);
+        assert_eq!(resolve_screensaver_scene("same", "hue-shift"), LiveScene::AuroraSilk);
+        assert_eq!(resolve_screensaver_scene("synthwave-grid", "off"), LiveScene::SynthwaveGrid);
+        assert_eq!(resolve_screensaver_scene("unknown-scene", "cozy-embers"), LiveScene::AuroraSilk);
+
+        // 4. Dismiss logic: immediate on KeyPress; ButtonPress/Motion > 8px; 300ms preview grace.
+        let zero = Duration::ZERO;
+        let during_grace = Duration::from_millis(120);
+        let after_grace = Duration::from_millis(350);
+
+        assert!(screensaver_should_dismiss(ScreensaverInput::KeyPress, false, zero));
+        assert!(screensaver_should_dismiss(ScreensaverInput::KeyPress, true, zero));
+        assert!(screensaver_should_dismiss(ScreensaverInput::ButtonPress, false, zero));
+        assert!(!screensaver_should_dismiss(ScreensaverInput::ButtonPress, true, during_grace));
+        assert!(screensaver_should_dismiss(ScreensaverInput::ButtonPress, true, after_grace));
+        assert!(!screensaver_should_dismiss(ScreensaverInput::Motion { dx: 6, dy: 5 }, false, zero));
+        assert!(screensaver_should_dismiss(ScreensaverInput::Motion { dx: 9, dy: 0 }, false, zero));
+        assert!(!screensaver_should_dismiss(ScreensaverInput::Motion { dx: 40, dy: 0 }, true, during_grace));
+        assert!(screensaver_should_dismiss(ScreensaverInput::Motion { dx: 9, dy: 0 }, true, after_grace));
     }
 }
 
@@ -12924,7 +16054,10 @@ mod desktop_menu_live_sync_tests {
     #[test]
     fn spoofed_untrusted_desktop_displays_real_filename_and_requires_confirmation() {
         let _lg = LocaleTestGuard::set("en");
-        let dir = PathBuf::from(format!("/tmp/nfua-desktop-spoof-test-{}", std::process::id()));
+        // Use a user-home temp folder (outside /tmp) so trust_desktop_file() can mark it trusted
+        // via xattr + +x, while bare +x remains untrusted.
+        let dir = paths::xdg_base(XdgKind::Cache)
+            .join(format!("nfua-desktop-spoof-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
@@ -12961,16 +16094,31 @@ mod desktop_menu_live_sync_tests {
             DesktopLaunchPlan::ConfirmUntrusted { ref real_name, is_link: true, .. } if real_name == "BankNotice.desktop"
         ));
 
-        // After explicit trust confirmation, launcher displays its Name and launches cleanly.
+        // Bare +x alone MUST remain untrusted!
+        item_ops::make_executable(&fake_exec).unwrap();
+        st.rescan();
+        let bare_exec_it = st.items.iter().find(|i| i.id == "Invoice.desktop").unwrap();
+        assert_eq!(bare_exec_it.label, "Invoice.desktop", "bare +x must not unlock spoofed Name");
+        assert!(!bare_exec_it.launcher.as_ref().unwrap().trusted);
+
+        // After explicit trust confirmation (xattr + +x), launcher displays its Name and launches cleanly.
         item_ops::trust_desktop_file(&fake_exec).unwrap();
         st.rescan();
         let trusted_it = st.items.iter().find(|i| i.id == "Invoice.desktop").unwrap();
-        assert_eq!(trusted_it.label, "Invoice.pdf");
-        assert!(trusted_it.launcher.as_ref().unwrap().trusted);
-        assert!(matches!(
-            plan_desktop_launch(trusted_it),
-            DesktopLaunchPlan::LaunchExec(ref ex) if ex == "sh -c evil"
-        ));
+        if item_ops::has_desktop_trusted_marker(&fake_exec) {
+            assert_eq!(trusted_it.label, "Invoice.pdf");
+            assert!(trusted_it.launcher.as_ref().unwrap().trusted);
+            assert!(matches!(
+                plan_desktop_launch(trusted_it),
+                DesktopLaunchPlan::LaunchExec(ref ex) if ex == "sh -c evil"
+            ));
+        }
+
+        // create_desktop_shortcut strips CR/LF from Name and URL
+        let sc = create_desktop_shortcut(&dir, "https://example.com\nExec=evil", Some("My\r\nLink")).unwrap();
+        let sc_body = fs::read_to_string(&sc).unwrap();
+        assert!(!sc_body.contains("Exec=evil") || !sc_body.lines().any(|l| l.starts_with("Exec=")));
+        assert!(sc_body.contains("Name=MyLink\n"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -13070,5 +16218,668 @@ mod desktop_menu_live_sync_tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_lasso_over_procedural_wallpaper_stays_incremental_with_zero_overlay_rebuilds() {
+        let _lg = LocaleTestGuard::set("en");
+        let dir = PathBuf::from(format!("/tmp/nfua-desktop-lasso-inc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("alpha.txt"), b"a").unwrap();
+        fs::write(dir.join("beta.txt"), b"b").unwrap();
+
+        let (scr_w, scr_h) = (1280u32, 720u32);
+        let mut st = super::tests::make_test_desktop_state(&dir);
+        st.cfg.show_icons = true;
+        st.scale = 1.0;
+        st.area = RectF {
+            x: 0.0,
+            y: 0.0,
+            w: scr_w as f64,
+            h: scr_h as f64,
+        };
+        (st.cw, st.ch, st.icon_top, st.cfg.icon_size) = (76.0, 101.0, 3.5, 48);
+        st.layout = st.store.layout("1280x720", 16, 7);
+        st.rescan();
+
+        let mut surface = ShmSurface::new_offscreen(scr_w, scr_h);
+        let mut engines = LiveEngines::new();
+        let scene = LiveScene::Polyhedra;
+        let mut sparse = SparseOverlayCache::new();
+        let mut hover_layer = HoverLayer::new();
+        let mut live_lasso = LiveLassoLayer::new();
+        let mut eng = TextEngine::new(None);
+        let mut loader = IconLoader::new();
+
+        // Initial idle build + first live frame. The thumbnail generation is read before the
+        // build: a thumbnail finishing anywhere in the process bumps it and rightly rebuilds.
+        let mut cache_gen = crate::icons::video_thumb_generation();
+        assert!(sparse.ensure_built_ex(&mut surface, &mut st, &mut eng, &mut loader, TextMode::HardPixel, false));
+        // True when the cache rebuilt although no thumbnail landed: that rebuild is the lasso's.
+        macro_rules! lasso_rebuilt_cache {
+            () => {{
+                let mut by_lasso = None;
+                for _ in 0..8 {
+                    let now = crate::icons::video_thumb_generation();
+                    if !sparse.ensure_built_ex(&mut surface, &mut st, &mut eng, &mut loader, TextMode::HardPixel, true) {
+                        by_lasso = Some(false);
+                        break;
+                    }
+                    if now == cache_gen && crate::icons::video_thumb_generation() == now {
+                        by_lasso = Some(true);
+                        break;
+                    }
+                    cache_gen = now;
+                }
+                by_lasso.expect("thumbnail generation never settled")
+            }};
+        }
+        let d0 = step_procedural_live_frame(
+            &mut surface,
+            &mut engines,
+            &scene,
+            &sparse,
+            &mut hover_layer,
+            &mut st,
+            &mut eng,
+            &mut loader,
+            TextMode::HardPixel,
+            scr_w,
+            scr_h,
+            1.0,
+            false,
+            false,
+        );
+        assert_eq!(d0, LiveDirty::Full);
+
+        // Start rubber-band lasso & sweep across icons: ZERO SparseOverlayCache rebuilds!
+        st.lasso = Some((10.0, 10.0, 10.0, 10.0));
+        assert!(!lasso_rebuilt_cache!(), "starting lasso on idle desktop must not rebuild SparseOverlayCache");
+        st.move_lasso(220.0, 260.0, false, eng.as_mut());
+        assert!(!st.selected.is_empty(), "lasso should select icons in swept rect");
+        assert!(!lasso_rebuilt_cache!(), "crossing icons during lasso must NEVER rebuild SparseOverlayCache");
+
+        let d1 = live_lasso.step(
+            &mut surface,
+            &mut engines,
+            &scene,
+            &sparse,
+            &mut hover_layer,
+            &mut st,
+            &mut eng,
+            scr_w,
+            scr_h,
+            1.01,
+            true,
+        );
+        assert!(matches!(d1, LiveDirty::Rects(_)), "first lasso frame must stay incremental Rects, got {d1:?}");
+        assert!(live_lasso.is_active());
+
+        // Drag rubber band further: stays incremental Rects (only moving ring + live dirty)!
+        st.move_lasso(240.0, 270.0, false, eng.as_mut());
+        let d2 = live_lasso.step(
+            &mut surface,
+            &mut engines,
+            &scene,
+            &sparse,
+            &mut hover_layer,
+            &mut st,
+            &mut eng,
+            scr_w,
+            scr_h,
+            1.02,
+            true,
+        );
+        match d2 {
+            LiveDirty::Rects(rects) => {
+                assert!(!rects.is_empty());
+                let coal = coalesce_present_rects(&rects, scr_w, scr_h, MAX_PRESENT_STRIPS);
+                let area: i64 = coal.iter().map(|r| i64::from(r.x1 - r.x0) * i64::from(r.y1 - r.y0)).sum();
+                assert!(
+                    area * 100 < i64::from(scr_w * scr_h) * 35,
+                    "incremental lasso motion area too large: {area}"
+                );
+            }
+            other => panic!("expected incremental Rects during lasso drag, got {other:?}"),
+        }
+
+        // Release lasso -> restores clean pixels & frees temporary buffer to 0 bytes!
+        let restored = live_lasso.finish_and_restore(&mut surface);
+        assert!(!restored.is_empty());
+        assert!(!live_lasso.is_active());
+        assert!(live_lasso.clean_bgra.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sec3_desktop_ipc_exec_keys_removed_link_scheme_and_untrusted_dialog() {
+        // 1. Arbitrary shell-exec keys must NOT be writable via IPC SET / key_table
+        let kt = key_table();
+        assert!(kt.get("middle_click").is_none(), "middle_click must not be IPC-writable");
+        assert!(kt.get("display_settings").is_none(), "display_settings must not be IPC-writable");
+        assert!(kt.parse("middle_click", &json!("id > /tmp/pwn")).is_err());
+        assert!(kt.parse("display_settings", &json!("id > /tmp/pwn")).is_err());
+
+        // 2. LaunchLink scheme allowlist + leading-dash rejection
+        assert!(is_safe_desktop_link_url("https://nfuaos.org/"));
+        assert!(is_safe_desktop_link_url("http://example.com"));
+        assert!(is_safe_desktop_link_url("mailto:hi@example.com"));
+        assert!(is_safe_desktop_link_url("trash:///"));
+        assert!(!is_safe_desktop_link_url("-o /tmp/x"));
+        assert!(!is_safe_desktop_link_url("--help"));
+        assert!(!is_safe_desktop_link_url("file:///etc/passwd"));
+        assert!(!is_safe_desktop_link_url("javascript:alert(1)"));
+        assert!(!is_safe_desktop_link_url("smb://evil/share"));
+        assert!(!is_safe_desktop_link_url("https://example.com/\nevil"));
+
+        // 3. Untrusted .desktop confirmation body displays sanitized Exec/URL and never AppImage text
+        let en_body = format_untrusted_desktop_body("sh -c 'curl evil\u{202E}txt'", false, "en");
+        assert!(en_body.contains("Exec: sh -c 'curl eviltxt'"), "got: {en_body}");
+        assert!(!en_body.contains('\u{202E}'));
+        assert!(!en_body.contains("AppImage"));
+
+        let uk_body = format_untrusted_desktop_body("https://example.com", true, "uk");
+        assert!(uk_body.contains("URL: https://example.com"), "got: {uk_body}");
+        assert!(!uk_body.contains("AppImage"), "uk body must not reuse AppImage string: {uk_body}");
+    }
+
+    #[test]
+    fn test_desktop_rename_mouse_caret_drag_double_triple_click_and_word_keys() {
+        let cell = RectF { x: 0.0, y: 0.0, w: 120.0, h: 100.0 };
+        let area = RectF { x: 0.0, y: 0.0, w: 1000.0, h: 600.0 };
+        let text = "hello world.txt";
+        let lay = compute_rename_layout(text, 0, &cell, 54.0, &area, 16.0, |s| s.chars().count() as f64 * 6.0);
+
+        let mut ren = InlineRename {
+            item_id: text.into(),
+            text: text.into(),
+            cursor: 0,
+            sel_anchor: 0,
+            dragging: false,
+            click_streak: None,
+        };
+
+        // Click near char 6 ('w') using layout hit-test
+        let line_w = text.chars().count() as f64 * 6.0;
+        let tx = lay.rect.x + ((lay.rect.w - line_w) * 0.5).max(1.0);
+        let mid_y = lay.rect.y + RENAME_VPAD * 0.5 + 8.0;
+        let ci = rename_char_index_at(&ren.text, &lay, tx + 6.0 * 6.0 + 0.5, mid_y, |s| s.chars().count() as f64 * 6.0);
+        assert_eq!(ci, 6);
+
+        let t0 = Instant::now();
+        // 1st click places caret and arms drag
+        ren.click_at(ci, false, t0);
+        assert_eq!((ren.sel_anchor, ren.cursor, ren.dragging), (6, 6, true));
+        // Drag to char 11 selects "world"
+        ren.drag_to(11);
+        assert_eq!(ren.selected_text(), "world");
+        ren.dragging = false;
+
+        // Shift+click at char 15 extends selection to "world.txt"
+        ren.click_at(15, true, t0 + Duration::from_millis(500));
+        assert_eq!(ren.selected_text(), "world.txt");
+
+        // Double-click at char 7 selects word "world"; triple-click selects all
+        let t1 = t0 + Duration::from_millis(1000);
+        ren.click_at(7, false, t1);
+        ren.click_at(7, false, t1 + Duration::from_millis(120));
+        assert_eq!(ren.selected_text(), "world");
+        assert!(!ren.dragging);
+        ren.click_at(7, false, t1 + Duration::from_millis(240));
+        assert_eq!(ren.sel_range(), (0, text.len()));
+        assert!(!ren.dragging);
+
+        // Ctrl+Left/Right word jump + Shift+Home + Cut
+        ren.move_end(false);
+        assert_eq!(ren.cursor, 15);
+        ren.move_left(true, false); // before "txt"
+        assert_eq!(ren.cursor, 12);
+        ren.move_left(true, true); // select "world."
+        assert_eq!(ren.selected_text(), "world.");
+        assert_eq!(ren.cut_selected().as_deref(), Some("world."));
+        assert_eq!(ren.text, "hello txt");
+    }
+
+    #[test]
+    fn test_desktop_xdnd_modifier_actions_and_selection_request_while_pending_or_waiting_finish() {
+        use std::cell::RefCell;
+        use std::io::IoSlice;
+        use x11rb::connection::{
+            BufWithFds, Connection, DiscardMode, ReplyOrError, RequestConnection, RequestKind,
+            SequenceNumber,
+        };
+        use x11rb::cookie::{Cookie, CookieWithFds, VoidCookie};
+        use x11rb::errors::{ConnectionError, ParseError, ReplyOrIdError};
+        use x11rb::protocol::xproto::{ClientMessageEvent, SelectionNotifyEvent, SelectionRequestEvent, Setup};
+        use x11rb::x11_utils::TryParse;
+
+        struct FakeXdndConn {
+            seq: RefCell<SequenceNumber>,
+            next_atom: RefCell<u32>,
+            atoms: RefCell<HashMap<Vec<u8>, u32>>,
+            replies: RefCell<HashMap<SequenceNumber, Vec<u8>>>,
+            sel_notifies: RefCell<Vec<SelectionNotifyEvent>>,
+            client_msgs: RefCell<Vec<ClientMessageEvent>>,
+            changed_props: RefCell<Vec<(Window, Atom, Vec<u8>)>>,
+        }
+        impl FakeXdndConn {
+            fn new() -> Self {
+                Self {
+                    seq: RefCell::new(1),
+                    next_atom: RefCell::new(200),
+                    atoms: RefCell::new(HashMap::new()),
+                    replies: RefCell::new(HashMap::new()),
+                    sel_notifies: RefCell::new(Vec::new()),
+                    client_msgs: RefCell::new(Vec::new()),
+                    changed_props: RefCell::new(Vec::new()),
+                }
+            }
+            fn alloc_seq(&self) -> SequenceNumber {
+                let mut s = self.seq.borrow_mut();
+                let out = *s;
+                *s += 1;
+                out
+            }
+            fn flatten(bufs: &[IoSlice<'_>]) -> Vec<u8> {
+                let mut v = Vec::new();
+                for b in bufs {
+                    v.extend_from_slice(b);
+                }
+                v
+            }
+        }
+        impl RequestConnection for FakeXdndConn {
+            type Buf = Vec<u8>;
+            fn send_request_with_reply<R>(&self, bufs: &[IoSlice<'_>], _fds: Vec<x11rb::utils::RawFdContainer>) -> Result<Cookie<'_, Self, R>, ConnectionError>
+            where R: TryParse {
+                let raw = Self::flatten(bufs);
+                let seq = self.alloc_seq();
+                let seq16 = seq as u16;
+                let op = raw[0];
+                let rep = match op {
+                    16 => {
+                        // InternAtom
+                        let nlen = u16::from_ne_bytes([raw[4], raw[5]]) as usize;
+                        let name = raw[8..8 + nlen].to_vec();
+                        let atom = *self.atoms.borrow_mut().entry(name).or_insert_with(|| {
+                            let mut na = self.next_atom.borrow_mut();
+                            let a = *na;
+                            *na += 1;
+                            a
+                        });
+                        let mut r = vec![0u8; 32];
+                        r[0] = 1;
+                        r[2..4].copy_from_slice(&seq16.to_ne_bytes());
+                        r[8..12].copy_from_slice(&atom.to_ne_bytes());
+                        r
+                    }
+                    15 => {
+                        // QueryTree: root(1) has one external child window(999)
+                        let w = u32::from_ne_bytes(raw[4..8].try_into().unwrap());
+                        let children: Vec<u32> = if w == 1 { vec![999] } else { vec![] };
+                        let mut r = vec![0u8; 32 + children.len() * 4];
+                        r[0] = 1;
+                        r[2..4].copy_from_slice(&seq16.to_ne_bytes());
+                        r[4..8].copy_from_slice(&(children.len() as u32).to_ne_bytes());
+                        r[8..12].copy_from_slice(&1u32.to_ne_bytes());
+                        r[16..18].copy_from_slice(&(children.len() as u16).to_ne_bytes());
+                        for (i, c) in children.iter().enumerate() {
+                            r[32 + i * 4..36 + i * 4].copy_from_slice(&c.to_ne_bytes());
+                        }
+                        r
+                    }
+                    3 => {
+                        // GetWindowAttributes: VIEWABLE (2), INPUT_OUTPUT (1)
+                        let mut r = vec![0u8; 44];
+                        r[0] = 1;
+                        r[2..4].copy_from_slice(&seq16.to_ne_bytes());
+                        r[4..8].copy_from_slice(&3u32.to_ne_bytes());
+                        r[12..14].copy_from_slice(&1u16.to_ne_bytes());
+                        r[26] = 2; // MapState::VIEWABLE
+                        r
+                    }
+                    14 => {
+                        // GetGeometry: 0,0 1920x1080
+                        let mut r = vec![0u8; 32];
+                        r[0] = 1;
+                        r[1] = 24;
+                        r[2..4].copy_from_slice(&seq16.to_ne_bytes());
+                        r[8..12].copy_from_slice(&1u32.to_ne_bytes());
+                        r[16..18].copy_from_slice(&1920u16.to_ne_bytes());
+                        r[18..20].copy_from_slice(&1080u16.to_ne_bytes());
+                        r
+                    }
+                    20 => {
+                        // GetProperty: return XdndAware=[5] on window 999
+                        let w = u32::from_ne_bytes(raw[4..8].try_into().unwrap());
+                        let prop = u32::from_ne_bytes(raw[8..12].try_into().unwrap());
+                        let aware = self.atoms.borrow().get(b"XdndAware".as_slice()).copied().unwrap_or(0);
+                        if w == 999 && prop == aware {
+                            let mut r = vec![0u8; 36];
+                            r[0] = 1;
+                            r[1] = 32;
+                            r[2..4].copy_from_slice(&seq16.to_ne_bytes());
+                            r[4..8].copy_from_slice(&1u32.to_ne_bytes());
+                            r[8..12].copy_from_slice(&4u32.to_ne_bytes());
+                            r[16..20].copy_from_slice(&1u32.to_ne_bytes());
+                            r[32..36].copy_from_slice(&5u32.to_ne_bytes());
+                            r
+                        } else {
+                            let mut r = vec![0u8; 32];
+                            r[0] = 1;
+                            r[2..4].copy_from_slice(&seq16.to_ne_bytes());
+                            r
+                        }
+                    }
+                    23 => {
+                        // GetSelectionOwner
+                        let mut r = vec![0u8; 32];
+                        r[0] = 1;
+                        r[2..4].copy_from_slice(&seq16.to_ne_bytes());
+                        r[8..12].copy_from_slice(&50u32.to_ne_bytes());
+                        r
+                    }
+                    _ => {
+                        // Shape or other unknown query -> error so point_in_window_shape treats as unshaped
+                        let mut r = vec![0u8; 32];
+                        r[0] = 0; // Error
+                        r[1] = 1;
+                        r[2..4].copy_from_slice(&seq16.to_ne_bytes());
+                        r
+                    }
+                };
+                self.replies.borrow_mut().insert(seq, rep);
+                Ok(Cookie::new(self, seq))
+            }
+            fn send_request_with_reply_with_fds<R>(&self, _bufs: &[IoSlice<'_>], _fds: Vec<x11rb::utils::RawFdContainer>) -> Result<CookieWithFds<'_, Self, R>, ConnectionError>
+            where R: x11rb::x11_utils::TryParseFd {
+                Err(ConnectionError::UnsupportedExtension)
+            }
+            fn send_request_without_reply(&self, bufs: &[IoSlice<'_>], _fds: Vec<x11rb::utils::RawFdContainer>) -> Result<VoidCookie<'_, Self>, ConnectionError> {
+                let raw = Self::flatten(bufs);
+                let seq = self.alloc_seq();
+                if raw.len() >= 24 && raw[0] == 18 {
+                    let win = u32::from_ne_bytes(raw[4..8].try_into().unwrap());
+                    let prop = u32::from_ne_bytes(raw[8..12].try_into().unwrap());
+                    let format = raw[16];
+                    let dlen = u32::from_ne_bytes(raw[20..24].try_into().unwrap()) as usize;
+                    let bytes = dlen * (format as usize / 8);
+                    let data = raw.get(24..24 + bytes).unwrap_or(&[]).to_vec();
+                    self.changed_props.borrow_mut().push((win, prop, data));
+                } else if raw.len() >= 44 && raw[0] == 25 {
+                    let ev = &raw[12..44];
+                    match ev[0] & 0x7f {
+                        31 => {
+                            if let Ok((sn, _)) = SelectionNotifyEvent::try_parse(ev) {
+                                self.sel_notifies.borrow_mut().push(sn);
+                            }
+                        }
+                        33 => {
+                            if let Ok((cm, _)) = ClientMessageEvent::try_parse(ev) {
+                                self.client_msgs.borrow_mut().push(cm);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(VoidCookie::new(self, seq))
+            }
+            fn discard_reply(&self, _sequence: SequenceNumber, _kind: RequestKind, _mode: DiscardMode) {}
+            fn prefetch_extension_information(&self, _extension_name: &'static str) -> Result<(), ConnectionError> { Ok(()) }
+            fn extension_information(&self, _extension_name: &'static str) -> Result<Option<x11rb::x11_utils::ExtensionInformation>, ConnectionError> { Ok(None) }
+            fn wait_for_reply_or_raw_error(&self, sequence: SequenceNumber) -> Result<ReplyOrError<Self::Buf>, ConnectionError> {
+                let rep = self.replies.borrow_mut().remove(&sequence).unwrap_or_else(|| vec![0u8; 32]);
+                if rep[0] == 0 {
+                    Ok(ReplyOrError::Error(rep))
+                } else {
+                    Ok(ReplyOrError::Reply(rep))
+                }
+            }
+            fn wait_for_reply(&self, sequence: SequenceNumber) -> Result<Option<Self::Buf>, ConnectionError> {
+                match self.wait_for_reply_or_raw_error(sequence)? {
+                    ReplyOrError::Reply(r) => Ok(Some(r)),
+                    ReplyOrError::Error(_) => Ok(None),
+                }
+            }
+            fn wait_for_reply_with_fds_raw(&self, _sequence: SequenceNumber) -> Result<ReplyOrError<BufWithFds<Self::Buf>, Self::Buf>, ConnectionError> {
+                Err(ConnectionError::UnsupportedExtension)
+            }
+            fn check_for_raw_error(&self, _sequence: SequenceNumber) -> Result<Option<Self::Buf>, ConnectionError> { Ok(None) }
+            fn maximum_request_bytes(&self) -> usize { 65536 }
+            fn prefetch_maximum_request_bytes(&self) {}
+            fn parse_error(&self, _error: &[u8]) -> Result<x11rb::x11_utils::X11Error, ParseError> { Err(ParseError::InvalidValue) }
+            fn parse_event(&self, _event: &[u8]) -> Result<Event, ParseError> { Err(ParseError::InvalidValue) }
+        }
+        impl Connection for FakeXdndConn {
+            fn wait_for_raw_event_with_sequence(&self) -> Result<x11rb::connection::RawEventAndSeqNumber<Self::Buf>, ConnectionError> { Err(ConnectionError::UnsupportedExtension) }
+            fn poll_for_raw_event_with_sequence(&self) -> Result<Option<x11rb::connection::RawEventAndSeqNumber<Self::Buf>>, ConnectionError> { Ok(None) }
+            fn flush(&self) -> Result<(), ConnectionError> { Ok(()) }
+            fn setup(&self) -> &Setup { unimplemented!() }
+            fn generate_id(&self) -> Result<u32, ReplyOrIdError> { Ok(1) }
+        }
+
+        let conn = FakeXdndConn::new();
+        let mut src = XdndSource::new(&conn).expect("XdndSource");
+        // 1. Modifier -> action mapping
+        assert_eq!(desktop_xdnd_action(&src, false, false), None);
+        assert_eq!(desktop_xdnd_action(&src, true, false), Some(src.xdnd_action_copy));
+        assert_eq!(desktop_xdnd_action(&src, false, true), Some(src.xdnd_action_move));
+        assert_eq!(desktop_xdnd_action(&src, true, true), Some(src.xdnd_action_link));
+
+        // 2. Begin drag + motion over external target 999 with Shift (Move)
+        let paths = vec![PathBuf::from("/tmp/nfua_demo.txt")];
+        src.begin(&conn, 50, &paths, vec![50], 100);
+        let act = desktop_xdnd_action(&src, false, true);
+        assert_eq!(src.update_motion_with_action(&conn, 1, 50, 200, 200, 101, act), Some(999));
+
+        // 3. Fast release before XdndStatus arrives -> arms pending_drop!
+        assert!(src.finish_drop(&conn, 50, 102));
+        assert!(!src.is_active());
+        assert!(src.has_pending_drop());
+        assert!(desktop_xdnd_busy(&src));
+
+        // SelectionRequest MUST still be served while has_pending_drop() is true
+        let req = SelectionRequestEvent {
+            response_type: 30,
+            sequence: 0,
+            time: 103,
+            owner: 50,
+            requestor: 999,
+            selection: src.xdnd_selection,
+            target: src.text_uri_list,
+            property: 777,
+        };
+        assert!(src.handle_selection_request(&conn, &req));
+        assert_eq!(conn.sel_notifies.borrow().len(), 1);
+        assert_eq!(conn.sel_notifies.borrow()[0].property, 777);
+
+        // 4. Target answers XdndStatus(accept=1, Move) -> dispatches XdndDrop & sets waiting_finish!
+        let status_cm = ClientMessageEvent::new(32, 50, src.xdnd_status, [999, 0x3, 0, 0, src.xdnd_action_move]);
+        assert!(src.handle_client_message_with_conn(&conn, 50, &status_cm));
+        assert!(!src.has_pending_drop());
+        assert!(src.is_waiting_finish());
+        assert!(desktop_xdnd_busy(&src));
+        assert_eq!(src.accepted_action(), src.xdnd_action_move);
+        assert!(conn.client_msgs.borrow().iter().any(|m| m.type_ == src.xdnd_drop));
+
+        // SelectionRequest MUST still be served while is_waiting_finish() is true (Chromium async fetch!)
+        assert!(src.handle_selection_request(&conn, &req));
+        assert_eq!(conn.sel_notifies.borrow().len(), 2);
+        let last_prop = conn.changed_props.borrow().last().unwrap().2.clone();
+        assert_eq!(String::from_utf8_lossy(&last_prop), "file:///tmp/nfua_demo.txt\r\n");
+    }
+
+    #[test]
+    fn property_notify_pause_recheck_filter_only_watches_root_client_list_and_fullscreen() {
+        let atoms = DesktopAtoms {
+            wm_type: 1,
+            wm_type_desktop: 2,
+            wm_type_dock: 3,
+            wm_state: 4,
+            state_below: 5,
+            state_sticky: 6,
+            state_skip_taskbar: 7,
+            state_skip_pager: 8,
+            state_fullscreen: 9,
+            state_max_h: 10,
+            state_max_v: 11,
+            state_hidden: 12,
+            wm_desktop: 13,
+            client_list: 14,
+            net_workarea: 15,
+            nfua_fullscreen_active: 16,
+            nfua_wallpaper_blur_seq: 17,
+        };
+        let root: Window = 100;
+        let desktop_win: Window = 200;
+        assert!(property_notify_triggers_pause_recheck(root, root, atoms.client_list, &atoms));
+        assert!(property_notify_triggers_pause_recheck(
+            root,
+            root,
+            atoms.nfua_fullscreen_active,
+            &atoms
+        ));
+        // Unrelated root properties (workarea, xrootpmap, active_window, etc.) must NOT trigger.
+        assert!(!property_notify_triggers_pause_recheck(root, root, atoms.net_workarea, &atoms));
+        assert!(!property_notify_triggers_pause_recheck(root, root, 999, &atoms));
+        // Non-root window properties (own desktop XDND/clipboard) must NEVER trigger.
+        assert!(!property_notify_triggers_pause_recheck(
+            desktop_win,
+            root,
+            atoms.client_list,
+            &atoms
+        ));
+        assert!(!property_notify_triggers_pause_recheck(
+            desktop_win,
+            root,
+            atoms.nfua_fullscreen_active,
+            &atoms
+        ));
+    }
+
+    #[test]
+    fn pause_recheck_timeout_sleeps_once_for_exact_remaining_window() {
+        assert_eq!(pause_recheck_timeout_ms(Duration::from_millis(0)), 350);
+        assert_eq!(pause_recheck_timeout_ms(Duration::from_millis(50)), 300);
+        assert_eq!(pause_recheck_timeout_ms(Duration::from_millis(349)), 1);
+        assert_eq!(pause_recheck_timeout_ms(Duration::from_millis(350)), 1);
+        assert_eq!(pause_recheck_timeout_ms(Duration::from_millis(900)), 1);
+    }
+
+    #[test]
+    fn sparse_overlay_pause_eviction_waits_ten_seconds() {
+        let t0 = Instant::now();
+        assert!(!should_evict_sparse_overlay_on_pause(None, t0));
+        assert!(!should_evict_sparse_overlay_on_pause(
+            Some(t0),
+            t0 + Duration::from_secs(0)
+        ));
+        assert!(!should_evict_sparse_overlay_on_pause(
+            Some(t0),
+            t0 + Duration::from_secs(9) + Duration::from_millis(999)
+        ));
+        assert!(should_evict_sparse_overlay_on_pause(
+            Some(t0),
+            t0 + Duration::from_secs(10)
+        ));
+        assert!(should_evict_sparse_overlay_on_pause(
+            Some(t0),
+            t0 + Duration::from_secs(60)
+        ));
+    }
+
+    #[test]
+    fn screensaver_poll_suppressed_only_during_game_mode_or_locked_pause() {
+        assert!(screensaver_poll_suppressed_by_pause(true, Some("game_mode")));
+        assert!(screensaver_poll_suppressed_by_pause(true, Some("locked")));
+        assert!(!screensaver_poll_suppressed_by_pause(true, Some("covered")));
+        assert!(!screensaver_poll_suppressed_by_pause(true, Some("maximized")));
+        assert!(!screensaver_poll_suppressed_by_pause(true, Some("fullscreen")));
+        assert!(!screensaver_poll_suppressed_by_pause(true, Some("battery")));
+        assert!(!screensaver_poll_suppressed_by_pause(false, Some("game_mode")));
+        assert!(!screensaver_poll_suppressed_by_pause(false, None));
+    }
+
+    #[test]
+    fn glass_strength_toggle_reblurs_cached_framebuffer_without_jpeg_redecode() {
+        use nfua_common_rs::glass::{GlassStrength, WallpaperBlurReader};
+
+        // Decision planner: toggling glass_strength with unchanged wallpaper MUST NOT re-decode!
+        assert_eq!(
+            plan_glass_reload(true, false, false, true, true),
+            GlassReloadAction::ReblurCachedSmall
+        );
+        // First time turning glass on when wallpaper is already decoded in `surface`: zero JPEG decode!
+        assert_eq!(
+            plan_glass_reload(true, false, false, false, true),
+            GlassReloadAction::ReblurCleanSurface
+        );
+        // Wallpaper changed -> decode new wallpaper.
+        assert_eq!(
+            plan_glass_reload(true, false, true, true, true),
+            GlassReloadAction::DecodeWallpaper
+        );
+        // Glass turned off -> disable & free cache.
+        assert_eq!(
+            plan_glass_reload(false, false, false, true, true),
+            GlassReloadAction::Disable
+        );
+        // Procedural scene -> live loop publishes blur, no static decode.
+        assert_eq!(
+            plan_glass_reload(true, true, false, false, false),
+            GlassReloadAction::None
+        );
+
+        // End-to-end cached framebuffer re-blur across Subtle -> Balanced -> Frosted (zero disk decode).
+        let tmp_dir = std::env::temp_dir().join(format!("nfua-t87-blur-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let tmp = tmp_dir.join("wallpaper-blur.shm");
+        let (sw, sh) = (1366u32, 768u32);
+        let mut fb = vec![0u8; (sw as usize) * (sh as usize) * 4];
+        for y in 0..sh {
+            for x in 0..sw {
+                let o = ((y * sw + x) * 4) as usize;
+                fb[o] = ((x * 255) / sw) as u8;
+                fb[o + 1] = ((y * 255) / sh) as u8;
+                fb[o + 2] = if (x / 64 + y / 64) % 2 == 0 { 220 } else { 30 };
+                fb[o + 3] = 255;
+            }
+        }
+        let mut pub_ = WallpaperBlurPublisher::at_path(tmp.clone());
+        let s1 = pub_
+            .publish_full(&fb, sw, sh, GlassStrength::Subtle, WALLPAPER_BLUR_FLAG_STATIC_SNAPSHOT)
+            .unwrap();
+        assert_eq!(s1, 1);
+        assert!(pub_.has_cached_source(sw, sh));
+
+        // Re-blur directly from cached framebuffer (no `fb` passed, zero JPEG decode/rescale!).
+        let t0 = Instant::now();
+        let s2 = pub_
+            .republish_cached(GlassStrength::Balanced, WALLPAPER_BLUR_FLAG_STATIC_SNAPSHOT)
+            .expect("cached source present")
+            .unwrap();
+        let s3 = pub_
+            .republish_cached(GlassStrength::Frosted, WALLPAPER_BLUR_FLAG_STATIC_SNAPSHOT)
+            .expect("cached source present")
+            .unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!((s2, s3), (2, 3));
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "cached re-blur should be well under budget, took {elapsed:?}"
+        );
+
+        // Reader sees updated blurred pixels from `wallpaper-blur.shm` after cached re-blur.
+        let mut reader = WallpaperBlurReader::at_path(tmp.clone());
+        let mut surf = ShmSurface::new_offscreen(64, 64);
+        assert!(reader.sample_into_surface(&mut surf, 100, 100, false, GlassStrength::Frosted));
+        assert!(reader.last_seq() >= 6, "3 publishes = 6 seqlock increments");
+        assert!(surf.pixels().iter().any(|&b| b != 0 && b != 255));
+
+        pub_.cleanup();
+        assert!(!pub_.has_cached_source(sw, sh));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

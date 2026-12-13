@@ -15,7 +15,11 @@ pub fn locale() -> &'static str {
 }
 
 pub fn is_uk() -> bool {
-    locale() == "uk"
+    matches!(locale(), "uk" | "uk_UA" | "uk-UA")
+}
+
+pub fn is_en() -> bool {
+    matches!(locale(), "en" | "en_US" | "en-US" | "en_GB" | "en-GB")
 }
 
 pub fn tr(en: &'static str) -> &'static str {
@@ -94,26 +98,52 @@ fn uk_fallback(en: &str) -> Option<&'static str> {
         "Could not change the brightness" => "Не вдалося змінити яскравість",
         "There is only one keyboard layout" => "Доступна лише одна розкладка клавіатури",
         "Nothing to open" => "Немає що відкривати",
+        "Screen is locked" => "Екран заблоковано",
+
+        // Multi-language dynamic templates & action errors
+        "or" => "або",
+        "Press {0}, say one of these, stop talking. Press it again to end at once." => {
+            "Натисніть {0}, промовте одну з цих команд і зупиніться. Натисніть ще раз, щоб завершити миттєво."
+        }
+        "{0} are up" => "{0} минуло",
+        "Error: {0}" => "Помилка: {0}",
+        "Heard \"{0}\"" => "Почуто «{0}»",
+        "add_alias wants NAME=TARGET" => "Дія add_alias очікує НАЗВА=ЦІЛЬ",
+        "add_alias wants NAME=TARGET (one line, no #)" => {
+            "Дія add_alias очікує НАЗВА=ЦІЛЬ (один рядок, без #)"
+        }
+        "remove_alias wants the NAME" => "Дія remove_alias очікує НАЗВУ",
+        "no spoken name {0}" => "Немає голосової назви {0}",
+        "An automated session or test never changes your spoken names" => {
+            "Сеанс автоматизації або тест ніколи не змінює ваші голосові назви"
+        }
+        "unknown action {0}" => "Невідома дія {0}",
+        "Opening {0}" => "Відкриваю {0}",
+        "Closing {0}" => "Закриваю {0}",
+        "Minimizing {0}" => "Згортаю {0}",
+        "Could not start {0}" => "Не вдалося запустити {0}",
+        "Could not open {0}" => "Не вдалося відкрити {0}",
+        "Did you mean \"{0}\"? Press Menu to run it" => {
+            "Можливо, «{0}»? Натисніть Menu, щоб виконати"
+        }
+        "{0} isn't open" => "{0} не відкрито",
+        "{0} is gone" => "Програму {0} не знайдено",
+        "{0} is not playing any sound" => "{0} зараз не відтворює звук",
+        "Volume {0} (was {1})" => "Гучність {0} (було {1})",
+        "Volume {0}" => "Гучність {0}",
+        "\"{0}\"  {1}" => "«{0}»  {1}",
         _ => return None,
     })
 }
 
 pub fn or_join(items: &[String]) -> String {
-    if is_uk() {
-        items.join(" або ")
-    } else {
-        items.join(" or ")
-    }
+    let sep = format!(" {} ", tr("or"));
+    items.join(&sep)
 }
 
 pub fn intro_keys_line(press: &str) -> String {
-    if is_uk() {
-        format!(
-            "Натисніть {press}, промовте одну з цих команд і зупиніться. Натисніть ще раз, щоб завершити миттєво."
-        )
-    } else {
-        format!("Press {press}, say one of these, stop talking. Press it again to end at once.")
-    }
+    tr("Press {0}, say one of these, stop talking. Press it again to end at once.")
+        .replace("{0}", press)
 }
 
 pub fn help_group(group: &'static str) -> &'static str {
@@ -130,48 +160,41 @@ pub fn pill_default_text(state: PillState) -> &'static str {
 }
 
 pub fn timer_up_body(human: &str) -> String {
-    if is_uk() {
-        format!("{human} минуло")
-    } else {
-        format!("{human} are up")
-    }
+    tr("{0} are up").replace("{0}", human)
 }
 
 pub fn osd_error_line(err: &str) -> String {
-    if is_uk() {
-        format!("Помилка: {err}")
-    } else {
-        format!("Error: {err}")
-    }
+    tr("Error: {0}").replace("{0}", err)
 }
 
 pub fn osd_heard_name(name: &str) -> String {
-    if is_uk() {
-        format!("Почуто «{name}»")
-    } else {
-        format!("Heard \"{name}\"")
-    }
+    tr("Heard \"{0}\"").replace("{0}", name)
 }
 
 pub fn translate_action_error(err: &str) -> String {
-    if !is_uk() {
+    if is_en() {
         return err.to_string();
     }
     match err {
-        "add_alias wants NAME=TARGET" => "Дія add_alias очікує НАЗВА=ЦІЛЬ".to_string(),
+        "add_alias wants NAME=TARGET" => tr("add_alias wants NAME=TARGET").to_string(),
         "add_alias wants NAME=TARGET (one line, no #)" => {
-            "Дія add_alias очікує НАЗВА=ЦІЛЬ (один рядок, без #)".to_string()
+            tr("add_alias wants NAME=TARGET (one line, no #)").to_string()
         }
-        "remove_alias wants the NAME" => "Дія remove_alias очікує НАЗВУ".to_string(),
+        "remove_alias wants the NAME" => tr("remove_alias wants the NAME").to_string(),
         other => {
             if let Some(rest) = other.strip_prefix("no spoken name ") {
-                format!("Немає голосової назви {rest}")
+                tr("no spoken name {0}").replace("{0}", rest)
             } else if other.contains("never changes your spoken names") {
-                "Сеанс автоматизації або тест ніколи не змінює ваші голосові назви".to_string()
+                tr("An automated session or test never changes your spoken names").to_string()
             } else if let Some(rest) = other.strip_prefix("unknown action ") {
-                format!("Невідома дія {rest}")
+                tr("unknown action {0}").replace("{0}", rest)
             } else {
-                other.to_string()
+                let cat = i18n::tr_dyn(other);
+                if cat != other {
+                    cat.into_owned()
+                } else {
+                    other.to_string()
+                }
             }
         }
     }
@@ -182,56 +205,60 @@ fn translate_outcome_phrase(say: &str) -> String {
     if cat != say {
         return cat.into_owned();
     }
-    if !is_uk() {
+    if is_en() {
         return say.to_string();
     }
-    if let Some(uk) = uk_fallback(say) {
-        return uk.to_string();
+    if is_uk() {
+        if let Some(uk) = uk_fallback(say) {
+            return uk.to_string();
+        }
     }
     if let Some(rest) = say.strip_prefix("Opening ") {
-        return format!("Відкриваю {rest}");
+        return tr("Opening {0}").replace("{0}", rest);
     }
     if let Some(rest) = say.strip_prefix("Closing ") {
-        return format!("Закриваю {rest}");
+        return tr("Closing {0}").replace("{0}", rest);
     }
     if let Some(rest) = say.strip_prefix("Minimizing ") {
-        return format!("Згортаю {rest}");
+        return tr("Minimizing {0}").replace("{0}", rest);
     }
     if let Some(rest) = say.strip_prefix("Could not start ") {
-        return format!("Не вдалося запустити {rest}");
+        return tr("Could not start {0}").replace("{0}", rest);
     }
     if let Some(rest) = say.strip_prefix("Could not open ") {
-        return format!("Не вдалося відкрити {rest}");
+        return tr("Could not open {0}").replace("{0}", rest);
     }
     if let Some(rest) = say.strip_prefix("Error: ") {
-        return format!("Помилка: {}", translate_outcome_phrase(rest));
+        return tr("Error: {0}").replace("{0}", &translate_outcome_phrase(rest));
     }
     if let Some(rest) = say.strip_prefix("Heard \"") {
         if let Some(name) = rest.strip_suffix('"') {
-            return format!("Почуто «{name}»");
+            return tr("Heard \"{0}\"").replace("{0}", name);
         }
     }
     if let Some(rest) = say.strip_prefix("Did you mean \"") {
         if let Some(sug) = rest.strip_suffix("\"? Press Menu to run it") {
-            return format!("Можливо, «{sug}»? Натисніть Menu, щоб виконати");
+            return tr("Did you mean \"{0}\"? Press Menu to run it").replace("{0}", sug);
         }
     }
     if let Some(app) = say.strip_suffix(" isn't open") {
-        return format!("{app} не відкрито");
+        return tr("{0} isn't open").replace("{0}", app);
     }
     if let Some(app) = say.strip_suffix(" is gone") {
-        return format!("Програму {app} не знайдено");
+        return tr("{0} is gone").replace("{0}", app);
     }
     if let Some(app) = say.strip_suffix(" is not playing any sound") {
-        return format!("{app} зараз не відтворює звук");
+        return tr("{0} is not playing any sound").replace("{0}", app);
     }
     if let Some(rest) = say.strip_prefix("Volume ") {
         if let Some((pct, old)) = rest.split_once(" (was ") {
             if let Some(old_pct) = old.strip_suffix(')') {
-                return format!("Гучність {pct} (було {old_pct})");
+                return tr("Volume {0} (was {1})")
+                    .replace("{0}", pct)
+                    .replace("{1}", old_pct);
             }
         }
-        return format!("Гучність {rest}");
+        return tr("Volume {0}").replace("{0}", rest);
     }
     say.to_string()
 }
@@ -241,16 +268,20 @@ pub fn translate_osd_label(raw: &str) -> String {
     if cat != raw {
         return cat.into_owned();
     }
-    if !is_uk() {
+    if is_en() {
         return raw.to_string();
     }
-    if let Some(uk) = uk_fallback(raw) {
-        return uk.to_string();
+    if is_uk() {
+        if let Some(uk) = uk_fallback(raw) {
+            return uk.to_string();
+        }
     }
     if let Some(inner) = raw.strip_prefix('"') {
         if let Some((spoken, outcome)) = inner.split_once("\"  ") {
             let tr_out = translate_outcome_phrase(outcome);
-            return format!("«{spoken}»  {tr_out}");
+            return tr("\"{0}\"  {1}")
+                .replace("{0}", spoken)
+                .replace("{1}", &tr_out);
         }
     }
     translate_outcome_phrase(raw)

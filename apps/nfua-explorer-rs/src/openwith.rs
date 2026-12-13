@@ -263,9 +263,10 @@ pub fn mime_for_ext(ext: &str) -> String {
 
 pub fn mime_of_path(path: &Path) -> String {
     if path.exists() {
+        let safe_p = fs_ops::safe_path_cli_arg(path);
         if let Ok(out) = Command::new("xdg-mime")
             .args(["query", "filetype"])
-            .arg(path)
+            .arg(&safe_p)
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .output()
@@ -311,7 +312,7 @@ pub fn parse_gio_mime_output(out: &str) -> (Option<String>, Vec<String>) {
 
 pub fn query_gio_mime(mime: &str) -> (Option<String>, Vec<String>) {
     let Ok(out) = Command::new("gio")
-        .args(["mime", mime])
+        .args(["mime", "--", mime])
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .output()
@@ -410,6 +411,13 @@ fn with_locked_choice(
 }
 
 fn run_xdg_mime_default(desktop_id: &str, mime: &str) -> Result<(), String> {
+    if desktop_id.starts_with('-')
+        || mime.starts_with('-')
+        || desktop_id.chars().any(|c| c.is_control())
+        || mime.chars().any(|c| c.is_control())
+    {
+        return Err("Invalid desktop entry or MIME type.".into());
+    }
     let out = Command::new("xdg-mime")
         .args(["default", desktop_id, mime])
         .stdin(Stdio::null())
@@ -477,8 +485,9 @@ pub fn create_user_app_entry(command_str: &str, mime: &str) -> Result<DesktopApp
 /// Launch `app` with `paths` using `gio launch` (falling back to Exec token parsing).
 pub fn launch_desktop_app(app: &DesktopApp, paths: &[PathBuf]) -> Result<(), String> {
     if app.path.is_file() {
+        let safe_app = fs_ops::safe_path_cli_arg(&app.path);
         let mut cmd = Command::new("gio");
-        cmd.arg("launch").arg(&app.path).arg("--");
+        cmd.arg("launch").arg("--").arg(&safe_app);
         for p in paths {
             cmd.arg(p);
         }

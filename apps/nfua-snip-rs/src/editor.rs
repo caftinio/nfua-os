@@ -45,6 +45,8 @@ pub fn marker_color_index(name: &str) -> usize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditorAction {
     None,
+    CopyImage,
+    Pin,
     Save { open_in_paint: bool },
     CopyText,
     Close,
@@ -53,6 +55,9 @@ pub enum EditorAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EditorButton {
     Undo,
+    Redo,
+    Copy,
+    Pin,
     Text,
     Save,
     Paint,
@@ -62,12 +67,25 @@ impl EditorButton {
     fn label(self) -> &'static str {
         match self {
             Self::Undo => i18n::tr("Undo"),
+            Self::Redo => i18n::tr("Redo"),
+            Self::Copy => i18n::tr("Copy"),
+            Self::Pin => i18n::tr("Pin"),
             Self::Text => i18n::tr("Text"),
             Self::Save => i18n::tr("Save"),
             Self::Paint => i18n::tr("Paint"),
         }
     }
 }
+
+const EDITOR_BUTTONS: [EditorButton; 7] = [
+    EditorButton::Undo,
+    EditorButton::Redo,
+    EditorButton::Copy,
+    EditorButton::Pin,
+    EditorButton::Text,
+    EditorButton::Save,
+    EditorButton::Paint,
+];
 
 #[derive(Debug, Clone)]
 struct Stroke {
@@ -81,15 +99,16 @@ pub fn is_redo_key(keysym: u32, shift: bool) -> bool {
     matches!(keysym, 0x0079 | 0x0059) || (shift && matches!(keysym, 0x007a | 0x005a))
 }
 
-/// Smallest editor width (physical px) at which the 6 swatches and the 4 toolbar
+/// Smallest editor width (physical px) at which the 6 swatches and the 7 toolbar
 /// buttons fit side by side without the buttons running off the right edge.
 /// Mirrors the geometry in [`EditorWin::relayout`] (`s` = swatch size).
 pub fn editor_toolbar_min_width(s: i32, scale: f32) -> i32 {
     let pad_x = (s / 3).max(6);
     let gap = (s / 5).max(4);
-    let btn_w = (76.0 * scale).round() as i32;
+    let btn_w = (64.0 * scale).round() as i32;
     let btn_gap = (6.0 * scale).round() as i32;
-    pad_x + 6 * (s + gap) + gap + 4 * btn_w + 3 * btn_gap + pad_x
+    let n = EDITOR_BUTTONS.len() as i32;
+    pad_x + 6 * (s + gap) + gap + n * btn_w + (n - 1) * btn_gap + pad_x
 }
 
 /// Pinned-window size for an `img_w x img_h` snip at `zoom`: one uniform factor so the
@@ -283,8 +302,9 @@ pub struct EditorWin {
     canvas_rect: PxRect,
     toolbar_h: i32,
     swatch_rects: [PxRect; 6],
-    btn_rects: [(PxRect, EditorButton, &'static str); 4],
+    btn_rects: [(PxRect, EditorButton, &'static str); 7],
     hovered_btn: Option<EditorButton>,
+    pressed_btn: Option<EditorButton>,
     hovered_swatch: Option<usize>,
     pub clip_dirty_at: Option<Instant>,
 }
@@ -329,7 +349,9 @@ impl EditorWin {
         let pad_x = (sw_sz / 3).max(6);
         let gap = (sw_sz / 5).max(4);
         let btn_gap = (6.0 * scale).round() as i32;
-        let dyn_toolbar_min = pad_x + 6 * (sw_sz + gap) + gap + 4 * min_btn_w + 3 * btn_gap + pad_x;
+        let btn_cnt = EDITOR_BUTTONS.len() as i32;
+        let dyn_toolbar_min =
+            pad_x + 6 * (sw_sz + gap) + gap + btn_cnt * min_btn_w + (btn_cnt - 1) * btn_gap + pad_x;
         let min_area_w = (10 * sw_sz)
             .max((520.0 * scale).round() as i32)
             .max(editor_toolbar_min_width(sw_sz, scale))
@@ -392,11 +414,15 @@ impl EditorWin {
             swatch_rects: [PxRect::default(); 6],
             btn_rects: [
                 (PxRect::default(), EditorButton::Undo, EditorButton::Undo.label()),
+                (PxRect::default(), EditorButton::Redo, EditorButton::Redo.label()),
+                (PxRect::default(), EditorButton::Copy, EditorButton::Copy.label()),
+                (PxRect::default(), EditorButton::Pin, EditorButton::Pin.label()),
                 (PxRect::default(), EditorButton::Text, EditorButton::Text.label()),
                 (PxRect::default(), EditorButton::Save, EditorButton::Save.label()),
                 (PxRect::default(), EditorButton::Paint, EditorButton::Paint.label()),
             ],
             hovered_btn: None,
+            pressed_btn: None,
             hovered_swatch: None,
             clip_dirty_at: None,
         };
@@ -429,7 +455,7 @@ impl EditorWin {
             sx += s + gap;
         }
 
-        // 4 buttons on the right: Undo, Text, Save, Paint (matching 06_editor_dark.png)
+        // 7 buttons on the right: Undo, Redo, Copy, Pin, Text, Save, Paint
         for (_, kind, lbl) in &mut self.btn_rects {
             *lbl = kind.label();
         }
@@ -437,7 +463,8 @@ impl EditorWin {
         let btn_y = (self.toolbar_h - btn_h) / 2;
         let btn_w = editor_button_width(text, self.scale);
         let btn_gap = (6.0 * self.scale).round() as i32;
-        let total_btns_w = 4 * btn_w + 3 * btn_gap;
+        let btn_cnt = self.btn_rects.len() as i32;
+        let total_btns_w = btn_cnt * btn_w + (btn_cnt - 1) * btn_gap;
         let mut bx = (self.width as i32 - pad_x - total_btns_w).max(sx + gap);
         for (rc, _, _) in &mut self.btn_rects {
             *rc = PxRect::new(bx, btn_y, btn_w, btn_h);
@@ -523,6 +550,7 @@ impl EditorWin {
         let fg = if dark { (0xff, 0xff, 0xff) } else { (0x00, 0x00, 0x00) };
         let btn_bg = if dark { (0x33, 0x33, 0x33) } else { (0xe1, 0xe1, 0xe1) };
         let btn_hov = if dark { (0x3d, 0x3d, 0x3d) } else { (0xe5, 0xf1, 0xfb) };
+        let btn_prs = if dark { (0x29, 0x29, 0x29) } else { (0xcc, 0xe4, 0xf7) };
         let btn_bd = if dark { (0x53, 0x53, 0x53) } else { (0xad, 0xad, 0xad) };
         let btn_bd_hov = if dark { (0x9b, 0x9b, 0x9b) } else { (0x00, 0x78, 0xd7) };
         let div_line = if dark { (0x3c, 0x3c, 0x3c) } else { (0xd7, 0xd7, 0xd7) };
@@ -558,14 +586,20 @@ impl EditorWin {
             stroke_circle_aa(&mut self.surface, cx, cy, inner_r, sc.max(1.0), (128, 128, 128));
         }
 
-        // 4 toolbar buttons: Undo, Text, Save, Paint
-        let undo_enabled = self.undo_enabled();
+        // 7 toolbar buttons: Undo, Redo, Copy, Pin, Text, Save, Paint
         for &(rc, kind, label) in &self.btn_rects {
-            let enabled = kind != EditorButton::Undo || undo_enabled;
+            let enabled = self.button_enabled(kind);
             let hov = enabled && self.hovered_btn == Some(kind);
-            let fill = if hov { btn_hov } else { btn_bg };
+            let prs = enabled && self.pressed_btn == Some(kind) && hov;
+            let fill = if prs {
+                btn_prs
+            } else if hov {
+                btn_hov
+            } else {
+                btn_bg
+            };
             let label_fg = if enabled { fg } else { fg_disabled };
-            let bd = if hov { btn_bd_hov } else { btn_bd };
+            let bd = if hov || prs { btn_bd_hov } else { btn_bd };
             fill_rounded_rect_alpha(&mut self.surface, rc.x, rc.y, rc.w, rc.h, 3.0 * sc, fill, 255);
             stroke_rounded_rect_alpha(
                 &mut self.surface,
@@ -627,6 +661,19 @@ impl EditorWin {
         self.canvas.stroke_count() > 0
     }
 
+    /// `true` when the Redo button has something to redo (drawn normally, not greyed).
+    pub fn redo_enabled(&self) -> bool {
+        self.canvas.can_redo()
+    }
+
+    fn button_enabled(&self, kind: EditorButton) -> bool {
+        match kind {
+            EditorButton::Undo => self.undo_enabled(),
+            EditorButton::Redo => self.redo_enabled(),
+            _ => true,
+        }
+    }
+
     /// Add one pointer position (window coords) to the active stroke without
     /// presenting. Returns `true` when the canvas changed and needs a present.
     pub fn extend_stroke(&mut self, x: i32, y: i32) -> bool {
@@ -685,32 +732,28 @@ impl EditorWin {
                 return EditorAction::None;
             }
         }
-        // Check buttons
+        // Arm toolbar button on press; action dispatches on matching ButtonRelease.
         for &(rc, kind, _) in &self.btn_rects {
             if rc.contains(x, y) {
-                return match kind {
-                    EditorButton::Undo => {
-                        if self.undo() {
-                            self.render(text);
-                            let _ = self.surface.present(conn, self.zfw.window, self.zfw.gc, self.zfw.depth);
-                        }
-                        EditorAction::None
-                    }
-                    EditorButton::Text => EditorAction::CopyText,
-                    EditorButton::Save => EditorAction::Save { open_in_paint: false },
-                    EditorButton::Paint => EditorAction::Save { open_in_paint: true },
-                };
+                if self.button_enabled(kind) {
+                    self.pressed_btn = Some(kind);
+                    self.hovered_btn = Some(kind);
+                    self.render(text);
+                    let _ = self.surface.present(conn, self.zfw.window, self.zfw.gc, self.zfw.depth);
+                }
+                return EditorAction::None;
             }
         }
         // Check canvas stroke start
         if self.canvas_rect.contains(x, y) {
-            let was_enabled = self.undo_enabled();
+            let was_undo = self.undo_enabled();
+            let was_redo = self.redo_enabled();
             let pt = self.to_img(x, y);
             self.canvas.begin(pt, MARKER_COLORS[self.color_idx].1);
-            if was_enabled {
+            if was_undo && !was_redo {
                 self.present_canvas(conn);
             } else {
-                // First stroke: the greyed Undo button becomes active.
+                // First stroke activates Undo, or starting a new stroke clears Redo.
                 self.render(text);
                 let _ = self.surface.present(conn, self.zfw.window, self.zfw.gc, self.zfw.depth);
             }
@@ -734,13 +777,12 @@ impl EditorWin {
         }
 
         // Update hover & HiDPI cursor shape
-        let undo_enabled = self.undo_enabled();
         let new_btn = self
             .btn_rects
             .iter()
             .find(|(rc, _, _)| rc.contains(x, y))
             .map(|(_, k, _)| *k)
-            .filter(|k| *k != EditorButton::Undo || undo_enabled);
+            .filter(|k| self.button_enabled(*k));
         let new_sw = self
             .swatch_rects
             .iter()
@@ -763,15 +805,69 @@ impl EditorWin {
         }
     }
 
-    /// Finish the stroke at the release position `(x, y)` (window coords).
-    pub fn handle_button_release(&mut self, btn: u8, x: i32, y: i32, conn: &RustConnection) {
-        if btn == 1 && self.canvas.is_drawing() {
-            let pt = self.to_img(x, y);
-            if self.canvas.end(pt) {
-                self.present_canvas(conn);
+    /// Finish an active stroke or dispatch an armed toolbar button on matching release.
+    pub fn handle_button_release(
+        &mut self,
+        btn: u8,
+        x: i32,
+        y: i32,
+        conn: &RustConnection,
+        text: &mut Option<TextEngine>,
+    ) -> EditorAction {
+        if btn == 1 {
+            if let Some(armed) = self.pressed_btn.take() {
+                let hit = self
+                    .btn_rects
+                    .iter()
+                    .find(|(rc, _, _)| rc.contains(x, y))
+                    .map(|(_, k, _)| *k);
+                self.hovered_btn = hit.filter(|k| self.button_enabled(*k));
+                if hit == Some(armed) && self.button_enabled(armed) {
+                    return match armed {
+                        EditorButton::Undo => {
+                            let _ = self.undo();
+                            self.render(text);
+                            let _ = self.surface.present(conn, self.zfw.window, self.zfw.gc, self.zfw.depth);
+                            EditorAction::None
+                        }
+                        EditorButton::Redo => {
+                            let _ = self.redo();
+                            self.render(text);
+                            let _ = self.surface.present(conn, self.zfw.window, self.zfw.gc, self.zfw.depth);
+                            EditorAction::None
+                        }
+                        EditorButton::Copy => {
+                            self.render(text);
+                            let _ = self.surface.present(conn, self.zfw.window, self.zfw.gc, self.zfw.depth);
+                            EditorAction::CopyImage
+                        }
+                        EditorButton::Pin => {
+                            self.render(text);
+                            let _ = self.surface.present(conn, self.zfw.window, self.zfw.gc, self.zfw.depth);
+                            EditorAction::Pin
+                        }
+                        EditorButton::Text => {
+                            self.render(text);
+                            let _ = self.surface.present(conn, self.zfw.window, self.zfw.gc, self.zfw.depth);
+                            EditorAction::CopyText
+                        }
+                        EditorButton::Save => EditorAction::Save { open_in_paint: false },
+                        EditorButton::Paint => EditorAction::Save { open_in_paint: true },
+                    };
+                }
+                self.render(text);
+                let _ = self.surface.present(conn, self.zfw.window, self.zfw.gc, self.zfw.depth);
+                return EditorAction::None;
             }
-            self.clip_dirty_at = Some(Instant::now() + Duration::from_millis(500));
+            if self.canvas.is_drawing() {
+                let pt = self.to_img(x, y);
+                if self.canvas.end(pt) {
+                    self.present_canvas(conn);
+                }
+                self.clip_dirty_at = Some(Instant::now() + Duration::from_millis(500));
+            }
         }
+        EditorAction::None
     }
 
     pub fn handle_key(
@@ -793,6 +889,7 @@ impl EditorWin {
                 }
                 EditorAction::None
             }
+            0x0063 | 0x0043 if ctrl => EditorAction::CopyImage,                     // Ctrl+C
             0x0073 | 0x0053 if ctrl => EditorAction::Save { open_in_paint: false }, // Ctrl+S
             0x0065 | 0x0045 if ctrl => EditorAction::Save { open_in_paint: true },  // Ctrl+E
             0x0074 | 0x0054 if ctrl => EditorAction::CopyText,                      // Ctrl+T
@@ -877,18 +974,13 @@ const POST_BAR_ACTIONS: &[PostBarAction] = &[
 ];
 
 fn editor_button_width(text: &mut Option<TextEngine>, scale: f32) -> i32 {
-    let base = (76.0 * scale).round() as i32;
-    let pad = (18.0 * scale).round() as i32;
+    let base = (64.0 * scale).round() as i32;
+    let pad = (16.0 * scale).round() as i32;
     let Some(eng) = text.as_mut() else {
         return base;
     };
     let mut best = base;
-    for kind in [
-        EditorButton::Undo,
-        EditorButton::Text,
-        EditorButton::Save,
-        EditorButton::Paint,
-    ] {
+    for kind in EDITOR_BUTTONS {
         let w = eng.measure_width(kind.label(), UI_FONT_PX, scale, FontRole::UiRegular) + pad;
         if w > best {
             best = w;
@@ -913,6 +1005,7 @@ pub struct PostBarWin {
     pub src_rect: Option<PxRect>,
     btn_rects: Vec<(PxRect, PostBarAction, &'static str)>,
     hovered: Option<usize>,
+    pressed: Option<usize>,
     pub expires_at: Option<Instant>,
 }
 
@@ -983,6 +1076,7 @@ impl PostBarWin {
             height as u16,
             EventMask::EXPOSURE
                 | EventMask::BUTTON_PRESS
+                | EventMask::BUTTON_RELEASE
                 | EventMask::POINTER_MOTION
                 | EventMask::ENTER_WINDOW
                 | EventMask::LEAVE_WINDOW,
@@ -1003,6 +1097,7 @@ impl PostBarWin {
             src_rect,
             btn_rects,
             hovered: None,
+            pressed: None,
             expires_at: Some(Instant::now() + Duration::from_secs(8)),
         };
         bar.surface.ensure_size(conn, width, height);
@@ -1057,6 +1152,7 @@ impl PostBarWin {
         let fg = if dark { (0xff, 0xff, 0xff) } else { (0x1a, 0x1a, 0x1a) };
         let bd = if dark { (0x48, 0x48, 0x48) } else { (0xc0, 0xc0, 0xc0) };
         let hv = if dark { (0x3a, 0x3a, 0x3a) } else { (0xe2, 0xe2, 0xe2) };
+        let prs = if dark { (0x2f, 0x2f, 0x2f) } else { (0xd2, 0xe4, 0xf5) };
         let sc = self.scale;
         let b1 = sc.round().max(1.0) as i32;
 
@@ -1066,7 +1162,8 @@ impl PostBarWin {
 
         for (i, &(rc, _, label)) in self.btn_rects.iter().enumerate() {
             if self.hovered == Some(i) {
-                fill_rounded_rect_alpha(&mut self.surface, rc.x, rc.y, rc.w, rc.h, 4.0 * sc, hv, 255);
+                let fill = if self.pressed == Some(i) { prs } else { hv };
+                fill_rounded_rect_alpha(&mut self.surface, rc.x, rc.y, rc.w, rc.h, 4.0 * sc, fill, 255);
                 stroke_rounded_rect_alpha(
                     &mut self.surface,
                     rc.x,
@@ -1122,15 +1219,46 @@ impl PostBarWin {
         }
     }
 
-    pub fn handle_click(&self, x: i32, y: i32, btn: u8) -> PostBarAction {
+    pub fn handle_button_press(
+        &mut self,
+        x: i32,
+        y: i32,
+        btn: u8,
+        conn: &RustConnection,
+        text: &mut Option<TextEngine>,
+    ) {
+        if btn != 1 {
+            return;
+        }
+        let idx = self.btn_rects.iter().position(|(rc, _, _)| rc.contains(x, y));
+        self.pressed = idx;
+        self.hovered = idx;
+        self.render(text);
+        let _ = self.surface.present(conn, self.win, self.gc, self.depth);
+    }
+
+    pub fn handle_button_release(
+        &mut self,
+        x: i32,
+        y: i32,
+        btn: u8,
+        conn: &RustConnection,
+        text: &mut Option<TextEngine>,
+    ) -> PostBarAction {
         if btn != 1 {
             return PostBarAction::None;
         }
-        self.btn_rects
-            .iter()
-            .find(|(rc, _, _)| rc.contains(x, y))
-            .map(|(_, act, _)| *act)
-            .unwrap_or(PostBarAction::None)
+        let armed = self.pressed.take();
+        let hit = self.btn_rects.iter().position(|(rc, _, _)| rc.contains(x, y));
+        self.hovered = hit;
+        if let (Some(a), Some(h)) = (armed, hit) {
+            if a == h {
+                return self.btn_rects[h].1;
+            }
+        }
+        self.render(text);
+        let _ = self.surface.present(conn, self.win, self.gc, self.depth);
+        PostBarAction::None
     }
 
     pub fn destroy(mut self, conn: &RustConnection) {
@@ -1161,6 +1289,8 @@ pub struct PinnedWin {
     zoom: f32,
     close_rect: PxRect,
     close_hovered: bool,
+    close_pressed: bool,
+    rclose_pressed: bool,
     drag_offset: Option<(i32, i32)>,
     wheel: WheelCoalescer,
 }
@@ -1237,6 +1367,8 @@ impl PinnedWin {
             zoom: 1.0,
             close_rect: PxRect::default(),
             close_hovered: false,
+            close_pressed: false,
+            rclose_pressed: false,
             drag_offset: None,
             wheel: WheelCoalescer::new(),
         };
@@ -1276,7 +1408,9 @@ impl PinnedWin {
         let cx = rc.x as f32 + rc.w as f32 * 0.5;
         let cy = rc.y as f32 + rc.h as f32 * 0.5;
         let r = rc.w as f32 * 0.5;
-        let bg = if self.close_hovered {
+        let bg = if self.close_pressed && self.close_hovered {
+            (0x9e, 0x22, 0x16)
+        } else if self.close_hovered {
             (0xc4, 0x2b, 0x1c)
         } else {
             (24, 24, 24)
@@ -1312,8 +1446,19 @@ impl PinnedWin {
     ) -> bool {
         let (x, y) = pos;
         let (root_x, root_y) = root_pos;
-        if btn == 3 || (btn == 1 && self.close_rect.contains(x, y)) {
-            return true;
+        if btn == 3 {
+            // Arm on right-button press; close only fires on matching right-button release inside.
+            self.rclose_pressed = true;
+            return false;
+        }
+        if btn == 1 && self.close_rect.contains(x, y) {
+            // Arm on mousedown; close only fires on mouseup inside the close button.
+            self.close_pressed = true;
+            self.close_hovered = true;
+            self.render(text);
+            let _ = self.surface.present(conn, self.win, self.gc, self.depth);
+            let _ = conn.flush();
+            return false;
         }
         if btn == 1 {
             self.drag_offset = Some((root_x - self.x, root_y - self.y));
@@ -1371,10 +1516,34 @@ impl PinnedWin {
         }
     }
 
-    /// End a drag at the release position, so a quick drag whose last motion
-    /// was not processed yet still lands where the pointer was let go.
-    pub fn handle_button_release(&mut self, btn: u8, root_x: i32, root_y: i32, conn: &RustConnection) {
+    /// End a drag or complete an armed close-button click on release.
+    /// Returns `true` if the pinned window should be closed.
+    pub fn handle_button_release(
+        &mut self,
+        btn: u8,
+        pos: (i32, i32),
+        root_pos: (i32, i32),
+        conn: &RustConnection,
+        text: &mut Option<TextEngine>,
+    ) -> bool {
+        let (x, y) = pos;
+        let (root_x, root_y) = root_pos;
+        if btn == 3 {
+            let was_armed = std::mem::take(&mut self.rclose_pressed);
+            let inside = x >= 0 && y >= 0 && x < self.width as i32 && y < self.height as i32;
+            return was_armed && inside;
+        }
         if btn == 1 {
+            let was_armed = std::mem::take(&mut self.close_pressed);
+            if pinned_close_should_fire(was_armed, btn, self.close_rect, x, y) {
+                return true;
+            }
+            if was_armed {
+                self.close_hovered = self.close_rect.contains(x, y);
+                self.render(text);
+                let _ = self.surface.present(conn, self.win, self.gc, self.depth);
+                let _ = conn.flush();
+            }
             if let Some((ox, oy)) = self.drag_offset.take() {
                 let (nx, ny) = (root_x - ox, root_y - oy);
                 if (nx, ny) != (self.x, self.y) {
@@ -1385,6 +1554,7 @@ impl PinnedWin {
                 }
             }
         }
+        false
     }
 
     pub fn destroy(mut self, conn: &RustConnection) {
@@ -1393,6 +1563,10 @@ impl PinnedWin {
         let _ = conn.free_gc(self.gc);
         let _ = conn.flush();
     }
+}
+
+fn pinned_close_should_fire(armed: bool, btn: u8, close_rect: PxRect, x: i32, y: i32) -> bool {
+    armed && btn == 1 && close_rect.contains(x, y)
 }
 
 #[cfg(test)]
@@ -1492,16 +1666,18 @@ mod tests {
 
     #[test]
     fn test_toolbar_min_width_fits_swatches_and_buttons() {
+        let n = EDITOR_BUTTONS.len() as i32;
         for &(s, scale) in &[(58, 2.0f32), (29, 1.0), (16, 1.0), (90, 3.0)] {
             let min_w = editor_toolbar_min_width(s, scale);
             let pad_x = (s / 3).max(6);
             let gap = (s / 5).max(4);
             let swatches_end = pad_x + 6 * (s + gap);
-            let btn_w = (76.0 * scale).round() as i32;
+            let btn_w = (64.0 * scale).round() as i32;
             let btn_gap = (6.0 * scale).round() as i32;
-            let bx = (min_w - pad_x - (4 * btn_w + 3 * btn_gap)).max(swatches_end + gap);
+            let total_btns = n * btn_w + (n - 1) * btn_gap;
+            let bx = (min_w - pad_x - total_btns).max(swatches_end + gap);
             assert!(bx >= swatches_end + gap, "buttons must not overlap the swatches");
-            assert!(bx + 4 * btn_w + 3 * btn_gap <= min_w, "Paint button clipped at s={s}");
+            assert!(bx + total_btns <= min_w, "Paint button clipped at s={s}");
         }
     }
 
@@ -1524,5 +1700,14 @@ mod tests {
         assert!(is_redo_key(0x005a, true));
         assert!(is_redo_key(0x0079, false)); // Ctrl+Y
         assert!(is_redo_key(0x0059, true));
+    }
+
+    #[test]
+    fn test_pinned_close_fires_only_on_matching_mouseup() {
+        let rc = PxRect::new(170, 4, 22, 22);
+        assert!(pinned_close_should_fire(true, 1, rc, 180, 14));
+        assert!(!pinned_close_should_fire(true, 1, rc, 20, 14));
+        assert!(!pinned_close_should_fire(false, 1, rc, 180, 14));
+        assert!(!pinned_close_should_fire(true, 3, rc, 180, 14));
     }
 }

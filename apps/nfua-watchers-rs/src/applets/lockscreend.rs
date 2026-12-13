@@ -82,7 +82,7 @@ fn key_table() -> KeyTable {
     t.insert("clock_24h", KeySpec::bool(true, "24-hour clock"));
     t.insert("show_date", KeySpec::bool(true, "show date under clock"));
     t.insert("user_picture", KeySpec::text("~/.face", 1000, true, "round user picture path"));
-    t.insert("smooth_text", KeySpec::bool(true, "smooth text on lock screen"));
+    t.insert("smooth_text", KeySpec::bool(false, "smooth text on lock screen (off: hard-pixel)"));
     t.insert("show_network", KeySpec::bool(true, "network icon at bottom right"));
     t.insert("show_power", KeySpec::bool(true, "power button on lock screen"));
     t.insert("show_switch_user", KeySpec::bool(true, "Other user button on lock screen"));

@@ -34,7 +34,9 @@ use serde_json::{json, Value};
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -115,19 +117,11 @@ fn automation_gate(standalone: bool) -> Option<String> {
             i18n::tr("Read-only mode ($NFUA_CLOCK_READONLY): nothing is changed.").to_owned(),
         );
     }
-    for (k, v) in env::vars_os() {
-        if !v.is_empty() {
-            if let Some(ks) = k.to_str() {
-                if ks.starts_with("CLAUDE") {
-                    return Some(
-                        i18n::tr(
-                            "Started from an automation session (agent-session variables): Clock only shows here.",
-                        )
-                        .to_owned(),
-                    );
-                }
-            }
-        }
+    if nfua_common_rs::agent_gate::current_env_is_agent() {
+        return Some(
+            i18n::tr("Started from an automation session (agent-session variables): Clock only shows here.")
+                .to_owned(),
+        );
     }
     None
 }
@@ -239,14 +233,63 @@ fn build_status_json(
     Value::Object(obj)
 }
 
+const MAX_IPC_ACCEPTS_PER_TICK: usize = 32;
+
 fn bind_unix_listener(path: &Path) -> Option<UnixListener> {
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        let _ = fs::remove_file(path);
     }
-    let _ = fs::remove_file(path);
-    let listener = UnixListener::bind(path).ok()?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            paths::create_dir_0700(parent).ok()?;
+        }
+    }
+    let path_bytes = path.as_os_str().as_bytes();
+    let max_sun =
+        std::mem::size_of_val(&unsafe { std::mem::zeroed::<libc::sockaddr_un>() }.sun_path) - 1;
+    if path_bytes.is_empty() || path_bytes.len() > max_sun || path_bytes.contains(&0) {
+        return None;
+    }
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return None;
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    if unsafe { libc::fchmod(owned.as_raw_fd(), 0o600) } != 0 {
+        return None;
+    }
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (i, &b) in path_bytes.iter().enumerate() {
+        addr.sun_path[i] = b as libc::c_char;
+    }
+    let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
+        as libc::socklen_t;
+    if unsafe {
+        libc::bind(
+            owned.as_raw_fd(),
+            (&addr as *const libc::sockaddr_un).cast(),
+            addr_len,
+        )
+    } != 0
+    {
+        return None;
+    }
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    if unsafe { libc::listen(owned.as_raw_fd(), 32) } != 0 {
+        let _ = fs::remove_file(path);
+        return None;
+    }
+    let listener = unsafe { UnixListener::from_raw_fd(owned.into_raw_fd()) };
     let _ = listener.set_nonblocking(true);
     Some(listener)
+}
+
+fn ipc_peer_uid_ok(stream: &UnixStream) -> bool {
+    ipc::peer_cred(stream).is_ok_and(|c| c.uid == paths::effective_uid())
 }
 
 struct XAtoms {
@@ -1011,9 +1054,17 @@ fn run_app(opts: RunOpts) -> i32 {
             }
         }
 
-        // 2. Drain pending Unix socket connections
+        // 2. Drain pending Unix socket connections (SO_PEERCRED UID verified + per-tick cap)
         if let Some(ref l) = listener {
-            while let Ok((stream, _)) = l.accept() {
+            let mut accepted = 0usize;
+            while accepted < MAX_IPC_ACCEPTS_PER_TICK {
+                let Ok((stream, _)) = l.accept() else {
+                    break;
+                };
+                accepted += 1;
+                if !ipc_peer_uid_ok(&stream) {
+                    continue;
+                }
                 handle_socket_client(
                     stream,
                     &mut eng,
@@ -1297,6 +1348,7 @@ fn handle_socket_client(
 ) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let mut line = String::new();
     // One request line, capped: a client streaming bytes without a newline cannot grow memory.
     let mut reader = BufReader::new(&stream).take(MAX_REQUEST_BYTES);
@@ -2199,6 +2251,30 @@ mod tests {
         assert_eq!(loop_poll_ms(false, 1000, 0, true, Some(60.0), false, true, false), 100);
         assert_eq!(loop_poll_ms(true, 200, 50, false, None, false, true, false), 150);
         assert_eq!(loop_poll_ms(true, 33, 10_000, false, None, false, true, false), 5);
+    }
+
+    #[test]
+    fn test_unix_socket_enforces_0600_refuses_symlink_and_checks_peercred() {
+        let dir = env::temp_dir().join(format!("nfua-clock-sock-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sock = dir.join("clock.sock");
+        let l = bind_unix_listener(&sock).expect("bind");
+        let mode = fs::symlink_metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let client = UnixStream::connect(&sock).unwrap();
+        let (server_stream, _) = l.accept().unwrap();
+        assert!(ipc_peer_uid_ok(&server_stream));
+        drop(client);
+        drop(server_stream);
+        drop(l);
+        let _ = fs::remove_file(&sock);
+
+        let decoy = dir.join("decoy");
+        fs::write(&decoy, "x").unwrap();
+        std::os::unix::fs::symlink(&decoy, &sock).unwrap();
+        assert!(bind_unix_listener(&sock).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
 }

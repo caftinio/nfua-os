@@ -13,6 +13,7 @@ use std::process::{Command, Stdio};
 use nfua_common_rs::i18n::{self, LocaleMeta, MsgKey, LOCALES};
 use nfua_common_rs::paths::{self, XdgKind};
 
+use crate::pkg_install::{install_packages, PkgError, PkgOps, Stage};
 use crate::{backends, sys_backends};
 
 /// Systemd `environment.d` drop-in configuring Fcitx5 IME variables for GTK, Qt, and X11.
@@ -150,7 +151,7 @@ fn is_live_write_blocked(target: &Path) -> bool {
 }
 
 /// Persist `<config_dir>/environment.d/65-nfua-ime.conf` atomically when `pack.needs_fcitx5` is true.
-/// Strictly guarded against writing outside `/tmp` in tests and `CLAUDE*`/automation sessions.
+/// Strictly guarded against writing outside `/tmp` in tests and agent/automation sessions.
 pub fn persist_ime_env_at(
     config_dir: &Path,
     pack: &LanguageExtraPack,
@@ -175,57 +176,7 @@ pub fn persist_ime_env_at(
     Ok(ImeEnvOutcome::Written(path))
 }
 
-fn command_exists_on_path(bin: &str) -> bool {
-    let Some(path_var) = env::var_os("PATH") else {
-        return false;
-    };
-    env::split_paths(&path_var).any(|dir| {
-        let cand = dir.join(bin);
-        cand.is_file()
-    })
-}
-
-/// Build the terminal / polkit-safe command `(program, args)` to install `packages` via `apt-get`.
-pub fn build_install_command_with<F>(packages: &[&str], has_bin: F) -> (String, Vec<String>)
-where
-    F: Fn(&str) -> bool,
-{
-    let pkgs = packages.join(" ");
-    let shell_cmd = format!(
-        "pkexec sh -c 'apt-get update && apt-get install -y \"$@\"' _ {pkgs}; \
-         rc=$?; echo; if [ $rc -eq 0 ]; then echo 'Language pack installed.'; \
-         else echo \"Install exited with status $rc.\"; fi; \
-         printf 'Press Enter to close...'; read _"
-    );
-    for term in ["xfce4-terminal", "x-terminal-emulator", "konsole", "gnome-terminal"] {
-        if has_bin(term) {
-            let args = match term {
-                "gnome-terminal" => vec![
-                    "--title=NFUA OS — Language Pack Install".to_string(),
-                    "--".to_string(),
-                    "sh".to_string(),
-                    "-c".to_string(),
-                    shell_cmd,
-                ],
-                "xfce4-terminal" => vec![
-                    "-T".to_string(),
-                    "NFUA OS — Language Pack Install".to_string(),
-                    "-x".to_string(),
-                    "sh".to_string(),
-                    "-c".to_string(),
-                    shell_cmd,
-                ],
-                _ => vec!["-e".to_string(), "sh".to_string(), "-c".to_string(), shell_cmd],
-            };
-            return (term.to_string(), args);
-        }
-    }
-    let mut args = vec!["apt-get".to_string(), "install".to_string(), "-y".to_string()];
-    args.extend(packages.iter().map(|p| (*p).to_string()));
-    ("pkexec".to_string(), args)
-}
-
-/// Write the Fcitx5 environment drop-in ONLY after the installer command exits `0`.
+/// Write the Fcitx5 environment drop-in ONLY after the install succeeded.
 pub fn finalize_ime_env_after_status(
     config_root: &Path,
     pack: &LanguageExtraPack,
@@ -237,11 +188,8 @@ pub fn finalize_ime_env_after_status(
     persist_ime_env_at(config_root, pack)
 }
 
-/// Install the optional IME/font pack for `code` via a terminal + `pkexec apt-get install -y` flow
-/// and write `~/.config/environment.d/65-nfua-ime.conf` ONLY after `apt-get` exits `0`.
-///
-/// Strictly blocked in `CLAUDE*`/test/sandbox mode (returns a dry-run preview without spawning).
-pub fn install_language_extra_pack(code: &str) -> Result<String, String> {
+/// The optional pack for `code`, or why there is nothing to install.
+pub fn extra_pack_for(code: &str) -> Result<(&'static LocaleMeta, LanguageExtraPack), String> {
     let meta = i18n::try_resolve_locale(code)
         .ok_or_else(|| format!("Unsupported or blocked locale: {code:?}"))?;
     let pack = language_extra_pack(meta.code).ok_or_else(|| {
@@ -250,49 +198,188 @@ pub fn install_language_extra_pack(code: &str) -> Result<String, String> {
             meta.native_name, meta.code
         )
     })?;
+    Ok((meta, pack))
+}
 
-    if cfg!(test) || backends::is_sandboxed() || paths::in_test() || paths::in_automation() {
-        let env_note = if pack.needs_fcitx5 {
-            format!(" Would write ~/.config/environment.d/{IME_DROPIN_FILENAME} after install succeeds.")
-        } else {
-            String::new()
-        };
+/// One line for the package helper (also kept in its restore point list).
+pub fn extra_pack_install_note(pack: &LanguageExtraPack) -> String {
+    format!("{} (from Settings)", pack.title)
+}
+
+/// The dry-run text when this session must not install anything (tests, sandbox, automation
+/// sessions), else `None`. Checked before any bus connection exists.
+pub fn extra_pack_install_gate(meta: &LocaleMeta, pack: &LanguageExtraPack) -> Option<String> {
+    if !(cfg!(test) || backends::is_sandboxed() || paths::in_test() || paths::in_automation()) {
+        return None;
+    }
+    let env_note = if pack.needs_fcitx5 {
+        format!(" Would write ~/.config/environment.d/{IME_DROPIN_FILENAME} after install succeeds.")
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "Dry-run: would ask the package helper to install {} for {} [{}].{}",
+        pack.apt_packages.join(" "),
+        meta.english_name,
+        meta.code,
+        env_note
+    ))
+}
+
+/// Install `pack` through `pkg` (the root helper `io.github.nfuaos.Install1`: polkit password,
+/// restore point, stale package lists refreshed once; package names travel as a list, never
+/// through a shell), then write the Fcitx5 drop-in under `config_root` when the pack needs it.
+/// Blocks; run it on a worker thread.
+pub fn install_extra_pack_with(
+    pkg: &dyn PkgOps,
+    pack: &LanguageExtraPack,
+    config_root: &Path,
+    stage: &mut dyn FnMut(Stage),
+) -> Result<ImeEnvOutcome, PkgError> {
+    install_packages(pkg, pack.apt_packages, &extra_pack_install_note(pack), stage)?;
+    finalize_ime_env_after_status(config_root, pack, true).map_err(|e| PkgError::new("Failed", e))
+}
+
+/// Status text for a running language pack install (English; the banner translates it).
+pub fn extra_pack_stage_text(stage: Stage) -> String {
+    match stage {
+        Stage::Authorizing => "Waiting for the administrator password to install the language pack…".into(),
+        Stage::Checking => "Preparing the language pack installation…".into(),
+        Stage::Refreshing => "Refreshing the package lists…".into(),
+        Stage::Downloading(p) => format!("Downloading the language pack: {}%", p.round() as u32),
+        Stage::Installing(p) => format!("Installing the language pack: {}%", p.round() as u32),
+    }
+}
+
+/// The banner after the install finished, or `None` when the user closed the password dialog
+/// (nothing to report then). `true` = success.
+pub fn extra_pack_result_text(res: &Result<ImeEnvOutcome, PkgError>) -> Option<(bool, String)> {
+    match res {
+        Ok(ImeEnvOutcome::Written(_)) => Some((
+            true,
+            "Language pack installed. Sign out and back in after install to activate Fcitx5.".into(),
+        )),
+        Ok(_) => Some((true, "Language pack installed.".into())),
+        Err(e) if e.dismissed() => None,
+        Err(e) => Some((false, format!("Could not install the language pack: {}", e.summary()))),
+    }
+}
+
+/// Base HTTPS URL hosting compressed `.nfualang` UI translation packs (~330 KB each).
+pub const LOCALE_PACK_BASE_URL: &str = "https://dl.nfuaos.org/locales";
+
+/// `true` when `code` has 100% full UI translation (built-in flagship or installed `.nfualang` pack).
+pub fn has_full_translation(code: &str) -> bool {
+    i18n::has_full_translation(code)
+}
+
+/// HTTPS download URL for a language's compressed `.nfualang` pack.
+pub fn locale_pack_url(code: &str) -> Option<String> {
+    let meta = i18n::try_resolve_locale(code)?;
+    if meta.code == "en" {
+        return None;
+    }
+    Some(format!("{LOCALE_PACK_BASE_URL}/{}.nfualang", meta.code))
+}
+
+/// User-writable install destination (`~/.local/share/nfua/locales/<code>.nfualang`).
+pub fn user_locale_pack_path(code: &str) -> Option<PathBuf> {
+    let meta = i18n::try_resolve_locale(code)?;
+    if meta.code == "en" {
+        return None;
+    }
+    Some(
+        paths::xdg_base(XdgKind::Data)
+            .join("nfua/locales")
+            .join(format!("{}.nfualang", meta.code)),
+    )
+}
+
+/// Download and verify a compressed `.nfualang` language pack from `dl.nfuaos.org/locales/`
+/// into `~/.local/share/nfua/locales/` (zero sudo needed, atomic swap, live hot-reload).
+///
+/// Strictly blocked in agent/test/sandbox mode (returns a dry-run preview without network I/O).
+pub fn download_language_pack(code: &str) -> Result<String, String> {
+    let meta = i18n::try_resolve_locale(code)
+        .ok_or_else(|| format!("Unsupported or blocked locale: {code:?}"))?;
+    if i18n::has_full_translation(meta.code) {
         return Ok(format!(
-            "Dry-run: would run `pkexec apt-get install -y {}` for {} [{}].{}",
-            pack.apt_packages.join(" "),
+            "{} ({}) already has 100% full UI translation installed.",
+            meta.native_name, meta.code
+        ));
+    }
+    let url = locale_pack_url(meta.code)
+        .ok_or_else(|| format!("No downloadable pack for {}", meta.code))?;
+    let dest = user_locale_pack_path(meta.code)
+        .ok_or_else(|| format!("Could not resolve pack path for {}", meta.code))?;
+
+    if is_live_write_blocked(&dest) {
+        return Ok(format!(
+            "Dry-run: would download {url} -> {} for {} [{}].",
+            dest.display(),
             meta.english_name,
-            meta.code,
-            env_note
+            meta.code
         ));
     }
 
-    let (prog, args) = build_install_command_with(pack.apt_packages, command_exists_on_path);
-    let config_root = paths::xdg_base(XdgKind::Config);
-    match Command::new(&prog)
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(mut child) => {
-            std::thread::spawn(move || {
-                let ok = child.wait().map(|st| st.success()).unwrap_or(false);
-                let _ = finalize_ime_env_after_status(&config_root, &pack, ok);
-            });
-            Ok(format!(
-                "Opened installer for {} ({}).{}",
-                pack.title,
-                pack.apt_packages.join(", "),
-                if pack.needs_fcitx5 {
-                    " Fcitx5 environment config will be written after install succeeds; sign out and back in to activate."
-                } else {
-                    ""
-                }
-            ))
-        }
-        Err(e) => Err(format!("Could not start {prog}: {e}")),
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
     }
+    let tmp = dest.with_extension("nfualang.tmp");
+    let _ = fs::remove_file(&tmp);
+
+    let out = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "25",
+            "--max-filesize",
+            "4194304",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "-A",
+            "nfua-settings-langpack",
+            "-o",
+        ])
+        .arg(&tmp)
+        .arg(&url)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Could not run curl: {e}"))?;
+
+    if !out.status.success() {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "Language pack for {} [{}] is not yet available online ({url}).",
+            meta.english_name, meta.code
+        ));
+    }
+
+    let raw = fs::read(&tmp).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("Could not read downloaded pack: {e}")
+    })?;
+    if !i18n::validate_pack_bytes(&raw) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "Downloaded language pack for {} [{}] failed integrity validation.",
+            meta.english_name, meta.code
+        ));
+    }
+
+    let kb = (raw.len() + 512) / 1024;
+    fs::rename(&tmp, &dest).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("Could not install pack to {}: {e}", dest.display())
+    })?;
+    i18n::clear_missing_pack_cache();
+    Ok(format!(
+        "Installed {} ({}) full language pack ({kb} KB) — applied live!",
+        meta.native_name, meta.code
+    ))
 }
 
 /// Visible language rows in the scrollable inline picker card.
@@ -484,7 +571,7 @@ pub fn region_summary_for(
 }
 
 /// Persist the picked language via `nfua_common_rs::i18n::persist_active_locale()`,
-/// strictly guarded against writing outside temp sandboxes in tests / `CLAUDE*` sessions.
+/// strictly guarded against writing outside temp sandboxes in tests / agent sessions.
 pub fn apply_locale(code: &str) -> Result<String, String> {
     let meta = i18n::try_resolve_locale(code)
         .ok_or_else(|| format!("Unsupported or blocked locale: {code:?}"))?;
@@ -643,7 +730,7 @@ pub(crate) mod tests {
         assert!(apply_locale("ru").is_err());
         assert_eq!(active_locale(), "uk");
 
-        // Outside temp dir in test/CLAUDE sandbox, apply_locale returns dry-run without touching disk
+        // Outside temp dir in test/agent sandbox, apply_locale returns dry-run without touching disk
         unsafe {
             env::set_var("NFUA_LOCALE_FILE", "/nonexistent-home/.config/nfua/locale.json");
         }
@@ -769,14 +856,14 @@ pub(crate) mod tests {
         );
         assert!(!ime_dropin_path(&dir).exists());
 
-        // Failed / cancelled apt-get install must NOT write 65-nfua-ime.conf
+        // A failed or cancelled install must NOT write 65-nfua-ime.conf
         assert_eq!(
             finalize_ime_env_after_status(&dir, &ja, false).unwrap(),
             ImeEnvOutcome::NotNeeded
         );
         assert!(!ime_dropin_path(&dir).exists());
 
-        // Only after exit code 0 is 65-nfua-ime.conf written
+        // Only after a successful install is 65-nfua-ime.conf written
         let out = finalize_ime_env_after_status(&dir, &ja, true).unwrap();
         let expected_path = ime_dropin_path(&dir);
         assert_eq!(out, ImeEnvOutcome::Written(expected_path.clone()));
@@ -789,32 +876,96 @@ pub(crate) mod tests {
         let real_blocked = persist_ime_env_at(Path::new("/nonexistent-home/.config"), &ja).unwrap();
         assert!(matches!(real_blocked, ImeEnvOutcome::DryRun(_)));
 
-        // Command builder uses terminal when present, pkexec fallback otherwise
-        let (prog, args) = build_install_command_with(ja.apt_packages, |b| b == "xfce4-terminal");
-        assert_eq!(prog, "xfce4-terminal");
-        assert!(args.iter().any(|a| a.contains("fcitx5-mozc")));
-        let (prog_fb, args_fb) = build_install_command_with(ja.apt_packages, |_| false);
-        assert_eq!(prog_fb, "pkexec");
-        assert_eq!(args_fb[..3], ["apt-get", "install", "-y"]);
-        assert!(args_fb.contains(&"fcitx5-mozc".to_string()));
-
-        // install_language_extra_pack is strictly dry-run in test/CLAUDE sandbox
-        let _g = ENV_LOCK.lock().unwrap();
-        let prev_cfg = env::var("XDG_CONFIG_HOME").ok();
-        unsafe {
-            env::set_var("XDG_CONFIG_HOME", &dir);
-        }
-        let msg = install_language_extra_pack("ja").expect("dry-run install");
-        assert!(msg.starts_with("Dry-run:"), "{msg}");
+        // In tests the install only dry-runs, through the package helper wording, never a shell.
+        let (meta, pack) = extra_pack_for("ja").unwrap();
+        let msg = extra_pack_install_gate(meta, &pack).expect("dry-run install");
+        assert!(msg.starts_with("Dry-run: would ask the package helper to install"), "{msg}");
         assert!(msg.contains("fcitx5-mozc"), "{msg}");
-        assert!(install_language_extra_pack("en").is_err());
-        assert!(install_language_extra_pack("ru").is_err());
-        unsafe {
-            match prev_cfg {
-                Some(v) => env::set_var("XDG_CONFIG_HOME", v),
-                None => env::remove_var("XDG_CONFIG_HOME"),
-            }
+        assert!(!msg.contains("pkexec") && !msg.contains("sudo") && !msg.contains("sh -c"), "{msg}");
+        assert!(extra_pack_for("en").is_err());
+        assert!(extra_pack_for("ru").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Scripted package helper: answers installs from a queue and records every call.
+    struct FakeHelper {
+        installs: std::cell::RefCell<Vec<Result<(), PkgError>>>,
+        calls: std::cell::RefCell<Vec<(Vec<String>, String)>>,
+    }
+    impl PkgOps for FakeHelper {
+        fn install(&self, packages: &[&str], note: &str, p: &mut dyn FnMut(&str, f64)) -> Result<(), PkgError> {
+            self.calls.borrow_mut().push((packages.iter().map(|s| s.to_string()).collect(), note.to_string()));
+            p("download", 30.0);
+            self.installs.borrow_mut().remove(0)
         }
+        fn refresh(&self, _p: &mut dyn FnMut(&str, f64)) -> Result<(), PkgError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn extra_pack_installs_through_the_package_helper() {
+        let (_, ja) = extra_pack_for("ja").unwrap();
+        let (dir, _) = make_temp_locale_file("extra-helper");
+        let _ = fs::remove_file(ime_dropin_path(&dir));
+
+        // The password dialog closed: nothing written, nothing to report.
+        let fake = FakeHelper {
+            installs: std::cell::RefCell::new(vec![Err(crate::pkg_install::error_from_reply(
+                "io.github.nfuaos.Install1.Error.Dismissed",
+                "dismissed",
+            ))]),
+            calls: Default::default(),
+        };
+        let res = install_extra_pack_with(&fake, &ja, &dir, &mut |_| {});
+        assert!(!ime_dropin_path(&dir).exists());
+        assert_eq!(extra_pack_result_text(&res), None);
+        // Package names go to the helper as a list, one per entry, never joined into a command.
+        let calls = fake.calls.borrow();
+        assert_eq!(calls[0].0, ja.apt_packages.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(calls[0].1, "Japanese input (Fcitx5 Mozc) & Noto CJK fonts (from Settings)");
+        drop(calls);
+
+        // A real failure is reported and still writes nothing.
+        let fake = FakeHelper {
+            installs: std::cell::RefCell::new(vec![Err(PkgError::new("Busy", "Another installation is running."))]),
+            calls: Default::default(),
+        };
+        let res = install_extra_pack_with(&fake, &ja, &dir, &mut |_| {});
+        assert!(!ime_dropin_path(&dir).exists());
+        assert_eq!(
+            extra_pack_result_text(&res),
+            Some((false, "Could not install the language pack: Another installation is running.".into()))
+        );
+
+        // Success: progress is reported and the Fcitx5 drop-in is written afterwards.
+        let fake = FakeHelper { installs: std::cell::RefCell::new(vec![Ok(())]), calls: Default::default() };
+        let mut stages = Vec::new();
+        let res = install_extra_pack_with(&fake, &ja, &dir, &mut |st| stages.push(extra_pack_stage_text(st)));
+        assert_eq!(res, Ok(ImeEnvOutcome::Written(ime_dropin_path(&dir))));
+        assert!(extra_pack_result_text(&res).is_some_and(|(ok, m)| ok && m.contains("Fcitx5")));
+        assert_eq!(
+            stages,
+            [
+                "Waiting for the administrator password to install the language pack…",
+                "Downloading the language pack: 30%"
+            ]
+        );
+        // The banners read in Ukrainian too.
+        let uk = |m: &str| crate::l10n::translate_backend_message("uk", m).into_owned();
+        assert_eq!(uk(&stages[0]), "Очікування пароля адміністратора для встановлення мовного пакета…");
+        assert_eq!(uk(&stages[1]), "Завантаження мовного пакета: 30%");
+        assert_eq!(uk("Language pack installed."), "Мовний пакет встановлено.");
+        assert_eq!(uk("Could not install the language pack: x"), "Не вдалося встановити мовний пакет: x");
+        assert_eq!(
+            uk("Could not install the language pack: The package helper stopped answering."),
+            "Не вдалося встановити мовний пакет: Помічник пакунків перестав відповідати."
+        );
+        // A font-only pack needs no drop-in.
+        let (_, th) = extra_pack_for("th").unwrap();
+        let fake = FakeHelper { installs: std::cell::RefCell::new(vec![Ok(())]), calls: Default::default() };
+        let res = install_extra_pack_with(&fake, &th, &dir, &mut |_| {});
+        assert_eq!(extra_pack_result_text(&res), Some((true, "Language pack installed.".into())));
         let _ = fs::remove_dir_all(&dir);
     }
 }

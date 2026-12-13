@@ -47,208 +47,10 @@ use crate::sys_backends::{self, MOUSE_NOTCHES, PROFILE_PROP, SPEED_PROP};
 // Polling-rate math
 // ---------------------------------------------------------------------------
 
-/// Standard USB mouse report rates the tier detector snaps to.
-pub const POLL_TIERS: [u32; 7] = [125, 250, 500, 1000, 2000, 4000, 8000];
-/// Intervals kept for the average / P99 / sparkline.
-pub const INTERVAL_RING: usize = 512;
-/// Rolling window used for the live rate.
-pub const RATE_WINDOW_NS: u64 = 250_000_000;
-/// After this long without a packet the live rate reads 0 Hz.
-pub const IDLE_NS: u64 = 400_000_000;
-/// The live rate starts fading this long after the last packet.
-pub const FADE_START_NS: u64 = 100_000_000;
-/// Gaps longer than this are the user pausing, not a dropped report.
-pub const PAUSE_NS: u64 = 100_000_000;
-/// The peak only counts rate spans with this many packets ...
-pub const PEAK_MIN_PACKETS: usize = 16;
-/// ... spread over at least this long (a burst delivered at once must not fake 8000 Hz).
-pub const PEAK_MIN_SPAN_NS: u64 = 50_000_000;
-
-/// How one interval compares with the detected tier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IntervalClass {
-    /// Within 1.5x of the target interval.
-    Tight,
-    /// Early or late, but not a whole missed report.
-    Jitter,
-    /// Longer than 2.5x the target: at least one report went missing.
-    Drop,
-}
-
-/// Classify an interval against the target interval of the detected tier.
-pub fn classify_interval(interval_ns: u64, target_ns: u64) -> IntervalClass {
-    if target_ns == 0 {
-        return IntervalClass::Tight;
-    }
-    let r = interval_ns as f64 / target_ns as f64;
-    if r > 2.5 {
-        IntervalClass::Drop
-    } else if !(0.5..=1.5).contains(&r) {
-        IntervalClass::Jitter
-    } else {
-        IntervalClass::Tight
-    }
-}
-
-/// Snap a measured rate to the nearest standard tier (log scale), `None` below ~90 Hz.
-pub fn detect_tier(hz: f64) -> Option<u32> {
-    if !hz.is_finite() || hz < 90.0 {
-        return None;
-    }
-    let idx = (hz / 125.0).log2().round().clamp(0.0, (POLL_TIERS.len() - 1) as f64) as usize;
-    Some(POLL_TIERS[idx])
-}
-
-/// Live polling-rate statistics from packet timestamps (nanoseconds on any monotonic clock).
-#[derive(Debug, Clone)]
-pub struct PollingTracker {
-    ring: Vec<u64>,
-    head: usize,
-    len: usize,
-    window: VecDeque<u64>,
-    last: Option<u64>,
-    peak_hz: f64,
-    packets: u64,
-}
-
-impl Default for PollingTracker {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl PollingTracker {
-    pub fn new() -> Self {
-        Self {
-            ring: vec![0; INTERVAL_RING],
-            head: 0,
-            len: 0,
-            window: VecDeque::with_capacity(2048),
-            last: None,
-            peak_hz: 0.0,
-            packets: 0,
-        }
-    }
-
-    pub fn reset(&mut self) {
-        *self = Self::new();
-    }
-
-    /// Record one packet received at `t_ns`.
-    pub fn on_packet(&mut self, t_ns: u64) {
-        let t = match self.last {
-            Some(prev) if t_ns < prev => prev,
-            _ => t_ns,
-        };
-        if let Some(prev) = self.last {
-            let iv = t - prev;
-            if iv <= PAUSE_NS {
-                self.ring[self.head] = iv;
-                self.head = (self.head + 1) % INTERVAL_RING;
-                self.len = (self.len + 1).min(INTERVAL_RING);
-            }
-        }
-        self.last = Some(t);
-        self.packets += 1;
-        self.window.push_back(t);
-        let cutoff = t.saturating_sub(RATE_WINDOW_NS);
-        while self.window.front().is_some_and(|&f| f < cutoff) {
-            self.window.pop_front();
-        }
-        let n = self.window.len();
-        if n >= PEAK_MIN_PACKETS {
-            let span = t - self.window.front().copied().unwrap_or(t);
-            if span >= PEAK_MIN_SPAN_NS {
-                self.peak_hz = self.peak_hz.max(self.window_rate());
-            }
-        }
-    }
-
-    fn window_rate(&self) -> f64 {
-        let n = self.window.len();
-        if n < 2 {
-            return 0.0;
-        }
-        let span = self.window.back().copied().unwrap_or(0) - self.window.front().copied().unwrap_or(0);
-        if span == 0 {
-            return 0.0;
-        }
-        (n - 1) as f64 * 1e9 / span as f64
-    }
-
-    /// Rate over the last 250 ms of packets, fading to 0 Hz between 100 ms and 400 ms idle.
-    pub fn live_hz(&self, now_ns: u64) -> f64 {
-        let Some(last) = self.last else {
-            return 0.0;
-        };
-        let idle = now_ns.saturating_sub(last);
-        if idle >= IDLE_NS {
-            return 0.0;
-        }
-        let base = self.window_rate();
-        if idle <= FADE_START_NS {
-            base
-        } else {
-            base * (1.0 - (idle - FADE_START_NS) as f64 / (IDLE_NS - FADE_START_NS) as f64)
-        }
-    }
-
-    pub fn peak_hz(&self) -> f64 {
-        self.peak_hz
-    }
-
-    pub fn tier(&self) -> Option<u32> {
-        detect_tier(self.peak_hz)
-    }
-
-    /// Target interval of the detected tier in nanoseconds.
-    pub fn target_ns(&self) -> Option<u64> {
-        self.tier().map(|t| 1_000_000_000 / t as u64)
-    }
-
-    pub fn packets(&self) -> u64 {
-        self.packets
-    }
-
-    pub fn last_packet_ns(&self) -> Option<u64> {
-        self.last
-    }
-
-    pub fn interval_count(&self) -> usize {
-        self.len
-    }
-
-    /// The last `n` recorded intervals, oldest first.
-    pub fn recent(&self, n: usize) -> Vec<u64> {
-        let take = n.min(self.len);
-        let mut out = Vec::with_capacity(take);
-        for i in 0..take {
-            let idx = (self.head + INTERVAL_RING - take + i) % INTERVAL_RING;
-            out.push(self.ring[idx]);
-        }
-        out
-    }
-
-    /// Mean of the recorded intervals in milliseconds.
-    pub fn avg_interval_ms(&self) -> Option<f64> {
-        if self.len == 0 {
-            return None;
-        }
-        let sum: u64 = self.recent(self.len).iter().sum();
-        Some(sum as f64 / self.len as f64 / 1e6)
-    }
-
-    /// 99th percentile interval (the worst regular spike) in milliseconds; needs 20 intervals.
-    pub fn p99_ms(&self) -> Option<f64> {
-        if self.len < 20 {
-            return None;
-        }
-        let mut v = self.recent(self.len);
-        v.sort_unstable();
-        let idx = ((v.len() as f64 * 0.99).ceil() as usize).clamp(1, v.len()) - 1;
-        Some(v[idx] as f64 / 1e6)
-    }
-}
+pub use nfua_common_rs::input_timing::{
+    classify_interval, raw_xy_from_mask, detect_tier, IntervalClass, PollingTracker, FADE_START_NS, IDLE_NS, INTERVAL_RING,
+    PAUSE_NS, PEAK_MIN_PACKETS, PEAK_MIN_SPAN_NS, POLL_TIERS, RATE_WINDOW_NS,
+};
 
 // ---------------------------------------------------------------------------
 // Flatness (1:1) math
@@ -434,33 +236,8 @@ impl FlatnessTracker {
     }
 }
 
-/// Axis 0 / 1 values of an XInput2 valuator list (`mask` bit i set = axis i present, values packed
-/// in axis order).
-pub fn raw_xy_from_mask(mask: &[u32], values: &[f64]) -> (f64, f64) {
-    let mut out = (0.0, 0.0);
-    let mut vi = 0usize;
-    for (word_idx, word) in mask.iter().enumerate() {
-        for bit in 0..32 {
-            if word & (1 << bit) == 0 {
-                continue;
-            }
-            let axis = word_idx * 32 + bit;
-            let Some(&v) = values.get(vi) else {
-                return out;
-            };
-            match axis {
-                0 => out.0 = v,
-                1 => out.1 = v,
-                _ => return out,
-            }
-            vi += 1;
-        }
-    }
-    out
-}
-
 fn fp3232(v: &xinput::Fp3232) -> f64 {
-    v.integral as f64 + v.frac as f64 / 4_294_967_296.0
+    nfua_common_rs::input_timing::fp3232(v.integral, v.frac)
 }
 
 fn fp1616(v: i32) -> f64 {
@@ -724,6 +501,8 @@ pub struct EsportsHw {
     pub accel: AccelStatus,
     pub hidraw: HidrawAccess,
     pub scroll_ok: bool,
+    /// The wheel helper is running and scaling the wheel (green row).
+    pub scroll_active: bool,
     pub scroll_status: String,
     pub middle_paste: bool,
 }
@@ -761,6 +540,7 @@ impl EsportsHw {
             accel,
             hidraw,
             scroll_ok: model.caps.scroll_ok,
+            scroll_active: model.caps.scroll_active,
             scroll_status: model.caps.scroll_status.clone(),
             middle_paste: model.applied.middle_paste,
         }
@@ -1156,6 +936,153 @@ fn draw_badge(
     );
 }
 
+/// A rectangle in window pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EspRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl EspRect {
+    pub fn right(&self) -> i32 {
+        self.x + self.w
+    }
+
+    pub fn bottom(&self) -> i32 {
+        self.y + self.h
+    }
+
+    pub fn overlaps(&self, o: &EspRect) -> bool {
+        self.x < o.right() && o.x < self.right() && self.y < o.bottom() && o.y < self.bottom()
+    }
+
+    pub fn contains(&self, o: &EspRect) -> bool {
+        o.x >= self.x && o.y >= self.y && o.right() <= self.right() && o.bottom() <= self.bottom()
+    }
+}
+
+/// Readout rows beside the flick pad (Raw, Screen, Gain, Slow, Fast, Fast/Slow).
+pub const ESP_READOUT_ROWS: i32 = 6;
+
+/// Text sizes the tab layout depends on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EspMetrics {
+    /// Line height of the 11.5 pt readout rows.
+    pub row_lh: i32,
+    /// Whole `Reset Test` label plus button padding.
+    pub reset_need: i32,
+    /// Whole `Full proof tool...` label plus button padding.
+    pub probe_need: i32,
+}
+
+impl EspMetrics {
+    pub fn measure(text: &mut TextEngine, loc: &str, scale: f32) -> Self {
+        let (_, _, row_lh) = text.line_metrics(11.5, scale, FontRole::UiRegular);
+        let pad = sc(16, scale);
+        let reset_lbl = crate::l10n::tr_for(loc, "Reset Test");
+        let probe_lbl = crate::l10n::tr_for(loc, "Full proof tool...");
+        Self {
+            row_lh,
+            reset_need: text.measure_width(reset_lbl, 12.0, scale, FontRole::UiRegular) + pad,
+            probe_need: text.measure_width(probe_lbl, 12.0, scale, FontRole::UiRegular) + pad,
+        }
+    }
+}
+
+/// Where everything on the Esports Pro tab goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EspGeom {
+    /// The content box the tab was given.
+    pub content: EspRect,
+    /// A. Polling Rate & Jitter.
+    pub poll_box: EspRect,
+    /// B. Raw / Flatness Verifier.
+    pub verifier_box: EspRect,
+    /// C. Hardware & Kernel Esports Spotter.
+    pub spotter_box: EspRect,
+    pub pad: EspRect,
+    /// The readout column right of the pad (its rows start at `readouts.y`).
+    pub readouts: EspRect,
+    pub reset: EspRect,
+    /// `None` when even its own row is too narrow for the button.
+    pub probe: Option<EspRect>,
+    pub verdict: EspRect,
+    /// Reset and the proof tool share one row (else the proof tool sits under Reset).
+    pub one_row: bool,
+}
+
+/// Lay out the tab in the content box `(x, y, w, h)`. The verifier box fills the height left
+/// by the other two boxes, and grows (pushing the spotter down) when the readouts and the
+/// `[ Reset Test ] [ Full proof tool... ]` buttons need more: the verdict badge always sits
+/// under both the pad and the buttons.
+pub fn esports_geom(x: i32, y: i32, w: i32, h: i32, scale: f32, m: EspMetrics) -> EspGeom {
+    let gap = sc(6, scale);
+    let a_h = sc(104, scale);
+    let c_h = sc(126, scale);
+    let badge_h = sc(22, scale);
+    let ix = x + sc(10, scale);
+
+    let by = y + a_h + gap;
+    let b_fill = (h - a_h - c_h - gap * 2).max(sc(140, scale));
+    let pad_x = ix;
+    let pad_y = by + sc(20, scale);
+    let pad_w = (w * 49 / 100).max(sc(144, scale));
+
+    // Readout column and the buttons at its foot.
+    let rx = pad_x + pad_w + sc(10, scale);
+    let rmax = x + w - sc(10, scale);
+    let btn_h = sc(22, scale);
+    let btn_gap = sc(6, scale);
+    let row_gap = sc(4, scale);
+    let avail = (rmax - rx).max(0);
+    let one_row = m.reset_need + btn_gap + m.probe_need <= avail;
+    let (reset_w, probe_w) = if one_row {
+        (m.reset_need.max(sc(96, scale)).min(avail - btn_gap - m.probe_need), m.probe_need)
+    } else {
+        (m.reset_need.max(sc(96, scale)).min(avail), m.probe_need.min(avail))
+    };
+    let rows_h = if one_row { btn_h } else { 2 * btn_h + row_gap };
+    let readouts_h = ESP_READOUT_ROWS * m.row_lh;
+    let column_h = readouts_h + sc(4, scale) + rows_h;
+
+    // The pad fills the box, and is never shorter than the column beside it. Same parts as the
+    // verdict placement below, so fractional scales round to the same total.
+    let (verdict_gap, foot) = (sc(6, scale), sc(10, scale));
+    let pad_fill = (b_fill - sc(20, scale) - verdict_gap - badge_h - foot).max(sc(60, scale));
+    let pad_h = pad_fill.max(column_h);
+    let pad = EspRect { x: pad_x, y: pad_y, w: pad_w, h: pad_h };
+
+    let btn_y = pad_y + pad_h - rows_h;
+    let reset = EspRect { x: rx, y: btn_y, w: reset_w, h: btn_h };
+    let probe = (probe_w >= sc(60, scale)).then(|| {
+        let (px, py) = if one_row { (rx + reset_w + btn_gap, btn_y) } else { (rx, btn_y + btn_h + row_gap) };
+        EspRect { x: px, y: py, w: probe_w, h: btn_h }
+    });
+
+    let stack_bottom = pad
+        .bottom()
+        .max(reset.bottom())
+        .max(probe.map(|p| p.bottom()).unwrap_or(0));
+    let verdict = EspRect { x: pad_x, y: stack_bottom + verdict_gap, w: w - sc(20, scale), h: badge_h };
+    let b_h = b_fill.max(verdict.bottom() + foot - by);
+    let cy = by + b_h + gap;
+
+    EspGeom {
+        content: EspRect { x, y, w, h },
+        poll_box: EspRect { x, y, w, h: a_h },
+        verifier_box: EspRect { x, y: by, w, h: b_h },
+        spotter_box: EspRect { x, y: cy, w, h: c_h },
+        pad,
+        readouts: EspRect { x: rx, y: pad_y, w: (rmax - rx).max(0), h: readouts_h },
+        reset,
+        probe,
+        verdict,
+        one_row,
+    }
+}
+
 /// Render the Esports Pro tab into the content box `(x, y, w, h)`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_tab_esports(
@@ -1172,10 +1099,8 @@ pub(super) fn render_tab_esports(
 ) {
     let loc = crate::l10n::view_locale(&st.active_locale);
     let col = EspColors::new(st.light);
-    let gap = sc(6, scale);
-    let a_h = sc(104, scale);
-    let c_h = sc(112, scale);
-    let b_h = (h - a_h - c_h - gap * 2).max(sc(140, scale));
+    let geom = esports_geom(x, y, w, h, scale, EspMetrics::measure(text, loc, scale));
+    let a_h = geom.poll_box.h;
     let mut live = lock(&st.esp.live);
     let now = live.now_ns();
     let hw = st.esp.hw.as_ref();
@@ -1344,23 +1269,19 @@ pub(super) fn render_tab_esports(
     }
 
     // ---- B. Flatness verifier --------------------------------------------------------------
-    let by = y + a_h + gap;
+    let vb = geom.verifier_box;
     draw_group_box(
         surf,
         text,
         pal,
-        x,
-        by,
-        w,
-        b_h,
+        vb.x,
+        vb.y,
+        vb.w,
+        vb.h,
         crate::l10n::tr_for(loc, "Raw / Flatness Verifier (1:1 Accel Spotter)"),
         scale,
     );
-    let badge_h = sc(22, scale);
-    let pad_x = ix;
-    let pad_y = by + sc(20, scale);
-    let pad_w = (w * 49 / 100).max(sc(144, scale));
-    let pad_h = (b_h - sc(20, scale) - badge_h - sc(16, scale)).max(sc(60, scale));
+    let EspRect { x: pad_x, y: pad_y, w: pad_w, h: pad_h } = geom.pad;
     surf.fill_rect(pad_x, pad_y, pad_w, pad_h, col.pad_bg);
     let cell = sc(16, scale).max(4);
     let mut gx = pad_x + cell;
@@ -1462,9 +1383,9 @@ pub(super) fn render_tab_esports(
 
     // Readouts
     let fl = &live.flat;
-    let rx = pad_x + pad_w + sc(10, scale);
-    let rmax = x + w - sc(10, scale);
-    let mut yy = pad_y;
+    let rx = geom.readouts.x;
+    let rmax = geom.readouts.right();
+    let mut yy = geom.readouts.y;
     let gain_s = |g: Option<f64>| g.map(|v| format!("{v:.2}x")).unwrap_or_else(|| "\u{2014}".into());
     let sampled = fl.slow.n + fl.fast.n > 0 || fl.last_speed_cpms > 0.0;
     let delta = |d: (f64, f64), prec: usize| {
@@ -1474,7 +1395,7 @@ pub(super) fn render_tab_esports(
             "\u{2014}".to_string()
         }
     };
-    let readouts: [(&str, String); 6] = [
+    let readouts: [(&str, String); ESP_READOUT_ROWS as usize] = [
         (crate::l10n::tr_for(loc, "Raw \u{0394}"), delta(fl.last_raw, 0)),
         (crate::l10n::tr_for(loc, "Screen \u{0394}"), delta(fl.last_ptr, 1)),
         (crate::l10n::tr_for(loc, "Gain"), gain_s(fl.gain())),
@@ -1500,13 +1421,12 @@ pub(super) fn render_tab_esports(
         text_at(surf, text, rx + lbl_w, yy, rmax, value, 11.5, FontRole::UiRegular, pal.text, scale);
         yy += row_lh;
     }
+    // `[ Reset Test ] [ Full proof tool... ]` at the foot of the pad. When both whole labels do not
+    // fit on one row (long translations, narrow windows), the proof tool goes on its own row under
+    // Reset instead of being cut; `esports_geom` keeps the verdict badge under both rows.
     let reset_lbl = crate::l10n::tr_for(loc, "Reset Test");
-    let btn_h = sc(22, scale);
-    let btn_w = (rmax - rx).min(
-        (text.measure_width(reset_lbl, 12.0, scale, FontRole::UiRegular) + sc(16, scale))
-            .max(sc(96, scale)),
-    );
-    let btn_y = (pad_y + pad_h - btn_h).max(yy + sc(4, scale));
+    let probe_lbl = crate::l10n::tr_for(loc, "Full proof tool...");
+    let r = geom.reset;
     draw_button(
         surf,
         text,
@@ -1514,15 +1434,34 @@ pub(super) fn render_tab_esports(
         pal,
         "btn:esp_reset",
         reset_lbl,
-        rx,
-        btn_y,
-        btn_w,
-        btn_h,
+        r.x,
+        r.y,
+        r.w,
+        r.h,
         true,
         false,
         st.hover_id.as_deref() == Some("btn:esp_reset"),
         scale,
     );
+    // Proof tool: kernel µs stamps, delivery latency, VBlank proof.
+    if let Some(p) = geom.probe {
+        draw_button(
+            surf,
+            text,
+            &mut lay.hits,
+            pal,
+            PROBE_BTN,
+            probe_lbl,
+            p.x,
+            p.y,
+            p.w,
+            p.h,
+            true,
+            false,
+            st.hover_id.as_deref() == Some(PROBE_BTN),
+            scale,
+        );
+    }
 
     let verdict = fl.verdict(profile_flat, speed);
     let badge_c = match verdict {
@@ -1531,13 +1470,14 @@ pub(super) fn render_tab_esports(
         FlatVerdict::Accel { .. } => col.bad,
         FlatVerdict::Scaled { .. } => col.warn,
     };
+    let vr = geom.verdict;
     draw_badge(
         surf,
         text,
-        pad_x,
-        pad_y + pad_h + sc(6, scale),
-        w - sc(20, scale),
-        badge_h,
+        vr.x,
+        vr.y,
+        vr.w,
+        vr.h,
         &crate::l10n::tr_esports_verdict(loc, &verdict),
         badge_c,
         scale,
@@ -1545,7 +1485,7 @@ pub(super) fn render_tab_esports(
     drop(live);
 
     // ---- C. Hardware & kernel checklist -------------------------------------------------------
-    let cy = by + b_h + gap;
+    let EspRect { y: cy, h: c_h, .. } = geom.spotter_box;
     draw_group_box(
         surf,
         text,
@@ -1554,7 +1494,7 @@ pub(super) fn render_tab_esports(
         cy,
         w,
         c_h,
-        crate::l10n::tr_for(loc, "Hardware & Kernel Esport Spotter"),
+        crate::l10n::tr_for(loc, "Hardware & Kernel Esports Spotter"),
         scale,
     );
     let row_h = sc(15, scale);
@@ -1603,15 +1543,19 @@ pub(super) fn render_tab_esports(
             (crate::l10n::tr_esports_bus_label(loc, &lbl), c)
         }
     };
-    // Acceleration row's button size, shared with the USB Ports button.
+    // Match widths of [USB Ports] and [Force Pure Flat 1:1] and space rows >= fbh + 4px apart.
     let usb_lbl = crate::l10n::tr_for(loc, "USB Ports");
     let flat_lbl = crate::l10n::tr_for(loc, "Force Pure Flat 1:1");
     let max_btn_w = (vmax - ix - label_w - sc(44, scale)).max(sc(68, scale));
-    let fbw = (text.measure_width(flat_lbl, 12.0, scale, FontRole::UiRegular) + sc(16, scale))
-        .clamp(sc(110, scale), max_btn_w);
+    let shared_bw = (text
+        .measure_width(flat_lbl, 12.0, scale, FontRole::UiRegular)
+        .max(text.measure_width(usb_lbl, 12.0, scale, FontRole::UiRegular))
+        + sc(16, scale))
+    .clamp(sc(110, scale), max_btn_w);
+    let fbw = shared_bw;
+    let ubw = shared_bw;
     let fbh = sc(18, scale);
-    let ubw = (text.measure_width(usb_lbl, 12.0, scale, FontRole::UiRegular) + sc(16, scale))
-        .clamp(sc(74, scale), max_btn_w);
+    let btn_step = (fbh + sc(4, scale)).max(row_h);
     row(surf, text, ry, l_bus, &bus_s, bus_c, vmax - ubw - sc(6, scale));
     draw_button(
         surf,
@@ -1621,7 +1565,7 @@ pub(super) fn render_tab_esports(
         USB_PORTS_BTN,
         usb_lbl,
         vmax - ubw,
-        ry + (row_h - fbh) / 2 - sc(1, scale),
+        ry + (row_h - fbh) / 2,
         ubw,
         fbh,
         true,
@@ -1629,7 +1573,7 @@ pub(super) fn render_tab_esports(
         st.hover_id.as_deref() == Some(USB_PORTS_BTN),
         scale,
     );
-    ry += row_h + sc(2, scale);
+    ry += btn_step;
     // Acceleration
     let (acc_s, acc_c) = match hw {
         None => ("\u{2014}".to_string(), pal.dim),
@@ -1649,7 +1593,7 @@ pub(super) fn render_tab_esports(
         "btn:esp_flat",
         flat_lbl,
         vmax - fbw,
-        ry + (row_h - fbh) / 2 - sc(1, scale),
+        ry + (row_h - fbh) / 2,
         fbw,
         fbh,
         true,
@@ -1657,7 +1601,7 @@ pub(super) fn render_tab_esports(
         st.hover_id.as_deref() == Some("btn:esp_flat"),
         scale,
     );
-    ry += row_h + sc(2, scale);
+    ry += btn_step;
     // USB power
     let (pw_s, pw_c) = match mouse.and_then(|m| m.power_control.as_deref()) {
         None => ("\u{2014}".to_string(), pal.dim),
@@ -1684,18 +1628,28 @@ pub(super) fn render_tab_esports(
     let (sp_s, sp_c) = match hw {
         None => ("\u{2014}".to_string(), pal.dim),
         Some(h) => {
-            let paste = crate::l10n::tr_for(loc, if h.middle_paste { "paste on" } else { "paste off" });
-            let c = if h.scroll_ok && !h.middle_paste { col.good } else { col.warn };
-            let scroll = h.scroll_status.split(" \u{00b7} ").next().unwrap_or("").trim();
-            let scroll = if scroll.is_empty() {
-                crate::l10n::tr_for(loc, "Wheel helper unknown").to_string()
-            } else {
-                crate::l10n::tr_scroll_status(loc, scroll).to_string()
-            };
-            (format!("{scroll} \u{00b7} {paste}"), c)
+            let (s, good) = scroll_paste_row(loc, h);
+            (s, if good { col.good } else { col.warn })
         }
     };
     row(surf, text, ry, l_scr, &sp_s, sp_c, vmax);
+    lay.esports = Some(geom);
+}
+
+/// The `Scroll / paste` spotter row: its text and whether it is green (the wheel helper is
+/// scaling the wheel and middle-click paste is off).
+pub fn scroll_paste_row(loc: &str, h: &EsportsHw) -> (String, bool) {
+    let paste = crate::l10n::tr_for(loc, if h.middle_paste { "paste on" } else { "paste off" });
+    // Translate the whole status first (its pieces are not phrases of their own), then keep the
+    // first part: "Helper running · 3 lines/notch · driver patched" -> "Helper running".
+    let full = crate::l10n::tr_scroll_status(loc, h.scroll_status.trim());
+    let scroll = full.split(" \u{00b7} ").next().unwrap_or("").trim();
+    let scroll = if scroll.is_empty() {
+        crate::l10n::tr_for(loc, "Wheel helper unknown").to_string()
+    } else {
+        scroll.to_string()
+    };
+    (format!("{scroll} \u{00b7} {paste}"), h.scroll_active && !h.middle_paste)
 }
 
 /// `[ USB Ports ]` next to the USB bus row: opens Settings > Devices > USB.
@@ -1703,9 +1657,20 @@ pub const USB_PORTS_BTN: &str = "btn:esp_usb";
 /// What the USB Ports button runs.
 pub const USB_PORTS_ARGS: &[&str] = &["--page", "usb"];
 
+/// `[ Full proof tool... ]` next to Reset Test: opens `nfua-latency-probe` on its Input tab.
+pub const PROBE_BTN: &str = "btn:esp_probe";
+/// What the proof tool button runs.
+pub const PROBE_ARGS: &[&str] = &["--tab", "input"];
+
 /// Hit ids handled by this tab; returns `(repaint, close)` when the id was ours.
 pub(super) fn activate(st: &mut MpUiState, id: &str) -> Option<(bool, bool)> {
     match id {
+        PROBE_BTN => {
+            // The tester here stops with the tab; the probe has its own reader.
+            st.message = crate::backends::spawn_external("nfua-latency-probe", PROBE_ARGS);
+            st.message_err = false;
+            Some((true, false))
+        }
         USB_PORTS_BTN => {
             st.message = crate::backends::spawn_external("nfua-settings", USB_PORTS_ARGS);
             st.message_err = false;
@@ -1753,102 +1718,6 @@ mod tests {
     use super::*;
 
     const MS: u64 = 1_000_000;
-
-    fn feed(t: &mut PollingTracker, start: u64, hz: u64, count: u64) -> u64 {
-        let step = 1_000_000_000 / hz;
-        let mut now = start;
-        for _ in 0..count {
-            t.on_packet(now);
-            now += step;
-        }
-        now - step
-    }
-
-    #[test]
-    fn polling_tracker_detects_every_tier() {
-        for &tier in &POLL_TIERS {
-            let mut t = PollingTracker::new();
-            let count = (tier as u64 / 2).max(40); // 0.5 s of motion
-            let last = feed(&mut t, 0, tier as u64, count);
-            assert_eq!(t.tier(), Some(tier), "tier {tier}");
-            let live = t.live_hz(last);
-            assert!((live - tier as f64).abs() / (tier as f64) < 0.01, "{tier}: live {live}");
-            let avg = t.avg_interval_ms().unwrap();
-            assert!((avg - 1000.0 / tier as f64).abs() < 0.01, "{tier}: avg {avg}");
-        }
-        let mut t = PollingTracker::new();
-        feed(&mut t, 0, 4000, 2000);
-        assert_eq!(format!("{:.2}", t.avg_interval_ms().unwrap()), "0.25");
-        let mut t = PollingTracker::new();
-        feed(&mut t, 0, 1000, 500);
-        assert_eq!(format!("{:.2}", t.avg_interval_ms().unwrap()), "1.00");
-    }
-
-    #[test]
-    fn live_rate_fades_to_zero_after_idle() {
-        let mut t = PollingTracker::new();
-        let last = feed(&mut t, 0, 1000, 400);
-        assert!(t.live_hz(last + 50 * MS) > 990.0);
-        let mid = t.live_hz(last + 250 * MS);
-        assert!(mid > 0.0 && mid < 1000.0, "fading: {mid}");
-        assert_eq!(t.live_hz(last + 400 * MS), 0.0);
-        assert_eq!(t.live_hz(last + 5_000 * MS), 0.0);
-        assert_eq!(PollingTracker::new().live_hz(123), 0.0);
-        // Peak and tier survive the idle period.
-        assert_eq!(t.tier(), Some(1000));
-    }
-
-    #[test]
-    fn p99_spots_drops_and_pauses_are_ignored() {
-        let mut t = PollingTracker::new();
-        let mut now = 0;
-        for i in 0..500u64 {
-            now += if i % 50 == 49 { 8 * MS } else { MS };
-            t.on_packet(now);
-        }
-        let p99 = t.p99_ms().unwrap();
-        assert!(p99 >= 7.9, "p99 {p99}");
-        assert_eq!(classify_interval(8 * MS, MS), IntervalClass::Drop);
-        assert_eq!(classify_interval(MS, MS), IntervalClass::Tight);
-        assert_eq!(classify_interval(2 * MS, MS), IntervalClass::Jitter);
-        assert_eq!(classify_interval(MS / 10, MS), IntervalClass::Jitter);
-
-        // A 2 s pause between two strokes is not an interval.
-        let mut t = PollingTracker::new();
-        let last = feed(&mut t, 0, 1000, 100);
-        feed(&mut t, last + 2_000 * MS, 1000, 100);
-        assert!(t.recent(INTERVAL_RING).iter().all(|&iv| iv <= PAUSE_NS));
-        assert_eq!(t.interval_count(), 198);
-        assert!(PollingTracker::new().p99_ms().is_none());
-    }
-
-    #[test]
-    fn burst_delivery_cannot_fake_a_higher_tier() {
-        let mut t = PollingTracker::new();
-        // 64 packets delivered within 1 ms: too short a span to count as a peak.
-        for i in 0..64 {
-            t.on_packet(i * 10_000);
-        }
-        assert_eq!(t.tier(), None);
-        assert_eq!(detect_tier(60.0), None);
-        assert_eq!(detect_tier(740.0), Some(1000));
-        assert_eq!(detect_tier(20_000.0), Some(8000));
-        assert_eq!(detect_tier(130.0), Some(125));
-    }
-
-    #[test]
-    fn ring_keeps_last_512_intervals_in_order() {
-        let mut t = PollingTracker::new();
-        for i in 0..1000u64 {
-            t.on_packet(i * MS + (i % 3) * 1000);
-        }
-        assert_eq!(t.interval_count(), INTERVAL_RING);
-        let r = t.recent(3);
-        assert_eq!(r.len(), 3);
-        let all = t.recent(10_000);
-        assert_eq!(all.len(), INTERVAL_RING);
-        assert_eq!(&all[all.len() - 3..], &r[..]);
-    }
 
     /// Simulate a stroke at `speed` counts/ms with pointer gain `gain(speed)`.
     fn stroke(f: &mut FlatnessTracker, t0: u64, speed: f64, ms: u64, gain: f64) -> u64 {
@@ -2092,5 +1961,121 @@ mod tests {
         d.reset_tests();
         assert!(d.trail.is_empty());
         assert_eq!(d.poll.packets(), 0);
+    }
+
+    #[test]
+    fn spotter_scroll_row_is_green_only_while_the_wheel_helper_works() {
+        let hw = |active: bool, status: &str, paste: bool| EsportsHw {
+            mice: Vec::new(),
+            accel: AccelStatus::default(),
+            hidraw: HidrawAccess::NoNodes,
+            scroll_ok: active,
+            scroll_active: active,
+            scroll_status: status.into(),
+            middle_paste: paste,
+        };
+        let running = hw(true, "Helper running \u{00b7} 3 lines/notch \u{00b7} driver patched", false);
+        assert_eq!(scroll_paste_row("en", &running), ("Helper running \u{00b7} paste off".to_string(), true));
+        let (uk, good) = scroll_paste_row("uk", &running);
+        assert!(good && uk.starts_with("Помічник працює"), "{uk}");
+        assert!(!scroll_paste_row("en", &hw(true, "Helper running \u{00b7} 3 lines/notch", true)).1, "paste on warns");
+        let (txt, good) = scroll_paste_row("en", &hw(false, "Wheel helper (nfua-scroll-watch) is not installed", false));
+        assert!(!good && txt.starts_with("Wheel helper (nfua-scroll-watch) is not installed"), "{txt}");
+        let (uk, _) = scroll_paste_row("uk", &hw(false, "Wheel helper (nfua-scroll-watch) is not installed", false));
+        assert!(uk.contains("не встановлено"), "{uk}");
+        assert!(!scroll_paste_row("en", &hw(false, "Wheel scaling is off (1 step per notch)", false)).1);
+    }
+
+    /// Every rule the verifier box keeps, whatever the scale, width and labels.
+    fn assert_verifier_geom(g: &EspGeom, scale: f32, tag: &str) {
+        let gap = sc(6, scale);
+        let vb = g.verifier_box;
+        let probe = g.probe.unwrap_or_else(|| panic!("{tag}: Full proof tool hidden"));
+        let v = g.verdict;
+        // The verdict sits strictly under the pad and both buttons, a gap below the lowest one.
+        let stack = g.pad.bottom().max(g.reset.bottom()).max(probe.bottom());
+        assert!(v.y >= stack + gap, "{tag}: verdict {v:?} not below the stack (bottom {stack})");
+        for (name, r) in [("Reset Test", g.reset), ("Full proof tool", probe), ("pad", g.pad)] {
+            assert!(!v.overlaps(&r), "{tag}: verdict {v:?} overlaps {name} {r:?}");
+        }
+        assert!(!g.reset.overlaps(&probe), "{tag}: buttons overlap {:?} {probe:?}", g.reset);
+        if g.one_row {
+            assert!(probe.y == g.reset.y && probe.x >= g.reset.right(), "{tag}: one row {:?} {probe:?}", g.reset);
+        } else {
+            assert!(probe.x == g.reset.x && probe.y >= g.reset.bottom(), "{tag}: stacked {:?} {probe:?}", g.reset);
+        }
+        // Readouts end above the buttons; the buttons stay right of the pad.
+        assert!(g.readouts.bottom() <= g.reset.y, "{tag}: readouts {:?} reach the buttons {:?}", g.readouts, g.reset);
+        assert!(g.reset.x >= g.pad.right(), "{tag}: Reset {:?} on the pad {:?}", g.reset, g.pad);
+        // Everything lives inside the group box, under its title.
+        for (name, r) in [("pad", g.pad), ("Reset Test", g.reset), ("Full proof tool", probe), ("verdict", v)] {
+            assert!(vb.contains(&r), "{tag}: {name} {r:?} outside the verifier box {vb:?}");
+        }
+        assert!(g.pad.y >= vb.y + sc(18, scale), "{tag}: pad under the group title");
+        assert!(v.bottom() < vb.bottom(), "{tag}: verdict {v:?} on the box border {vb:?}");
+        // The boxes stack top to bottom with a gap and never overlap.
+        assert!(g.poll_box.bottom() + gap <= vb.y, "{tag}: polling box {:?} into verifier {vb:?}", g.poll_box);
+        assert!(vb.bottom() + gap <= g.spotter_box.y, "{tag}: verifier {vb:?} into spotter {:?}", g.spotter_box);
+        assert!(!vb.overlaps(&g.spotter_box) && !vb.overlaps(&g.poll_box), "{tag}: boxes overlap");
+        // The spotter only leaves the content box when the verifier could not be any smaller.
+        if g.spotter_box.bottom() > g.content.bottom() {
+            assert_eq!(v.bottom() + sc(10, scale), vb.bottom(), "{tag}: verifier grew more than needed");
+        }
+    }
+
+    #[test]
+    fn verifier_verdict_never_covers_the_reset_and_proof_buttons() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        for loc in ["en", "uk"] {
+            let (mut one_row, mut stacked) = (0, 0);
+            for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+                let m = EspMetrics::measure(&mut text, loc, scale);
+                if loc == "uk" {
+                    assert_ne!(crate::l10n::tr_for(loc, "Full proof tool..."), "Full proof tool...");
+                }
+                // Content widths from narrower than the smallest window up to a wide one, and
+                // heights from cramped to tall (logical pixels).
+                for lw in [300, 340, 384, 404, 444, 520, 640, 900] {
+                    for lh in [260, 380, 410, 436, 520, 760] {
+                        let (x, y) = (sc(18, scale), sc(42, scale));
+                        let g = esports_geom(x, y, sc(lw, scale), sc(lh, scale), scale, m);
+                        let tag = format!("{loc} {scale}x {lw}x{lh}");
+                        assert_verifier_geom(&g, scale, &tag);
+                        if g.one_row {
+                            one_row += 1;
+                        } else {
+                            stacked += 1;
+                        }
+                        // Tall enough: the three boxes fill the content box exactly.
+                        let need = g.verdict.bottom() + sc(10, scale) - g.verifier_box.y;
+                        if sc(lh, scale) - g.poll_box.h - g.spotter_box.h - 2 * sc(6, scale) >= need {
+                            assert_eq!(g.spotter_box.bottom(), g.content.bottom(), "{tag}: boxes fill the tab");
+                        }
+                    }
+                }
+            }
+            assert!(one_row > 0 && stacked > 0, "{loc}: one-row {one_row}, stacked {stacked}");
+        }
+    }
+
+    #[test]
+    fn verifier_geom_grows_the_box_for_stacked_buttons() {
+        let scale = 2.0;
+        let m = EspMetrics { row_lh: sc(14, scale), reset_need: sc(90, scale), probe_need: sc(150, scale) };
+        let (w, h) = (sc(384, scale), sc(410, scale));
+        let g = esports_geom(0, 0, w, h, scale, m);
+        assert!(!g.one_row, "labels this long stack");
+        assert_verifier_geom(&g, scale, "stacked 2x");
+        // The same box with short labels fits on one row and keeps the old height.
+        let short = EspMetrics { reset_need: sc(70, scale), probe_need: sc(80, scale), ..m };
+        let g1 = esports_geom(0, 0, w, h, scale, short);
+        assert!(g1.one_row);
+        assert_verifier_geom(&g1, scale, "one row 2x");
+        assert_eq!(g1.verifier_box.h, h - sc(104, scale) - sc(126, scale) - 2 * sc(6, scale));
+        // Stacking pushes the spotter down by exactly the extra the verifier box needed.
+        assert_eq!(g.spotter_box.y - g1.spotter_box.y, g.verifier_box.h - g1.verifier_box.h);
+        assert!(g.verifier_box.h >= g1.verifier_box.h);
     }
 }

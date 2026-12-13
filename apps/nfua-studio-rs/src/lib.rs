@@ -3478,6 +3478,10 @@ fn run_gui(
             }
         }
 
+        if !running || STOP.load(Ordering::Relaxed) {
+            break;
+        }
+
         if dirty {
             view.render(&mut surf, &mut text, &mut icons, &pal, scale);
             if view.settle_scrolls() {
@@ -3486,6 +3490,10 @@ fn run_gui(
             let _ = surf.present(&conn, win.window, win.gc, win.depth);
             let _ = conn.flush();
             dirty = false;
+        }
+
+        if !running || STOP.load(Ordering::Relaxed) {
+            break;
         }
 
         // 7. Zero-CPU poll wait

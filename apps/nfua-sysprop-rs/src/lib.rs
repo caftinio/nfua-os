@@ -8,6 +8,11 @@ mod palette;
 mod rules;
 mod sysbus;
 mod remote_ssh;
+mod ssh_connect;
+mod ssh_firewall;
+mod ssh_install;
+#[cfg(test)]
+mod test_bus;
 mod sysinfo;
 mod ui_dialogs;
 mod ui_main;
@@ -425,6 +430,9 @@ mod tests {
             fs::create_dir_all(cfg.join("nfua").join("shell")).unwrap();
             fs::create_dir_all(cfg.join("environment.d")).unwrap();
             fs::create_dir_all(&rt).unwrap();
+            // A private runtime dir (0700), or the app falls back to the shared one and two
+            // parallel live tests reach each other's window through one IPC socket.
+            fs::set_permissions(&rt, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
             fs::create_dir_all(fake_sys.join("etc").join("default").join("grub.d")).unwrap();
             fs::create_dir_all(fake_sys.join("etc").join("samba")).unwrap();
             fs::create_dir_all(fake_sys.join("proc").join("sys").join("kernel")).unwrap();
@@ -543,7 +551,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cli_list_json_and_claude_readonly_gate() {
+    fn test_cli_list_json_and_agent_readonly_gate() {
         let exe = bin();
         if !exe.is_file() {
             return;
@@ -564,7 +572,7 @@ mod tests {
         let uvars = v["user_variables"].as_array().unwrap();
         assert!(uvars.iter().any(|r| r["name"] == "DEMO_VAR" && r["value"] == "hello_nfua"));
 
-        // --set-mitigations MUST refuse under CLAUDE* gate (exit 1)
+        // --set-mitigations MUST refuse under the agent-session gate (exit 1)
         let mut c2 = Command::new(&exe);
         te.apply_cmd(&mut c2);
         c2.env("CLAUDE_CODE", "1");

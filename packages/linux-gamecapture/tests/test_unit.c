@@ -315,6 +315,87 @@ static void test_runtime_socket_path(void)
     rmdir(base);
 }
 
+static void test_abstract_socket_name(void)
+{
+    char out[GC_ABSTRACT_NAME_MAX + 1];
+
+    // Real session dir (and sandbox with the same path) -> fixed per-uid name
+    assert(gc_abstract_name_for("/run/user/1000", NULL, false, 1000, out, sizeof(out)));
+    assert(strcmp(out, "linux-gamecapture-1000") == 0);
+    assert(gc_abstract_name_for("/run/user/1000///", NULL, false, 1000, out, sizeof(out)));
+    assert(strcmp(out, "linux-gamecapture-1000") == 0);
+    assert(gc_abstract_name_for(NULL, NULL, false, 1000, out, sizeof(out)));
+    assert(strcmp(out, "linux-gamecapture-1000") == 0);
+    assert(gc_abstract_name_for("", NULL, false, 1000, out, sizeof(out)));
+    assert(strcmp(out, "linux-gamecapture-1000") == 0);
+
+    // Another uid's dir, a prefix look-alike, or a temp test dir -> hashed, never the default
+    char a[GC_ABSTRACT_NAME_MAX + 1], b[GC_ABSTRACT_NAME_MAX + 1], c[GC_ABSTRACT_NAME_MAX + 1];
+    assert(gc_abstract_name_for("/run/user/10000", NULL, false, 1000, a, sizeof(a)));
+    assert(strncmp(a, "linux-gamecapture-1000-", 23) == 0 && strlen(a) == 23 + 16);
+    assert(gc_abstract_name_for("/tmp/gc-test-run-abc", NULL, false, 1000, b, sizeof(b)));
+    assert(gc_abstract_name_for("/tmp/gc-test-run-abd", NULL, false, 1000, c, sizeof(c)));
+    assert(strcmp(b, "linux-gamecapture-1000") != 0);
+    assert(strcmp(b, c) != 0);
+    // Stable and trailing-slash insensitive
+    assert(gc_abstract_name_for("/tmp/gc-test-run-abc/", NULL, false, 1000, c, sizeof(c)));
+    assert(strcmp(b, c) == 0);
+    // uid is part of the name
+    assert(gc_abstract_name_for("/run/user/1001", NULL, false, 1001, out, sizeof(out)));
+    assert(strcmp(out, "linux-gamecapture-1001") == 0);
+
+    // Override and kill switch
+    assert(gc_abstract_name_for("/tmp/x", "gc-test-override", false, 1000, out, sizeof(out)));
+    assert(strcmp(out, "gc-test-override") == 0);
+    assert(!gc_abstract_name_for("/run/user/1000", NULL, true, 1000, out, sizeof(out)));
+    assert(out[0] == '\0');
+    assert(!gc_abstract_name_for("/run/user/1000", "bad name", false, 1000, out, sizeof(out)));
+    char longname[GC_ABSTRACT_NAME_MAX + 8];
+    memset(longname, 'x', sizeof(longname) - 1);
+    longname[sizeof(longname) - 1] = '\0';
+    assert(!gc_abstract_name_for("/run/user/1000", longname, false, 1000, out, sizeof(out)));
+    // Output buffer too small
+    char tiny[8];
+    assert(!gc_abstract_name_for("/run/user/1000", NULL, false, 1000, tiny, sizeof(tiny)));
+
+    // Address layout: leading NUL, exact length, no trailing NUL counted
+    struct sockaddr_un addr;
+    socklen_t len = gc_abstract_sockaddr("linux-gamecapture-1000", &addr);
+    assert(addr.sun_family == AF_LOCAL);
+    assert(addr.sun_path[0] == '\0');
+    assert(memcmp(addr.sun_path + 1, "linux-gamecapture-1000", 22) == 0);
+    assert(len == (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + 22));
+
+    // Environment wrapper honours GC_TEST_NO_ABSTRACT / GC_ABSTRACT_SOCKET
+    char *old_rt = getenv("XDG_RUNTIME_DIR") ? strdup(getenv("XDG_RUNTIME_DIR")) : NULL;
+    assert(setenv("XDG_RUNTIME_DIR", "/tmp/gc-unit-rt", 1) == 0);
+    assert(unsetenv("GC_ABSTRACT_SOCKET") == 0);
+    assert(setenv("GC_TEST_NO_ABSTRACT", "1", 1) == 0);
+    assert(!gc_get_abstract_name(out, sizeof(out)));
+    assert(unsetenv("GC_TEST_NO_ABSTRACT") == 0);
+    assert(gc_get_abstract_name(out, sizeof(out)));
+    assert(strncmp(out, GC_ABSTRACT_PREFIX, strlen(GC_ABSTRACT_PREFIX)) == 0);
+    assert(setenv("GC_ABSTRACT_SOCKET", "gc-unit-name", 1) == 0);
+    assert(gc_get_abstract_name(out, sizeof(out)));
+    assert(strcmp(out, "gc-unit-name") == 0);
+    assert(unsetenv("GC_ABSTRACT_SOCKET") == 0);
+    if (old_rt) { setenv("XDG_RUNTIME_DIR", old_rt, 1); free(old_rt); } else { unsetenv("XDG_RUNTIME_DIR"); }
+}
+
+static void test_window_listable_policy(void)
+{
+    // Normal viewable window
+    assert(gc_x11_window_listable(true, false, false, 1920, 1080));
+    // Alt-Tabbed fullscreen game: unmapped but Iconic and/or _NET_WM_STATE_HIDDEN
+    assert(gc_x11_window_listable(false, true, false, 1920, 1080));
+    assert(gc_x11_window_listable(false, false, true, 1920, 1080));
+    assert(gc_x11_window_listable(false, true, true, 1920, 1080));
+    // Withdrawn / unmapped helper, tiny helper windows
+    assert(!gc_x11_window_listable(false, false, false, 1920, 1080));
+    assert(!gc_x11_window_listable(true, false, false, 32, 32));
+    assert(!gc_x11_window_listable(false, true, true, 1, 1));
+}
+
 int main(void)
 {
     test_protocol_sizes();
@@ -324,6 +405,8 @@ int main(void)
     test_runtime_socket_path();
     test_window_matching();
     test_fullscreen_bounds();
+    test_abstract_socket_name();
+    test_window_listable_policy();
     printf("test_unit: ALL PASSED\n");
     return 0;
 }

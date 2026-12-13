@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 
 const MAX_DEPTH: usize = 128;
 
-/// Load agent-session environment variable prefixes from the shared `automation.txt` data file.
+/// Load extra agent-session environment variable prefixes from the shared `automation.txt` data
+/// file. The built-in prefixes are always matched by hash (see `agent_gate`).
 pub fn automation_prefixes() -> Vec<String> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(over) = env::var("NFUA_AUTOMATION_FILE") {
@@ -53,12 +54,14 @@ pub fn automation_prefixes() -> Vec<String> {
             }
         }
     }
-    // Fail-closed baseline prefixes when no data file is installed on the host.
-    vec!["ANTIGRAVITY_".into(), "AGY_".into()]
+    Vec::new()
 }
 
 pub fn is_marker_key(name: &str, prefixes: &[String]) -> bool {
-    if name == "NFUA_AUTOMATION" {
+    if name == "NFUA_AUTOMATION"
+        || name == nfua_common_rs::agent_gate::READONLY_VAR
+        || nfua_common_rs::agent_gate::is_agent_env_key(name.as_bytes())
+    {
         return true;
     }
     prefixes.iter().any(|p| name.starts_with(p.as_str()))
@@ -69,7 +72,7 @@ pub fn marker_keys_from_map(env_map: &HashMap<String, String>) -> Vec<String> {
     let mut out: Vec<String> = env_map
         .iter()
         .filter(|(k, v)| {
-            if k.as_str() == "NFUA_AUTOMATION" {
+            if k.as_str() == "NFUA_AUTOMATION" || k.as_str() == nfua_common_rs::agent_gate::READONLY_VAR {
                 !v.is_empty() && v.as_str() != "0"
             } else {
                 is_marker_key(k, &prefixes)
@@ -97,7 +100,7 @@ pub fn env_bytes_keys(raw: &[u8]) -> Vec<String> {
         let k_bytes = parts.next().unwrap_or(&[]);
         let v_bytes = parts.next().unwrap_or(&[]);
         let k = String::from_utf8_lossy(k_bytes);
-        if k == "NFUA_AUTOMATION" {
+        if k == "NFUA_AUTOMATION" || k == nfua_common_rs::agent_gate::READONLY_VAR {
             if !v_bytes.is_empty() && v_bytes != b"0" {
                 out.push(k.into_owned());
             }
@@ -276,26 +279,26 @@ pub fn gate(root: bool) -> Option<String> {
     gate_with(None, root, Path::new("/proc"))
 }
 
-pub fn gate_pid(pid: u32) -> Option<String> {
-    if pid == 0 {
-        return None;
+pub fn gate_pid_in(pid: u32, proc_root: &Path, euid: u32) -> Option<String> {
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return Some(format!(
+            "Could not verify caller PID {pid}: refusing system change (fail closed)."
+        ));
     }
-    match fs::read(format!("/proc/{pid}/environ")) {
-        Ok(raw) => {
-            let found = env_bytes_keys(&raw);
-            if !found.is_empty() {
-                Some(format!(
-                    "Caller process {pid} runs inside an agent session ({}): refused.",
-                    found.join(", ")
-                ))
-            } else {
-                None
-            }
-        }
-        Err(_) => Some(format!(
+    match in_tree(pid as i32, 1, proc_root, euid) {
+        TreeCheck::Clean => None,
+        TreeCheck::Marked(hit) => Some(format!(
+            "Caller process {pid} (ancestor {hit}) runs inside an agent session: refused."
+        )),
+        TreeCheck::Unreadable => Some(format!(
             "Could not verify caller process {pid}: refusing system change."
         )),
     }
+}
+
+pub fn gate_pid(pid: u32) -> Option<String> {
+    let euid = unsafe { libc::geteuid() };
+    gate_pid_in(pid, Path::new("/proc"), euid)
 }
 
 pub fn real_user_home() -> Option<PathBuf> {
@@ -393,4 +396,44 @@ fn descends(pid: i32, root_pid: i32) -> bool {
         cur = ppid;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gate_pid_fails_closed_on_zero_and_walks_ancestors() {
+        let dir = std::env::temp_dir().join(format!("nfua-syscheck-gatepid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // PID 0 and PID 1 must fail closed.
+        assert!(gate_pid(0).is_some(), "gate_pid(0) must fail closed");
+        assert!(gate_pid_in(0, &dir, 1000).is_some());
+        assert!(gate_pid_in(1, &dir, 1000).is_some());
+
+        // Clean child whose ancestor carries an agent env var must be blocked via ancestor walk.
+        let p100 = dir.join("100");
+        fs::create_dir_all(&p100).unwrap();
+        fs::write(p100.join("environ"), b"CLAUDECODE=1\0").unwrap();
+        fs::write(p100.join("stat"), "100 (agent) S 1 100 100 0 -1\n").unwrap();
+
+        let p101 = dir.join("101");
+        fs::create_dir_all(&p101).unwrap();
+        fs::write(p101.join("environ"), b"HOME=/home/user\0").unwrap();
+        fs::write(p101.join("stat"), "101 (child) S 100 101 101 0 -1\n").unwrap();
+
+        let refused = gate_pid_in(101, &dir, 1000).expect("ancestor agent session must refuse");
+        assert!(refused.contains("100"));
+
+        // Clean process with clean ancestor up to init passes.
+        let p200 = dir.join("200");
+        fs::create_dir_all(&p200).unwrap();
+        fs::write(p200.join("environ"), b"HOME=/home/user\0").unwrap();
+        fs::write(p200.join("stat"), "200 (app) S 1 200 200 0 -1\n").unwrap();
+        assert!(gate_pid_in(200, &dir, 1000).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

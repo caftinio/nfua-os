@@ -554,14 +554,18 @@ where
                 r["apps"] = queued.clone();
                 r["apps_already"] = sp.get("already").cloned().unwrap_or(json!([]));
                 if c.extras.is_none() {
-                    if let Some(first_id) = queued
+                    let queued_ids: Vec<String> = queued
                         .as_array()
-                        .and_then(|a| a.first())
-                        .and_then(|x| x.get("id"))
-                        .and_then(|v| v.as_str())
-                    {
-                        let lres = starter::launch_entry(first_id)?;
-                        r["launched_entry"] = json!(first_id);
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.get("id").and_then(|v| v.as_str()).map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !queued_ids.is_empty() {
+                        let lres = starter::launch_entries(&queued_ids)?;
+                        r["launched_entry"] = json!(queued_ids[0]);
+                        r["launched_entries"] = json!(queued_ids);
                         r["argv"] = lres.get("argv").cloned().unwrap_or(Value::Null);
                         let lok = lres.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
                         r["handed"] = json!(lok);

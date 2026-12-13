@@ -919,16 +919,17 @@ fn test_doctor_pure_rust_skips_legacy_python_catalog_and_nfua_common() {
 fn test_apps_toml_is_found_from_a_libexec_binary() {
     let tmp = TempDir::new("here");
     let (home, pkg) = (tmp.path().join("home"), tmp.path().join("pkg"));
-    let find = || crate::env_paths::installed_here(&home, &pkg);
+    let find = || crate::env_paths::installed_here(&pkg);
     let put = |d: PathBuf| {
         fs::create_dir_all(&d).unwrap();
         fs::write(d.join("apps.toml"), "").unwrap();
         fs::canonicalize(d).unwrap()
     };
     let packaged = put(pkg.join("nfua-shell"));
+    assert_eq!(find(), Some(packaged.clone()));
+    // A copy somewhere in the home folder is not guessed at: only the package (or the overrides).
+    put(home.join("projects/nfua-shell"));
     assert_eq!(find(), Some(packaged));
-    let own = put(home.join("Claude/nfua-shell"));
-    assert_eq!(find(), Some(own));
 }
 
 #[test]

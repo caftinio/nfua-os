@@ -161,8 +161,12 @@ fn test_explorer_daemon_500_files_filter_views_menu_shot_and_shm_drop() {
             .env("XDG_RUNTIME_DIR", &rt)
             .env("QT_SCREEN_SCALE_FACTORS", "2")
             .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
+            .env("NFUA_LOCALE", "en")
+            .env("LANG", "C.UTF-8")
+            .env("LC_ALL", "C.UTF-8")
             .env("NFUA_EXPLORER_SERVER", &sock)
             .env("NFUA_EXPLORER_FENCE", &tmp)
+            .env("NFUA_HARNESS", "1")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -336,8 +340,12 @@ fn test_explorer_ux_polish_up_drive_props_ctx_menus_and_seethrough_folders() {
             .env("XDG_RUNTIME_DIR", &rt)
             .env("QT_SCREEN_SCALE_FACTORS", "2")
             .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
+            .env("NFUA_LOCALE", "en")
+            .env("LANG", "C.UTF-8")
+            .env("LC_ALL", "C.UTF-8")
             .env("NFUA_EXPLORER_SERVER", &sock)
             .env("NFUA_EXPLORER_FENCE", &tmp)
+            .env("NFUA_HARNESS", "1")
             .env("NFUA_EXPLORER_FAKE_DRIVES", &fake_drives)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -543,8 +551,12 @@ fn test_explorer_live_xtest_tabs_rename_undo_copy_paste_and_archive() {
             .env("XDG_RUNTIME_DIR", &rt)
             .env("QT_SCREEN_SCALE_FACTORS", "2")
             .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
+            .env("NFUA_LOCALE", "en")
+            .env("LANG", "C.UTF-8")
+            .env("LC_ALL", "C.UTF-8")
             .env("NFUA_EXPLORER_SERVER", &sock)
             .env("NFUA_EXPLORER_FENCE", &tmp)
+            .env("NFUA_HARNESS", "1")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -733,6 +745,10 @@ fn test_explorer_live_archive_browsing_open_copy_and_read_only() {
     for d in [&rt, &cfg_dir, &work, &dest, &src.join("docs"), &stub] {
         fs::create_dir_all(d).unwrap();
     }
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&rt, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     fs::write(src.join("docs/guide.md"), b"# guide").unwrap();
     fs::write(src.join("note one.txt"), b"a note").unwrap();
     let arc = work.join("bundle.tar.gz");
@@ -760,8 +776,12 @@ fn test_explorer_live_archive_browsing_open_copy_and_read_only() {
             .env("XDG_RUNTIME_DIR", &rt)
             .env("QT_SCREEN_SCALE_FACTORS", "2")
             .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
+            .env("NFUA_LOCALE", "en")
+            .env("LANG", "C.UTF-8")
+            .env("LC_ALL", "C.UTF-8")
             .env("NFUA_EXPLORER_SERVER", &sock)
             .env("NFUA_EXPLORER_FENCE", &tmp)
+            .env("NFUA_HARNESS", "1")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()

@@ -1457,6 +1457,34 @@ fn build_updates(entries: &[AptEntry]) -> Vec<UpdateRow> {
     rows
 }
 
+/// Old kernels the system removed (App Installer's helper keeps one JSON row per removal in
+/// `/var/lib/nfua-install/kernels/pruned.jsonl`): shown as "Removed old kernels (…)" in
+/// `locale`. Read-only.
+pub fn pruned_kernel_rows(text: &str, locale: &str) -> Vec<UpdateRow> {
+    let title = crate::strings::tr_locale(locale, "Removed old kernels");
+    text.lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter_map(|v| {
+            let images: Vec<String> = v["removed"]
+                .as_array()?
+                .iter()
+                .filter_map(|p| p.as_str()?.strip_prefix("linux-image-").map(str::to_string))
+                .collect();
+            if images.is_empty() {
+                return None;
+            }
+            let mb = v["bytes"].as_u64().unwrap_or(0) / 1_000_000;
+            Some(UpdateRow {
+                name: format!("{title} ({})", images.join(", ")),
+                version: format!("{mb} MB"),
+                previous: String::new(),
+                when: v["time"].as_f64().map(|t| t as i64),
+                installed_by: "NFUA OS".into(),
+            })
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Desktop launchers & hand-installed program resolution
 // ---------------------------------------------------------------------------
@@ -2538,6 +2566,9 @@ pub fn scan_with_index(ctx: &EnvCtx, need_index: bool) -> (Inventory, Option<Dpk
         .collect();
     inv.history = parse_apt_history(ctx);
     inv.updates = build_updates(&inv.history);
+    let pruned = std::fs::read_to_string(ctx.sys_path("/var/lib/nfua-install/kernels/pruned.jsonl")).unwrap_or_default();
+    inv.updates.extend(pruned_kernel_rows(&pruned, nfua_common_rs::i18n::current_locale()));
+    inv.updates.sort_by(|a, b| b.when.cmp(&a.when).then_with(|| a.name.cmp(&b.name)));
     let purpose = on_purpose_packages(&inv.history);
 
     let (shown, every) = scan_launchers(ctx);
@@ -3420,5 +3451,26 @@ mod chaos_tests {
             .is_some());
 
         let _ = fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod pruned_tests {
+    use super::*;
+
+    #[test]
+    fn pruned_kernel_history_rows() {
+        let text = r#"{"time": 1796900040.5, "removed": ["linux-image-7.0.0-42-generic", "linux-modules-7.0.0-42-generic", "linux-image-7.0.14-nfua2"], "bytes": 951230464, "auto": true}
+not json
+{"time": 1, "removed": ["linux-modules-7.0.0-30-generic"], "bytes": 0}
+"#;
+        let rows = pruned_kernel_rows(text, "en");
+        assert_eq!(rows.len(), 1, "a row without kernel images is leftovers only");
+        assert_eq!(rows[0].name, "Removed old kernels (7.0.0-42-generic, 7.0.14-nfua2)");
+        assert_eq!(rows[0].version, "951 MB");
+        assert_eq!(rows[0].when, Some(1796900040));
+        assert_eq!(rows[0].installed_by, "NFUA OS");
+        let uk = pruned_kernel_rows(text, "uk");
+        assert_eq!(uk[0].name, "Видалено старі ядра (7.0.0-42-generic, 7.0.14-nfua2)");
     }
 }

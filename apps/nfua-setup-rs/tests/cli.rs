@@ -343,7 +343,7 @@ fn cli_shrink_and_luks2_dry_run_and_validation() {
     assert!(shrink_text.contains("ntfsinfo -m /dev/nvme0n1p3"), "{shrink_text}");
     assert!(shrink_text.contains("ntfsresize --no-action --no-progress-bar --size 307200Mi /dev/nvme0n1p3"), "{shrink_text}");
     assert!(shrink_text.contains("ntfsresize --force --size 307200Mi /dev/nvme0n1p3"), "{shrink_text}");
-    assert!(shrink_text.contains("sfdisk --no-reread -N 3 /dev/nvme0n1"), "{shrink_text}");
+    assert!(shrink_text.contains("sfdisk --no-reread /dev/nvme0n1"), "{shrink_text}");
 
     // 3. Combining shrink_and_install_along + encrypt_luks2 must be refused clearly (no separate /boot)
     let mut shrink_luks = base.clone();
@@ -369,5 +369,92 @@ fn cli_shrink_and_luks2_dry_run_and_validation() {
         assert!(err(&o).contains(needle), "{tag}: {}", err(&o));
     }
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn events_json_stdout_is_strictly_json_on_success_reboot_and_failure() {
+    // 1. Reboot plan with --events-json (no --print-commands): EVERY stdout line must parse as JSON
+    let o = run(&[
+        "--dry-run",
+        "--unattended",
+        &fx("plan-v1-iso.json"),
+        "--probe",
+        &fx("probe-live-uefi.json"),
+        "--events-json",
+    ]);
+    assert!(o.status.success(), "{}", err(&o));
+    let stdout = out(&o);
+    assert!(!stdout.trim().is_empty());
+    for line in stdout.lines() {
+        serde_json::from_str::<serde_json::Value>(line)
+            .unwrap_or_else(|e| panic!("non-JSON line on stdout in --events-json mode: {line:?}: {e}"));
+    }
+    assert!(err(&o).contains("would restart now"), "reboot note should route to stderr in --events-json mode");
+
+    // 2. Refused plan with --events-json: EVERY stdout line must still parse as JSON (FAILED goes to stderr)
+    let o_fail = run(&[
+        "--dry-run",
+        "--unattended",
+        &fx("plan-erase-live.json"),
+        "--probe",
+        &fx("probe-live-uefi.json"),
+        "--events-json",
+    ]);
+    assert_eq!(o_fail.status.code(), Some(1));
+    for line in out(&o_fail).lines() {
+        serde_json::from_str::<serde_json::Value>(line)
+            .unwrap_or_else(|e| panic!("non-JSON line on stdout after failure in --events-json mode: {line:?}: {e}"));
+    }
+    assert!(err(&o_fail).contains("nfua-setup: FAILED:"));
+}
+
+#[test]
+fn validate_checks_the_system_image_before_any_disk_is_touched() {
+    let dir = std::env::temp_dir().join(format!("nfua-setup-cli-sqfs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let base: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(fx("plan-replace-arena.json")).unwrap()).unwrap();
+    let with_image = |name: &str, image: &str| {
+        let mut p = base.clone();
+        p["squashfs_path"] = serde_json::json!(image);
+        let f = dir.join(name);
+        std::fs::write(&f, p.to_string()).unwrap();
+        f
+    };
+
+    // A plausible squashfs 4.0 image (xz, 128 KiB blocks) is accepted.
+    let mut sb = vec![0u8; 8192];
+    sb[0..4].copy_from_slice(b"hsqs");
+    sb[4..8].copy_from_slice(&10u32.to_le_bytes());
+    sb[12..16].copy_from_slice(&(128u32 << 10).to_le_bytes());
+    sb[20..22].copy_from_slice(&4u16.to_le_bytes());
+    sb[22..24].copy_from_slice(&17u16.to_le_bytes());
+    sb[28..30].copy_from_slice(&4u16.to_le_bytes());
+    sb[40..48].copy_from_slice(&8192u64.to_le_bytes());
+    let image = dir.join("filesystem.squashfs");
+    std::fs::write(&image, &sb).unwrap();
+    let f = with_image("good.json", image.to_str().unwrap());
+    let o = run(&["--validate", f.to_str().unwrap(), "--probe", &fx("probe-live-uefi.json")]);
+    assert!(o.status.success(), "{}{}", out(&o), err(&o));
+
+    // /etc/passwd, a folder, a missing file and a cut-short image are refused.
+    let short = dir.join("short.squashfs");
+    std::fs::write(&short, &sb[..4096]).unwrap();
+    for (name, img, needle) in [
+        ("passwd.json", "/etc/passwd", "/etc/passwd is not a usable system image"),
+        ("dir.json", "/etc", "not a regular file"),
+        ("missing.json", "/nonexistent/nfua/filesystem.squashfs", "not found"),
+        ("short.json", short.to_str().unwrap(), "cut short"),
+    ] {
+        let f = with_image(name, img);
+        let o = run(&["--validate", f.to_str().unwrap(), "--probe", &fx("probe-live-uefi.json")]);
+        assert_eq!(o.status.code(), Some(1), "{img}: {}", out(&o));
+        assert!(err(&o).contains(needle), "{img}: {}", err(&o));
+        // The dry run stops at the plan check, so no partitioning command is ever listed.
+        let o = run(&["--dry-run", "--unattended", f.to_str().unwrap(), "--probe", &fx("probe-live-uefi.json"), "--print-commands"]);
+        assert_eq!(o.status.code(), Some(1), "{img}");
+        assert!(!out(&o).contains("wipefs") && !out(&o).contains("sfdisk") && !out(&o).contains("mkfs"), "{img}: {}", out(&o));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

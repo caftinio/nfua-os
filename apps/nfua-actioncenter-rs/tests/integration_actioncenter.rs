@@ -458,7 +458,47 @@ fn test_actioncenter_dbus_actions_xtest_panel_shm_drop_and_raii_ungrab() {
     assert_eq!(st2["grab_keyboard"], Value::Bool(true));
     assert!(st2["shm_bytes"].as_u64().unwrap_or(0) > 0);
 
-    // 6. Test io.github.nfuaos.ActionCenter1 D-Bus control service (ToggleFocusAssist)
+    // 6. Test io.github.nfuaos.ActionCenter1 D-Bus control service (separate bus connection from Notifications!)
+    let notif_owner: String = bus
+        .call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "GetNameOwner",
+            &("org.freedesktop.Notifications",),
+        )
+        .unwrap()
+        .body()
+        .deserialize()
+        .unwrap();
+    let ac_owner: String = bus
+        .call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "GetNameOwner",
+            &("io.github.nfuaos.ActionCenter1",),
+        )
+        .unwrap()
+        .body()
+        .deserialize()
+        .unwrap();
+    assert_ne!(
+        notif_owner, ac_owner,
+        "ActionCenter1 must live on a separate D-Bus connection from Notifications"
+    );
+    assert!(
+        bus.call_method(
+            Some("org.freedesktop.Notifications"),
+            "/io/github/nfuaos/ActionCenter1",
+            Some("io.github.nfuaos.ActionCenter1"),
+            "SetFocusAssist",
+            &(true,),
+        )
+        .is_err(),
+        "Notifications bus connection must not expose ActionCenter1"
+    );
+
     let _: bool = bus
         .call_method(
             Some("io.github.nfuaos.ActionCenter1"),

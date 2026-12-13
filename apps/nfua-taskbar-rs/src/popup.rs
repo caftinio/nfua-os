@@ -30,7 +30,8 @@ use nfua_common_rs::shm_surface::{self, create_popup_window, ShmSurface};
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::theme::{self, ThemeMode, UiStyle};
 
-use crate::audio_route::mixer_pactl;
+use nfua_common_rs::pulse::{Snapshot, Vol};
+use nfua_common_rs::snap;
 use crate::battery::DeviceBattery;
 use crate::bt_stereo;
 use crate::calendar::{add_days_ymd, weekday_mon0, CalOccurrence, CalendarStore};
@@ -39,6 +40,7 @@ use crate::glyphs::{
     blit_straight_rgba_alpha, draw_rounded_tile, draw_text_centered_hv, draw_text_centered_v,
     scale_rgba, IconRgba, Rgb,
 };
+use crate::micfx;
 use crate::routing::{self, Routes};
 use crate::solar::{draw_compact_solar_sky, format_hhmm, format_span, SolarState};
 
@@ -46,16 +48,16 @@ use crate::solar::{draw_compact_solar_sky, format_hhmm, format_span, SolarState}
 // Palette helper matching Python style.css / style-light.css + colors.flyout
 // ---------------------------------------------------------------------------
 
-struct PopupColors {
-    bg: Rgb,
-    border: Rgb,
-    hover: Rgb,
-    active: Rgb,
-    text: Rgb,
-    dim: Rgb,
-    accent: Rgb,
-    close_hover: Rgb,
-    thumb_bg: Rgb,
+pub(crate) struct PopupColors {
+    pub(crate) bg: Rgb,
+    pub(crate) border: Rgb,
+    pub(crate) hover: Rgb,
+    pub(crate) active: Rgb,
+    pub(crate) text: Rgb,
+    pub(crate) dim: Rgb,
+    pub(crate) accent: Rgb,
+    pub(crate) close_hover: Rgb,
+    pub(crate) thumb_bg: Rgb,
 }
 
 /// Extra events of the click-opened flyouts (clock, volume, battery, drives, tray overflow): they
@@ -65,7 +67,7 @@ pub fn flyout_key_events() -> EventMask {
     EventMask::KEY_PRESS | EventMask::FOCUS_CHANGE
 }
 
-fn popup_colors(mode: ThemeMode, flyout_override: Option<Rgb>, accent: Rgb) -> PopupColors {
+pub(crate) fn popup_colors(mode: ThemeMode, flyout_override: Option<Rgb>, accent: Rgb) -> PopupColors {
     if mode == ThemeMode::Dark {
         let bg = flyout_override.unwrap_or((0x2b, 0x2b, 0x2b));
         let safe_accent = theme::ensure_visible_on_bg(accent, bg, 3.5);
@@ -99,14 +101,14 @@ fn popup_colors(mode: ThemeMode, flyout_override: Option<Rgb>, accent: Rgb) -> P
 
 /// Resolve Code C — Soft Fluent `ModernTokens` for shell flyouts, honoring
 /// dark & Cozy Warm / Pastel `modern_colors` from `shell/theme.json`.
-fn modern_tokens_for(mode: ThemeMode, accent: Rgb) -> ModernTokens {
+pub(crate) fn modern_tokens_for(mode: ThemeMode, accent: Rgb) -> ModernTokens {
     let want_light = mode == ThemeMode::Light;
     let want_hex = crate::palette::rgb_to_hex(accent);
     crate::palette::resolve_shell_modern_tokens(want_light, &want_hex)
 }
 
 /// Apply or clear an X11 SHAPE rounded-corner bounding mask (works without a compositor).
-fn apply_popup_shape(conn: &RustConnection, win: Window, w: i32, h: i32, radius_px: i32) {
+pub(crate) fn apply_popup_shape(conn: &RustConnection, win: Window, w: i32, h: i32, radius_px: i32) {
     if w <= 0 || h <= 0 {
         return;
     }
@@ -179,7 +181,7 @@ fn apply_popup_shape(conn: &RustConnection, win: Window, w: i32, h: i32, radius_
 /// with `tok.card` surface, `tok.border_strong` border, and a subtle top specular hairline on dark.
 /// Returns the resolved physical corner radius in pixels (for X11 SHAPE sync).
 #[allow(clippy::too_many_arguments)]
-fn draw_modern_flyout_frame(
+pub(crate) fn draw_modern_flyout_frame(
     surf: &mut ShmSurface,
     w: i32,
     h: i32,
@@ -669,6 +671,7 @@ pub struct PreviewCard {
     pub close_rect: [i32; 4],
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewHit {
     Activate(Window),
     Close(Window),
@@ -683,6 +686,10 @@ pub struct WindowPreviewPopup {
     pub cards: Vec<PreviewCard>,
     hover_card: Option<usize>,
     hover_close: Option<usize>,
+    pressed: Option<(u8, PreviewHit)>,
+    pub list_mode: bool,
+    scroll_offset: usize,
+    visible_rows: usize,
     /// Map of client XID -> redirected top-level frame window (unredirected on hide!).
     redirected_frames: HashMap<Window, Window>,
     /// Last clean thumbnail per client XID (used for minimized windows & avoiding self-capture).
@@ -710,6 +717,10 @@ impl WindowPreviewPopup {
             cards: Vec::new(),
             hover_card: None,
             hover_close: None,
+            pressed: None,
+            list_mode: false,
+            scroll_offset: 0,
+            visible_rows: 0,
             redirected_frames: HashMap::new(),
             thumb_cache: HashMap::new(),
             composite_ok,
@@ -835,21 +846,39 @@ impl WindowPreviewPopup {
         let thumb_h = p(120.0);
         let hdr_h = p(28.0);
         let pad = p(8.0);
-        let card_w = if with_previews { thumb_w + pad * 2 } else { p(240.0) };
-        let card_h = if with_previews {
+        let use_thumbs = with_previews && self.cards.len() <= 6;
+        self.list_mode = !use_thumbs;
+        let card_w = if use_thumbs { thumb_w + pad * 2 } else { p(260.0) };
+        let card_h = if use_thumbs {
             hdr_h + thumb_h + pad
         } else {
             p(32.0)
         };
-        let shown = self.cards.len();
         let outer = if modern { p(6.0) } else { p(1.0) };
         let card_gap = if modern { p(6.0) } else { 0 };
-        let total_w = if with_previews {
+        let max_vis = if use_thumbs {
+            self.cards.len().max(1)
+        } else {
+            let row_pitch = (card_h + card_gap).max(1);
+            let fit = ((self.scr_h - p(100.0)).max(row_pitch * 4) / row_pitch) as usize;
+            fit.clamp(4, 12)
+        };
+        let shown = self.cards.len().min(max_vis);
+        self.visible_rows = shown;
+        let max_off = self.cards.len().saturating_sub(shown);
+        if use_thumbs {
+            self.scroll_offset = 0;
+        } else {
+            self.scroll_offset = self.scroll_offset.min(max_off);
+        }
+        let has_sb = !use_thumbs && self.cards.len() > shown;
+        let sb_w = if has_sb { p(8.0) } else { 0 };
+        let total_w = if use_thumbs {
             shown as i32 * card_w + outer * 2 + (shown as i32 - 1).max(0) * card_gap
         } else {
-            card_w + outer * 2
+            card_w + outer * 2 + sb_w
         };
-        let total_h = if with_previews {
+        let total_h = if use_thumbs {
             card_h + outer * 2
         } else {
             shown as i32 * card_h + outer * 2 + (shown as i32 - 1).max(0) * card_gap
@@ -868,21 +897,60 @@ impl WindowPreviewPopup {
         self.rect = [x, y, total_w, total_h];
         let close_sz = p(22.0);
         let close_inset = if modern { p(4.0) } else { p(3.0) };
+        let vis_start = self.scroll_offset;
+        let vis_end = vis_start + shown;
         for (i, c) in self.cards.iter_mut().enumerate() {
-            let (cx, cy) = if with_previews {
-                (outer + i as i32 * (card_w + card_gap), outer)
+            if use_thumbs {
+                let cx = outer + i as i32 * (card_w + card_gap);
+                let cy = outer;
+                c.card_rect = [cx, cy, card_w, card_h];
+                c.close_rect = [
+                    cx + card_w - close_sz - close_inset,
+                    cy + (hdr_h - close_sz) / 2,
+                    close_sz,
+                    close_sz,
+                ];
+            } else if i >= vis_start && i < vis_end {
+                let row = (i - vis_start) as i32;
+                let cx = outer;
+                let cy = outer + row * (card_h + card_gap);
+                c.card_rect = [cx, cy, card_w, card_h];
+                c.close_rect = [
+                    cx + card_w - close_sz - close_inset,
+                    cy + (card_h - close_sz) / 2,
+                    close_sz,
+                    close_sz,
+                ];
             } else {
-                (outer, outer + i as i32 * (card_h + card_gap))
-            };
-            c.card_rect = [cx, cy, card_w, card_h];
-            c.close_rect = [
-                cx + card_w - close_sz - close_inset,
-                cy + (hdr_h - close_sz) / 2,
-                close_sz,
-                close_sz,
-            ];
+                c.card_rect = [0; 4];
+                c.close_rect = [0; 4];
+            }
         }
         self.last_style = ui_style;
+    }
+
+    pub fn handle_wheel(
+        &mut self,
+        dir: i32,
+        scale: f32,
+        with_previews: bool,
+        ui_style: UiStyle,
+    ) -> bool {
+        if !self.list_mode || self.cards.len() <= self.visible_rows {
+            return false;
+        }
+        let max_off = self.cards.len().saturating_sub(self.visible_rows);
+        let next = if dir > 0 {
+            self.scroll_offset.saturating_sub(2)
+        } else {
+            (self.scroll_offset + 2).min(max_off)
+        };
+        if next != self.scroll_offset {
+            self.scroll_offset = next;
+            self.recompute_card_layout(scale, with_previews, ui_style);
+            return true;
+        }
+        false
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -911,8 +979,8 @@ impl WindowPreviewPopup {
         let p = |l: f32| (l * scale).round() as i32;
         let thumb_w = p(200.0);
         let thumb_h = p(120.0);
-        let max_cards = 6usize;
-        let shown = items.len().min(max_cards);
+        let shown = items.len().min(64);
+        let capture_thumbs = with_previews && shown <= 6;
 
         let scr = &conn.setup().roots[screen_num];
         let root = scr.root;
@@ -927,7 +995,7 @@ impl WindowPreviewPopup {
         // Capture thumbnails BEFORE mapping the popup!
         let mut cards = Vec::with_capacity(shown);
         for (xid, title, active, icon) in items.iter().take(shown) {
-            let thumb = if with_previews {
+            let thumb = if capture_thumbs {
                 self.capture_thumb(conn, root, *xid, thumb_w as u32, thumb_h as u32, was_mapped)
             } else {
                 None
@@ -946,12 +1014,14 @@ impl WindowPreviewPopup {
         let old_rect = self.rect;
         self.group_id = group_id.to_string();
         self.cards = cards;
-        self.recompute_card_layout(scale, with_previews, ui_style);
-        let [x, y, total_w, total_h] = self.rect;
         if !same_group {
             self.hover_card = None;
             self.hover_close = None;
+            self.scroll_offset = 0;
         }
+        self.pressed = None;
+        self.recompute_card_layout(scale, with_previews, ui_style);
+        let [x, y, total_w, total_h] = self.rect;
 
         if self.win.is_none() {
             let Ok((win, gc)) = create_popup_window(
@@ -964,6 +1034,7 @@ impl WindowPreviewPopup {
                 EventMask::EXPOSURE
                     | EventMask::POINTER_MOTION
                     | EventMask::BUTTON_PRESS
+                    | EventMask::BUTTON_RELEASE
                     | EventMask::ENTER_WINDOW
                     | EventMask::LEAVE_WINDOW,
             ) else {
@@ -1049,6 +1120,9 @@ impl WindowPreviewPopup {
         let hdr_h = p(28.0);
         let pad = p(8.0);
 
+        let show_thumbs = with_previews && !self.list_mode;
+        let row_hdr_h = if show_thumbs { hdr_h } else { p(32.0) };
+
         if ui_style.is_modern() {
             let tok = modern_tokens_for(mode, accent);
             let shape_r = draw_modern_flyout_frame(surf, w, h, scale, &tok, flyout_bg, None, bdr);
@@ -1056,6 +1130,9 @@ impl WindowPreviewPopup {
 
             for (i, c) in self.cards.iter().enumerate() {
                 let [cx, cy, cw, ch] = c.card_rect;
+                if cw <= 0 || ch <= 0 {
+                    continue;
+                }
                 let cr = ModernTokens::radius_px(tok.r_tile, cw, ch, scale);
                 let (bg, rim) = if self.hover_card == Some(i) {
                     (tok.hover, tok.border_strong)
@@ -1069,7 +1146,7 @@ impl WindowPreviewPopup {
 
                 // Header: 16px icon + title + circular close X
                 let ix = cx + pad;
-                let iy = cy + (hdr_h - ico_sz) / 2;
+                let iy = cy + (row_hdr_h - ico_sz) / 2;
                 if let Some(ref ic) = c.icon {
                     let small = scale_rgba(&ic.rgba, ic.w, ic.h, ico_sz.max(8) as u32);
                     blit_straight_rgba_alpha(surf, ix, iy, &small, 1.0);
@@ -1081,7 +1158,7 @@ impl WindowPreviewPopup {
                     engine,
                     tx,
                     cy,
-                    hdr_h,
+                    row_hdr_h,
                     max_tx,
                     &c.title,
                     11.5,
@@ -1129,7 +1206,7 @@ impl WindowPreviewPopup {
                 );
 
                 // 10 lpx rounded thumbnail frame
-                if with_previews {
+                if show_thumbs {
                     let th_x = cx + pad;
                     let th_y = cy + hdr_h;
                     let th_w = cw - pad * 2;
@@ -1151,6 +1228,18 @@ impl WindowPreviewPopup {
                     stroke_rounded_rect(surf, th_x, th_y, th_w, th_h, th_r, bdr, tok.border);
                 }
             }
+            if self.list_mode && self.cards.len() > self.visible_rows && self.visible_rows > 0 {
+                let outer = p(6.0);
+                let track_h = (h - outer * 2).max(12);
+                let sb_w = p(4.0).max(3);
+                let sb_x = w - outer - sb_w;
+                let max_off = (self.cards.len() - self.visible_rows).max(1);
+                let thumb_h = ((track_h as f32 * self.visible_rows as f32) / self.cards.len() as f32)
+                    .round()
+                    .max(p(20.0) as f32) as i32;
+                let thumb_y = outer + (((track_h - thumb_h).max(0) as f32 * self.scroll_offset as f32) / max_off as f32).round() as i32;
+                fill_rounded_rect(surf, sb_x, thumb_y, sb_w, thumb_h, sb_w / 2, tok.muted);
+            }
             return shape_r;
         }
 
@@ -1161,6 +1250,9 @@ impl WindowPreviewPopup {
 
         for (i, c) in self.cards.iter().enumerate() {
             let [cx, cy, cw, ch] = c.card_rect;
+            if cw <= 0 || ch <= 0 {
+                continue;
+            }
             let bg = if self.hover_card == Some(i) {
                 pal.hover
             } else if c.active {
@@ -1172,7 +1264,7 @@ impl WindowPreviewPopup {
 
             // Header: 16px icon + title + close X
             let ix = cx + pad;
-            let iy = cy + (hdr_h - ico_sz) / 2;
+            let iy = cy + (row_hdr_h - ico_sz) / 2;
             if let Some(ref ic) = c.icon {
                 let small = scale_rgba(&ic.rgba, ic.w, ic.h, ico_sz.max(8) as u32);
                 blit_straight_rgba_alpha(surf, ix, iy, &small, 1.0);
@@ -1184,7 +1276,7 @@ impl WindowPreviewPopup {
                 engine,
                 tx,
                 cy,
-                hdr_h,
+                row_hdr_h,
                 max_tx,
                 &c.title,
                 11.5,
@@ -1214,7 +1306,7 @@ impl WindowPreviewPopup {
                 close_ink,
             );
 
-            if with_previews {
+            if show_thumbs {
                 let th_x = cx + pad;
                 let th_y = cy + hdr_h;
                 let th_w = cw - pad * 2;
@@ -1231,6 +1323,18 @@ impl WindowPreviewPopup {
                     blit_straight_rgba_alpha(surf, bx, by, &big, 1.0);
                 }
             }
+        }
+        if self.list_mode && self.cards.len() > self.visible_rows && self.visible_rows > 0 {
+            let outer = p(2.0);
+            let track_h = (h - outer * 2).max(12);
+            let sb_w = p(4.0).max(3);
+            let sb_x = w - outer - sb_w;
+            let max_off = (self.cards.len() - self.visible_rows).max(1);
+            let thumb_h = ((track_h as f32 * self.visible_rows as f32) / self.cards.len() as f32)
+                .round()
+                .max(p(20.0) as f32) as i32;
+            let thumb_y = outer + (((track_h - thumb_h).max(0) as f32 * self.scroll_offset as f32) / max_off as f32).round() as i32;
+            surf.fill_rect(sb_x, thumb_y, sb_w, thumb_h, pal.dim);
         }
         0
     }
@@ -1287,7 +1391,9 @@ impl WindowPreviewPopup {
     }
 
     pub fn handle_motion(&mut self, mx: i32, my: i32) -> bool {
-        let hit = |r: [i32; 4]| mx >= r[0] && mx < r[0] + r[2] && my >= r[1] && my < r[1] + r[3];
+        let hit = |r: [i32; 4]| {
+            r[2] > 0 && r[3] > 0 && mx >= r[0] && mx < r[0] + r[2] && my >= r[1] && my < r[1] + r[3]
+        };
         let hc = self.cards.iter().position(|c| hit(c.card_rect));
         let hcl = self.cards.iter().position(|c| hit(c.close_rect));
         if hc != self.hover_card || hcl != self.hover_close {
@@ -1306,7 +1412,7 @@ impl WindowPreviewPopup {
         let ly = ry - self.rect[1];
         for c in &self.cards {
             let r = c.card_rect;
-            if lx >= r[0] && lx < r[0] + r[2] && ly >= r[1] && ly < r[1] + r[3] {
+            if r[2] > 0 && r[3] > 0 && lx >= r[0] && lx < r[0] + r[2] && ly >= r[1] && ly < r[1] + r[3] {
                 return Some(c.xid);
             }
         }
@@ -1314,7 +1420,9 @@ impl WindowPreviewPopup {
     }
 
     pub fn handle_click(&self, mx: i32, my: i32, button: u8) -> PreviewHit {
-        let hit = |r: [i32; 4]| mx >= r[0] && mx < r[0] + r[2] && my >= r[1] && my < r[1] + r[3];
+        let hit = |r: [i32; 4]| {
+            r[2] > 0 && r[3] > 0 && mx >= r[0] && mx < r[0] + r[2] && my >= r[1] && my < r[1] + r[3]
+        };
         for c in &self.cards {
             if hit(c.close_rect) && (button == 1 || button == 2) {
                 return PreviewHit::Close(c.xid);
@@ -1330,6 +1438,87 @@ impl WindowPreviewPopup {
             }
         }
         PreviewHit::None
+    }
+
+    pub fn handle_press(&mut self, mx: i32, my: i32, button: u8) {
+        let hit = self.handle_click(mx, my, button);
+        self.pressed = (hit != PreviewHit::None).then_some((button, hit));
+    }
+
+    pub fn has_press(&self) -> bool {
+        self.pressed.is_some()
+    }
+
+    pub fn handle_release(&mut self, mx: i32, my: i32, button: u8) -> PreviewHit {
+        let Some((pbtn, phit)) = self.pressed else {
+            return PreviewHit::None;
+        };
+        if pbtn != button {
+            return PreviewHit::None;
+        }
+        self.pressed = None;
+        let cur = self.handle_click(mx, my, button);
+        if cur == phit { cur } else { PreviewHit::None }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn remove_card_in_place(
+        &mut self,
+        conn: &RustConnection,
+        depth: u8,
+        engine: &mut Option<TextEngine>,
+        xid: Window,
+        scale: f32,
+        mode: ThemeMode,
+        flyout_bg: Option<Rgb>,
+        accent: Rgb,
+        with_previews: bool,
+        ui_style: UiStyle,
+    ) {
+        self.forget_window(conn, xid);
+        self.cards.retain(|c| c.xid != xid);
+        self.hover_card = None;
+        self.hover_close = None;
+        self.pressed = None;
+        if self.cards.is_empty() {
+            self.hide(conn);
+            return;
+        }
+        let old_rect = self.rect;
+        self.recompute_card_layout(scale, with_previews, ui_style);
+        let shape_r = self.render_pixels(
+            conn,
+            engine,
+            scale,
+            mode,
+            flyout_bg,
+            accent,
+            with_previews,
+            ui_style,
+        );
+        if let Some((win, gc)) = self.win {
+            if self.rect != old_rect {
+                let _ = conn.configure_window(
+                    win,
+                    &ConfigureWindowAux::new()
+                        .x(self.rect[0])
+                        .y(self.rect[1])
+                        .width(self.rect[2] as u32)
+                        .height(self.rect[3] as u32)
+                        .stack_mode(StackMode::ABOVE),
+                );
+            }
+            if (shape_r > 0 || self.shaped_radius > 0)
+                && (old_rect[2] != self.rect[2] || old_rect[3] != self.rect[3] || shape_r != self.shaped_radius)
+            {
+                apply_popup_shape(conn, win, self.rect[2], self.rect[3], shape_r);
+                self.shaped_radius = shape_r;
+            }
+            if let Some(ref surf) = self.surf {
+                let _ = surf.present(conn, win, gc, depth);
+            }
+            let _ = conn.flush();
+        }
     }
 
     pub fn hide(&mut self, conn: &RustConnection) {
@@ -1350,6 +1539,10 @@ impl WindowPreviewPopup {
         self.group_id.clear();
         self.hover_card = None;
         self.hover_close = None;
+        self.pressed = None;
+        self.list_mode = false;
+        self.scroll_offset = 0;
+        self.visible_rows = 0;
         self.rect = [0; 4];
         self.shaped_radius = 0;
     }
@@ -1873,6 +2066,18 @@ impl TrayOverflowPopup {
         false
     }
 
+    pub fn clear_hover(&mut self) -> bool {
+        if self.hover_idx.is_some() {
+            self.hover_idx = None;
+            return true;
+        }
+        false
+    }
+
+    pub fn hover_slot(&self) -> Option<&OverflowSlot> {
+        self.hover_idx.and_then(|i| self.slots.get(i))
+    }
+
     pub fn hit_slot(&self, mx: i32, my: i32) -> Option<&OverflowSlot> {
         let hit = |r: [i32; 4]| mx >= r[0] && mx < r[0] + r[2] && my >= r[1] && my < r[1] + r[3];
         self.slots.iter().find(|s| hit(s.rect))
@@ -2062,6 +2267,7 @@ impl TrayDragGhost {
 // 4. ClockFlyoutPopup (Zero-Flicker Solar Clock Details OR System Clock & Calendar)
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClockFlyoutHit {
     PrevMonth,
     NextMonth,
@@ -2096,6 +2302,7 @@ pub struct ClockFlyoutPopup {
     pub(crate) settings_rect: [i32; 4],
     hover_btn: u8, // 0=none, 1=prev, 2=next, 3=open_clock, 4=calendars, 5=settings, 6=date_link, 7=connect_link
     hover_day: Option<usize>,
+    pressed: Option<ClockFlyoutHit>,
     shaped_radius: i32,
 }
 
@@ -2125,6 +2332,7 @@ impl ClockFlyoutPopup {
             settings_rect: [0; 4],
             hover_btn: 0,
             hover_day: None,
+            pressed: None,
             shaped_radius: 0,
         }
     }
@@ -2238,6 +2446,7 @@ impl ClockFlyoutPopup {
             self.selected_ymd = (ty, tm, td);
             self.hover_btn = 0;
             self.hover_day = None;
+            self.pressed = None;
         }
         let scr = &conn.setup().roots[screen_num];
         self.anchor_root = anchor_root;
@@ -2270,6 +2479,7 @@ impl ClockFlyoutPopup {
                 EventMask::EXPOSURE
                     | EventMask::POINTER_MOTION
                     | EventMask::BUTTON_PRESS
+                    | EventMask::BUTTON_RELEASE
                     | EventMask::LEAVE_WINDOW
                     | flyout_key_events(),
             ) else {
@@ -3098,6 +3308,7 @@ impl ClockFlyoutPopup {
         let open_lbl = i18n::tr("Open Clock");
         let cal_lbl = i18n::tr("Calendars...");
         let set_lbl = i18n::tr("Date & time");
+        let labels = [open_lbl, cal_lbl, set_lbl];
         let fit_footer_rects = |engine: &mut Option<TextEngine>,
                                 pt: f32,
                                 def: [i32; 3],
@@ -3106,26 +3317,14 @@ impl ClockFlyoutPopup {
                                 pill_h: i32|
          -> ([i32; 4], [i32; 4], [i32; 4]) {
             let avail = (w - pad * 2 - gap_px * 2).max(p(120.0));
-            let [w0, w1, w2] = if let Some(e) = engine.as_mut() {
-                let pad_btn = p(12.0);
-                let n0 = e.measure_width(open_lbl, pt, scale, FontRole::UiRegular) + pad_btn;
-                let n1 = e.measure_width(cal_lbl, pt, scale, FontRole::UiRegular) + pad_btn;
-                let n2 = e.measure_width(set_lbl, pt, scale, FontRole::UiRegular) + pad_btn;
-                let sum = n0 + n1 + n2;
-                if sum <= def[0] + def[1] + def[2] && n0 <= def[0] && n1 <= def[1] && n2 <= def[2] {
-                    def
-                } else if sum > avail {
-                    let s0 = (n0 as f32 * avail as f32 / sum as f32).round() as i32;
-                    let s1 = (n1 as f32 * avail as f32 / sum as f32).round() as i32;
-                    [s0.max(p(40.0)), s1.max(p(40.0)), (avail - s0 - s1).max(p(40.0))]
-                } else {
-                    let extra = avail - sum;
-                    let e0 = extra / 3;
-                    let e1 = extra / 3;
-                    [n0 + e0, n1 + e1, n2 + (extra - e0 - e1)]
+            let [w0, w1, w2] = match engine.as_mut() {
+                Some(e) => {
+                    let mut measure = |l: &str, lpt: f32| e.measure_width(l, lpt, scale, FontRole::UiRegular);
+                    let full = labels.map(|l| measure(l, pt) + p(FOOTER_FULL_PAD));
+                    let small = labels.map(|l| measure(l, FOOTER_SMALL_PT) + p(FOOTER_SMALL_PAD));
+                    fit_footer_widths(full, small, def, avail, p(40.0))
                 }
-            } else {
-                def
+                None => def,
             };
             let r0 = [pad, pill_y, w0, pill_h];
             let r1 = [pad + w0 + gap_px, pill_y, w1, pill_h];
@@ -3159,13 +3358,7 @@ impl ClockFlyoutPopup {
                 let rim = if hot { tok.accent } else { tok.border };
                 fill_rounded_rect(surf, br[0], br[1], br[2], br[3], pr, fill);
                 stroke_rounded_rect(surf, br[0], br[1], br[2], br[3], pr, bdr, rim);
-                let pt = if engine.as_mut().is_some_and(|e| {
-                    e.measure_width(label, 10.5, scale, FontRole::UiRegular) > br[2] - p(6.0)
-                }) {
-                    9.5
-                } else {
-                    10.5
-                };
+                let pt = footer_label_pt(engine, label, 10.5, br[2], scale);
                 draw_text_centered_hv(
                     surf,
                     engine,
@@ -3204,13 +3397,7 @@ impl ClockFlyoutPopup {
                 surf.fill_rect(set_r[0], set_r[1], set_r[2], set_r[3], col_hover);
             }
             for (br, label) in [(open_r, open_lbl), (cal_r, cal_lbl), (set_r, set_lbl)] {
-                let pt = if engine.as_mut().is_some_and(|e| {
-                    e.measure_width(label, 11.0, scale, FontRole::UiRegular) > br[2] - p(4.0)
-                }) {
-                    9.5
-                } else {
-                    11.0
-                };
+                let pt = footer_label_pt(engine, label, 11.0, br[2], scale);
                 draw_text_centered_hv(
                     surf,
                     engine,
@@ -3354,6 +3541,23 @@ impl ClockFlyoutPopup {
         }
     }
 
+    pub fn handle_press(&mut self, mx: i32, my: i32) {
+        let hit = self.handle_click(mx, my);
+        self.pressed = (hit != ClockFlyoutHit::None).then_some(hit);
+    }
+
+    pub fn has_press(&self) -> bool {
+        self.pressed.is_some()
+    }
+
+    pub fn handle_release(&mut self, mx: i32, my: i32) -> ClockFlyoutHit {
+        let Some(p) = self.pressed.take() else {
+            return ClockFlyoutHit::None;
+        };
+        let cur = self.handle_click(mx, my);
+        if cur == p { cur } else { ClockFlyoutHit::None }
+    }
+
     pub fn hide(&mut self, conn: &RustConnection) {
         if let Some(mut surf) = self.surf.take() {
             surf.release(conn);
@@ -3368,6 +3572,7 @@ impl ClockFlyoutPopup {
         self.rect = [0; 4];
         self.hover_btn = 0;
         self.hover_day = None;
+        self.pressed = None;
         self.shaped_radius = 0;
     }
 }
@@ -3390,21 +3595,86 @@ fn draw_event_dot(surf: &mut ShmSurface, cx: i32, cy: i32, radius: i32, rgb: Rgb
     }
 }
 
-fn format_selected_day_heading(ymd: (i32, i32, i32), now_year: i32) -> String {
-    let wds = [
-        i18n::tr("Monday"),
-        i18n::tr("Tuesday"),
-        i18n::tr("Wednesday"),
-        i18n::tr("Thursday"),
-        i18n::tr("Friday"),
-        i18n::tr("Saturday"),
-        i18n::tr("Sunday"),
-    ];
-    let wd = wds[usize::from(weekday_mon0(ymd.0, ymd.1, ymd.2)).min(6)];
-    if ymd.0 == now_year {
-        format!("{wd}, {} {}", month_name(ymd.1), ymd.2)
+/// Room a footer button keeps around its label at the full size, in logical px.
+const FOOTER_FULL_PAD: f32 = 12.0;
+/// Smaller size a footer label drops to when the full size does not fit its button.
+const FOOTER_SMALL_PT: f32 = 9.5;
+/// Room around a label at the smaller size: at least the inset [`footer_label_pt`] asks for.
+const FOOTER_SMALL_PAD: f32 = 6.0;
+
+/// Size to draw a footer label at in a button `bw` physical px wide: `pt` when the text fits
+/// with [`FOOTER_SMALL_PAD`] to spare, else [`FOOTER_SMALL_PT`].
+fn footer_label_pt(engine: &mut Option<TextEngine>, label: &str, pt: f32, bw: i32, scale: f32) -> f32 {
+    let inset = (FOOTER_SMALL_PAD * scale).round() as i32;
+    let too_wide = engine.as_mut().is_some_and(|e| e.measure_width(label, pt, scale, FontRole::UiRegular) > bw - inset);
+    if too_wide {
+        FOOTER_SMALL_PT
     } else {
-        format!("{wd}, {} {}, {}", month_name(ymd.1), ymd.2, ymd.0)
+        pt
+    }
+}
+
+/// Widths of the three footer buttons (Open Clock, Calendars..., Date & time) in `avail` px.
+/// `full` is each label at its full size with padding, `small` at [`FOOTER_SMALL_PT`]. Uses the
+/// default widths when every label fits them; else full widths, then small ones, sharing what
+/// is left. Only when even the small sizes overflow do the outer two give way: the Calendars
+/// link always keeps room for its whole text.
+fn fit_footer_widths(full: [i32; 3], small: [i32; 3], def: [i32; 3], avail: i32, min_w: i32) -> [i32; 3] {
+    let sum = |v: [i32; 3]| v[0] + v[1] + v[2];
+    if (0..3).all(|i| full[i] <= def[i]) && sum(def) <= avail {
+        return def;
+    }
+    // Each button at least its small width, so the full size never ends up narrower.
+    let full = [0, 1, 2].map(|i| full[i].max(small[i]));
+    if sum(full) <= avail {
+        let extra = avail - sum(full);
+        return [full[0] + extra / 3, full[1] + extra / 3, full[2] + extra - 2 * (extra / 3)];
+    }
+    if sum(small) <= avail {
+        // Move each button from its small width toward its full one by the same share.
+        let room = avail - sum(small);
+        let want = sum(full) - sum(small);
+        let grow = |i: usize| ((full[i] - small[i]) as i64 * room as i64 / want.max(1) as i64) as i32;
+        let (g0, g1) = (grow(0), grow(1));
+        return [small[0] + g0, small[1] + g1, avail - small[0] - g0 - small[1] - g1];
+    }
+    let mid = small[1].min(avail - 2 * min_w).max(min_w);
+    let rest = avail - mid;
+    let outer = (small[0] + small[2]).max(1);
+    let w0 = ((small[0] as i64 * rest as i64 / outer as i64) as i32).clamp(min_w.min(rest / 2), rest - min_w.min(rest / 2));
+    [w0, mid, rest - w0]
+}
+
+fn format_selected_day_heading(ymd: (i32, i32, i32), now_year: i32) -> String {
+    long_date_in(i18n::current_locale(), ymd, ymd.0 != now_year)
+}
+
+/// Ukrainian month names in the genitive, the form used after a day number ("10 грудня").
+const UK_MONTHS_GENITIVE: [&str; 12] = [
+    "січня", "лютого", "березня", "квітня", "травня", "червня", "липня", "серпня", "вересня", "жовтня",
+    "листопада", "грудня",
+];
+
+/// Weekday and date in `locale`: English `Thursday, December 10, 2026`; Ukrainian
+/// `четвер, 10 грудня 2026 р.` (weekday in lower case, month in the genitive). The year is
+/// left out when `show_year` is false.
+fn long_date_in(locale: &str, (y, m, d): (i32, i32, i32), show_year: bool) -> String {
+    const WEEKDAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+    let wd = i18n::tr_locale(locale, WEEKDAYS[usize::from(weekday_mon0(y, m, d)).min(6)]);
+    if i18n::resolve_locale(locale).code == "uk" {
+        let month = UK_MONTHS_GENITIVE[(m.clamp(1, 12) - 1) as usize];
+        let wd = wd.to_lowercase();
+        return if show_year {
+            format!("{wd}, {d} {month} {y} р.")
+        } else {
+            format!("{wd}, {d} {month}")
+        };
+    }
+    let month = i18n::tr_locale(locale, MONTHS_EN[(m.clamp(1, 12) - 1) as usize]);
+    if show_year {
+        format!("{wd}, {month} {d}, {y}")
+    } else {
+        format!("{wd}, {month} {d}")
     }
 }
 
@@ -3450,43 +3720,22 @@ fn today_time_and_full_date() -> (String, String) {
     unsafe {
         libc::localtime_r(&secs, &mut tm);
     }
-    let wds = [
-        i18n::tr("Sunday"),
-        i18n::tr("Monday"),
-        i18n::tr("Tuesday"),
-        i18n::tr("Wednesday"),
-        i18n::tr("Thursday"),
-        i18n::tr("Friday"),
-        i18n::tr("Saturday"),
-    ];
-    let wd = wds[tm.tm_wday.clamp(0, 6) as usize];
     let time_s = format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec);
-    let date_s = format!(
-        "{wd}, {} {}, {}",
-        month_name(tm.tm_mon + 1),
-        tm.tm_mday,
-        tm.tm_year + 1900
+    let date_s = long_date_in(
+        i18n::current_locale(),
+        (tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday),
+        true,
     );
     (time_s, date_s)
 }
 
+const MONTHS_EN: [&str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+    "November", "December",
+];
+
 fn month_name(m: i32) -> &'static str {
-    let raw = match m {
-        1 => "January",
-        2 => "February",
-        3 => "March",
-        4 => "April",
-        5 => "May",
-        6 => "June",
-        7 => "July",
-        8 => "August",
-        9 => "September",
-        10 => "October",
-        11 => "November",
-        12 => "December",
-        _ => "January",
-    };
-    i18n::tr(raw)
+    i18n::tr(MONTHS_EN[(m.clamp(1, 12) - 1) as usize])
 }
 
 // ---------------------------------------------------------------------------
@@ -3512,13 +3761,15 @@ pub struct AudioAppStream {
     pub pid: u32,
     pub level: u8,
     pub muted: bool,
-    /// Paused by the app: shown only when fewer than `MAX_APP_ROWS` apps really play.
+    /// Paused by the app: listed after the ones that play.
     pub corked: bool,
+    /// The server lets this stream's volume be changed.
+    pub adjustable: bool,
     /// Index of the output it plays on now.
     pub sink: Option<i64>,
     /// Remembered output, also while that one is unplugged.
     pub route: Option<String>,
-    /// The app's own icon, set by the taskbar after `refresh_mixer`.
+    /// The app's own icon, set by the taskbar after `set_snapshot`.
     pub icon: Option<IconRgba>,
     row_rect: [i32; 4],
     mute_rect: [i32; 4],
@@ -3526,8 +3777,80 @@ pub struct AudioAppStream {
     output_rect: [i32; 4],
 }
 
-/// App rows the flyout shows at most.
+/// App rows the flyout shows at once; more scroll.
 const MAX_APP_ROWS: usize = 5;
+/// Recording rows shown at once; more scroll.
+const MAX_REC_ROWS: usize = 3;
+
+/// App-local EN/УКР text of the mixer's own labels.
+fn tl(en: &'static str, uk: &'static str) -> &'static str {
+    if i18n::active_locale() == "uk" {
+        uk
+    } else {
+        en
+    }
+}
+
+/// Live / Muted badge around its text: left pad, dot, gap, right pad (25), the two pixels the
+/// centred text keeps free, and room for rounding each part to the pixel grid.
+const MIC_BADGE_CHROME: f32 = 29.0;
+
+/// Text of the microphone badge, muted and live.
+fn mic_badge_labels(locale: &str) -> [&'static str; 2] {
+    [i18n::tr_locale(locale, "Mic Muted"), i18n::tr_locale(locale, "Mic Live")]
+}
+
+/// Logical width of the badge: the wider of its two labels plus [`MIC_BADGE_CHROME`].
+fn mic_badge_logical_w(engine: &mut TextEngine, scale: f32, labels: [&str; 2]) -> f32 {
+    let tw = labels.iter().map(|l| engine.measure_width(l, 10.0, scale, FontRole::UiBold)).max().unwrap_or(0);
+    (tw as f32 / scale).ceil() + MIC_BADGE_CHROME
+}
+
+/// The microphone filter row: which filter, whether it runs, whether it can run at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoiseFilterState {
+    pub on: bool,
+    /// `false`: the filter's plugin is missing, the row is shown disabled.
+    pub installed: bool,
+    /// WebRTC noise suppression instead of the noise gate.
+    pub suppression: bool,
+}
+
+impl NoiseFilterState {
+    fn label(&self) -> &'static str {
+        if self.suppression {
+            tl("Noise suppression", "Придушення шуму")
+        } else {
+            tl("Noise gate", "Поріг шуму")
+        }
+    }
+}
+
+/// Keyboard focus inside the flyout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    AppOutput(usize),
+    AppMute(usize),
+    AppSlider(usize),
+    RecOutput(usize),
+    RecMute(usize),
+    RecSlider(usize),
+    InHeader,
+    MicMute,
+    MicSlider,
+    Noise,
+    Mixer,
+    OutHeader,
+    MasterMute,
+    Master,
+}
+
+/// Which list a row's device menu belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuKind {
+    App,
+    Rec,
+}
 
 /// The default capture source as the flyout's microphone row shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3537,41 +3860,39 @@ pub struct MicState {
     pub level: u16,
 }
 
-/// `pactl get-source-mute` (C locale): `Mute: yes` / `Mute: no`.
-fn parse_source_mute(text: &str) -> Option<bool> {
-    text.lines().find_map(|l| match l.trim().strip_prefix("Mute:")?.trim() {
-        "yes" => Some(true),
-        "no" => Some(false),
-        _ => None,
-    })
-}
-
-/// Loudest channel of a `pactl get-*-volume` line such as
-/// `Volume: front-left: 52428 /  80% / -5.81 dB,   front-right: 52428 /  80% / -5.81 dB`.
-fn parse_volume_percent(text: &str) -> Option<u16> {
-    text.lines()
-        .filter(|l| l.trim_start().starts_with("Volume:"))
-        .flat_map(|l| l.split(['/', ',']))
-        .filter_map(|part| part.trim().strip_suffix('%')?.trim().parse::<u16>().ok())
-        .max()
+/// What the flyout asks of the sound server; the taskbar carries it out over its one session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MixerAction {
+    /// Stream, percent, unmute first.
+    StreamVolume(u32, u16, bool),
+    StreamMute(u32, bool),
+    /// Remember (or forget with `None`) the output of an app and move its streams there.
+    Route { key: String, sink: Option<String> },
+    DefaultSink(String),
+    MoveStream(u32, String),
+    DefaultSource(String),
+    /// Percent, unmute first.
+    MicVolume(u16, bool),
+    MicMute(bool),
+    RecVolume(u32, u16, bool),
+    RecMute(u32, bool),
+    MoveRec(u32, String),
+    ToggleNoiseFilter,
 }
 
 /// The microphone row, or `None` when there is no real capture source (none at all, or only the
-/// monitor of an output) or the sound server did not answer.
-fn parse_mic(default_source: &str, mute: &str, volume: &str) -> Option<MicState> {
-    let src = default_source.trim();
-    if src.is_empty() || src.ends_with(".monitor") {
+/// monitor of an output).
+fn mic_from_snapshot(snap: &Snapshot) -> Option<MicState> {
+    let src = snap.default_source()?;
+    if src.is_monitor_source() {
         return None;
     }
-    Some(MicState {
-        muted: parse_source_mute(mute)?,
-        level: parse_volume_percent(volume).unwrap_or(100),
-    })
+    Some(MicState { muted: src.mute, level: Vol(src.volume.clone()).pct() })
 }
 
-/// Rows the flyout shows (playing apps first, then paused ones, at most `MAX_APP_ROWS`, in the
-/// sound server's order) and every stream that follows the default output: the ones without a
-/// remembered output, or whose remembered output is unplugged.
+/// Rows the flyout lists (playing apps first, then paused ones, each in the sound server's order;
+/// the list scrolls past `MAX_APP_ROWS`) and every stream that follows the default output: the
+/// ones without a remembered output, or whose remembered output is unplugged.
 fn split_rows(
     streams: Vec<AudioAppStream>,
     sinks: &[AudioSinkEntry],
@@ -3585,75 +3906,97 @@ fn split_rows(
         })
         .map(|st| st.index)
         .collect();
-    let mut order: Vec<usize> = (0..streams.len()).collect();
-    order.sort_by_key(|&i| streams[i].corked);
-    order.truncate(MAX_APP_ROWS);
-    order.sort_unstable();
-    let mut slots: Vec<Option<AudioAppStream>> = streams.into_iter().map(Some).collect();
-    let shown = order.into_iter().filter_map(|i| slots[i].take()).collect();
+    let mut shown = streams;
+    shown.sort_by_key(|st| st.corked);
     (shown, follow)
 }
 
-fn parse_mixer(
-    sinks: &serde_json::Value,
-    inputs: &serde_json::Value,
-    def_sink: &str,
-    routes: &Routes,
-) -> (Vec<AudioSinkEntry>, Vec<AudioAppStream>) {
-    let text = |v: &serde_json::Value, k: &str| {
-        v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
-    };
-    let sinks = sinks
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|s| {
-            let name = text(s, "name");
-            let desc = Some(text(s, "description"))
-                .filter(|d| !d.is_empty())
-                .unwrap_or_else(|| name.clone());
-            (!name.is_empty()).then(|| AudioSinkEntry {
-                index: s.get("index").and_then(|v| v.as_i64()).unwrap_or(-1),
-                is_default: name == def_sink,
-                name,
-                desc,
-            })
+/// Capture devices (outputs' monitors left out) and the apps recording from them.
+fn capture_from_snapshot(snap: &Snapshot) -> (Vec<AudioSinkEntry>, Vec<AudioAppStream>) {
+    let sources = snap
+        .sources
+        .iter()
+        .filter(|s| !s.name.is_empty() && !s.is_monitor_source())
+        .map(|s| AudioSinkEntry {
+            index: s.index as i64,
+            name: s.name.clone(),
+            // The noise filter's own input reads in the user's language.
+            desc: micfx::Mode::from_source_node(&s.name)
+                .map_or_else(|| s.label().to_string(), |m| m.device_label(i18n::current_locale()).to_string()),
+            is_default: s.name == snap.server.default_source,
         })
         .collect();
-    let streams = inputs
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|si| {
-            let key = routing::stream_key(si);
-            let level = si
-                .get("volume")
-                .and_then(|v| v.as_object())
-                .into_iter()
-                .flat_map(|chans| chans.values())
-                .filter_map(|ch| {
-                    let pct = ch.get("value_percent")?.as_str()?;
-                    pct.trim().trim_end_matches('%').parse::<u32>().ok()
-                })
-                .max()
-                .unwrap_or(100)
-                .min(100) as u8;
+    let recs = snap
+        .source_outputs
+        .iter()
+        .filter(|so| !crate::audio_link::is_hidden_capture(&so.props))
+        .filter(|so| !snap.sources.iter().any(|s| s.index == so.source && s.is_monitor_source()))
+        .map(|so| {
             let name = ["application.name", "media.name", "node.name"]
                 .iter()
-                .map(|n| routing::prop(si, n))
+                .map(|n| so.props.str(n))
                 .find(|s| !s.is_empty())
-                .unwrap_or("Application")
+                .unwrap_or_else(|| i18n::tr("Application"))
                 .to_string();
-            Some(AudioAppStream {
-                index: si.get("index")?.as_i64()?,
+            AudioAppStream {
+                index: so.index as i64,
+                key: routing::stream_key_props(&so.props),
                 name,
-                binary: routing::prop(si, "application.process.binary").to_string(),
-                icon_name: routing::prop(si, "application.icon_name").to_string(),
-                pid: routing::prop(si, "application.process.id").parse().unwrap_or(0),
-                level,
-                muted: si.get("mute").and_then(|v| v.as_bool()).unwrap_or(false),
-                corked: si.get("corked").and_then(|v| v.as_bool()).unwrap_or(false),
-                sink: si.get("sink").and_then(|v| v.as_i64()),
+                binary: so.props.str("application.process.binary").to_string(),
+                icon_name: so.props.str("application.icon_name").to_string(),
+                pid: so.props.str("application.process.id").parse().unwrap_or(0),
+                level: Vol(so.volume.clone()).pct().min(150) as u8,
+                muted: so.mute,
+                corked: so.corked,
+                adjustable: so.has_volume && so.volume_writable,
+                sink: Some(so.source as i64),
+                route: None,
+                icon: None,
+                row_rect: [0; 4],
+                mute_rect: [0; 4],
+                track_rect: [0; 4],
+                output_rect: [0; 4],
+            }
+        })
+        .collect();
+    (sources, recs)
+}
+
+/// Outputs and app streams of one native snapshot.
+fn mixer_from_snapshot(snap: &Snapshot, routes: &Routes) -> (Vec<AudioSinkEntry>, Vec<AudioAppStream>) {
+    let sinks = snap
+        .sinks
+        .iter()
+        .filter(|s| !s.name.is_empty())
+        .map(|s| AudioSinkEntry {
+            index: s.index as i64,
+            name: s.name.clone(),
+            desc: s.label().to_string(),
+            is_default: s.name == snap.server.default_sink,
+        })
+        .collect();
+    let streams = snap
+        .sink_inputs
+        .iter()
+        .map(|si| {
+            let key = routing::stream_key_props(&si.props);
+            let name = ["application.name", "media.name", "node.name"]
+                .iter()
+                .map(|n| si.props.str(n))
+                .find(|s| !s.is_empty())
+                .unwrap_or_else(|| i18n::tr("Application"))
+                .to_string();
+            AudioAppStream {
+                index: si.index as i64,
+                name,
+                binary: si.props.str("application.process.binary").to_string(),
+                icon_name: si.props.str("application.icon_name").to_string(),
+                pid: si.props.str("application.process.id").parse().unwrap_or(0),
+                level: Vol(si.volume.clone()).pct().min(150) as u8,
+                muted: si.mute,
+                corked: si.corked,
+                adjustable: si.has_volume && si.volume_writable,
+                sink: Some(si.sink as i64),
                 route: routes.get(&key).cloned(),
                 key,
                 icon: None,
@@ -3661,85 +4004,102 @@ fn parse_mixer(
                 mute_rect: [0; 4],
                 track_rect: [0; 4],
                 output_rect: [0; 4],
-            })
+            }
         })
         .collect();
     (sinks, streams)
 }
 
-/// Runs every `pactl` query at once (C locale) and returns each one's output, `None` for a
-/// failed one: opening the flyout waits for the slowest query only, not for their sum.
-fn pactl_outputs(pactl: &std::path::Path, queries: &[&[&str]]) -> Vec<Option<String>> {
-    use std::process::{Command, Stdio};
-    let children: Vec<_> = queries
-        .iter()
-        .map(|args| {
-            Command::new(pactl)
-                .args(*args)
-                .env("LC_ALL", "C")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .ok()
-        })
-        .collect();
-    children
-        .into_iter()
-        .map(|ch| {
-            let out = ch?.wait_with_output().ok()?;
-            out.status
-                .success()
-                .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-        })
-        .collect()
+/// Colours of a sharp slider.
+#[derive(Clone, Copy)]
+struct SliderInk {
+    rail: Rgb,
+    fill: Rgb,
+    danger: Rgb,
+    /// One-unit outline of the thumb, against the fill.
+    edge: Rgb,
+    disabled: Rgb,
 }
 
-/// One look at the sound server, only when the flyout opens: outputs, app streams, microphone.
-fn query_pactl_mixer() -> (Vec<AudioSinkEntry>, Vec<AudioAppStream>, Option<MicState>) {
-    let Some(pactl) = mixer_pactl() else {
-        return (Vec::new(), Vec::new(), None);
-    };
-    let out = pactl_outputs(
-        &pactl,
-        &[
-            &["get-default-sink"],
-            &["-f", "json", "list", "sinks"],
-            &["-f", "json", "list", "sink-inputs"],
-            &["get-default-source"],
-            &["get-source-mute", "@DEFAULT_SOURCE@"],
-            &["get-source-volume", "@DEFAULT_SOURCE@"],
-        ],
-    );
-    let text = |i: usize| out.get(i).cloned().flatten().unwrap_or_default();
-    let json = |i: usize| serde_json::from_str(&text(i)).unwrap_or(serde_json::Value::Null);
-    let (sinks, streams) = parse_mixer(
-        &json(1),
-        &json(2),
-        text(0).trim(),
-        &routing::load(&routing::routes_path()),
-    );
-    (sinks, streams, parse_mic(&text(3), &text(4), &text(5)))
+/// Flat slider with a square thumb, every edge snapped so 125/150/175 % show no seams: rail 4,
+/// thumb 8 x 16 logical px with a one-unit outline, no radius anywhere. With `max` above 100 the
+/// part past 100 % is the boost zone, filled in `danger`.
+fn draw_sharp_slider(
+    surf: &mut ShmSurface,
+    r: [i32; 4],
+    value: u16,
+    max: u16,
+    scale: f32,
+    ink: &SliderInk,
+    enabled: bool,
+) {
+    let [tx, ty, tw, th] = r;
+    if tw <= 0 || th <= 0 {
+        return;
+    }
+    let max = max.max(100);
+    let rail_h = ((4.0 * scale).round() as i32).clamp(2, th);
+    let ry = ty + (th - rail_h) / 2;
+    let x_at = |v: u16| tx + ((tw as f32) * (v.min(max) as f32 / max as f32)).round() as i32;
+    let (x100, xv) = (x_at(100), x_at(value));
+    let fill = if enabled { ink.fill } else { ink.disabled };
+    surf.fill_rect(tx, ry, tw, rail_h, ink.rail);
+    if max > 100 {
+        surf.fill_rect(x100, ry, tx + tw - x100, rail_h, mix_rgb(ink.rail, ink.danger, 0.35));
+    }
+    let lit = xv.min(x100) - tx;
+    if lit > 0 {
+        surf.fill_rect(tx, ry, lit, rail_h, fill);
+    }
+    if xv > x100 {
+        surf.fill_rect(x100, ry, xv - x100, rail_h, ink.danger);
+    }
+    let kw = ((8.0 * scale).round() as i32).max(5);
+    let kh = ((16.0 * scale).round() as i32).clamp(8, th);
+    let kx = (xv - kw / 2).clamp(tx, (tx + tw - kw).max(tx));
+    let ky = ty + (th - kh) / 2;
+    let b = snap::snap_border(1.0, scale);
+    surf.fill_rect(kx, ky, kw, kh, ink.edge);
+    surf.fill_rect(kx + b, ky + b, kw - 2 * b, kh - 2 * b, if value > 100 { ink.danger } else { fill });
 }
 
-fn spawn_pactl(args: &[&str]) {
-    let Some(pactl) = mixer_pactl() else {
+/// Square scrollbar: `shown` of `total` rows from `first`.
+fn draw_scrollbar(surf: &mut ShmSurface, r: [i32; 4], first: usize, shown: usize, total: usize, rail: Rgb, thumb: Rgb) {
+    let min_thumb = (r[2] * 2).max(12);
+    let Some(sb) = nfua_common_rs::scrollbar::VScrollbar::from_counts(
+        r[0],
+        r[1],
+        r[2],
+        r[3],
+        shown as i32,
+        total as i32,
+        first as i32,
+        min_thumb,
+        r[2].max(14),
+    ) else {
         return;
     };
-    let mut cmd = std::process::Command::new(pactl);
-    cmd.args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    let _ = nfua_common_rs::paths::spawn_reaped(&mut cmd);
+    surf.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, rail);
+    surf.fill_rect(sb.track_x, sb.thumb_y, sb.track_w, sb.thumb_h, thumb);
+}
+
+/// Slider value (0..=`max`) under `mx`.
+fn value_in_rect(rect: [i32; 4], mx: i32, max: u16) -> u16 {
+    let [tx, _, tw, _] = rect;
+    if tw <= 0 {
+        return 0;
+    }
+    let frac = ((mx - tx) as f32 / tw as f32).clamp(0.0, 1.0);
+    (frac * max.max(100) as f32).round() as u16
 }
 
 fn in_px_rect(r: [i32; 4], mx: i32, my: i32) -> bool {
     r[2] > 0 && mx >= r[0] && mx < r[0] + r[2] && my >= r[1] && my < r[1] + r[3]
 }
 
-/// Output list of one app, drawn over the flyout.
+/// Device list of one app or recording row, drawn over the flyout.
 struct OutputMenu {
+    kind: MenuKind,
     stream: usize,
     scroll: usize,
     rect: [i32; 4],
@@ -3755,11 +4115,19 @@ enum VolumeHover {
     Header,
     /// Row `n` of the open output list under the header (`sinks[n]`).
     OutRow(usize),
+    /// The microphone's Live / Muted badge.
     Mic,
     BtStereoLock,
     StreamMute(usize),
     Output(usize),
     Option(usize),
+    /// Input device header and row `n` of its open list (`sources[n]`).
+    InHeader,
+    InRow(usize),
+    MicMute,
+    Noise,
+    RecMute(usize),
+    RecOutput(usize),
 }
 
 /// Colours the app rows and the output list need from either look.
@@ -3786,8 +4154,7 @@ fn draw_output_selector(
 ) {
     let p = |l: f32| (l * scale).round() as i32;
     if hot {
-        let rad = if ink.modern { r[3] / 2 } else { 0 };
-        fill_rounded_rect(surf, r[0], r[1], r[2], r[3], rad, ink.hover);
+        surf.fill_rect(r[0], r[1], r[2], r[3], ink.hover);
     }
     let col = if hot { ink.text } else { ink.dim };
     let half = p(3.0).max(3);
@@ -3881,8 +4248,20 @@ fn draw_output_badge(
     border: Rgb,
     fg: Rgb,
 ) -> i32 {
+    draw_tag_badge(surf, engine, hdr, scale, modern, i18n::tr("Output"), [bg, border, fg])
+}
+
+/// Small square tag at the left of a header row (`Output`, `Input`); returns where text goes on.
+fn draw_tag_badge(
+    surf: &mut ShmSurface,
+    engine: &mut Option<TextEngine>,
+    hdr: [i32; 4],
+    scale: f32,
+    modern: bool,
+    label: &str,
+    [bg, border, fg]: [Rgb; 3],
+) -> i32 {
     let p = |l: f32| (l * scale).round() as i32;
-    let label = i18n::tr("Output");
     let tw = engine.as_mut().map_or(p(40.0), |e| {
         e.measure_width(label, 9.5, scale, FontRole::UiBold)
     });
@@ -3890,9 +4269,8 @@ fn draw_output_badge(
     let bh = p(if modern { 18.0 } else { 16.0 });
     let bx = hdr[0] + p(if modern { 6.0 } else { 4.0 });
     let by = hdr[1] + (hdr[3] - bh) / 2;
-    let rad = if modern { bh / 2 } else { 0 };
-    fill_rounded_rect(surf, bx, by, bw, bh, rad, bg);
-    stroke_rounded_rect(surf, bx, by, bw, bh, rad, p(1.0).max(1), border);
+    surf.fill_rect(bx, by, bw, bh, bg);
+    surf.stroke_rect(bx, by, bw, bh, snap::snap_border(1.0, scale), border);
     draw_text_centered_hv(surf, engine, bx, by, bw, bh, label, 9.5, scale, FontRole::UiBold, fg);
     bx + bw + p(8.0)
 }
@@ -3919,6 +4297,8 @@ pub struct VolumeFlyoutPopup {
     mixer_rect: [i32; 4],
     mic_rect: [i32; 4],
     mic_badge_rect: [i32; 4],
+    /// Measured logical width of the Live / Muted badge (0 until a text engine measured it).
+    mic_badge_w: f32,
     /// Output list under the header: rectangle + index into `sinks`.
     out_rows: Vec<([i32; 4], usize)>,
     /// The output list under the header is open.
@@ -3944,6 +4324,39 @@ pub struct VolumeFlyoutPopup {
     scr_w: i32,
     scr_h: i32,
     shaped_radius: i32,
+    /// Requests for the sound server, drained by the taskbar.
+    actions: Vec<MixerAction>,
+    /// Capture devices for the input selector (monitors left out).
+    pub sources: Vec<AudioSinkEntry>,
+    /// Apps recording from a microphone.
+    pub recs: Vec<AudioAppStream>,
+    /// First app / recording row shown.
+    app_scroll: usize,
+    rec_scroll: usize,
+    /// Scrollbar tracks of the app and recording lists (zero when they fit).
+    app_bar_rect: [i32; 4],
+    rec_bar_rect: [i32; 4],
+    rec_sep_y: i32,
+    rec_label_y: i32,
+    in_header_rect: [i32; 4],
+    in_rows: Vec<([i32; 4], usize)>,
+    inputs_open: bool,
+    mic_mute_rect: [i32; 4],
+    mic_track_rect: [i32; 4],
+    noise_rect: [i32; 4],
+    /// Microphone filter row; `None` hides it.
+    pub noise: Option<NoiseFilterState>,
+    pub dragging_mic: bool,
+    pub dragging_rec: Option<usize>,
+    dragging_bar: Option<(MenuKind, nfua_common_rs::scrollbar::VScrollbar, i32)>,
+    focus: Option<Focus>,
+    /// Highest level a slider reaches (100–150, `volume_boost_max`).
+    pub boost_max: u16,
+    /// The sound server is not running: the output header says so.
+    pub server_down: bool,
+    /// The second drag after the warning may pass 100 %.
+    boost_free: bool,
+    boost_warned: bool,
 }
 
 impl VolumeFlyoutPopup {
@@ -3960,6 +4373,7 @@ impl VolumeFlyoutPopup {
             mixer_rect: [0; 4],
             mic_rect: [0; 4],
             mic_badge_rect: [0; 4],
+            mic_badge_w: 0.0,
             out_rows: Vec::new(),
             outputs_open: false,
             sinks: Vec::new(),
@@ -3981,6 +4395,30 @@ impl VolumeFlyoutPopup {
             scr_w: 1920,
             scr_h: 1080,
             shaped_radius: 0,
+            actions: Vec::new(),
+            sources: Vec::new(),
+            recs: Vec::new(),
+            app_scroll: 0,
+            rec_scroll: 0,
+            app_bar_rect: [0; 4],
+            rec_bar_rect: [0; 4],
+            rec_sep_y: 0,
+            rec_label_y: 0,
+            in_header_rect: [0; 4],
+            in_rows: Vec::new(),
+            inputs_open: false,
+            mic_mute_rect: [0; 4],
+            mic_track_rect: [0; 4],
+            noise_rect: [0; 4],
+            noise: None,
+            dragging_mic: false,
+            dragging_rec: None,
+            dragging_bar: None,
+            focus: None,
+            boost_max: 100,
+            server_down: false,
+            boost_free: false,
+            boost_warned: false,
         }
     }
 
@@ -4002,11 +4440,23 @@ impl VolumeFlyoutPopup {
         self.device_batteries = devs;
     }
 
-    /// Reads the sound server once; called only when the flyout opens (no polling while closed).
-    pub fn refresh_mixer(&mut self) {
-        let (sinks, streams, mic) = query_pactl_mixer();
-        self.set_mixer(sinks, streams, mic);
+    /// Show the sound server's state from the taskbar's session (read when the flyout opens and
+    /// after each change event while it is open).
+    pub fn set_snapshot(&mut self, snap: &Snapshot, routes: &Routes) {
+        let (sinks, streams) = mixer_from_snapshot(snap, routes);
+        let (sources, recs) = capture_from_snapshot(snap);
+        self.set_mixer(sinks, streams, mic_from_snapshot(snap));
+        self.sources = sources;
+        self.recs = recs;
+        self.rec_scroll = self.rec_scroll.min(self.recs.len().saturating_sub(MAX_REC_ROWS));
+        self.dragging_mic = false;
+        self.dragging_rec = None;
         self.bt_stereo_lock = bt_stereo::bt_stereo_lock_enabled(&bt_stereo::default_config_dir());
+    }
+
+    /// What the flyout asked of the sound server since the last call.
+    pub fn take_actions(&mut self) -> Vec<MixerAction> {
+        std::mem::take(&mut self.actions)
     }
 
     fn set_mixer(&mut self, sinks: Vec<AudioSinkEntry>, streams: Vec<AudioAppStream>, mic: Option<MicState>) {
@@ -4015,13 +4465,18 @@ impl VolumeFlyoutPopup {
         self.streams = shown;
         self.follow_inputs = follow;
         self.mic = mic;
+        self.app_scroll = self.app_scroll.min(self.streams.len().saturating_sub(MAX_APP_ROWS));
         self.menu = None;
         self.outputs_open = false;
+        self.inputs_open = false;
         self.pressed = None;
         self.dragging_stream = None;
     }
 
     pub fn active_sink_label(&self) -> String {
+        if self.server_down {
+            return tl("Sound server is not running", "Звуковий сервер не запущено").to_string();
+        }
         self.sinks
             .iter()
             .find(|s| s.is_default)
@@ -4032,21 +4487,46 @@ impl VolumeFlyoutPopup {
             )
     }
 
-    /// Heights of the open output list (0 while closed) and of the microphone inset sub-card.
+    /// Heights of the open output list (0 while closed) and of the input card (device header,
+    /// its open list, microphone slider, filter row).
     fn middle_heights(&self, scale: f32, ui_style: UiStyle) -> (i32, i32) {
         let p = |l: f32| (l * scale).round() as i32;
         let modern = ui_style.is_modern();
+        let item_h = p(if modern { 28.0 } else { 24.0 });
         let out_h = if self.outputs_open && self.sinks.len() > 1 {
-            p(4.0) + self.sinks.len() as i32 * p(if modern { 28.0 } else { 24.0 })
+            p(4.0) + self.sinks.len() as i32 * item_h
         } else {
             0
         };
         let mic_h = if self.mic.is_some() {
-            p(if modern { 46.0 } else { 38.0 })
+            let in_list = if self.inputs_open && self.sources.len() > 1 {
+                p(4.0) + self.sources.len() as i32 * item_h
+            } else {
+                0
+            };
+            let noise = if self.noise.is_some() { p(if modern { 30.0 } else { 26.0 }) } else { 0 };
+            p(if modern { 28.0 + 32.0 + 16.0 } else { 24.0 + 28.0 + 12.0 }) + in_list + noise
         } else {
             0
         };
         (out_h, mic_h)
+    }
+
+    /// Height the app list and the recording list add at the top (0 when empty).
+    fn top_heights(&self, scale: f32, ui_style: UiStyle) -> (i32, i32) {
+        let p = |l: f32| (l * scale).round() as i32;
+        let modern = ui_style.is_modern();
+        let block = |n: usize| match (n, modern) {
+            (0, _) => 0,
+            (n, true) => p(48.0) + n as i32 * p(48.0),
+            (n, false) => p(26.0) + n as i32 * p(46.0),
+        };
+        let apps = block(self.streams.len().min(MAX_APP_ROWS));
+        let recs = match self.recs.len().min(MAX_REC_ROWS) {
+            0 => 0,
+            n => block(n) + p(2.0),
+        };
+        (apps, recs)
     }
 
     fn extra_bottom_heights(&self, scale: f32, ui_style: UiStyle) -> (i32, i32) {
@@ -4070,23 +4550,12 @@ impl VolumeFlyoutPopup {
         let p = |l: f32| (l * scale).round() as i32;
         let (bat_h, bt_h) = self.extra_bottom_heights(scale, ui_style);
         let (out_h, mic_h) = self.middle_heights(scale, ui_style);
+        let (apps_h, recs_h) = self.top_heights(scale, ui_style);
         let extra_bottom = bat_h + bt_h + out_h + mic_h;
         if ui_style.is_modern() {
-            let w = p(340.0);
-            let h = if self.streams.is_empty() {
-                p(140.0) + extra_bottom
-            } else {
-                p(188.0) + (self.streams.len() as i32) * p(48.0) + extra_bottom
-            };
-            return (w, h);
+            return (p(340.0), p(140.0) + apps_h + recs_h + extra_bottom);
         }
-        let w = p(330.0);
-        let extra_h = if self.streams.is_empty() {
-            0
-        } else {
-            p(26.0) + (self.streams.len() as i32) * p(46.0)
-        };
-        (w, p(108.0) + extra_h + extra_bottom)
+        (p(330.0), p(108.0) + apps_h + recs_h + extra_bottom)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4190,116 +4659,198 @@ impl VolumeFlyoutPopup {
     /// Drawing and hit-testing both read these, so they cannot drift apart.
     fn layout(&mut self, w: i32, h: i32, scale: f32, ui_style: UiStyle) {
         let p = |l: f32| (l * scale).round() as i32;
+        // Every edge is snapped from the window side it hangs on (logical distance plus the pixel
+        // heights of the blocks in between), so neighbours share edges exactly at 125/150/175 %
+        // and the bottom group stays put whatever is shown above it.
+        let left = |d: f32| snap::snap(d, scale);
+        let right = |d: f32| w - snap::snap(d, scale);
+        let up = |d: f32, px: i32| h - snap::snap(d, scale) - px;
+        let edges = |x0: i32, y0: i32, x1: i32, y1: i32| [x0, y0, (x1 - x0).max(0), (y1 - y0).max(0)];
         let modern = ui_style.is_modern();
-        let pad = p(14.0);
-        let pct_w = p(38.0);
-        let n = self.streams.len() as i32;
+        let pad = 14.0;
+        let pct_w = 38.0;
+        let n = self.streams.len().min(MAX_APP_ROWS) as i32;
 
         let (bat_h, bt_h) = self.extra_bottom_heights(scale, ui_style);
         let (out_h, mic_h) = self.middle_heights(scale, ui_style);
 
-        let (hdr, row_y, row_h, mute_w, in_l, in_r, footer_y, bt_y, bat_y, mic_y) = if modern {
-            let card_bottom = h - p(10.0);
-            let card_h = p(76.0) + out_h;
-            let card_top = card_bottom - card_h;
-            self.output_card_rect = [pad, card_top, w - pad * 2, card_h];
-            self.output_sep_y = card_top - p(8.0);
-            let in_l = pad + p(8.0);
-            let in_r = w - pad - p(8.0);
-            let hdr = [in_l, card_top + p(6.0), in_r - in_l, p(28.0)];
-            let row_h = p(32.0);
-            let row_y = card_bottom - p(6.0) - row_h;
-            let footer_y = self.output_sep_y - p(40.0);
-            let bt_y = footer_y - bt_h;
-            let bat_y = bt_y - bat_h;
-            let mic_y = bat_y - mic_h;
-            (hdr, row_y, row_h, p(32.0), in_l, in_r, footer_y, bt_y, bat_y, mic_y)
+        let list_above_hdr = self.anchor_edge == BarEdge::Bottom;
+        // Header `(top, bottom)` and first output row, all from the bottom edge, plus the master
+        // row, the inset of its contents and where the blocks above start.
+        let (hdr_y, list_y, row_y, mute_w, inset, footer) = if modern {
+            self.output_card_rect = edges(left(pad), up(86.0, out_h), right(pad), up(10.0, 0));
+            self.output_sep_y = up(94.0, out_h);
+            let hdr_y = if list_above_hdr {
+                (up(80.0, 0), up(52.0, 0))
+            } else {
+                (up(80.0, out_h), up(52.0, out_h))
+            };
+            let list_y = if list_above_hdr { up(80.0, out_h) } else { up(48.0, out_h) };
+            (hdr_y, list_y, (up(48.0, 0), up(16.0, 0)), 32.0, pad + 8.0, (134.0, out_h))
         } else {
             self.output_card_rect = [0; 4];
-            let row_h = p(28.0);
-            let row_y = h - p(6.0) - row_h;
-            let hdr_y = row_y - p(4.0) - out_h - p(24.0);
-            let hdr = [pad - p(2.0), hdr_y, w - (pad - p(2.0)) * 2, p(24.0)];
-            self.output_sep_y = hdr_y - p(6.0);
-            let footer_y = self.output_sep_y - p(32.0);
-            let bt_y = footer_y - bt_h;
-            let bat_y = bt_y - bat_h;
-            let mic_y = bat_y - mic_h;
-            (hdr, row_y, row_h, p(30.0), pad, w - pad, footer_y, bt_y, bat_y, mic_y)
+            let (hdr_y, list_y, sep) = if list_above_hdr {
+                ((up(62.0, 0), up(38.0, 0)), up(62.0, out_h), (68.0, out_h))
+            } else {
+                ((up(62.0, out_h), up(38.0, out_h)), up(34.0, out_h), (68.0, out_h))
+            };
+            self.output_sep_y = up(sep.0, sep.1);
+            (hdr_y, list_y, (up(34.0, 0), up(6.0, 0)), 30.0, pad, (sep.0 + 32.0, sep.1))
         };
+        let hdr_inset = if modern { pad + 8.0 } else { pad - 2.0 };
+        // Bands above the output group, bottom to top: Audio Center, BT lock, batteries, mic.
+        let footer_y = up(footer.0, footer.1);
+        let bt_y = footer_y - bt_h;
+        let bat_y = bt_y - bat_h;
+        let mic_y = bat_y - mic_h;
 
-        self.header_rect = hdr;
+        self.header_rect = edges(left(hdr_inset), hdr_y.0, right(hdr_inset), hdr_y.1);
         self.out_rows = if out_h > 0 {
             let item_h = p(if modern { 28.0 } else { 24.0 });
-            let y0 = hdr[1] + hdr[3] + p(4.0);
+            let [hx, _, hw, _] = self.header_rect;
             (0..self.sinks.len())
-                .map(|i| ([hdr[0], y0 + i as i32 * item_h, hdr[2], item_h], i))
+                .map(|i| ([hx, list_y + i as i32 * item_h, hw, item_h], i))
                 .collect()
         } else {
             Vec::new()
         };
         if mic_h > 0 {
-            let (mr, bh) = if modern {
-                ([pad, mic_y + p(4.0), w - pad * 2, p(38.0)], p(24.0))
-            } else {
-                ([pad, mic_y + p(4.0), w - pad * 2, p(30.0)], p(22.0))
+            let card = edges(left(pad), mic_y + p(4.0), right(pad), mic_y + mic_h - p(2.0));
+            let hdr_h = p(if modern { 28.0 } else { 24.0 });
+            let item_h = hdr_h;
+            let hdr = [card[0] + p(4.0), card[1] + p(3.0), card[2] - p(8.0), hdr_h];
+            let bh = p(if modern { 24.0 } else { 22.0 }).min(hdr_h);
+            // Sized to its wider label; without a text engine, the old fixed guesses.
+            let bw_log = match self.mic_badge_w {
+                w if w > 0.0 => w,
+                _ if i18n::current_locale() == "en" => 88.0,
+                _ => 132.0,
             };
-            let bw = if i18n::active_locale() == "en" {
-                p(88.0)
+            let bw = p(bw_log).min(hdr[2] / 2);
+            self.mic_rect = card;
+            self.in_header_rect = hdr;
+            self.mic_badge_rect = [hdr[0] + hdr[2] - p(3.0) - bw, hdr[1] + (hdr_h - bh) / 2, bw, bh];
+            let mut y = hdr[1] + hdr_h;
+            self.in_rows = if self.inputs_open && self.sources.len() > 1 {
+                let rows = (0..self.sources.len())
+                    .map(|i| ([hdr[0], y + p(2.0) + i as i32 * item_h, hdr[2], item_h], i))
+                    .collect();
+                y += p(4.0) + self.sources.len() as i32 * item_h;
+                rows
             } else {
-                p(132.0).min(mr[2] / 2)
+                Vec::new()
             };
-            self.mic_rect = mr;
-            self.mic_badge_rect = [mr[0] + mr[2] - p(7.0) - bw, mr[1] + (mr[3] - bh) / 2, bw, bh];
+            let srow_h = p(if modern { 32.0 } else { 28.0 });
+            let mute_px = p(mute_w);
+            self.mic_mute_rect = [hdr[0], y, mute_px, srow_h];
+            let mx = hdr[0] + mute_px + p(8.0);
+            self.mic_track_rect = [mx, y, (hdr[0] + hdr[2] - p(pct_w) - mx - p(6.0)).max(p(40.0)), srow_h];
+            y += srow_h;
+            self.noise_rect = if self.noise.is_some() {
+                [hdr[0], y + p(1.0), hdr[2], p(if modern { 28.0 } else { 24.0 })]
+            } else {
+                [0; 4]
+            };
         } else {
             self.mic_rect = [0; 4];
             self.mic_badge_rect = [0; 4];
+            self.in_header_rect = [0; 4];
+            self.in_rows = Vec::new();
+            self.mic_mute_rect = [0; 4];
+            self.mic_track_rect = [0; 4];
+            self.noise_rect = [0; 4];
         }
-        self.mute_rect = [in_l, row_y, mute_w, row_h];
-        let tr_x = in_l + mute_w + p(8.0);
-        self.track_rect = [tr_x, row_y, (in_r - pct_w - tr_x - p(6.0)).max(p(40.0)), row_h];
+        self.mute_rect = edges(left(inset), row_y.0, left(inset + mute_w), row_y.1);
+        let tr_x = left(inset + mute_w + 8.0);
+        let tr_r = right(inset + pct_w + 6.0).max(tr_x + p(40.0));
+        self.track_rect = edges(tr_x, row_y.0, tr_r, row_y.1);
         self.dev_bat_rect = if bat_h > 0 {
-            [pad, bat_y + p(2.0), w - pad * 2, (bat_h - p(4.0)).max(p(16.0))]
+            edges(left(pad), bat_y + p(2.0), right(pad), bat_y + p(2.0) + (bat_h - p(4.0)).max(p(16.0)))
         } else {
             [0; 4]
         };
         self.bt_lock_rect = if bt_h > 0 {
-            [pad, bt_y + p(2.0), w - pad * 2, (bt_h - p(6.0)).max(p(20.0))]
+            edges(left(pad), bt_y + p(2.0), right(pad), bt_y + p(2.0) + (bt_h - p(6.0)).max(p(20.0)))
         } else {
             [0; 4]
         };
-        self.mixer_rect = if modern {
-            [pad, footer_y + p(4.0), w - pad * 2, p(28.0)]
-        } else {
-            [pad, footer_y + p(3.0), w - pad * 2, p(26.0)]
-        };
+        let (mix_gap, mix_h) = if modern { (4.0, 28.0) } else { (3.0, 26.0) };
+        self.mixer_rect = edges(
+            left(pad),
+            up(footer.0 - mix_gap, footer.1),
+            right(pad),
+            up(footer.0 - mix_gap - mix_h, footer.1),
+        );
 
-        // App rows
-        let (app_in_x, app_in_r, mut ay, step) = if modern {
-            (pad + p(10.0), w - pad - p(10.0), p(36.0), p(48.0))
+        // App rows (the visible window of the list), then recording rows under them, from the top.
+        let (app_in, step, label_off, first_off) = if modern {
+            (pad + 10.0, p(48.0), p(10.0), p(36.0))
         } else {
-            (pad, w - pad, p(24.0), p(46.0))
+            (pad, p(46.0), 0, p(24.0))
         };
-        for st in &mut self.streams {
-            st.row_rect = [app_in_x, ay, app_in_r - app_in_x, step];
-            let out_w = p(128.0);
-            st.output_rect = [app_in_r - out_w, ay - p(1.0), out_w, p(17.0)];
-            let sy = ay + p(17.0);
-            st.mute_rect = [app_in_x, sy, p(26.0), p(24.0)];
-            let stx = app_in_x + p(26.0) + p(8.0);
-            st.track_rect = [stx, sy, (app_in_r - pct_w - stx - p(6.0)).max(p(40.0)), p(24.0)];
-            ay += step;
-        }
+        let (app_l, app_r) = (left(app_in), right(app_in));
+        let out_l = right(app_in + 128.0);
+        let mute_r = left(app_in + 26.0);
+        let track_l = left(app_in + 26.0 + 8.0);
+        let track_r = right(app_in + pct_w + 6.0).max(track_l + p(40.0));
+        let place = |list: &mut [AudioAppStream], scroll: usize, shown: usize, top: i32| {
+            for (i, st) in list.iter_mut().enumerate() {
+                if i < scroll || i >= scroll + shown {
+                    st.row_rect = [0; 4];
+                    st.mute_rect = [0; 4];
+                    st.track_rect = [0; 4];
+                    st.output_rect = [0; 4];
+                    continue;
+                }
+                let ay = top + (i - scroll) as i32 * step;
+                st.row_rect = edges(app_l, ay, app_r, ay + step);
+                st.output_rect = edges(out_l, ay - p(1.0), app_r, ay - p(1.0) + p(17.0));
+                let sy = ay + p(17.0);
+                st.mute_rect = edges(app_l, sy, mute_r, sy + p(24.0));
+                st.track_rect = edges(track_l, sy, track_r, sy + p(24.0));
+            }
+        };
+        let n_apps = self.streams.len().min(MAX_APP_ROWS);
+        self.app_scroll = self.app_scroll.min(self.streams.len().saturating_sub(MAX_APP_ROWS));
+        place(&mut self.streams, self.app_scroll, n_apps, first_off);
+        let bar_w = p(4.0).max(3);
+        let bar_x = right(pad) + (p(pad) - bar_w) / 2;
+        self.app_bar_rect = if self.streams.len() > MAX_APP_ROWS {
+            [bar_x, first_off, bar_w, n * step]
+        } else {
+            [0; 4]
+        };
         self.sep_y = match (n, modern) {
             (0, _) => 0,
             (_, true) => p(48.0) + n * p(48.0),
             (_, false) => p(28.0) + n * p(46.0),
         };
+        let n_recs = self.recs.len().min(MAX_REC_ROWS);
+        self.rec_scroll = self.rec_scroll.min(self.recs.len().saturating_sub(MAX_REC_ROWS));
+        if n_recs > 0 {
+            let top = if n > 0 { self.sep_y + p(2.0) } else { 0 };
+            self.rec_label_y = top + if modern { label_off + p(6.0) } else { p(6.0) };
+            place(&mut self.recs, self.rec_scroll, n_recs, top + first_off);
+            self.rec_bar_rect = if self.recs.len() > MAX_REC_ROWS {
+                [bar_x, top + first_off, bar_w, n_recs as i32 * step]
+            } else {
+                [0; 4]
+            };
+            self.rec_sep_y = top + if modern { p(48.0) } else { p(28.0) } + n_recs as i32 * step;
+        } else {
+            place(&mut self.recs, 0, 0, 0);
+            self.rec_bar_rect = [0; 4];
+            self.rec_sep_y = 0;
+            self.rec_label_y = 0;
+        }
 
         // Output list: under its selector, moved up as far as it needs to stay inside.
-        let options = self.sinks.len() + 1;
         if let Some(mut menu) = self.menu.take() {
-            if let Some(st) = self.streams.get(menu.stream) {
+            let (list, options) = match menu.kind {
+                MenuKind::App => (&self.streams, self.sinks.len() + 1),
+                MenuKind::Rec => (&self.recs, self.sources.len() + 1),
+            };
+            if let Some(st) = list.get(menu.stream).filter(|st| st.output_rect[2] > 0) {
                 let item_h = p(26.0);
                 let frame = p(1.0).max(1);
                 let edge = p(8.0);
@@ -4332,16 +4883,37 @@ impl VolumeFlyoutPopup {
             .map_or_else(|| i18n::tr("Default").to_string(), |s| s.desc.clone())
     }
 
-    /// Name line (with the output selector) and icon of every app row.
-    fn draw_app_rows(
+    /// Where a recording stream listens: its source, or "Default".
+    fn source_label(&self, st: &AudioAppStream) -> String {
+        self.sources
+            .iter()
+            .find(|s| st.sink == Some(s.index) && !s.is_default)
+            .map_or_else(|| i18n::tr("Default").to_string(), |s| s.desc.clone())
+    }
+
+    /// Name line (with the device selector), icon, slider and percent of every visible row of
+    /// the app list or the recording list, plus its scrollbar.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_rows(
         &self,
         surf: &mut ShmSurface,
         engine: &mut Option<TextEngine>,
         scale: f32,
         ink: &MixerInk,
+        slider: &SliderInk,
+        kind: MenuKind,
+        pct_x: i32,
+        pct_w: i32,
     ) {
         let p = |l: f32| (l * scale).round() as i32;
-        for (i, st) in self.streams.iter().enumerate() {
+        let (list, scroll, bar, shown_max) = match kind {
+            MenuKind::App => (&self.streams, self.app_scroll, self.app_bar_rect, MAX_APP_ROWS),
+            MenuKind::Rec => (&self.recs, self.rec_scroll, self.rec_bar_rect, MAX_REC_ROWS),
+        };
+        for (i, st) in list.iter().enumerate() {
+            if st.row_rect[2] <= 0 {
+                continue;
+            }
             let [rx, ry, _, _] = st.row_rect;
             draw_text_centered_v(
                 surf,
@@ -4356,21 +4928,20 @@ impl VolumeFlyoutPopup {
                 FontRole::UiRegular,
                 ink.text,
             );
-            let open = self.menu.as_ref().is_some_and(|m| m.stream == i);
-            draw_output_selector(
-                surf,
-                engine,
-                st.output_rect,
-                &self.output_label(st),
-                scale,
-                ink,
-                open || self.hover == VolumeHover::Output(i),
-            );
+            let (out_hover, mute_hover) = match kind {
+                MenuKind::App => (VolumeHover::Output(i), VolumeHover::StreamMute(i)),
+                MenuKind::Rec => (VolumeHover::RecOutput(i), VolumeHover::RecMute(i)),
+            };
+            let open = self.menu.as_ref().is_some_and(|m| m.kind == kind && m.stream == i);
+            let label = match kind {
+                MenuKind::App => self.output_label(st),
+                MenuKind::Rec => self.source_label(st),
+            };
+            draw_output_selector(surf, engine, st.output_rect, &label, scale, ink, open || self.hover == out_hover);
 
             let [mx, my, mw, mh] = st.mute_rect;
-            if self.hover == VolumeHover::StreamMute(i) {
-                let rad = if ink.modern { p(6.0) } else { 0 };
-                fill_rounded_rect(surf, mx, my, mw, mh, rad, ink.hover);
+            if self.hover == mute_hover {
+                surf.fill_rect(mx, my, mw, mh, ink.hover);
             }
             if let Some(ic) = &st.icon {
                 let ix = mx + (mw - ic.w as i32) / 2;
@@ -4379,6 +4950,9 @@ impl VolumeFlyoutPopup {
                 if st.muted {
                     crate::glyphs::draw_mute_slash(surf, ix, iy, ic.w as i32, ink.danger, ink.bg);
                 }
+            } else if kind == MenuKind::Rec {
+                let col = if st.muted { ink.danger } else { ink.text };
+                crate::glyphs::draw_mic_glyph(surf, mx + mw / 2, my + mh / 2, p(16.0), col, st.muted, ink.danger, ink.bg);
             } else {
                 crate::glyphs::draw_speaker_glyph(
                     surf,
@@ -4391,6 +4965,72 @@ impl VolumeFlyoutPopup {
                     if st.muted { ink.danger } else { ink.text },
                 );
             }
+            let lvl = if st.muted { 0 } else { st.level as u16 };
+            draw_sharp_slider(surf, st.track_rect, lvl, self.boost_max, scale, slider, st.adjustable);
+            let [_, sy, _, sh] = st.track_rect;
+            draw_text_centered_hv(
+                surf,
+                engine,
+                pct_x,
+                sy,
+                pct_w,
+                sh,
+                &if st.muted { "0".to_string() } else { st.level.to_string() },
+                11.5,
+                scale,
+                FontRole::UiRegular,
+                ink.text,
+            );
+        }
+        draw_scrollbar(surf, bar, scroll, shown_max, list.len(), ink.border, ink.dim);
+    }
+
+    /// The control the keyboard focus is on.
+    fn focus_rect(&self) -> Option<[i32; 4]> {
+        let row = |list: &[AudioAppStream], i: usize, f: fn(&AudioAppStream) -> [i32; 4]| {
+            list.get(i).map(f).filter(|r| r[2] > 0)
+        };
+        match self.focus? {
+            Focus::AppOutput(i) => row(&self.streams, i, |s| s.output_rect),
+            Focus::AppMute(i) => row(&self.streams, i, |s| s.mute_rect),
+            Focus::AppSlider(i) => row(&self.streams, i, |s| s.track_rect),
+            Focus::RecOutput(i) => row(&self.recs, i, |s| s.output_rect),
+            Focus::RecMute(i) => row(&self.recs, i, |s| s.mute_rect),
+            Focus::RecSlider(i) => row(&self.recs, i, |s| s.track_rect),
+            Focus::InHeader => Some(self.in_header_rect),
+            Focus::MicMute => Some(self.mic_mute_rect),
+            Focus::MicSlider => Some(self.mic_track_rect),
+            Focus::Noise => Some(self.noise_rect),
+            Focus::Mixer => Some(self.mixer_rect),
+            Focus::OutHeader => Some(self.header_rect),
+            Focus::MasterMute => Some(self.mute_rect),
+            Focus::Master => Some(self.track_rect),
+        }
+        .filter(|r| r[2] > 0)
+    }
+
+    /// Square focus outline, scrollbars' neighbours and the boost warning: drawn last.
+    fn draw_overlays(&self, surf: &mut ShmSurface, engine: &mut Option<TextEngine>, scale: f32, ink: &MixerInk) {
+        if let Some(r) = self.focus_rect() {
+            let b = snap::snap_border(1.0, scale);
+            surf.stroke_rect(r[0] - b, r[1] - b, r[2] + 2 * b, r[3] + 2 * b, b, ink.accent);
+        }
+        if self.boost_warned {
+            let r = self.mixer_rect;
+            surf.fill_rect(r[0], r[1], r[2], r[3], ink.bg);
+            draw_text_centered_hv(
+                surf,
+                engine,
+                r[0],
+                r[1],
+                r[2],
+                r[3],
+                tl("Volume above 100% can distort sound", "Гучність понад 100% може спотворювати звук"),
+                10.0,
+                scale,
+                FontRole::UiBold,
+                ink.danger,
+            );
         }
     }
 
@@ -4420,27 +5060,17 @@ impl VolumeFlyoutPopup {
         let bdr = p(1.0).max(1);
         let (x, y, w) = (first[0], first[1], first[2]);
         let h = last[1] + last[3] - y;
-        let rad = if ink.modern { p(8.0) } else { 0 };
-        fill_rounded_rect(surf, x, y, w, h, rad, ink.bg);
-        stroke_rounded_rect(surf, x, y, w, h, rad, bdr, ink.border);
+        surf.fill_rect(x, y, w, h, ink.bg);
+        surf.stroke_rect(x, y, w, h, bdr, ink.border);
         for &(r, i) in &self.out_rows {
             let Some(sink) = self.sinks.get(i) else { continue };
             if self.hover == VolumeHover::OutRow(i) {
                 let (ix, iw) = (r[0] + p(3.0), r[2] - p(6.0));
-                let rr = if ink.modern { p(6.0) } else { 0 };
-                fill_rounded_rect(surf, ix, r[1] + p(2.0), iw, r[3] - p(4.0), rr, ink.hover);
+                surf.fill_rect(ix, r[1] + p(2.0), iw, r[3] - p(4.0), ink.hover);
             }
             if sink.is_default {
                 let bh = (r[3] - p(14.0)).max(p(8.0));
-                fill_rounded_rect(
-                    surf,
-                    r[0] + p(7.0),
-                    r[1] + (r[3] - bh) / 2,
-                    p(3.0).max(2),
-                    bh,
-                    if ink.modern { p(1.5) } else { 0 },
-                    ink.accent,
-                );
+                surf.fill_rect(r[0] + p(7.0), r[1] + (r[3] - bh) / 2, p(3.0).max(2), bh, ink.accent);
             }
             draw_text_centered_v(
                 surf,
@@ -4458,7 +5088,9 @@ impl VolumeFlyoutPopup {
         }
     }
 
-    /// Microphone inset sub-card: glyph, name + level + `[M]` hint, and a refined status pill.
+    /// Input card: device header (tag, name, list chevron, Live / Muted badge), the open device
+    /// list, the microphone slider with its mute glyph, and the noise filter row.
+    #[allow(clippy::too_many_arguments)]
     fn draw_mic_row(
         &self,
         surf: &mut ShmSurface,
@@ -4466,135 +5098,175 @@ impl VolumeFlyoutPopup {
         scale: f32,
         ink: &MixerInk,
         tok: Option<&ModernTokens>,
+        slider: &SliderInk,
+        pct_w: i32,
     ) {
         let Some(mic) = self.mic else { return };
         let p = |l: f32| (l * scale).round() as i32;
-        let bdr = p(1.0).max(1);
+        let bdr = snap::snap_border(1.0, scale);
         let r = self.mic_rect;
-        let hot = self.hover == VolumeHover::Mic;
-        let down = hot && self.pressed == Some(VolumeHover::Mic);
+        let down = self.hover == VolumeHover::Mic && self.pressed == Some(VolumeHover::Mic);
         let light = tok.map_or_else(
             || theme::contrast_ink(ink.bg) != (255, 255, 255),
             |t| t.is_light,
         );
         let row_bg = if let Some(t) = tok {
-            if hot {
-                t.hover
-            } else {
-                mix_rgb(t.canvas, t.card2, 0.72)
-            }
-        } else if hot {
-            ink.hover
+            mix_rgb(t.canvas, t.card2, 0.72)
         } else {
             crate::palette::blend_over(ink.bg, (0, 0, 0), if light { 0.04 } else { 0.16 })
         };
-        let row_edge = if let Some(t) = tok {
-            if mic.muted {
-                mix_rgb(t.border, t.danger, 0.65)
-            } else if hot {
-                t.accent
-            } else {
-                t.border
-            }
-        } else if mic.muted {
-            ink.danger
-        } else if hot {
-            ink.accent
-        } else {
-            ink.border
-        };
-        let rad = if let Some(t) = tok {
-            ModernTokens::radius_px(t.r_card, r[2], r[3], scale)
-        } else {
-            0
-        };
-        fill_rounded_rect(surf, r[0], r[1], r[2], r[3], rad, row_bg);
-        stroke_rounded_rect(surf, r[0], r[1], r[2], r[3], rad, bdr, row_edge);
+        let row_edge = if mic.muted { mix_rgb(ink.border, ink.danger, 0.65) } else { ink.border };
+        surf.fill_rect(r[0], r[1], r[2], r[3], row_bg);
+        surf.stroke_rect(r[0], r[1], r[2], r[3], bdr, row_edge);
 
-        let ic = if mic.muted { ink.danger } else { ink.text };
-        let gx = r[0] + p(18.0);
-        crate::glyphs::draw_mic_glyph(surf, gx, r[1] + r[3] / 2, p(18.0), ic, mic.muted, ink.danger, row_bg);
-
+        // Header: Input tag, device, chevron.
+        let hdr = self.in_header_rect;
         let badge = self.mic_badge_rect;
-        let tx = r[0] + p(36.0);
-        let right = badge[0] - p(6.0);
-        let label = i18n::tr("Microphone");
-        let lbl_pt = if engine.as_mut().is_some_and(|e| {
-            e.measure_width(label, 11.0, scale, FontRole::UiBold) > (right - tx).max(p(40.0))
-        }) {
-            9.5
-        } else {
-            11.0
-        };
-        let lw = engine.as_mut().map_or(p(64.0), |e| e.measure_width(label, lbl_pt, scale, FontRole::UiBold));
-        draw_text_centered_v(surf, engine, tx, r[1], r[3], right, label, lbl_pt, scale, FontRole::UiBold, ink.text);
-        let info = if tx + lw + p(44.0) > right {
-            format!("{}%", mic.level)
-        } else {
-            format!("{}%  [M]", mic.level)
-        };
-        if tx + lw + p(18.0) < right {
-            draw_text_centered_v(
-                surf,
-                engine,
-                tx + lw + p(6.0),
-                r[1],
-                r[3],
-                right,
-                &info,
-                9.5,
-                scale,
-                FontRole::UiRegular,
-                ink.dim,
-            );
+        if self.hover == VolumeHover::InHeader && self.sources.len() > 1 {
+            surf.fill_rect(hdr[0], hdr[1], badge[0] - hdr[0] - p(2.0), hdr[3], ink.hover);
+        }
+        let tag = [
+            mix_rgb(row_bg, ink.accent, 0.16),
+            mix_rgb(ink.border, ink.accent, 0.5),
+            ink.accent,
+        ];
+        let lx = draw_tag_badge(surf, engine, hdr, scale, ink.modern, tl("Input", "Ввід"), tag);
+        let multi = self.sources.len() > 1;
+        let right = badge[0] - p(if multi { 22.0 } else { 6.0 });
+        let dev = self
+            .sources
+            .iter()
+            .find(|s| s.is_default)
+            .map_or_else(|| i18n::tr("Microphone").to_string(), |s| s.desc.clone());
+        draw_text_centered_v(surf, engine, lx, hdr[1], hdr[3], right, &dev, 10.5, scale, FontRole::UiBold, ink.text);
+        if multi {
+            let edge = if self.inputs_open { BarEdge::Bottom } else { BarEdge::Top };
+            crate::glyphs::draw_chevron_glyph(surf, badge[0] - p(12.0), hdr[1] + hdr[3] / 2, scale * 0.8, edge, ink.dim);
         }
 
+        // Live / Muted badge.
         let mut st = mic_badge_style(mic.muted, light, tok);
         if down {
             st.bg = mix_rgb(st.bg, (0, 0, 0), 0.16);
         }
-        let brad = if ink.modern { badge[3] / 2 } else { 0 };
-        fill_rounded_rect(surf, badge[0], badge[1], badge[2], badge[3], brad, st.bg);
-        stroke_rounded_rect(surf, badge[0], badge[1], badge[2], badge[3], brad, bdr, st.border);
+        surf.fill_rect(badge[0], badge[1], badge[2], badge[3], st.bg);
+        surf.stroke_rect(badge[0], badge[1], badge[2], badge[3], bdr, st.border);
         let dot_d = p(6.0).max(5);
         let dot_x = badge[0] + p(9.0);
         let dot_y = badge[1] + (badge[3] - dot_d) / 2;
-        fill_rounded_rect(
-            surf,
-            dot_x,
-            dot_y,
-            dot_d,
-            dot_d,
-            if ink.modern { dot_d / 2 } else { 0 },
-            st.dot,
-        );
+        surf.fill_rect(dot_x, dot_y, dot_d, dot_d, st.dot);
         let text_x = dot_x + dot_d + p(4.0);
         let text_w = (badge[0] + badge[2] - p(6.0) - text_x).max(8);
-        let badge_txt = if mic.muted {
-            i18n::tr("Mic Muted")
-        } else {
-            i18n::tr("Mic Live")
-        };
-        let badge_pt = if engine.as_mut().is_some_and(|e| {
-            e.measure_width(badge_txt, 10.0, scale, FontRole::UiBold) > text_w
-        }) {
-            8.5
-        } else {
-            10.0
-        };
+        let [muted_txt, live_txt] = mic_badge_labels(i18n::current_locale());
+        let badge_txt = if mic.muted { muted_txt } else { live_txt };
+        draw_text_centered_hv(surf, engine, text_x, badge[1], text_w, badge[3], badge_txt, 10.0, scale, FontRole::UiBold, st.fg);
+
+        // Open device list.
+        if let (Some(&(first, _)), Some(&(last, _))) = (self.in_rows.first(), self.in_rows.last()) {
+            let (x, y, w) = (first[0], first[1], first[2]);
+            let h = last[1] + last[3] - y;
+            surf.fill_rect(x, y, w, h, ink.bg);
+            surf.stroke_rect(x, y, w, h, bdr, ink.border);
+            for &(rr, i) in &self.in_rows {
+                let Some(src) = self.sources.get(i) else { continue };
+                if self.hover == VolumeHover::InRow(i) {
+                    surf.fill_rect(rr[0] + p(3.0), rr[1] + p(2.0), rr[2] - p(6.0), rr[3] - p(4.0), ink.hover);
+                }
+                if src.is_default {
+                    let bh = (rr[3] - p(14.0)).max(p(8.0));
+                    surf.fill_rect(rr[0] + p(7.0), rr[1] + (rr[3] - bh) / 2, p(3.0).max(2), bh, ink.accent);
+                }
+                draw_text_centered_v(
+                    surf,
+                    engine,
+                    rr[0] + p(18.0),
+                    rr[1],
+                    rr[3],
+                    rr[0] + rr[2] - p(10.0),
+                    &src.desc,
+                    11.0,
+                    scale,
+                    if src.is_default { FontRole::UiBold } else { FontRole::UiRegular },
+                    ink.text,
+                );
+            }
+        }
+
+        // Microphone slider: the glyph mutes.
+        let mm = self.mic_mute_rect;
+        if self.hover == VolumeHover::MicMute {
+            surf.fill_rect(mm[0], mm[1], mm[2], mm[3], ink.hover);
+        }
+        let ic = if mic.muted { ink.danger } else { ink.text };
+        crate::glyphs::draw_mic_glyph(surf, mm[0] + mm[2] / 2, mm[1] + mm[3] / 2, p(18.0), ic, mic.muted, ink.danger, row_bg);
+        let lvl = if mic.muted { 0 } else { mic.level };
+        draw_sharp_slider(surf, self.mic_track_rect, lvl, self.boost_max, scale, slider, true);
+        let t = self.mic_track_rect;
         draw_text_centered_hv(
             surf,
             engine,
-            text_x,
-            badge[1],
-            text_w,
-            badge[3],
-            badge_txt,
-            badge_pt,
+            hdr[0] + hdr[2] - pct_w,
+            t[1],
+            pct_w,
+            t[3],
+            &if mic.muted { "0".to_string() } else { mic.level.to_string() },
+            11.5,
             scale,
-            FontRole::UiBold,
-            st.fg,
+            FontRole::UiRegular,
+            ink.text,
         );
+
+        // Noise filter row.
+        if let Some(nf) = self.noise {
+            let nr = self.noise_rect;
+            if self.hover == VolumeHover::Noise && nf.installed {
+                surf.fill_rect(nr[0], nr[1], nr[2], nr[3], ink.hover);
+            }
+            let state = if !nf.installed {
+                tl("Not installed", "Не встановлено")
+            } else if nf.on {
+                i18n::tr("On")
+            } else {
+                i18n::tr("Off")
+            };
+            let sw = engine
+                .as_mut()
+                .map_or(p(40.0), |e| e.measure_width(state, 10.0, scale, FontRole::UiBold) + p(12.0));
+            let box_d = p(12.0).max(8);
+            let by = nr[1] + (nr[3] - box_d) / 2;
+            let col = if nf.installed { ink.text } else { ink.dim };
+            surf.stroke_rect(nr[0] + p(6.0), by, box_d, box_d, bdr, col);
+            if nf.on && nf.installed {
+                let inset = (bdr * 2).max(2);
+                surf.fill_rect(nr[0] + p(6.0) + inset, by + inset, box_d - inset * 2, box_d - inset * 2, ink.accent);
+            }
+            draw_text_centered_v(
+                surf,
+                engine,
+                nr[0] + p(6.0) + box_d + p(8.0),
+                nr[1],
+                nr[3],
+                nr[0] + nr[2] - sw,
+                nf.label(),
+                10.5,
+                scale,
+                FontRole::UiRegular,
+                col,
+            );
+            draw_text_centered_hv(
+                surf,
+                engine,
+                nr[0] + nr[2] - sw,
+                nr[1],
+                sw,
+                nr[3],
+                state,
+                10.0,
+                scale,
+                FontRole::UiBold,
+                if nf.on && nf.installed { ink.accent } else { ink.dim },
+            );
+        }
     }
 
     fn draw_output_menu(
@@ -4605,12 +5277,19 @@ impl VolumeFlyoutPopup {
         ink: &MixerInk,
     ) {
         let Some(menu) = &self.menu else { return };
-        let Some(st) = self.streams.get(menu.stream) else { return };
+        let (st, devices) = match menu.kind {
+            MenuKind::App => (self.streams.get(menu.stream), &self.sinks),
+            MenuKind::Rec => (self.recs.get(menu.stream), &self.sources),
+        };
+        let Some(st) = st else { return };
         let p = |l: f32| (l * scale).round() as i32;
         let [x, y, w, h] = menu.rect;
         surf.fill_rect(x, y, w, h, ink.bg);
-        let remembered = self.sinks.iter().position(|s| st.route.as_ref() == Some(&s.name));
-        let current = remembered.map_or(0, |i| i + 1);
+        let current = match menu.kind {
+            MenuKind::App => self.sinks.iter().position(|s| st.route.as_ref() == Some(&s.name)),
+            MenuKind::Rec => self.sources.iter().position(|s| st.sink == Some(s.index) && !s.is_default),
+        }
+        .map_or(0, |i| i + 1);
         for &(r, opt) in &menu.rows {
             if self.hover == VolumeHover::Option(opt) {
                 surf.fill_rect(r[0], r[1], r[2], r[3], ink.hover);
@@ -4618,7 +5297,7 @@ impl VolumeFlyoutPopup {
             if opt == current {
                 surf.fill_rect(r[0], r[1] + p(5.0), p(3.0).max(2), r[3] - p(10.0), ink.accent);
             }
-            let label = match opt.checked_sub(1).and_then(|i| self.sinks.get(i)) {
+            let label = match opt.checked_sub(1).and_then(|i| devices.get(i)) {
                 Some(s) => s.desc.as_str(),
                 None => i18n::tr("Default"),
             };
@@ -4636,7 +5315,7 @@ impl VolumeFlyoutPopup {
                 ink.text,
             );
         }
-        surf.stroke_rect(x, y, w, h, p(1.0).max(1), ink.border);
+        surf.stroke_rect(x, y, w, h, snap::snap_border(1.0, scale), ink.border);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4674,6 +5353,9 @@ impl VolumeFlyoutPopup {
         ui_style: UiStyle,
     ) -> i32 {
         let [_, _, w, h] = self.rect;
+        if let Some(e) = engine.as_mut() {
+            self.mic_badge_w = mic_badge_logical_w(e, scale, mic_badge_labels(i18n::current_locale()));
+        }
         self.layout(w, h, scale, ui_style);
         let sink_lbl = self.active_sink_label();
         let multi_sink = self.sinks.len() > 1;
@@ -4684,7 +5366,13 @@ impl VolumeFlyoutPopup {
         let gh = crate::glyphs::glyph_height(scale);
 
         if ui_style.is_modern() {
-            let tok = modern_tokens_for(mode, accent);
+            // Same colours as every modern flyout, but 90-degree corners throughout.
+            let mut tok = modern_tokens_for(mode, accent);
+            tok.r_window = 0;
+            tok.r_card = 0;
+            tok.r_input = 0;
+            tok.r_tile = 0;
+            tok.r_pill = 0;
             let shape_r = draw_modern_flyout_frame(surf, w, h, scale, &tok, flyout_bg, None, bdr);
 
             // Horizontal divider separating top controls / Audio Center from the Output card
@@ -4695,11 +5383,10 @@ impl VolumeFlyoutPopup {
             draw_modern_section_card(surf, oc[0], oc[1], oc[2], oc[3], scale, &tok);
 
             let hdr_r = self.header_rect;
-            let hdr_rad = ModernTokens::radius_px(tok.r_tile, hdr_r[2], hdr_r[3], scale);
             let hdr_hot = self.hover == VolumeHover::Header;
             if hdr_hot {
-                fill_rounded_rect(surf, hdr_r[0], hdr_r[1], hdr_r[2], hdr_r[3], hdr_rad, tok.hover);
-                stroke_rounded_rect(surf, hdr_r[0], hdr_r[1], hdr_r[2], hdr_r[3], hdr_rad, bdr, tok.accent);
+                surf.fill_rect(hdr_r[0], hdr_r[1], hdr_r[2], hdr_r[3], tok.hover);
+                surf.stroke_rect(hdr_r[0], hdr_r[1], hdr_r[2], hdr_r[3], bdr, tok.accent);
             }
             let badge_border = mix_rgb(tok.border, tok.accent, 0.45);
             let lbl_x = draw_output_badge(
@@ -4727,15 +5414,14 @@ impl VolumeFlyoutPopup {
             );
             self.draw_header_chevron(surf, scale, if hdr_hot { tok.text } else { tok.muted });
 
-            // Master slider row inside the Output card: circular mute pill + full-pill slider + percentage
+            // Master slider row inside the Output card: square mute button, sharp slider, percentage
             let mute_r = self.mute_rect;
-            let mute_rad = ModernTokens::radius_px(tok.r_pill, mute_r[2], mute_r[3], scale);
             let mute_hot = self.hover == VolumeHover::Mute;
             if mute_hot || muted {
                 let mbg = if mute_hot { tok.hover } else { tok.card };
                 let mbd = if muted { tok.danger } else { tok.border };
-                fill_rounded_rect(surf, mute_r[0], mute_r[1], mute_r[2], mute_r[3], mute_rad, mbg);
-                stroke_rounded_rect(surf, mute_r[0], mute_r[1], mute_r[2], mute_r[3], mute_rad, bdr, mbd);
+                surf.fill_rect(mute_r[0], mute_r[1], mute_r[2], mute_r[3], mbg);
+                surf.stroke_rect(mute_r[0], mute_r[1], mute_r[2], mute_r[3], bdr, mbd);
             }
             crate::glyphs::draw_speaker_glyph(
                 surf,
@@ -4748,19 +5434,16 @@ impl VolumeFlyoutPopup {
                 if muted { tok.danger } else { tok.text },
             );
 
-            let [tr_x, row_y, tr_w, row_h] = self.track_rect;
-            let eff_lvl = if muted { 0 } else { level.min(100) };
-            draw_modern_slider(
-                surf,
-                tr_x,
-                row_y,
-                tr_w,
-                row_h,
-                eff_lvl as f32 / 100.0,
-                scale,
-                &tok,
-                false,
-            );
+            let [_, row_y, _, row_h] = self.track_rect;
+            let slider = SliderInk {
+                rail: mix_rgb(tok.card2, tok.border_strong, 0.7),
+                fill: tok.accent,
+                danger: tok.danger,
+                edge: tok.card,
+                disabled: tok.muted,
+            };
+            let eff_lvl = if muted { 0 } else { level as u16 };
+            draw_sharp_slider(surf, self.track_rect, eff_lvl, self.boost_max, scale, &slider, true);
 
             let pct_str = if muted { "0%".to_string() } else { format!("{level}") };
             draw_text_centered_hv(
@@ -4788,53 +5471,45 @@ impl VolumeFlyoutPopup {
                 accent: tok.accent,
                 danger: tok.danger,
             };
-            if !self.streams.is_empty() {
-                let card_h = p(26.0) + (self.streams.len() as i32) * p(48.0) + p(6.0);
-                draw_modern_section_card(surf, pad, p(10.0), w - pad * 2, card_h, scale, &tok);
-                let in_r = w - pad - p(10.0);
+            let in_r = w - pad - p(10.0);
+            for (kind, count, label, top) in [
+                (MenuKind::App, self.streams.len().min(MAX_APP_ROWS), i18n::tr("Apps"), 0),
+                (MenuKind::Rec, self.recs.len().min(MAX_REC_ROWS), tl("Recording", "Запис"), self.rec_label_y - p(16.0)),
+            ] {
+                if count == 0 {
+                    continue;
+                }
+                let card_h = p(26.0) + count as i32 * p(48.0) + p(6.0);
+                draw_modern_section_card(surf, pad, top + p(10.0), w - pad * 2, card_h, scale, &tok);
                 draw_text_centered_v(
                     surf,
                     engine,
                     pad + p(10.0),
-                    p(16.0),
+                    top + p(16.0),
                     p(16.0),
                     in_r,
-                    i18n::tr("Apps"),
+                    label,
                     10.0,
                     scale,
                     FontRole::UiBold,
                     tok.muted,
                 );
-                self.draw_app_rows(surf, engine, scale, &ink);
-                for st in &self.streams {
-                    let [stx, sy, stw, sh] = st.track_rect;
-                    let slvl = if st.muted { 0 } else { st.level };
-                    draw_modern_slider(surf, stx, sy, stw, sh, slvl as f32 / 100.0, scale, &tok, true);
-                    draw_text_centered_hv(
-                        surf,
-                        engine,
-                        in_r - pct_w,
-                        sy,
-                        pct_w,
-                        sh,
-                        &if st.muted { "0%".to_string() } else { st.level.to_string() },
-                        11.5,
-                        scale,
-                        FontRole::UiRegular,
-                        tok.text,
-                    );
-                }
+                self.draw_rows(surf, engine, scale, &ink, &slider, kind, in_r - pct_w, pct_w);
+            }
+            if !self.streams.is_empty() {
                 surf.fill_rect(pad, self.sep_y, w - pad * 2, bdr, tok.border);
             }
+            if !self.recs.is_empty() {
+                surf.fill_rect(pad, self.rec_sep_y, w - pad * 2, bdr, tok.border);
+            }
             self.draw_output_list(surf, engine, scale, &ink);
-            self.draw_mic_row(surf, engine, scale, &ink, Some(&tok));
+            self.draw_mic_row(surf, engine, scale, &ink, Some(&tok), &slider, pct_w);
 
             // Connected Bluetooth / controller peripheral batteries strip (under the output switcher)
             if self.dev_bat_rect[3] > 0 && !self.device_batteries.is_empty() {
                 let br = self.dev_bat_rect;
-                let br_rad = ModernTokens::radius_px(tok.r_card, br[2], br[3], scale);
-                fill_rounded_rect(surf, br[0], br[1], br[2], br[3], br_rad, tok.card2);
-                stroke_rounded_rect(surf, br[0], br[1], br[2], br[3], br_rad, bdr, tok.border);
+                surf.fill_rect(br[0], br[1], br[2], br[3], tok.card2);
+                surf.stroke_rect(br[0], br[1], br[2], br[3], bdr, tok.border);
                 let line_h = p(18.0);
                 let mut ly = br[1] + p(3.0);
                 for dev in self.device_batteries.iter().take(3) {
@@ -4859,27 +5534,10 @@ impl VolumeFlyoutPopup {
             // Compact Bluetooth A2DP Stereo Lock toggle row (when BT sink is present)
             if self.bt_lock_rect[3] > 0 {
                 let tr = self.bt_lock_rect;
-                let tr_rad = ModernTokens::radius_px(tok.r_pill, tr[2], tr[3], scale);
                 let tr_hot = self.hover == VolumeHover::BtStereoLock;
-                fill_rounded_rect(
-                    surf,
-                    tr[0],
-                    tr[1],
-                    tr[2],
-                    tr[3],
-                    tr_rad,
-                    if tr_hot { tok.hover } else { tok.card2 },
-                );
-                stroke_rounded_rect(
-                    surf,
-                    tr[0],
-                    tr[1],
-                    tr[2],
-                    tr[3],
-                    tr_rad,
-                    bdr,
-                    if tr_hot || self.bt_stereo_lock { tok.accent } else { tok.border },
-                );
+                surf.fill_rect(tr[0], tr[1], tr[2], tr[3], if tr_hot { tok.hover } else { tok.card2 });
+                let edge = if tr_hot || self.bt_stereo_lock { tok.accent } else { tok.border };
+                surf.stroke_rect(tr[0], tr[1], tr[2], tr[3], bdr, edge);
                 let pill_w = p(36.0);
                 let pill_h = p(18.0);
                 let pill_x = tr[0] + tr[2] - p(8.0) - pill_w;
@@ -4889,22 +5547,14 @@ impl VolumeFlyoutPopup {
                 } else {
                     mix_rgb(tok.card2, tok.border_strong, 0.7)
                 };
-                fill_rounded_rect(surf, pill_x, pill_y, pill_w, pill_h, pill_h / 2, pill_bg);
+                surf.fill_rect(pill_x, pill_y, pill_w, pill_h, pill_bg);
                 let knob = (pill_h - p(4.0)).max(6);
                 let knob_x = if self.bt_stereo_lock {
                     pill_x + pill_w - knob - p(2.0)
                 } else {
                     pill_x + p(2.0)
                 };
-                fill_rounded_rect(
-                    surf,
-                    knob_x,
-                    pill_y + (pill_h - knob) / 2,
-                    knob,
-                    knob,
-                    knob / 2,
-                    (255, 255, 255),
-                );
+                surf.fill_rect(knob_x, pill_y + (pill_h - knob) / 2, knob, knob, (255, 255, 255));
                 draw_text_centered_v(
                     surf,
                     engine,
@@ -4920,29 +5570,12 @@ impl VolumeFlyoutPopup {
                 );
             }
 
-            // Pill "Audio Center / Open Sound settings" link between the output block and mic + master
+            // "Audio Center / Open Sound settings" link between the output block and mic + master
             let mix_r = self.mixer_rect;
-            let mix_rad = ModernTokens::radius_px(tok.r_pill, mix_r[2], mix_r[3], scale);
             let mix_hot = self.hover == VolumeHover::Mixer;
-            fill_rounded_rect(
-                surf,
-                mix_r[0],
-                mix_r[1],
-                mix_r[2],
-                mix_r[3],
-                mix_rad,
-                if mix_hot { tok.hover } else { tok.card2 },
-            );
-            stroke_rounded_rect(
-                surf,
-                mix_r[0],
-                mix_r[1],
-                mix_r[2],
-                mix_r[3],
-                mix_rad,
-                bdr,
-                if mix_hot { tok.accent } else { tok.border },
-            );
+            surf.fill_rect(mix_r[0], mix_r[1], mix_r[2], mix_r[3], if mix_hot { tok.hover } else { tok.card2 });
+            let edge = if mix_hot { tok.accent } else { tok.border };
+            surf.stroke_rect(mix_r[0], mix_r[1], mix_r[2], mix_r[3], bdr, edge);
             draw_text_centered_hv(
                 surf,
                 engine,
@@ -4957,6 +5590,7 @@ impl VolumeFlyoutPopup {
                 tok.accent,
             );
             self.draw_output_menu(surf, engine, scale, &ink);
+            self.draw_overlays(surf, engine, scale, &ink);
             return shape_r;
         }
 
@@ -5013,21 +5647,17 @@ impl VolumeFlyoutPopup {
             pal.text,
         );
 
-        let [tr_x, row_y, tr_w, row_h] = self.track_rect;
+        let [_, row_y, _, row_h] = self.track_rect;
 
-        let line_h = p(3.0).max(2);
-        let line_y = row_y + (row_h - line_h) / 2;
-        surf.fill_rect(tr_x, line_y, tr_w, line_h, pal.border);
-        let eff_lvl = if muted { 0 } else { level.min(100) };
-        let fill_w = ((tr_w as f32) * (eff_lvl as f32 / 100.0)).round() as i32;
-        if fill_w > 0 {
-            surf.fill_rect(tr_x, line_y, fill_w, line_h, pal.accent);
-        }
-        let kw = p(8.0).max(6);
-        let kh = p(18.0).max(12);
-        let kx = (tr_x + fill_w - kw / 2).clamp(tr_x, tr_x + tr_w - kw);
-        let ky = row_y + (row_h - kh) / 2;
-        draw_rounded_tile(surf, kx, ky, kw, kh, p(3.0) as f32, pal.accent, None);
+        let slider = SliderInk {
+            rail: pal.border,
+            fill: pal.accent,
+            danger: theme::ensure_visible_on_bg((0xe8, 0x11, 0x23), pal.bg, 3.0),
+            edge: pal.bg,
+            disabled: pal.dim,
+        };
+        let eff_lvl = if muted { 0 } else { level as u16 };
+        draw_sharp_slider(surf, self.track_rect, eff_lvl, self.boost_max, scale, &slider, true);
 
         let pct_str = if muted { "0%".to_string() } else { format!("{level}") };
         draw_text_centered_hv(
@@ -5055,53 +5685,24 @@ impl VolumeFlyoutPopup {
             accent: pal.accent,
             danger: theme::ensure_visible_on_bg((0xe8, 0x11, 0x23), pal.bg, 3.0),
         };
-        if !self.streams.is_empty() {
-            draw_text_centered_v(
-                surf,
-                engine,
-                pad,
-                p(6.0),
-                p(16.0),
-                w - pad,
-                i18n::tr("Apps"),
-                10.0,
-                scale,
-                FontRole::UiRegular,
-                pal.dim,
-            );
-            self.draw_app_rows(surf, engine, scale, &ink);
-            for st in &self.streams {
-                let [stx, sy, stw, sh] = st.track_rect;
-                let sly = sy + (sh - line_h) / 2;
-                surf.fill_rect(stx, sly, stw, line_h, pal.border);
-                let slvl = if st.muted { 0 } else { st.level };
-                let sfw = ((stw as f32) * (slvl as f32 / 100.0)).round() as i32;
-                if sfw > 0 {
-                    surf.fill_rect(stx, sly, sfw, line_h, pal.accent);
-                }
-                let skw = p(7.0).max(5);
-                let skh = p(14.0).max(10);
-                let skx = (stx + sfw - skw / 2).clamp(stx, stx + stw - skw);
-                let sky = sy + (sh - skh) / 2;
-                draw_rounded_tile(surf, skx, sky, skw, skh, p(3.0) as f32, pal.accent, None);
-                draw_text_centered_hv(
-                    surf,
-                    engine,
-                    w - pad - pct_w,
-                    sy,
-                    pct_w,
-                    sh,
-                    &if st.muted { "0%".to_string() } else { st.level.to_string() },
-                    11.5,
-                    scale,
-                    FontRole::UiRegular,
-                    pal.text,
-                );
+        for (kind, count, label, top) in [
+            (MenuKind::App, self.streams.len(), i18n::tr("Apps"), p(6.0)),
+            (MenuKind::Rec, self.recs.len(), tl("Recording", "Запис"), self.rec_label_y),
+        ] {
+            if count == 0 {
+                continue;
             }
+            draw_text_centered_v(surf, engine, pad, top, p(16.0), w - pad, label, 10.0, scale, FontRole::UiRegular, pal.dim);
+            self.draw_rows(surf, engine, scale, &ink, &slider, kind, w - pad - pct_w, pct_w);
+        }
+        if !self.streams.is_empty() {
             surf.fill_rect(pad, self.sep_y, w - pad * 2, bdr, pal.border);
         }
+        if !self.recs.is_empty() {
+            surf.fill_rect(pad, self.rec_sep_y, w - pad * 2, bdr, pal.border);
+        }
         self.draw_output_list(surf, engine, scale, &ink);
-        self.draw_mic_row(surf, engine, scale, &ink, None);
+        self.draw_mic_row(surf, engine, scale, &ink, None, &slider, pct_w);
 
         // Connected peripheral batteries strip (Classic)
         if self.dev_bat_rect[3] > 0 && !self.device_batteries.is_empty() {
@@ -5193,6 +5794,7 @@ impl VolumeFlyoutPopup {
             pal.accent,
         );
         self.draw_output_menu(surf, engine, scale, &ink);
+        self.draw_overlays(surf, engine, scale, &ink);
         0
     }
 
@@ -5250,31 +5852,55 @@ impl VolumeFlyoutPopup {
         let _ = conn.flush();
     }
 
-    fn level_in_rect(rect: [i32; 4], mx: i32) -> u8 {
-        let [tx, _, tw, _] = rect;
-        if tw <= 0 {
-            return 0;
+    /// Slider value under `mx` for the boost range, held at 100 % the first time a drag
+    /// crosses it (with the warning shown); the next drag may go past.
+    fn guarded_value(&mut self, rect: [i32; 4], mx: i32, current: u16) -> u16 {
+        let v = value_in_rect(rect, mx, self.boost_max);
+        if self.boost_max <= 100 || v <= 100 || current > 100 || self.boost_free {
+            return v.min(self.boost_max.max(100));
         }
-        let frac = ((mx - tx) as f32 / tw as f32).clamp(0.0, 1.0);
-        (frac * 100.0).round() as u8
-    }
-
-    pub fn level_for_x(&self, mx: i32) -> u8 {
-        Self::level_in_rect(self.track_rect, mx)
+        self.boost_warned = true;
+        100
     }
 
     fn set_stream_level(&mut self, i: usize, level: u8) -> bool {
         let Some(st) = self.streams.get_mut(i) else {
             return false;
         };
-        if st.level == level && !st.muted {
+        if !st.adjustable || (st.level == level && !st.muted) {
             return false;
         }
         st.level = level;
-        st.muted = false;
-        let idx = st.index.to_string();
-        spawn_pactl(&["set-sink-input-mute", &idx, "0"]);
-        spawn_pactl(&["set-sink-input-volume", &idx, &format!("{level}%")]);
+        let unmute = std::mem::replace(&mut st.muted, false);
+        let idx = st.index as u32;
+        self.actions.push(MixerAction::StreamVolume(idx, level as u16, unmute));
+        true
+    }
+
+    fn set_rec_level(&mut self, i: usize, level: u8) -> bool {
+        let Some(st) = self.recs.get_mut(i) else {
+            return false;
+        };
+        if !st.adjustable || (st.level == level && !st.muted) {
+            return false;
+        }
+        st.level = level;
+        let unmute = std::mem::replace(&mut st.muted, false);
+        let idx = st.index as u32;
+        self.actions.push(MixerAction::RecVolume(idx, level as u16, unmute));
+        true
+    }
+
+    fn set_mic_level(&mut self, level: u16) -> bool {
+        let Some(mic) = self.mic.as_mut() else {
+            return false;
+        };
+        if mic.level == level && !mic.muted {
+            return false;
+        }
+        mic.level = level;
+        let unmute = std::mem::replace(&mut mic.muted, false);
+        self.actions.push(MixerAction::MicVolume(level, unmute));
         true
     }
 
@@ -5297,14 +5923,20 @@ impl VolumeFlyoutPopup {
                 self.follow_inputs.push(st.index);
             }
         }
-        if let Some(pactl) = mixer_pactl() {
-            if let Err(e) = routing::remember(&routing::routes_path(), &key, name.as_deref()) {
-                eprintln!("nfua-taskbar: the output of {key} was not saved: {e}");
-            }
-            let target = name.as_deref().unwrap_or(routing::DEFAULT_SINK);
-            if let Err(e) = routing::move_app(&pactl, &key, target) {
-                eprintln!("nfua-taskbar: {key} stays on its output: {e}");
-            }
+        self.actions.push(MixerAction::Route { key, sink: name });
+    }
+
+    /// Let recording row `i` listen to option `opt` (0 = the default input).
+    fn choose_source(&mut self, i: usize, opt: usize) {
+        let target = opt
+            .checked_sub(1)
+            .and_then(|n| self.sources.get(n))
+            .or_else(|| self.sources.iter().find(|s| s.is_default))
+            .map(|s| (s.index, s.name.clone()));
+        let Some((src_idx, name)) = target else { return };
+        if let Some(st) = self.recs.get_mut(i) {
+            st.sink = Some(src_idx);
+            self.actions.push(MixerAction::MoveRec(st.index as u32, name));
         }
     }
 
@@ -5319,6 +5951,9 @@ impl VolumeFlyoutPopup {
         if let Some(&(_, i)) = self.out_rows.iter().find(|(r, _)| hit(*r)) {
             return VolumeHover::OutRow(i);
         }
+        if let Some(&(_, i)) = self.in_rows.iter().find(|(r, _)| hit(*r)) {
+            return VolumeHover::InRow(i);
+        }
         for (i, st) in self.streams.iter().enumerate() {
             if hit(st.output_rect) {
                 return VolumeHover::Output(i);
@@ -5327,10 +5962,24 @@ impl VolumeFlyoutPopup {
                 return VolumeHover::StreamMute(i);
             }
         }
+        for (i, st) in self.recs.iter().enumerate() {
+            if hit(st.output_rect) {
+                return VolumeHover::RecOutput(i);
+            }
+            if hit(st.mute_rect) {
+                return VolumeHover::RecMute(i);
+            }
+        }
         if hit(self.mute_rect) {
             VolumeHover::Mute
-        } else if self.mic.is_some() && hit(self.mic_rect) {
+        } else if self.mic.is_some() && hit(self.mic_badge_rect) {
             VolumeHover::Mic
+        } else if self.mic.is_some() && hit(self.mic_mute_rect) {
+            VolumeHover::MicMute
+        } else if self.mic.is_some() && hit(self.in_header_rect) && self.sources.len() > 1 {
+            VolumeHover::InHeader
+        } else if self.noise.is_some() && hit(self.noise_rect) {
+            VolumeHover::Noise
         } else if self.has_bluetooth_sink() && hit(self.bt_lock_rect) {
             VolumeHover::BtStereoLock
         } else if hit(self.mixer_rect) {
@@ -5342,16 +5991,65 @@ impl VolumeFlyoutPopup {
         }
     }
 
+    fn list_scrollbar(&self, kind: MenuKind) -> Option<nfua_common_rs::scrollbar::VScrollbar> {
+        let (bar, scroll, shown, total) = match kind {
+            MenuKind::App => (self.app_bar_rect, self.app_scroll, MAX_APP_ROWS, self.streams.len()),
+            MenuKind::Rec => (self.rec_bar_rect, self.rec_scroll, MAX_REC_ROWS, self.recs.len()),
+        };
+        if bar[2] <= 0 || total <= shown {
+            return None;
+        }
+        let min_thumb = (bar[2] * 2).max(12);
+        let min_hit = (bar[2] * 3).max(14);
+        nfua_common_rs::scrollbar::VScrollbar::from_counts(
+            bar[0],
+            bar[1],
+            bar[2],
+            bar[3],
+            shown as i32,
+            total as i32,
+            scroll as i32,
+            min_thumb,
+            min_hit,
+        )
+    }
+
     pub fn handle_motion(&mut self, mx: i32, my: i32) -> (bool, Option<u8>) {
+        if let Some((kind, sb, grab)) = self.dragging_bar {
+            let next = sb.drag_scroll(my, grab) as usize;
+            let slot = match kind {
+                MenuKind::App => &mut self.app_scroll,
+                MenuKind::Rec => &mut self.rec_scroll,
+            };
+            let changed = *slot != next;
+            *slot = next;
+            return (changed, None);
+        }
         if self.dragging_slider {
-            return (true, Some(self.level_for_x(mx)));
+            // The taskbar knows the current level; the guard only needs to know it is <= 100.
+            let v = self.guarded_value(self.track_rect, mx, 0);
+            return (true, Some(v.min(255) as u8));
         }
         if let Some(si) = self.dragging_stream {
             let Some(st) = self.streams.get(si) else {
                 return (false, None);
             };
-            let lvl = Self::level_in_rect(st.track_rect, mx);
+            let (r, cur) = (st.track_rect, st.level as u16);
+            let lvl = self.guarded_value(r, mx, cur) as u8;
             return (self.set_stream_level(si, lvl), None);
+        }
+        if let Some(ri) = self.dragging_rec {
+            let Some(st) = self.recs.get(ri) else {
+                return (false, None);
+            };
+            let (r, cur) = (st.track_rect, st.level as u16);
+            let lvl = self.guarded_value(r, mx, cur) as u8;
+            return (self.set_rec_level(ri, lvl), None);
+        }
+        if self.dragging_mic {
+            let cur = self.mic.map_or(0, |m| m.level);
+            let lvl = self.guarded_value(self.mic_track_rect, mx, cur);
+            return (self.set_mic_level(lvl), None);
         }
         let next = self.hover_at(mx, my);
         let changed = next != self.hover;
@@ -5359,10 +6057,34 @@ impl VolumeFlyoutPopup {
         (changed, None)
     }
 
-    /// Wheel over the open output list scrolls it, over an app row changes that app's volume.
+    /// A drag, an open list or a pressed control: a fresh model would pull the rug.
+    pub fn busy(&self) -> bool {
+        self.dragging_slider
+            || self.dragging_stream.is_some()
+            || self.dragging_rec.is_some()
+            || self.dragging_mic
+            || self.dragging_bar.is_some()
+            || self.menu.is_some()
+            || self.pressed.is_some()
+    }
+
+    pub fn clear_hover(&mut self) -> bool {
+        if self.hover != VolumeHover::None {
+            self.hover = VolumeHover::None;
+            return true;
+        }
+        false
+    }
+
+    /// Wheel over the open output list scrolls it. Over an app or recording row: on its name
+    /// line (or the scrollbar) the list scrolls by a row when it is longer than the window, on
+    /// its slider the stream's volume changes. Over the input card the microphone changes.
     /// `false`: anywhere else, the master volume is meant.
     pub fn handle_wheel(&mut self, mx: i32, my: i32, dir: i32, step: i32) -> bool {
-        let options = self.sinks.len() + 1;
+        let options = match self.menu.as_ref().map(|m| m.kind) {
+            Some(MenuKind::Rec) => self.sources.len() + 1,
+            _ => self.sinks.len() + 1,
+        };
         if let Some(menu) = &mut self.menu {
             let last = options.saturating_sub(menu.rows.len());
             menu.scroll = if dir > 0 {
@@ -5372,12 +6094,44 @@ impl VolumeFlyoutPopup {
             };
             return true;
         }
-        let Some(i) = self.streams.iter().position(|st| in_px_rect(st.row_rect, mx, my)) else {
-            return false;
+        let scroll_by = |scroll: &mut usize, total: usize, shown: usize| {
+            let last = total.saturating_sub(shown);
+            *scroll = if dir > 0 { scroll.saturating_sub(1) } else { (*scroll + 1).min(last) };
         };
-        let next = (self.streams[i].level as i32 + dir * step).clamp(0, 100) as u8;
-        self.set_stream_level(i, next);
-        true
+        if in_px_rect(self.app_bar_rect, mx, my) {
+            scroll_by(&mut self.app_scroll, self.streams.len(), MAX_APP_ROWS);
+            return true;
+        }
+        if in_px_rect(self.rec_bar_rect, mx, my) {
+            scroll_by(&mut self.rec_scroll, self.recs.len(), MAX_REC_ROWS);
+            return true;
+        }
+        if let Some(i) = self.streams.iter().position(|st| in_px_rect(st.row_rect, mx, my)) {
+            if my < self.streams[i].track_rect[1] && self.streams.len() > MAX_APP_ROWS {
+                scroll_by(&mut self.app_scroll, self.streams.len(), MAX_APP_ROWS);
+                return true;
+            }
+            let max = self.boost_max.max(100) as i32;
+            let next = (self.streams[i].level as i32 + dir * step).clamp(0, max.min(255)) as u8;
+            self.set_stream_level(i, next);
+            return true;
+        }
+        if let Some(i) = self.recs.iter().position(|st| in_px_rect(st.row_rect, mx, my)) {
+            if my < self.recs[i].track_rect[1] && self.recs.len() > MAX_REC_ROWS {
+                scroll_by(&mut self.rec_scroll, self.recs.len(), MAX_REC_ROWS);
+                return true;
+            }
+            let max = self.boost_max.max(100) as i32;
+            let next = (self.recs[i].level as i32 + dir * step).clamp(0, max.min(255)) as u8;
+            self.set_rec_level(i, next);
+            return true;
+        }
+        if let Some(mic) = self.mic.filter(|_| in_px_rect(self.mic_rect, mx, my)) {
+            let next = (mic.level as i32 + dir * step).clamp(0, self.boost_max.max(100) as i32) as u16;
+            self.set_mic_level(next);
+            return true;
+        }
+        false
     }
 
     /// Left button down. Sliders start dragging at once; every other target only remembers
@@ -5385,15 +6139,46 @@ impl VolumeFlyoutPopup {
     pub fn handle_press(&mut self, mx: i32, my: i32) -> VolumeFlyoutHit {
         let hit = |r: [i32; 4]| in_px_rect(r, mx, my);
         self.pressed = None;
+        self.focus = None;
         if self.menu.is_none() {
+            for kind in [MenuKind::App, MenuKind::Rec] {
+                if let Some((sb, (grab, jumped))) =
+                    self.list_scrollbar(kind).and_then(|sb| sb.on_press(mx, my).map(|r| (sb, r)))
+                {
+                    self.dragging_bar = Some((kind, sb, grab));
+                    if let Some(next) = jumped {
+                        match kind {
+                            MenuKind::App => self.app_scroll = next as usize,
+                            MenuKind::Rec => self.rec_scroll = next as usize,
+                        }
+                    }
+                    return VolumeFlyoutHit::StreamChanged;
+                }
+            }
             if hit(self.track_rect) {
                 self.dragging_slider = true;
-                return VolumeFlyoutHit::SetLevel(self.level_for_x(mx));
+                let v = self.guarded_value(self.track_rect, mx, 0);
+                return VolumeFlyoutHit::SetLevel(v.min(255) as u8);
             }
             if let Some(i) = self.streams.iter().position(|st| hit(st.track_rect)) {
-                let lvl = Self::level_in_rect(self.streams[i].track_rect, mx);
+                let (r, cur) = (self.streams[i].track_rect, self.streams[i].level as u16);
+                let lvl = self.guarded_value(r, mx, cur) as u8;
                 self.dragging_stream = Some(i);
                 self.set_stream_level(i, lvl);
+                return VolumeFlyoutHit::StreamChanged;
+            }
+            if let Some(i) = self.recs.iter().position(|st| hit(st.track_rect)) {
+                let (r, cur) = (self.recs[i].track_rect, self.recs[i].level as u16);
+                let lvl = self.guarded_value(r, mx, cur) as u8;
+                self.dragging_rec = Some(i);
+                self.set_rec_level(i, lvl);
+                return VolumeFlyoutHit::StreamChanged;
+            }
+            if self.mic.is_some() && hit(self.mic_track_rect) {
+                let cur = self.mic.map_or(0, |m| m.level);
+                let lvl = self.guarded_value(self.mic_track_rect, mx, cur);
+                self.dragging_mic = true;
+                self.set_mic_level(lvl);
                 return VolumeFlyoutHit::StreamChanged;
             }
         }
@@ -5406,10 +6191,18 @@ impl VolumeFlyoutPopup {
     /// Left button up: ends a slider drag, or acts on the pressed target when the pointer is
     /// still over it (dragged off = cancelled).
     pub fn handle_release(&mut self, mx: i32, my: i32) -> VolumeFlyoutHit {
-        if self.dragging_slider || self.dragging_stream.is_some() {
+        if self.dragging_bar.take().is_some() {
+            self.pressed = None;
+            return VolumeFlyoutHit::None;
+        }
+        if self.dragging_slider || self.dragging_stream.is_some() || self.dragging_rec.is_some() || self.dragging_mic {
             self.dragging_slider = false;
             self.dragging_stream = None;
+            self.dragging_rec = None;
+            self.dragging_mic = false;
             self.pressed = None;
+            // After the warning, the next drag may pass 100 %.
+            self.boost_free |= self.boost_warned;
             return VolumeFlyoutHit::None;
         }
         let Some(pressed) = self.pressed.take() else {
@@ -5423,7 +6216,10 @@ impl VolumeFlyoutPopup {
             match (pressed, here) {
                 (VolumeHover::Option(a), VolumeHover::Option(b)) if a == b => {
                     if let Some(menu) = self.menu.take() {
-                        self.choose_output(menu.stream, a);
+                        match menu.kind {
+                            MenuKind::App => self.choose_output(menu.stream, a),
+                            MenuKind::Rec => self.choose_source(menu.stream, a),
+                        }
                     }
                 }
                 (VolumeHover::Option(_), _) | (_, VolumeHover::Option(_)) => {}
@@ -5455,13 +6251,14 @@ impl VolumeFlyoutPopup {
             VolumeHover::StreamMute(i) => {
                 if let Some(st) = self.streams.get_mut(i) {
                     st.muted = !st.muted;
-                    let m = if st.muted { "1" } else { "0" };
-                    spawn_pactl(&["set-sink-input-mute", &st.index.to_string(), m]);
+                    self.actions.push(MixerAction::StreamMute(st.index as u32, st.muted));
                 }
                 VolumeFlyoutHit::StreamChanged
             }
-            VolumeHover::Output(i) => {
+            VolumeHover::Output(i) | VolumeHover::RecOutput(i) => {
+                let kind = if here == VolumeHover::Output(i) { MenuKind::App } else { MenuKind::Rec };
                 self.menu = Some(OutputMenu {
+                    kind,
                     stream: i,
                     scroll: 0,
                     rect: [0; 4],
@@ -5475,6 +6272,31 @@ impl VolumeFlyoutPopup {
                 VolumeFlyoutHit::ToggleBtStereoLock
             }
             VolumeHover::Mixer => VolumeFlyoutHit::OpenMixer,
+            VolumeHover::InHeader => {
+                self.inputs_open = !self.inputs_open;
+                VolumeFlyoutHit::StreamChanged
+            }
+            VolumeHover::InRow(n) => {
+                self.switch_input(n);
+                VolumeFlyoutHit::StreamChanged
+            }
+            VolumeHover::MicMute => {
+                self.toggle_mic();
+                VolumeFlyoutHit::StreamChanged
+            }
+            VolumeHover::Noise => {
+                if self.noise.is_some_and(|n| n.installed) {
+                    self.actions.push(MixerAction::ToggleNoiseFilter);
+                }
+                VolumeFlyoutHit::StreamChanged
+            }
+            VolumeHover::RecMute(i) => {
+                if let Some(st) = self.recs.get_mut(i) {
+                    st.muted = !st.muted;
+                    self.actions.push(MixerAction::RecMute(st.index as u32, st.muted));
+                }
+                VolumeFlyoutHit::StreamChanged
+            }
             VolumeHover::None | VolumeHover::Option(_) => VolumeFlyoutHit::None,
         }
     }
@@ -5508,14 +6330,9 @@ impl VolumeFlyoutPopup {
                 st.sink = Some(target.index);
             }
         }
-        if let Some(pactl) = mixer_pactl() {
-            // Waited for, so the taskbar's own volume reads the new output right after.
-            if let Err(e) = routing::run(&pactl, &["set-default-sink", &target.name]) {
-                eprintln!("nfua-taskbar: the default output stays: {e}");
-            }
-            for id in &self.follow_inputs {
-                spawn_pactl(&["move-sink-input", &id.to_string(), &target.name]);
-            }
+        self.actions.push(MixerAction::DefaultSink(target.name.clone()));
+        for id in &self.follow_inputs {
+            self.actions.push(MixerAction::MoveStream(*id as u32, target.name.clone()));
         }
         true
     }
@@ -5526,9 +6343,226 @@ impl VolumeFlyoutPopup {
             return false;
         };
         mic.muted = !mic.muted;
-        let m = if mic.muted { "1" } else { "0" };
-        spawn_pactl(&["set-source-mute", "@DEFAULT_SOURCE@", m]);
+        self.actions.push(MixerAction::MicMute(mic.muted));
         true
+    }
+
+    /// Makes `sources[n]` the default input.
+    fn switch_input(&mut self, n: usize) {
+        self.inputs_open = false;
+        let Some(target) = self.sources.get(n).cloned() else { return };
+        if target.is_default {
+            return;
+        }
+        for (i, s) in self.sources.iter_mut().enumerate() {
+            s.is_default = i == n;
+        }
+        self.actions.push(MixerAction::DefaultSource(target.name));
+    }
+
+    /// Close an open device list or menu; `false` when none was open (Esc then closes the
+    /// flyout).
+    pub fn close_menu(&mut self) -> bool {
+        let open = self.menu.is_some() || self.outputs_open || self.inputs_open;
+        self.menu = None;
+        self.outputs_open = false;
+        self.inputs_open = false;
+        open
+    }
+
+    /// Every control in reading order (top to bottom), for Tab.
+    fn focus_order(&self) -> Vec<Focus> {
+        let mut v = Vec::new();
+        for i in 0..self.streams.len() {
+            v.extend([Focus::AppOutput(i), Focus::AppMute(i), Focus::AppSlider(i)]);
+        }
+        for i in 0..self.recs.len() {
+            v.extend([Focus::RecOutput(i), Focus::RecMute(i), Focus::RecSlider(i)]);
+        }
+        if self.mic.is_some() {
+            if self.sources.len() > 1 {
+                v.push(Focus::InHeader);
+            }
+            v.extend([Focus::MicMute, Focus::MicSlider]);
+            if self.noise.is_some_and(|n| n.installed) {
+                v.push(Focus::Noise);
+            }
+        }
+        v.push(Focus::Mixer);
+        if self.sinks.len() > 1 {
+            v.push(Focus::OutHeader);
+        }
+        v.extend([Focus::MasterMute, Focus::Master]);
+        v
+    }
+
+    /// Keep the focused row inside the visible window of its list.
+    fn scroll_to_focus(&mut self) {
+        match self.focus {
+            Some(Focus::AppOutput(i) | Focus::AppMute(i) | Focus::AppSlider(i)) => {
+                if i < self.app_scroll {
+                    self.app_scroll = i;
+                } else if i >= self.app_scroll + MAX_APP_ROWS {
+                    self.app_scroll = i + 1 - MAX_APP_ROWS;
+                }
+            }
+            Some(Focus::RecOutput(i) | Focus::RecMute(i) | Focus::RecSlider(i)) => {
+                if i < self.rec_scroll {
+                    self.rec_scroll = i;
+                } else if i >= self.rec_scroll + MAX_REC_ROWS {
+                    self.rec_scroll = i + 1 - MAX_REC_ROWS;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Keyboard: Tab / Shift+Tab move the focus; arrows, PgUp / PgDn, Home / End change the
+    /// focused slider (`step`, 10, 0 / 100); Space / Enter activate. `None`: the key is not the
+    /// flyout's. `master` is the taskbar's current output level.
+    pub fn handle_key(&mut self, sym: u32, shift: bool, step: i32, master: u8) -> Option<VolumeFlyoutHit> {
+        const TAB: u32 = 0xff09;
+        const ISO_LEFT_TAB: u32 = 0xfe20;
+        const HOME: u32 = 0xff50;
+        const LEFT: u32 = 0xff51;
+        const UP: u32 = 0xff52;
+        const RIGHT: u32 = 0xff53;
+        const DOWN: u32 = 0xff54;
+        const PG_UP: u32 = 0xff55;
+        const PG_DOWN: u32 = 0xff56;
+        const END: u32 = 0xff57;
+        const RETURN: u32 = 0xff0d;
+        const KP_ENTER: u32 = 0xff8d;
+        const SPACE: u32 = 0x20;
+
+        // An open per-row device menu: arrows walk it, Enter picks.
+        if let Some(menu) = &self.menu {
+            let options = match menu.kind {
+                MenuKind::App => self.sinks.len() + 1,
+                MenuKind::Rec => self.sources.len() + 1,
+            };
+            let cur = match self.hover {
+                VolumeHover::Option(o) => o,
+                _ => 0,
+            };
+            match sym {
+                UP | DOWN => {
+                    let next = if sym == UP { cur.saturating_sub(1) } else { (cur + 1).min(options - 1) };
+                    self.hover = VolumeHover::Option(next);
+                    if let Some(m) = &mut self.menu {
+                        if next < m.scroll {
+                            m.scroll = next;
+                        } else if next >= m.scroll + m.rows.len().max(1) {
+                            m.scroll = next + 1 - m.rows.len().max(1);
+                        }
+                    }
+                }
+                RETURN | KP_ENTER | SPACE => {
+                    if let Some(m) = self.menu.take() {
+                        match m.kind {
+                            MenuKind::App => self.choose_output(m.stream, cur),
+                            MenuKind::Rec => self.choose_source(m.stream, cur),
+                        }
+                    }
+                }
+                _ => return None,
+            }
+            return Some(VolumeFlyoutHit::StreamChanged);
+        }
+
+        if sym == TAB || sym == ISO_LEFT_TAB {
+            let order = self.focus_order();
+            let back = shift || sym == ISO_LEFT_TAB;
+            let pos = self.focus.and_then(|f| order.iter().position(|&o| o == f));
+            let next = match (pos, back) {
+                (None, false) => 0,
+                (None, true) => order.len() - 1,
+                (Some(p), false) => (p + 1) % order.len(),
+                (Some(p), true) => (p + order.len() - 1) % order.len(),
+            };
+            self.focus = order.get(next).copied();
+            self.scroll_to_focus();
+            return Some(VolumeFlyoutHit::StreamChanged);
+        }
+        let focus = self.focus?;
+        let max = self.boost_max.max(100) as i32;
+        let adjust = |cur: i32| -> Option<i32> {
+            Some(match sym {
+                LEFT | DOWN => cur - step,
+                RIGHT | UP => cur + step,
+                PG_DOWN => cur - 10,
+                PG_UP => cur + 10,
+                HOME => 0,
+                END => 100,
+                _ => return None,
+            })
+        };
+        let activate = matches!(sym, RETURN | KP_ENTER | SPACE);
+        match focus {
+            Focus::Master => {
+                let next = adjust(master as i32)?.clamp(0, max);
+                Some(VolumeFlyoutHit::SetLevel(next.min(255) as u8))
+            }
+            Focus::AppSlider(i) => {
+                let cur = self.streams.get(i)?.level as i32;
+                let next = adjust(cur)?.clamp(0, max.min(255));
+                self.set_stream_level(i, next as u8);
+                Some(VolumeFlyoutHit::StreamChanged)
+            }
+            Focus::RecSlider(i) => {
+                let cur = self.recs.get(i)?.level as i32;
+                let next = adjust(cur)?.clamp(0, max.min(255));
+                self.set_rec_level(i, next as u8);
+                Some(VolumeFlyoutHit::StreamChanged)
+            }
+            Focus::MicSlider => {
+                let cur = self.mic?.level as i32;
+                let next = adjust(cur)?.clamp(0, max);
+                self.set_mic_level(next as u16);
+                Some(VolumeFlyoutHit::StreamChanged)
+            }
+            _ if !activate => None,
+            Focus::MasterMute => Some(VolumeFlyoutHit::ToggleMute),
+            Focus::Mixer => Some(VolumeFlyoutHit::OpenMixer),
+            Focus::OutHeader => {
+                self.outputs_open = !self.outputs_open;
+                Some(VolumeFlyoutHit::StreamChanged)
+            }
+            Focus::InHeader => {
+                self.inputs_open = !self.inputs_open;
+                Some(VolumeFlyoutHit::StreamChanged)
+            }
+            Focus::MicMute => {
+                self.toggle_mic();
+                Some(VolumeFlyoutHit::StreamChanged)
+            }
+            Focus::Noise => {
+                // A filter whose plugin is missing does nothing, from the keyboard too.
+                if !self.noise.is_some_and(|n| n.installed) {
+                    return None;
+                }
+                self.actions.push(MixerAction::ToggleNoiseFilter);
+                Some(VolumeFlyoutHit::StreamChanged)
+            }
+            Focus::AppMute(i) => {
+                let st = self.streams.get_mut(i)?;
+                st.muted = !st.muted;
+                self.actions.push(MixerAction::StreamMute(st.index as u32, st.muted));
+                Some(VolumeFlyoutHit::StreamChanged)
+            }
+            Focus::RecMute(i) => {
+                let st = self.recs.get_mut(i)?;
+                st.muted = !st.muted;
+                self.actions.push(MixerAction::RecMute(st.index as u32, st.muted));
+                Some(VolumeFlyoutHit::StreamChanged)
+            }
+            Focus::AppOutput(i) | Focus::RecOutput(i) => {
+                let kind = if matches!(focus, Focus::AppOutput(_)) { MenuKind::App } else { MenuKind::Rec };
+                self.menu = Some(OutputMenu { kind, stream: i, scroll: 0, rect: [0; 4], rows: Vec::new() });
+                self.hover = VolumeHover::Option(0);
+                Some(VolumeFlyoutHit::StreamChanged)
+            }
+        }
     }
 
     pub fn hide(&mut self, conn: &RustConnection) {
@@ -5544,6 +6578,13 @@ impl VolumeFlyoutPopup {
         }
         self.dragging_slider = false;
         self.dragging_stream = None;
+        self.dragging_rec = None;
+        self.dragging_mic = false;
+        self.dragging_bar = None;
+        self.inputs_open = false;
+        self.focus = None;
+        self.boost_free = false;
+        self.boost_warned = false;
         self.hover = VolumeHover::None;
         self.pressed = None;
         self.outputs_open = false;
@@ -5557,6 +6598,7 @@ impl VolumeFlyoutPopup {
 // 6. BatteryFlyoutPopup (Zero-Flicker Laptop Battery + Power Mode + Brightness)
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BatteryFlyoutHit {
     SetProfile(&'static str),
     SetBrightness(u8),
@@ -5575,6 +6617,7 @@ pub struct BatteryFlyoutPopup {
     pub brightness: Option<u8>,
     pub dragging_bright: bool,
     hover_item: u8, // 0=none, 1..=3=mode, 4=settings
+    pressed: Option<BatteryFlyoutHit>,
     anchor_root: [i32; 4],
     anchor_edge: BarEdge,
     scr_w: i32,
@@ -5595,6 +6638,7 @@ impl BatteryFlyoutPopup {
             brightness: None,
             dragging_bright: false,
             hover_item: 0,
+            pressed: None,
             anchor_root: [0; 4],
             anchor_edge: BarEdge::Bottom,
             scr_w: 1920,
@@ -6212,24 +7256,63 @@ impl BatteryFlyoutPopup {
         (false, None)
     }
 
-    pub fn handle_click(&mut self, mx: i32, my: i32) -> BatteryFlyoutHit {
+    pub fn clear_hover(&mut self) -> bool {
+        if self.hover_item != 0 {
+            self.hover_item = 0;
+            return true;
+        }
+        false
+    }
+
+    fn hit_button(&self, mx: i32, my: i32) -> BatteryFlyoutHit {
         let hit = |r: [i32; 4]| r[2] > 0 && mx >= r[0] && mx < r[0] + r[2] && my >= r[1] && my < r[1] + r[3];
         if hit(self.mode_rects[0]) {
-            self.active_profile = "power-saver".into();
             BatteryFlyoutHit::SetProfile("power-saver")
         } else if hit(self.mode_rects[1]) {
-            self.active_profile = "balanced".into();
             BatteryFlyoutHit::SetProfile("balanced")
         } else if hit(self.mode_rects[2]) {
-            self.active_profile = "performance".into();
             BatteryFlyoutHit::SetProfile("performance")
-        } else if hit(self.bright_track) {
+        } else if hit(self.settings_rect) {
+            BatteryFlyoutHit::OpenSettings
+        } else {
+            BatteryFlyoutHit::None
+        }
+    }
+
+    pub fn handle_press(&mut self, mx: i32, my: i32) -> BatteryFlyoutHit {
+        let hit = |r: [i32; 4]| r[2] > 0 && mx >= r[0] && mx < r[0] + r[2] && my >= r[1] && my < r[1] + r[3];
+        if hit(self.bright_track) {
+            self.pressed = None;
             self.dragging_bright = true;
             let b = self.brightness_for_x(mx);
             self.brightness = Some(b);
             BatteryFlyoutHit::SetBrightness(b)
-        } else if hit(self.settings_rect) {
-            BatteryFlyoutHit::OpenSettings
+        } else {
+            let btn = self.hit_button(mx, my);
+            self.pressed = (btn != BatteryFlyoutHit::None).then_some(btn);
+            BatteryFlyoutHit::None
+        }
+    }
+
+    pub fn has_press(&self) -> bool {
+        self.pressed.is_some() || self.dragging_bright
+    }
+
+    pub fn handle_release(&mut self, mx: i32, my: i32) -> BatteryFlyoutHit {
+        if self.dragging_bright {
+            self.dragging_bright = false;
+            self.pressed = None;
+            return BatteryFlyoutHit::None;
+        }
+        let Some(p) = self.pressed.take() else {
+            return BatteryFlyoutHit::None;
+        };
+        let cur = self.hit_button(mx, my);
+        if cur == p {
+            if let BatteryFlyoutHit::SetProfile(prof) = cur {
+                self.active_profile = prof.into();
+            }
+            cur
         } else {
             BatteryFlyoutHit::None
         }
@@ -6248,6 +7331,7 @@ impl BatteryFlyoutPopup {
         }
         self.dragging_bright = false;
         self.hover_item = 0;
+        self.pressed = None;
         self.rect = [0; 4];
         self.shaped_radius = 0;
     }
@@ -6257,7 +7341,7 @@ impl BatteryFlyoutPopup {
 // 7. Removable Drives / Safely Remove Hardware Flyout (`drives.py` parity)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrivesFlyoutHit {
     None,
     Eject(usize),
@@ -6270,6 +7354,7 @@ pub struct DrivesFlyoutPopup {
     pub drives: Vec<crate::drives::RemovableDrive>,
     eject_rects: Vec<[i32; 4]>,
     hover_idx: Option<usize>,
+    pressed: Option<DrivesFlyoutHit>,
     anchor_root: [i32; 4],
     anchor_edge: BarEdge,
     scr_w: i32,
@@ -6286,6 +7371,7 @@ impl DrivesFlyoutPopup {
             drives: Vec::new(),
             eject_rects: Vec::new(),
             hover_idx: None,
+            pressed: None,
             anchor_root: [0; 4],
             anchor_edge: BarEdge::Bottom,
             scr_w: 1920,
@@ -6329,6 +7415,7 @@ impl DrivesFlyoutPopup {
         ui_style: UiStyle,
     ) {
         self.drives = drives;
+        self.pressed = None;
         let p = |l: f32| (l * scale).round() as i32;
         let scr = &conn.setup().roots[screen_num];
         self.anchor_root = anchor_root;
@@ -6362,6 +7449,7 @@ impl DrivesFlyoutPopup {
                 EventMask::EXPOSURE
                     | EventMask::POINTER_MOTION
                     | EventMask::BUTTON_PRESS
+                    | EventMask::BUTTON_RELEASE
                     | EventMask::LEAVE_WINDOW
                     | flyout_key_events(),
             ) else {
@@ -6606,6 +7694,14 @@ impl DrivesFlyoutPopup {
         false
     }
 
+    pub fn clear_hover(&mut self) -> bool {
+        if self.hover_idx.is_some() {
+            self.hover_idx = None;
+            return true;
+        }
+        false
+    }
+
     pub fn handle_click(&self, mx: i32, my: i32) -> DrivesFlyoutHit {
         if let Some(idx) = self.eject_rects.iter().position(|r| {
             r[2] > 0 && mx >= r[0] && mx < r[0] + r[2] && my >= r[1] && my < r[1] + r[3]
@@ -6614,6 +7710,23 @@ impl DrivesFlyoutPopup {
         } else {
             DrivesFlyoutHit::None
         }
+    }
+
+    pub fn handle_press(&mut self, mx: i32, my: i32) {
+        let hit = self.handle_click(mx, my);
+        self.pressed = (hit != DrivesFlyoutHit::None).then_some(hit);
+    }
+
+    pub fn has_press(&self) -> bool {
+        self.pressed.is_some()
+    }
+
+    pub fn handle_release(&mut self, mx: i32, my: i32) -> DrivesFlyoutHit {
+        let Some(p) = self.pressed.take() else {
+            return DrivesFlyoutHit::None;
+        };
+        let cur = self.handle_click(mx, my);
+        if cur == p { cur } else { DrivesFlyoutHit::None }
     }
 
     pub fn hide(&mut self, conn: &RustConnection) {
@@ -6628,6 +7741,7 @@ impl DrivesFlyoutPopup {
             shm_surface::trim_heap();
         }
         self.hover_idx = None;
+        self.pressed = None;
         self.eject_rects.clear();
         self.rect = [0; 4];
         self.shaped_radius = 0;
@@ -6750,33 +7864,488 @@ mod tests {
 
     // ---- volume flyout ----
 
-    fn sample_mixer(apps: usize) -> VolumeFlyoutPopup {
-        let sinks = serde_json::json!([
-            {"index": 1, "name": "out.speakers", "description": "Speakers"},
-            {"index": 2, "name": "out.headphones", "description": "Headphones"},
-            {"index": 3, "name": "out.display", "description": "Display Audio Digital Stereo Output"},
-        ]);
-        let inputs: Vec<serde_json::Value> = (0..apps)
-            .map(|i| {
-                // Rows 0 and 2 belong to the same app.
-                let app = ["browser", "voice-app", "browser", "player", "game", "radio"][i % 6];
-                serde_json::json!({
-                    "index": 40 + i, "sink": 1, "mute": i == 1,
-                    "volume": {"front-left": {"value_percent": format!("{}%", 80 - i)},
-                               "front-right": {"value_percent": "20%"}},
-                    "properties": {
-                        "application.name": format!("Sample {app}"),
-                        "application.process.binary": app,
-                        "application.process.id": "4242",
-                        "application.icon_name": "sample-icon",
-                    },
-                })
-            })
-            .collect();
-        let routes = Routes::from([("voice-app".to_string(), "out.headphones".to_string())]);
-        let (sinks, streams) = parse_mixer(&sinks, &inputs.into(), "out.speakers", &routes);
+    /// A native snapshot: three outputs, `apps` playback streams.
+    fn sample_snapshot(apps: usize) -> Snapshot {
+        use nfua_common_rs::pulse::fake::FakeState;
+        let mut st = FakeState::default();
+        st.server.default_sink = "out.speakers".into();
+        st.add_sink(1, "out.speakers", "Speakers", 70);
+        st.add_sink(2, "out.headphones", "Headphones", 50);
+        st.add_sink(3, "out.display", "Display Audio Digital Stereo Output", 50);
+        for i in 0..apps {
+            // Rows 0 and 2 belong to the same app.
+            let app = ["browser", "voice-app", "browser", "player", "game", "radio"][i % 6];
+            st.add_sink_input(40 + i as u32, &format!("Sample {app}"), app, 1, 0);
+            let si = st.sink_inputs.last_mut().unwrap();
+            si.mute = i == 1;
+            si.volume = vec![nfua_common_rs::pulse::model::raw_of(80 - i as u16), nfua_common_rs::pulse::model::raw_of(20)];
+            si.props.set("application.process.id", "4242");
+            si.props.set("application.icon_name", "sample-icon");
+        }
+        Snapshot {
+            server: st.server,
+            sinks: st.sinks,
+            sources: st.sources,
+            sink_inputs: st.sink_inputs,
+            source_outputs: st.source_outputs,
+        }
+    }
+
+    /// Snapshot with capture devices and recording streams on top of [`sample_snapshot`].
+    fn capture_snapshot(apps: usize, recs: usize) -> Snapshot {
+        use nfua_common_rs::pulse::fake::FakeState;
+        let mut snap = sample_snapshot(apps);
+        let mut st = FakeState::default();
+        st.add_source(10, "in.mic", "USB Microphone", 70, None);
+        st.add_source(11, "in.headset", "Headset Microphone", 100, None);
+        st.add_source(12, "out.speakers.monitor", "Monitor of Speakers", 100, Some(1));
+        for i in 0..recs {
+            st.add_source_output(60 + i as u32, &format!("Rec {i}"), &format!("rec-{i}"), 10, 90);
+        }
+        // Never listed: a capture of a monitor, a peak meter, the gate's own capture side.
+        st.add_source_output(90, "Meter", "meter", 12, 100);
+        st.add_source_output(91, "Peaks", "peaks", 10, 100);
+        st.source_outputs.last_mut().unwrap().props.set("media.name", "Peak detect");
+        st.add_source_output(92, "", "", 10, 100);
+        st.source_outputs.last_mut().unwrap().props.set("node.name", "nfua_mic_gate.capture");
+        snap.sources = st.sources;
+        snap.source_outputs = st.source_outputs;
+        snap.server.default_source = "in.mic".into();
+        snap
+    }
+
+    fn capture_mixer(apps: usize, recs: usize) -> VolumeFlyoutPopup {
         let mut vol = VolumeFlyoutPopup::new();
-        vol.set_mixer(sinks, streams, None);
+        vol.set_snapshot(&capture_snapshot(apps, recs), &Routes::new());
+        vol.noise = Some(NoiseFilterState { on: false, installed: true, suppression: false });
+        vol
+    }
+
+    #[test]
+    fn test_capture_side_lists_real_inputs_and_app_recordings_only() {
+        let vol = capture_mixer(1, 2);
+        let names: Vec<_> = vol.sources.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["in.mic", "in.headset"], "monitors are no inputs");
+        assert!(vol.sources[0].is_default);
+        let recs: Vec<_> = vol.recs.iter().map(|r| r.index).collect();
+        assert_eq!(recs, [60, 61], "meters, peak detectors and the gate's capture are hidden");
+        assert_eq!(vol.mic, Some(MicState { muted: false, level: 70 }));
+        assert_eq!(vol.source_label(&vol.recs[0]), "Default");
+    }
+
+    #[test]
+    fn test_long_lists_scroll_by_wheel_and_keep_rows_inside() {
+        for style in [UiStyle::Classic, UiStyle::Modern] {
+            for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+                let mut vol = capture_mixer(9, 5);
+                let (_, h) = lay(&mut vol, scale, style);
+                let ctx = format!("{style:?} {scale}");
+                let shown: Vec<usize> = (0..9).filter(|&i| vol.streams[i].row_rect[2] > 0).collect();
+                assert_eq!(shown, [0, 1, 2, 3, 4], "{ctx}");
+                assert!(vol.app_bar_rect[2] > 0 && vol.rec_bar_rect[2] > 0, "{ctx}");
+                assert_eq!(vol.recs.iter().filter(|r| r.row_rect[2] > 0).count(), MAX_REC_ROWS, "{ctx}");
+                // Recording rows sit between the apps and the input card.
+                let last_app = vol.streams[4].track_rect;
+                let first_rec = vol.recs[0].output_rect;
+                assert!(bottom(last_app) <= first_rec[1], "{ctx}");
+                assert!(bottom(vol.recs[2].track_rect) <= vol.mic_rect[1], "{ctx}");
+                assert!(bottom(vol.track_rect) <= h, "{ctx}");
+
+                // Wheel on a name line scrolls the list by one row; on a slider it sets volume.
+                let r = vol.streams[0].row_rect;
+                assert!(vol.handle_wheel(r[0] + 4, r[1] + 2, -1, 5));
+                lay(&mut vol, scale, style);
+                assert_eq!(vol.app_scroll, 1, "{ctx}");
+                assert!(vol.streams[0].row_rect[2] == 0 && vol.streams[5].row_rect[2] > 0, "{ctx}");
+                let t = vol.streams[5].track_rect;
+                vol.take_actions();
+                assert!(vol.handle_wheel(t[0] + 4, t[1] + t[3] / 2, 1, 5));
+                assert_eq!(vol.take_actions(), [MixerAction::StreamVolume(45, 80, false)], "{ctx}");
+                for _ in 0..20 {
+                    vol.handle_wheel(vol.app_bar_rect[0], vol.app_bar_rect[1] + 1, -1, 5);
+                }
+                assert_eq!(vol.app_scroll, 4, "stops at the last row ({ctx})");
+            }
+        }
+    }
+
+    #[test]
+    fn test_long_lists_scrollbar_thumb_drag_and_track_jump() {
+        for style in [UiStyle::Classic, UiStyle::Modern] {
+            let mut vol = capture_mixer(9, 5);
+            lay(&mut vol, 1.5, style);
+
+            // App list scrollbar: thumb drag (including off-track X) + release + track click jump
+            let app_sb = vol.list_scrollbar(MenuKind::App).expect("app scrollbar");
+            vol.handle_press(app_sb.track_x + 1, app_sb.thumb_y + 2);
+            assert!(vol.busy());
+            let (changed, _) = vol.handle_motion(app_sb.track_x - 30, app_sb.track_y + app_sb.track_h + 40);
+            assert!(changed);
+            assert_eq!(vol.app_scroll, 9 - MAX_APP_ROWS);
+            vol.handle_release(app_sb.track_x - 30, app_sb.track_y + app_sb.track_h + 40);
+            assert!(!vol.busy());
+            // Track click near top jumps back toward 0
+            lay(&mut vol, 1.5, style);
+            let app_sb2 = vol.list_scrollbar(MenuKind::App).expect("app scrollbar scrolled");
+            vol.handle_press(app_sb2.hit_x + 1, app_sb2.track_y + 2);
+            assert_eq!(vol.app_scroll, 0);
+            vol.handle_release(app_sb2.hit_x + 1, app_sb2.track_y + 2);
+
+            // Recording list scrollbar: track click jump + thumb drag
+            let rec_sb = vol.list_scrollbar(MenuKind::Rec).expect("rec scrollbar");
+            vol.handle_press(rec_sb.hit_x + 1, rec_sb.track_y + rec_sb.track_h - 2);
+            assert_eq!(vol.rec_scroll, 5 - MAX_REC_ROWS);
+            let (changed, _) = vol.handle_motion(rec_sb.track_x + 20, rec_sb.track_y - 20);
+            assert!(changed);
+            assert_eq!(vol.rec_scroll, 0);
+            vol.handle_release(rec_sb.track_x + 20, rec_sb.track_y - 20);
+            assert!(!vol.busy());
+        }
+    }
+
+    #[test]
+    fn test_recording_rows_mute_set_volume_and_move() {
+        let _guard = crate::tests::LocaleTestGuard::acquire("en");
+        for style in [UiStyle::Classic, UiStyle::Modern] {
+            let mut vol = capture_mixer(1, 1);
+            lay(&mut vol, 1.5, style);
+            let (x, y) = mid(vol.recs[0].mute_rect);
+            assert_eq!(vol.hover_at(x, y), VolumeHover::RecMute(0));
+            vol.handle_click(x, y);
+            let t = vol.recs[0].track_rect;
+            vol.handle_press(t[0] + t[2] / 2, t[1] + t[3] / 2);
+            vol.handle_release(t[0] + t[2] / 2, t[1] + t[3] / 2);
+            let (x, y) = mid(vol.recs[0].output_rect);
+            vol.handle_click(x, y);
+            lay(&mut vol, 1.5, style);
+            let menu = vol.menu.as_ref().expect("source list");
+            assert_eq!((menu.kind, menu.rows.len()), (MenuKind::Rec, 3), "Default + 2 inputs");
+            let (x, y) = mid(menu.rows[2].0);
+            vol.handle_click(x, y);
+            assert_eq!(
+                vol.take_actions(),
+                [
+                    MixerAction::RecMute(60, true),
+                    MixerAction::RecVolume(60, 50, true),
+                    MixerAction::MoveRec(60, "in.headset".into()),
+                ]
+            );
+            assert_eq!(vol.source_label(&vol.recs[0]), "Headset Microphone");
+        }
+    }
+
+    #[test]
+    fn test_input_card_selector_slider_and_noise_filter() {
+        let _guard = crate::tests::LocaleTestGuard::acquire("en");
+        for style in [UiStyle::Classic, UiStyle::Modern] {
+            for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+                let ctx = format!("{style:?} {scale}");
+                let mut vol = capture_mixer(0, 0);
+                let (w, _) = lay(&mut vol, scale, style);
+                let c = vol.mic_rect;
+                for r in [vol.in_header_rect, vol.mic_badge_rect, vol.mic_mute_rect, vol.mic_track_rect, vol.noise_rect] {
+                    assert!(r[2] > 0 && r[0] >= c[0] && r[0] + r[2] <= c[0] + c[2], "{ctx} {r:?}");
+                    assert!(r[1] >= c[1] && bottom(r) <= bottom(c), "{ctx} {r:?}");
+                }
+                assert!(c[0] + c[2] <= w);
+                assert!(bottom(vol.in_header_rect) <= vol.mic_track_rect[1], "{ctx}");
+                assert!(bottom(vol.mic_track_rect) <= vol.noise_rect[1], "{ctx}");
+
+                // Header opens the device list; a row makes that input the default.
+                let (x, y) = (vol.in_header_rect[0] + 4, vol.in_header_rect[1] + 4);
+                assert_eq!(vol.hover_at(x, y), VolumeHover::InHeader, "{ctx}");
+                vol.handle_click(x, y);
+                lay(&mut vol, scale, style);
+                assert_eq!(vol.in_rows.len(), 2, "{ctx}");
+                assert!(bottom(vol.in_rows[1].0) <= vol.mic_track_rect[1], "list pushes the slider down ({ctx})");
+                let (x, y) = mid(vol.in_rows[1].0);
+                vol.handle_click(x, y);
+                // Slider drag, glyph mutes, the filter row toggles.
+                lay(&mut vol, scale, style);
+                let t = vol.mic_track_rect;
+                vol.handle_press(t[0], t[1] + t[3] / 2);
+                vol.handle_motion(t[0] + t[2], 0);
+                vol.handle_release(-1, -1);
+                let (x, y) = mid(vol.mic_mute_rect);
+                vol.handle_click(x, y);
+                let (x, y) = mid(vol.noise_rect);
+                vol.handle_click(x, y);
+                assert_eq!(
+                    vol.take_actions(),
+                    [
+                        MixerAction::DefaultSource("in.headset".into()),
+                        MixerAction::MicVolume(0, false),
+                        MixerAction::MicVolume(100, false),
+                        MixerAction::MicMute(true),
+                        MixerAction::ToggleNoiseFilter,
+                    ],
+                    "{ctx}"
+                );
+                // A filter whose plugin is missing does nothing.
+                vol.noise = Some(NoiseFilterState { on: false, installed: false, suppression: true });
+                let (x, y) = mid(vol.noise_rect);
+                vol.handle_click(x, y);
+                assert!(vol.take_actions().is_empty(), "{ctx}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_boost_needs_a_second_drag_past_100() {
+        let mut vol = capture_mixer(1, 0);
+        vol.boost_max = 150;
+        lay(&mut vol, 1.0, UiStyle::Classic);
+        let t = vol.streams[0].track_rect;
+        let x = |v: f32| t[0] + (t[2] as f32 * v / 150.0).round() as i32;
+        let y = t[1] + t[3] / 2;
+        vol.handle_press(x(80.0), y);
+        vol.handle_motion(x(140.0), y);
+        assert_eq!(vol.streams[0].level, 100, "held at 100 the first time");
+        assert!(vol.boost_warned);
+        vol.handle_release(x(140.0), y);
+        vol.handle_press(x(80.0), y);
+        vol.handle_motion(x(140.0), y);
+        assert_eq!(vol.streams[0].level, 140, "the second drag may pass");
+        vol.handle_release(x(140.0), y);
+        // Without a boost range a slider ends at 100.
+        let mut flat = capture_mixer(1, 0);
+        lay(&mut flat, 1.0, UiStyle::Classic);
+        let t = flat.streams[0].track_rect;
+        flat.handle_press(t[0] + t[2] - 1, t[1] + 2);
+        flat.handle_motion(t[0] + t[2] + 50, t[1] + 2);
+        assert_eq!(flat.streams[0].level, 100);
+        assert!(!flat.boost_warned);
+    }
+
+    /// Every corner pixel of `r` is the colour of its edge's middle: drawn square, not rounded.
+    fn assert_square(surf: &ShmSurface, w: i32, r: [i32; 4], ctx: &str) {
+        let [x, y, rw, rh] = r;
+        assert!(rw > 2 && rh > 2, "{ctx}: empty {r:?}");
+        let left = px_at(surf, w, x, y + rh / 2);
+        let right = px_at(surf, w, x + rw - 1, y + rh / 2);
+        for (cx, cy, want) in [(x, y, left), (x, y + rh - 1, left), (x + rw - 1, y, right), (x + rw - 1, y + rh - 1, right)] {
+            assert_eq!(px_at(surf, w, cx, cy), want, "{ctx}: corner {cx},{cy} of {r:?}");
+        }
+    }
+
+    #[test]
+    fn test_mixer_flyout_has_square_corners_at_every_scale() {
+        let hovers = [
+            VolumeHover::None,
+            VolumeHover::Header,
+            VolumeHover::OutRow(1),
+            VolumeHover::Output(0),
+            VolumeHover::Mute,
+            VolumeHover::Mixer,
+            VolumeHover::BtStereoLock,
+        ];
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+                for hover in hovers {
+                    let mut vol = sample_mixer(2);
+                    vol.sinks.push(AudioSinkEntry {
+                        index: 9,
+                        name: "bluez_output.AA_BB.a2dp-sink".into(),
+                        desc: "Wireless Headphones".into(),
+                        is_default: false,
+                    });
+                    vol.set_device_batteries(vec![DeviceBattery {
+                        name: "Wireless Controller".into(),
+                        percent: 85,
+                        status: "Discharging".into(),
+                    }]);
+                    vol.outputs_open = true;
+                    vol.hover = hover;
+                    let (w, h) = vol.compute_size(scale, UiStyle::Modern);
+                    vol.rect = [0, 0, w, h];
+                    let mut surf = ShmSurface::new_offscreen(w as u32, h as u32);
+                    vol.draw(&mut surf, &mut None, 65, false, scale, mode, None, (0x00, 0x78, 0xd7), UiStyle::Modern);
+                    let ctx = format!("{mode:?} {scale} {hover:?}");
+                    let p = |l: f32| (l * scale).round() as i32;
+                    let (first, last) = (vol.out_rows[0].0, vol.out_rows.last().unwrap().0);
+                    let mut rects = vec![
+                        [0, 0, w, h],
+                        vol.output_card_rect,
+                        [first[0], first[1], first[2], last[1] + last[3] - first[1]],
+                        vol.dev_bat_rect,
+                        vol.bt_lock_rect,
+                        vol.mixer_rect,
+                    ];
+                    match hover {
+                        VolumeHover::Header => rects.push(vol.header_rect),
+                        VolumeHover::OutRow(i) => {
+                            let r = vol.out_rows[i].0;
+                            rects.push([r[0] + p(3.0), r[1] + p(2.0), r[2] - p(6.0), r[3] - p(4.0)]);
+                        }
+                        VolumeHover::Output(i) => rects.push(vol.streams[i].output_rect),
+                        VolumeHover::Mute => rects.push(vol.mute_rect),
+                        _ => {}
+                    }
+                    for r in rects {
+                        assert_square(&surf, w, r, &ctx);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_mixer_layout_edges_are_snapped_from_their_side() {
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            for style in [UiStyle::Classic, UiStyle::Modern] {
+                let ctx = format!("{style:?} {scale}");
+                let mut vol = sample_mixer(3);
+                vol.outputs_open = true;
+                let (w, h) = lay(&mut vol, scale, style);
+                // Rows of the open output list and of the app list meet without a gap or overlap.
+                for pair in vol.out_rows.windows(2) {
+                    assert_eq!(bottom(pair[0].0), pair[1].0[1], "{ctx}");
+                }
+                for pair in vol.streams.windows(2) {
+                    assert_eq!(bottom(pair[0].row_rect), pair[1].row_rect[1], "{ctx}");
+                }
+                // Left and right edges mirror each other: one rounding per edge, from its side.
+                let s = |d: f32| snap::snap(d, scale);
+                for r in [vol.mixer_rect, vol.streams[0].row_rect, vol.header_rect] {
+                    assert_eq!(r[0], w - (r[0] + r[2]), "{ctx}: {r:?} is not centred");
+                }
+                assert_eq!(vol.mixer_rect[0], s(14.0), "{ctx}");
+                let inset = if style.is_modern() { 22.0 } else { 14.0 };
+                let mute_w = if style.is_modern() { 32.0 } else { 30.0 };
+                assert_eq!(vol.mute_rect[0], s(inset), "{ctx}");
+                assert_eq!(vol.mute_rect[0] + vol.mute_rect[2], s(inset + mute_w), "{ctx}");
+                assert_eq!(vol.track_rect[0], s(inset + mute_w + 8.0), "{ctx}");
+                assert_eq!(vol.track_rect[0] + vol.track_rect[2], w - s(inset + 38.0 + 6.0), "{ctx}");
+                assert_eq!(h - bottom(vol.track_rect), s(if style.is_modern() { 16.0 } else { 6.0 }), "{ctx}");
+                if style.is_modern() {
+                    let c = vol.output_card_rect;
+                    assert_eq!((c[0], c[0] + c[2], h - bottom(c)), (s(14.0), w - s(14.0), s(10.0)), "{ctx}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_keyboard_noise_toggle_needs_the_plugin() {
+        const RETURN: u32 = 0xff0d;
+        let mut vol = capture_mixer(1, 0);
+        lay(&mut vol, 1.0, UiStyle::Modern);
+        vol.focus = Some(Focus::Noise);
+        assert!(vol.handle_key(RETURN, false, 5, 50).is_some());
+        assert_eq!(vol.take_actions(), [MixerAction::ToggleNoiseFilter]);
+        // The plugin went missing while the row had the focus.
+        vol.noise = Some(NoiseFilterState { on: false, installed: false, suppression: false });
+        assert!(vol.handle_key(RETURN, false, 5, 50).is_none());
+        assert!(vol.take_actions().is_empty());
+    }
+
+    #[test]
+    fn test_keyboard_tab_order_sliders_and_menus() {
+        let mut vol = capture_mixer(2, 1);
+        lay(&mut vol, 1.0, UiStyle::Classic);
+        const TAB: u32 = 0xff09;
+        const RIGHT: u32 = 0xff53;
+        const END: u32 = 0xff57;
+        const DOWN: u32 = 0xff54;
+        const RETURN: u32 = 0xff0d;
+        assert!(vol.handle_key(RIGHT, false, 5, 50).is_none(), "no focus: not the flyout's key");
+        vol.handle_key(TAB, false, 5, 50);
+        assert_eq!(vol.focus, Some(Focus::AppOutput(0)));
+        vol.handle_key(TAB, false, 5, 50);
+        vol.handle_key(TAB, false, 5, 50);
+        assert_eq!(vol.focus, Some(Focus::AppSlider(0)));
+        assert!(vol.focus_rect().is_some());
+        vol.handle_key(RIGHT, false, 5, 50);
+        vol.handle_key(END, false, 5, 50);
+        // Shift+Tab back to the output selector, open it, pick the second output.
+        for _ in 0..2 {
+            vol.handle_key(TAB, true, 5, 50);
+        }
+        assert_eq!(vol.focus, Some(Focus::AppOutput(0)));
+        vol.handle_key(RETURN, false, 5, 50);
+        assert!(vol.menu.is_some());
+        vol.handle_key(DOWN, false, 5, 50);
+        vol.handle_key(DOWN, false, 5, 50);
+        vol.handle_key(RETURN, false, 5, 50);
+        assert!(vol.menu.is_none());
+        assert_eq!(
+            vol.take_actions(),
+            [
+                MixerAction::StreamVolume(40, 85, false),
+                MixerAction::StreamVolume(40, 100, false),
+                MixerAction::Route { key: "browser".into(), sink: Some("out.headphones".into()) },
+            ]
+        );
+        // Master slider through the keyboard, wrapping backwards from the first control.
+        vol.focus = None;
+        vol.handle_key(TAB, true, 5, 50);
+        assert_eq!(vol.focus, Some(Focus::Master));
+        assert!(matches!(vol.handle_key(RIGHT, false, 5, 50), Some(VolumeFlyoutHit::SetLevel(55))));
+        // Esc closes an open list first.
+        vol.outputs_open = true;
+        assert!(vol.close_menu());
+        assert!(!vol.close_menu());
+    }
+
+    fn px_at(surf: &ShmSurface, w: i32, x: i32, y: i32) -> Rgb {
+        let o = ((y * w + x) * 4) as usize;
+        let b = &surf.pixels()[o..o + 3];
+        (b[2], b[1], b[0])
+    }
+
+    #[test]
+    fn test_sliders_are_square_and_snapped_at_every_scale() {
+        let ink = SliderInk {
+            rail: (60, 60, 60),
+            fill: (0, 120, 215),
+            danger: (232, 17, 35),
+            edge: (20, 20, 20),
+            disabled: (120, 120, 120),
+        };
+        let bg = (20, 20, 20);
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            for (value, max) in [(0u16, 100u16), (37, 100), (100, 100), (120, 150), (150, 150)] {
+                let track = snap::snap_rect(10.5, 3.25, 173.25, 24.0, scale);
+                let w = (track[0] + track[2] + 20) as u32;
+                let h = (track[1] + track[3] + 10) as u32;
+                let mut surf = ShmSurface::new_offscreen(w, h);
+                surf.clear(bg);
+                draw_sharp_slider(&mut surf, track, value, max, scale, &ink, true);
+                // The thumb: every pixel of its bounding box is outline or fill, so all four
+                // corners are drawn (no rounding) and nothing is blended.
+                let thumb_fill = if value > 100 { ink.danger } else { ink.fill };
+                let mut xs = Vec::new();
+                let mut ys = Vec::new();
+                for y in 0..h as i32 {
+                    for x in 0..w as i32 {
+                        let c = px_at(&surf, w as i32, x, y);
+                        assert!(
+                            [bg, ink.rail, ink.fill, ink.danger, ink.edge, mix_rgb(ink.rail, ink.danger, 0.35)].contains(&c),
+                            "foreign colour {c:?} at {x},{y} scale {scale}"
+                        );
+                        if c == thumb_fill && (y < track[1] + track[3] / 2 - (4.0 * scale) as i32 || y > track[1] + track[3] / 2 + (4.0 * scale) as i32) {
+                            xs.push(x);
+                            ys.push(y);
+                        }
+                    }
+                }
+                let (x0, x1) = (*xs.iter().min().unwrap(), *xs.iter().max().unwrap());
+                let (y0, y1) = (*ys.iter().min().unwrap(), *ys.iter().max().unwrap());
+                let b = snap::snap_border(1.0, scale);
+                for (cx, cy) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
+                    assert_eq!(px_at(&surf, w as i32, cx, cy), thumb_fill, "inner corner {cx},{cy} at {scale}");
+                }
+                for (cx, cy) in [(x0 - b, y0 - b), (x1 + b, y0 - b), (x0 - b, y1 + b), (x1 + b, y1 + b)] {
+                    assert_eq!(px_at(&surf, w as i32, cx, cy), ink.edge, "square outline corner {cx},{cy} at {scale}");
+                }
+            }
+        }
+    }
+
+    fn sample_mixer(apps: usize) -> VolumeFlyoutPopup {
+        let routes = Routes::from([("voice-app".to_string(), "out.headphones".to_string())]);
+        let mut vol = VolumeFlyoutPopup::new();
+        vol.set_snapshot(&sample_snapshot(apps), &routes);
         vol
     }
 
@@ -6795,7 +8364,7 @@ mod tests {
     fn test_parse_mixer_streams_and_routes() {
         let _guard = crate::tests::LocaleTestGuard::acquire("en");
         let vol = sample_mixer(9);
-        assert_eq!((vol.sinks.len(), vol.streams.len()), (3, MAX_APP_ROWS));
+        assert_eq!((vol.sinks.len(), vol.streams.len()), (3, 9), "every app is listed, the list scrolls");
         let st = &vol.streams[1];
         assert_eq!((st.index, st.key.as_str(), st.name.as_str()), (41, "voice-app", "Sample voice-app"));
         assert_eq!((st.level, st.muted, st.pid, st.sink), (79, true, 4242, Some(1)));
@@ -6807,8 +8376,7 @@ mod tests {
         assert_eq!(vol.output_label(&gone), "Default");
         gone.sink = Some(3);
         assert!(vol.output_label(&gone).starts_with("Display Audio"));
-        let null = serde_json::Value::Null;
-        let (s, i) = parse_mixer(&null, &null, "", &Routes::new());
+        let (s, i) = mixer_from_snapshot(&Snapshot::default(), &Routes::new());
         assert!(s.is_empty() && i.is_empty());
     }
 
@@ -6849,7 +8417,7 @@ mod tests {
 
                         // 1. Apps
                         let mut y = 0;
-                        for st in &vol.streams {
+                        for st in vol.streams.iter().filter(|st| st.row_rect[2] > 0) {
                             assert!(st.output_rect[1] >= y, "{ctx}");
                             assert!(bottom(st.output_rect) <= st.mute_rect[1], "{ctx}");
                             assert!(st.mute_rect[0] + st.mute_rect[2] < st.track_rect[0], "{ctx}");
@@ -6877,18 +8445,22 @@ mod tests {
                         // 4. Audio Center pill + Output divider
                         assert!(y <= vol.mixer_rect[1], "{ctx}");
                         assert!(bottom(vol.mixer_rect) <= vol.output_sep_y, "{ctx}");
-                        assert!(vol.output_sep_y < vol.header_rect[1], "{ctx}");
-                        // 5. Output header (+ open list) directly above the Master speaker slider
-                        let mut y = bottom(vol.header_rect);
+                        // 5. Open output list (above header when bottom-docked) + Output header
+                        let mut y = vol.output_sep_y;
                         assert_eq!(vol.out_rows.len(), if open { 4 } else { 0 }, "{ctx}");
                         for &(r, _) in &vol.out_rows {
                             assert!(r[1] >= y, "{ctx}");
                             y = bottom(r);
                         }
+                        assert!(y < vol.header_rect[1], "{ctx}");
+                        let y = bottom(vol.header_rect);
                         // 6. Master speaker slider at the bottom
                         assert!(y < vol.track_rect[1] && y < vol.mute_rect[1], "{ctx}");
                         assert!(bottom(vol.track_rect) <= h && bottom(vol.mute_rect) <= h, "{ctx}");
                         if style.is_modern() {
+                            if let Some(&(first_out, _)) = vol.out_rows.first() {
+                                assert!(vol.output_card_rect[1] <= first_out[1], "{ctx}");
+                            }
                             assert!(vol.output_card_rect[1] <= vol.header_rect[1], "{ctx}");
                             assert!(bottom(vol.track_rect) <= bottom(vol.output_card_rect), "{ctx}");
                         }
@@ -6896,11 +8468,12 @@ mod tests {
                             assert!(r[0] >= 0 && r[0] + r[2] <= w, "{ctx}");
                         }
 
-                        // The master slider never moves: same distance from the bottom edge
-                        // whatever is shown above it.
+                        // The master slider AND Output header never move on bottom-docked bars:
+                        // same distance from the bottom edge whatever is shown above them.
                         let mut bare = sample_mixer(0);
                         let (_, bh) = lay(&mut bare, scale, style);
                         assert_eq!(h - vol.track_rect[1], bh - bare.track_rect[1], "{ctx}");
+                        assert_eq!(h - vol.header_rect[1], bh - bare.header_rect[1], "{ctx}");
                         let out_h = vol.middle_heights(scale, style).0;
                         assert_eq!(h - vol.mixer_rect[1], bh - bare.mixer_rect[1] + out_h, "{ctx}");
                         assert!(h - bottom(vol.track_rect) <= p_of(scale, 10.0) + p_of(scale, 6.0), "{ctx}");
@@ -7108,7 +8681,7 @@ mod tests {
             let (w, h) = vol.compute_size(2.0, style);
             vol.rect = [0, 0, w, h];
             if open {
-                vol.menu = Some(OutputMenu { stream: 0, scroll: 0, rect: [0; 4], rows: Vec::new() });
+                vol.menu = Some(OutputMenu { kind: MenuKind::App, stream: 0, scroll: 0, rect: [0; 4], rows: Vec::new() });
             }
             let mut surf = ShmSurface::new_offscreen(w as u32, h as u32);
             let mut eng = TextEngine::new(None);
@@ -7192,12 +8765,14 @@ mod tests {
 
     #[test]
     fn test_parse_sinks_names_descriptions_and_default() {
-        let sinks = serde_json::json!([
-            {"index": 5, "name": "out.analog", "description": "Speakers"},
-            {"index": 6, "name": "out.usb", "description": ""},
-            {"index": 7, "description": "No name, skipped"},
-        ]);
-        let (s, _) = parse_mixer(&sinks, &serde_json::Value::Null, "out.usb", &Routes::new());
+        use nfua_common_rs::pulse::fake::FakeState;
+        let mut st = FakeState::default();
+        st.add_sink(5, "out.analog", "Speakers", 50);
+        st.add_sink(6, "out.usb", "", 50);
+        st.add_sink(7, "", "No name, skipped", 50);
+        let mut snap = Snapshot { sinks: st.sinks, ..Default::default() };
+        snap.server.default_sink = "out.usb".into();
+        let (s, _) = mixer_from_snapshot(&snap, &Routes::new());
         assert_eq!(s.len(), 2);
         assert_eq!((s[0].index, s[0].name.as_str(), s[0].desc.as_str(), s[0].is_default), (5, "out.analog", "Speakers", false));
         assert_eq!((s[1].desc.as_str(), s[1].is_default), ("out.usb", true), "no description: the name");
@@ -7205,20 +8780,24 @@ mod tests {
 
     #[test]
     fn test_parse_mic_source_mute_and_volume() {
-        assert_eq!(parse_source_mute("Mute: yes\n"), Some(true));
-        assert_eq!(parse_source_mute("Mute: no"), Some(false));
-        assert_eq!(parse_source_mute("garbage"), None);
-        let stereo = "Volume: front-left: 52428 /  80% / -5.81 dB,   front-right: 45875 /  70% / -9.29 dB\n        balance -0.12\n";
-        assert_eq!(parse_volume_percent(stereo), Some(80));
-        assert_eq!(parse_volume_percent("Volume: mono: 98304 / 150% / 10.57 dB"), Some(150));
-        assert_eq!(parse_volume_percent("balance 0.00"), None);
-
-        let mic = parse_mic("in.headset-mic\n", "Mute: no", stereo);
-        assert_eq!(mic, Some(MicState { muted: false, level: 80 }));
-        assert_eq!(parse_mic("in.mic", "Mute: yes", ""), Some(MicState { muted: true, level: 100 }));
-        assert_eq!(parse_mic("", "Mute: no", stereo), None, "no capture source");
-        assert_eq!(parse_mic("out.speakers.monitor", "Mute: no", stereo), None, "a monitor is no mic");
-        assert_eq!(parse_mic("in.mic", "", stereo), None, "the server did not answer");
+        use nfua_common_rs::pulse::fake::FakeState;
+        use nfua_common_rs::pulse::model::raw_of;
+        let mut st = FakeState::default();
+        st.add_source(1, "in.headset-mic", "Headset", 80, None);
+        st.sources[0].volume = vec![raw_of(80), raw_of(70)];
+        st.add_source(2, "in.mic", "Mic", 150, None);
+        st.sources[1].mute = true;
+        st.add_source(3, "out.speakers.monitor", "Monitor", 100, Some(9));
+        let mut snap = Snapshot { sources: st.sources, ..Default::default() };
+        let mic = |snap: &mut Snapshot, def: &str| {
+            snap.server.default_source = def.into();
+            mic_from_snapshot(snap)
+        };
+        assert_eq!(mic(&mut snap, "in.headset-mic"), Some(MicState { muted: false, level: 80 }));
+        assert_eq!(mic(&mut snap, "in.mic"), Some(MicState { muted: true, level: 150 }));
+        assert_eq!(mic(&mut snap, ""), None, "no capture source");
+        assert_eq!(mic(&mut snap, "out.speakers.monitor"), None, "a monitor is no mic");
+        assert_eq!(mic(&mut snap, "in.gone"), None, "the source went away");
     }
 
     fn stream(index: i64, key: &str, corked: bool, route: Option<&str>) -> AudioAppStream {
@@ -7232,6 +8811,7 @@ mod tests {
             level: 50,
             muted: false,
             corked,
+            adjustable: true,
             sink: Some(1),
             route: route.map(Into::into),
             icon: None,
@@ -7259,7 +8839,7 @@ mod tests {
         ];
         let (shown, follow) = split_rows(all, &sinks);
         let ids: Vec<i64> = shown.iter().map(|s| s.index).collect();
-        assert_eq!(ids, vec![11, 12, 14, 15, 16], "5 playing apps, paused ones dropped, order kept");
+        assert_eq!(ids, vec![11, 12, 14, 15, 16, 10, 13], "playing apps first, then paused, order kept");
         assert_eq!(follow, vec![10, 11, 13, 14, 15, 16], "pinned to a present output stays put");
 
         let (shown, _) = split_rows(vec![stream(1, "a", true, None), stream(2, "b", false, None)], &sinks);
@@ -7281,12 +8861,20 @@ mod tests {
                 let ctx = format!("{style:?} {scale}");
                 assert_eq!(vol.out_rows.len(), 3, "{ctx}");
                 assert!(h > closed_h, "the open list grows the flyout ({ctx})");
-                let mut y_prev = vol.header_rect[1] + vol.header_rect[3];
+                // Bottom-docked: out_rows render ABOVE header_rect so header stays stationary.
+                let mut y_prev = vol.output_sep_y;
                 for &(r, _) in &vol.out_rows {
                     assert!(r[1] >= y_prev && r[0] + r[2] <= w, "{ctx}");
                     y_prev = r[1] + r[3];
                 }
-                assert!(y_prev < vol.track_rect[1], "the list sits between Output header and master slider ({ctx})");
+                assert!(
+                    y_prev < vol.header_rect[1],
+                    "bottom-docked output list sits strictly above Output header ({ctx})"
+                );
+                assert!(
+                    vol.header_rect[1] + vol.header_rect[3] < vol.track_rect[1],
+                    "Output header sits above master slider ({ctx})"
+                );
 
                 // The current output: nothing to switch, the list closes.
                 let (x, y) = mid(vol.out_rows[0].0);
@@ -7384,7 +8972,8 @@ mod tests {
             let mut vol = sample_mixer(2);
             vol.mic = Some(MicState { muted: false, level: 100 });
             lay(&mut vol, 1.5, style);
-            let (mx, my) = mid(vol.mic_rect);
+            // The Live / Muted badge is the microphone's button.
+            let (mx, my) = mid(vol.mic_badge_rect);
             let (ox, oy) = mid(vol.mixer_rect);
 
             // Press does nothing yet; release over it acts.
@@ -7545,5 +9134,478 @@ mod tests {
         assert_eq!(bat.brightness_for_x(120), 50);
         assert_eq!(bat.brightness_for_x(220), 100);
         assert_eq!(bat.brightness_for_x(300), 100);
+    }
+
+    #[test]
+    fn test_volume_flyout_bottom_docked_header_stationary_on_toggle() {
+        let anchor = [1700, 2080, 48, 80];
+        for style in [UiStyle::Classic, UiStyle::Modern] {
+            for scale in [1.0, 2.0] {
+                let mut vol = sample_mixer(2);
+                vol.anchor_edge = BarEdge::Bottom;
+                let (w0, h0) = lay(&mut vol, scale, style);
+                let (_, y0) = anchor_popup_pos_styled(anchor, w0, h0, BarEdge::Bottom, 3840, 2160, p_of(scale, 2.0), scale, style);
+                let hdr_screen_y_closed = y0 + vol.header_rect[1];
+                let (hx, hy_closed) = mid(vol.header_rect);
+                let click_screen_y = y0 + hy_closed;
+
+                // First click opens the list.
+                assert!(matches!(vol.handle_click(hx, hy_closed), VolumeFlyoutHit::StreamChanged));
+                assert!(vol.outputs_open);
+                let (w1, h1) = lay(&mut vol, scale, style);
+                let (_, y1) = anchor_popup_pos_styled(anchor, w1, h1, BarEdge::Bottom, 3840, 2160, p_of(scale, 2.0), scale, style);
+                let hdr_screen_y_open = y1 + vol.header_rect[1];
+                assert_eq!(
+                    hdr_screen_y_open, hdr_screen_y_closed,
+                    "header_rect must not jump when output list opens ({style:?} {scale})"
+                );
+
+                // Second click at the EXACT same screen coordinate must hit header_rect and close it
+                // instead of switching audio output!
+                let local_y_open = click_screen_y - y1;
+                assert_eq!(vol.hover_at(hx, local_y_open), VolumeHover::Header);
+                assert!(matches!(vol.handle_click(hx, local_y_open), VolumeFlyoutHit::StreamChanged));
+                assert!(!vol.outputs_open, "second click at same cursor pos must close output list");
+                assert!(vol.sinks[0].is_default, "default sink must remain unchanged");
+
+                // Top-docked keeps out_rows below header_rect.
+                vol.anchor_edge = BarEdge::Top;
+                vol.outputs_open = true;
+                lay(&mut vol, scale, style);
+                assert!(vol.out_rows[0].0[1] >= vol.header_rect[1] + vol.header_rect[3]);
+            }
+        }
+    }
+
+    #[test]
+    fn test_popup_clear_hover_resets_all_four_flyouts() {
+        let mut ov = TrayOverflowPopup::new();
+        ov.hover_idx = Some(1);
+        assert!(ov.clear_hover());
+        assert!(!ov.clear_hover());
+        assert_eq!(ov.hover_idx, None);
+
+        let mut vol = sample_mixer(1);
+        vol.hover = VolumeHover::Mute;
+        assert!(vol.clear_hover());
+        assert!(!vol.clear_hover());
+        assert_eq!(vol.hover, VolumeHover::None);
+
+        let mut bat = BatteryFlyoutPopup::new();
+        bat.hover_item = 2;
+        assert!(bat.clear_hover());
+        assert!(!bat.clear_hover());
+        assert_eq!(bat.hover_item, 0);
+
+        let mut drv = DrivesFlyoutPopup::new();
+        drv.hover_idx = Some(0);
+        assert!(drv.clear_hover());
+        assert!(!drv.clear_hover());
+        assert_eq!(drv.hover_idx, None);
+    }
+
+    #[test]
+    fn test_preview_and_flyouts_press_release_matching_and_scrollable_list() {
+        // 1. WindowPreviewPopup: >6 windows switches to compact scrollable list & press-release matches
+        let mut prev = WindowPreviewPopup {
+            win: None,
+            surf: None,
+            group_id: "term".into(),
+            rect: [0; 4],
+            cards: (1..=10)
+                .map(|i| PreviewCard {
+                    xid: i,
+                    title: format!("Window {i}"),
+                    active: i == 1,
+                    icon: None,
+                    thumb: None,
+                    card_rect: [0; 4],
+                    close_rect: [0; 4],
+                })
+                .collect(),
+            hover_card: None,
+            hover_close: None,
+            pressed: None,
+            list_mode: false,
+            scroll_offset: 0,
+            visible_rows: 0,
+            redirected_frames: HashMap::new(),
+            thumb_cache: HashMap::new(),
+            composite_ok: false,
+            anchor_root: [100, 1000, 48, 40],
+            anchor_edge: BarEdge::Bottom,
+            scr_w: 1920,
+            scr_h: 420,
+            shaped_radius: 0,
+            last_style: UiStyle::Modern,
+        };
+        prev.recompute_card_layout(1.0, true, UiStyle::Modern);
+        assert!(prev.list_mode, ">6 windows must switch to compact vertical list");
+        assert!(prev.visible_rows < 10, "short screen must paginate scrollable list");
+        assert!(prev.cards[0].card_rect[2] > 0);
+        assert_eq!(prev.cards[9].card_rect[2], 0, "off-screen row must not be hittable");
+
+        // Wheel down scrolls the list so later cards become visible
+        assert!(prev.handle_wheel(-1, 1.0, true, UiStyle::Modern));
+        assert!(prev.scroll_offset > 0);
+        assert_eq!(prev.cards[0].card_rect[2], 0);
+
+        // Press on visible card, release outside -> cancelled
+        let vis_idx = prev.scroll_offset;
+        let cr = prev.cards[vis_idx].card_rect;
+        let clr = prev.cards[vis_idx].close_rect;
+        prev.handle_press(cr[0] + 4, cr[1] + 4, 1);
+        assert!(prev.has_press());
+        assert_eq!(prev.handle_release(-1, -1, 1), PreviewHit::None);
+        assert!(!prev.has_press());
+
+        // Matching press+release commits Activate and Close
+        prev.handle_press(cr[0] + 4, cr[1] + 4, 1);
+        assert_eq!(
+            prev.handle_release(cr[0] + 4, cr[1] + 4, 1),
+            PreviewHit::Activate(prev.cards[vis_idx].xid)
+        );
+        prev.handle_press(clr[0] + 4, clr[1] + 4, 1);
+        assert_eq!(
+            prev.handle_release(clr[0] + 4, clr[1] + 4, 1),
+            PreviewHit::Close(prev.cards[vis_idx].xid)
+        );
+
+        // 2. ClockFlyoutPopup press-release matching
+        let mut clk = ClockFlyoutPopup::new();
+        clk.prev_rect = [10, 10, 30, 30];
+        clk.next_rect = [50, 10, 30, 30];
+        clk.handle_press(20, 20);
+        assert!(clk.has_press());
+        assert_eq!(clk.handle_release(60, 20), ClockFlyoutHit::None);
+        clk.handle_press(20, 20);
+        assert_eq!(clk.handle_release(20, 20), ClockFlyoutHit::PrevMonth);
+
+        // 3. BatteryFlyoutPopup press-release matching
+        let mut bat = BatteryFlyoutPopup::new();
+        bat.mode_rects = [[10, 10, 40, 24], [60, 10, 40, 24], [110, 10, 40, 24]];
+        bat.settings_rect = [10, 50, 100, 24];
+        assert_eq!(bat.handle_press(20, 20), BatteryFlyoutHit::None);
+        assert_eq!(bat.active_profile, "balanced", "press must not mutate profile before release");
+        assert_eq!(bat.handle_release(70, 20), BatteryFlyoutHit::None);
+        assert_eq!(bat.active_profile, "balanced");
+        assert_eq!(bat.handle_press(20, 20), BatteryFlyoutHit::None);
+        assert_eq!(bat.handle_release(20, 20), BatteryFlyoutHit::SetProfile("power-saver"));
+        assert_eq!(bat.active_profile, "power-saver");
+
+        // 4. DrivesFlyoutPopup press-release matching
+        let mut drv = DrivesFlyoutPopup::new();
+        drv.eject_rects = vec![[100, 20, 60, 28]];
+        drv.handle_press(120, 30);
+        assert!(drv.has_press());
+        assert_eq!(drv.handle_release(0, 0), DrivesFlyoutHit::None);
+        drv.handle_press(120, 30);
+        assert_eq!(drv.handle_release(120, 30), DrivesFlyoutHit::Eject(0));
+    }
+
+    /// String literals passed to `call(` in `src` (unescaped). With `pairs`, the first two.
+    fn literal_args(src: &str, call: &str, pairs: bool) -> Vec<(String, Option<String>)> {
+        fn lit(rest: &str) -> Option<(String, &str)> {
+            let rest = rest.trim_start().strip_prefix('"')?;
+            let mut out = String::new();
+            let mut it = rest.char_indices();
+            while let Some((i, c)) = it.next() {
+                match c {
+                    '"' => return Some((out, &rest[i + 1..])),
+                    '\\' => match it.next()?.1 {
+                        'n' => out.push('\n'),
+                        'u' => {
+                            let tail = &rest[i + 2..];
+                            let end = tail.find('}')?;
+                            out.push(char::from_u32(u32::from_str_radix(&tail[1..end], 16).ok()?)?);
+                            for _ in 0..=end {
+                                it.next();
+                            }
+                        }
+                        other => out.push(other),
+                    },
+                    c => out.push(c),
+                }
+            }
+            None
+        }
+        let mut found = Vec::new();
+        for (pos, _) in src.match_indices(call) {
+            if src[..pos].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                continue;
+            }
+            let Some((a, rest)) = lit(&src[pos + call.len()..]) else { continue };
+            let b = if pairs { rest.trim_start().strip_prefix(',').and_then(lit).map(|(b, _)| b) } else { None };
+            found.push((a, b));
+        }
+        found
+    }
+
+    /// Letters that exist only in Russian, both cases, spelled as escapes.
+    const RUSSIAN_ONLY: [char; 8] = ['\u{44b}', '\u{44d}', '\u{451}', '\u{44a}', '\u{42b}', '\u{42d}', '\u{401}', '\u{42a}'];
+
+    const TASKBAR_SOURCES: [(&str, &str); 26] = [
+        ("arrange.rs", include_str!("arrange.rs")),
+        ("audio_link.rs", include_str!("audio_link.rs")),
+        ("autohide.rs", include_str!("autohide.rs")),
+        ("battery.rs", include_str!("battery.rs")),
+        ("calendar.rs", include_str!("calendar.rs")),
+        ("config.rs", include_str!("config.rs")),
+        ("dbus_hooks.rs", include_str!("dbus_hooks.rs")),
+        ("desktop_launch.rs", include_str!("desktop_launch.rs")),
+        ("edge.rs", include_str!("edge.rs")),
+        ("glyphs.rs", include_str!("glyphs.rs")),
+        ("hwkeys.rs", include_str!("hwkeys.rs")),
+        ("jump.rs", include_str!("jump.rs")),
+        ("lang_overlay.rs", include_str!("lang_overlay.rs")),
+        ("lib.rs", include_str!("lib.rs")),
+        ("logo_patterns.rs", include_str!("logo_patterns.rs")),
+        ("main.rs", include_str!("main.rs")),
+        ("palette.rs", include_str!("palette.rs")),
+        ("popup.rs", include_str!("popup.rs")),
+        ("shutdown_dialog.rs", include_str!("shutdown_dialog.rs")),
+        ("sni.rs", include_str!("sni.rs")),
+        ("solar.rs", include_str!("solar.rs")),
+        ("super_keys.rs", include_str!("super_keys.rs")),
+        ("sysinfo.rs", include_str!("sysinfo.rs")),
+        ("task_drag.rs", include_str!("task_drag.rs")),
+        ("wall.rs", include_str!("wall.rs")),
+        ("xdnd.rs", include_str!("xdnd.rs")),
+    ];
+
+    #[test]
+    fn test_every_ui_literal_has_ukrainian_and_no_russian() {
+        let mut checked = 0;
+        for (file, src) in TASKBAR_SOURCES {
+            // The program's own text only, not its tests.
+            let code = src.split("\n#[cfg(test)]\nmod tests {").next().unwrap_or(src);
+            for (en, _) in literal_args(code, "i18n::tr(", false) {
+                checked += 1;
+                assert_ne!(i18n::tr_dyn_locale("uk", &en), en.as_str(), "{file}: tr({en:?}) has no Ukrainian");
+            }
+            for (en, uk) in literal_args(code, "tl(", true) {
+                checked += 1;
+                let uk = uk.unwrap_or_else(|| panic!("{file}: tl({en:?}) without a Ukrainian text"));
+                assert!(uk.chars().any(|c| ('\u{400}'..='\u{4ff}').contains(&c)), "{file}: {en:?} -> {uk:?}");
+                assert!(!uk.chars().any(|c| RUSSIAN_ONLY.contains(&c)), "{file}: {uk:?}");
+            }
+            for (n, line) in src.lines().enumerate() {
+                // Bulgarian names itself with its own letters; that is not Russian.
+                if line.contains("\"bg\" =>") {
+                    continue;
+                }
+                assert!(!line.chars().any(|c| RUSSIAN_ONLY.contains(&c)), "{file}:{}: {line}", n + 1);
+            }
+        }
+        assert!(checked > 200, "the scan found only {checked} literals");
+        for m in [micfx::Mode::Gate, micfx::Mode::Suppression] {
+            assert!(!m.device_label("uk").chars().any(|c| RUSSIAN_ONLY.contains(&c)));
+        }
+    }
+
+    /// Every label of the mixer flyout fits its box in English and Ukrainian at 100–200 %,
+    /// measured at the physical font size, and nothing overlaps its neighbour.
+    #[test]
+    fn test_volume_flyout_labels_fit_in_en_and_uk_at_every_scale() {
+        let hard = || {
+            TextEngine::new(None).map(|mut e| {
+                e.set_mode(nfua_common_rs::text::TextMode::HardPixel);
+                e
+            })
+        };
+        let Some(mut e) = hard() else { return };
+        for loc in ["en", "uk"] {
+            let _guard = crate::tests::LocaleTestGuard::acquire(loc);
+            for style in [UiStyle::Classic, UiStyle::Modern] {
+                for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+                    let ctx = format!("{loc} {style:?} {scale}");
+                    let p = |l: f32| (l * scale).round() as i32;
+                    let mut w_of = |t: &str, pt: f32, role: FontRole| e.measure_width(t, pt, scale, role);
+                    let mut vol = capture_mixer(2, 1);
+                    vol.mic = Some(MicState { muted: true, level: 80 });
+                    vol.sinks.push(AudioSinkEntry {
+                        index: 9,
+                        name: "bluez_output.AA_BB.a2dp-sink".into(),
+                        desc: "Wireless Headphones".into(),
+                        is_default: false,
+                    });
+                    vol.boost_warned = true;
+                    let (w, h) = vol.compute_size(scale, style);
+                    vol.rect = [0, 0, w, h];
+                    let mut surf = ShmSurface::new_offscreen(w as u32, h as u32);
+                    let mut eng = hard();
+                    vol.draw(&mut surf, &mut eng, 70, false, scale, ThemeMode::Dark, None, (0x00, 0x78, 0xd7), style);
+                    let modern = style.is_modern();
+
+                    // Live / Muted badge: both labels fit, inside the header, clear of the tag.
+                    let b = vol.mic_badge_rect;
+                    let hdr = vol.in_header_rect;
+                    let dot_d = p(6.0).max(5);
+                    let text_x = b[0] + p(9.0) + dot_d + p(4.0);
+                    let text_w = b[0] + b[2] - p(6.0) - text_x;
+                    for l in mic_badge_labels(loc) {
+                        let tw = w_of(l, 10.0, FontRole::UiBold);
+                        assert!(tw <= text_w - 2, "{ctx}: badge {l:?} {tw} > {}", text_w - 2);
+                    }
+                    assert!(b[0] + b[2] <= hdr[0] + hdr[2], "{ctx}");
+                    let tag_w = w_of(tl("Input", "Ввід"), 9.5, FontRole::UiBold);
+                    let tag_r = hdr[0] + p(if modern { 6.0 } else { 4.0 }) + tag_w + p(12.0);
+                    // Tag, then at least 40 px of device name, then the list chevron.
+                    assert!(tag_r + p(8.0) + p(40.0) <= b[0] - p(22.0), "{ctx}: tag {tag_r}, badge {}", b[0]);
+
+                    // Noise filter row: label and state never meet, for every filter and state.
+                    let nr = vol.noise_rect;
+                    let box_d = p(12.0).max(8);
+                    let label_x = nr[0] + p(6.0) + box_d + p(8.0);
+                    for suppression in [false, true] {
+                        let nf = NoiseFilterState { on: true, installed: true, suppression };
+                        let lw = w_of(nf.label(), 10.5, FontRole::UiRegular);
+                        for state in [tl("Not installed", "Не встановлено"), i18n::tr("On"), i18n::tr("Off")] {
+                            let sw = w_of(state, 10.0, FontRole::UiBold) + p(12.0);
+                            assert!(label_x + lw <= nr[0] + nr[2] - sw, "{ctx}: {:?} + {state:?}", nf.label());
+                        }
+                    }
+
+                    // Boost warning across the Audio Center band, and the band's own link text.
+                    let mr = vol.mixer_rect;
+                    let warn = tl("Volume above 100% can distort sound", "Гучність понад 100% може спотворювати звук");
+                    assert!(w_of(warn, 10.0, FontRole::UiBold) <= mr[2] - 2, "{ctx}: boost warning");
+                    let link = if modern { i18n::tr("Audio Center / Open Sound settings") } else { i18n::tr("Open Sound settings") };
+                    let room = if modern { mr[2] - 2 } else { mr[2] - p(4.0) };
+                    assert!(w_of(link, 11.0, FontRole::UiRegular) <= room, "{ctx}: {link:?}");
+
+                    // Bluetooth stereo row: label before its switch (modern) or state (classic).
+                    let br = vol.bt_lock_rect;
+                    assert!(br[2] > 0, "{ctx}");
+                    let bt = w_of(i18n::tr("Keep BT Stereo (A2DP)"), 10.5, FontRole::UiRegular);
+                    let bt_room = if modern {
+                        br[2] - p(10.0) - p(8.0) - p(36.0) - p(6.0)
+                    } else {
+                        let sw = [i18n::tr("On"), i18n::tr("Off")]
+                            .iter()
+                            .map(|t| (w_of(t, 10.0, FontRole::UiBold) + p(12.0)).max(p(36.0)))
+                            .max()
+                            .unwrap();
+                        br[2] - p(4.0) - sw - p(4.0)
+                    };
+                    assert!(bt <= bt_room, "{ctx}: BT row {bt} > {bt_room}");
+
+                    // Section headers of the app and recording lists.
+                    for head in [i18n::tr("Apps"), tl("Recording", "Запис")] {
+                        assert!(w_of(head, 10.0, FontRole::UiBold) <= w - p(14.0) * 2 - p(20.0), "{ctx}: {head:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_clock_flyout_dates_read_as_ukrainian_genitive() {
+        assert_eq!(long_date_in("uk", (2026, 12, 10), true), "четвер, 10 грудня 2026 р.");
+        assert_eq!(long_date_in("uk", (2026, 12, 10), false), "четвер, 10 грудня");
+        assert_eq!(long_date_in("uk", (2027, 1, 1), true), "п'ятниця, 1 січня 2027 р.");
+        assert_eq!(long_date_in("en", (2026, 12, 10), true), "Thursday, December 10, 2026");
+        assert_eq!(long_date_in("en", (2026, 12, 10), false), "Thursday, December 10");
+        for m in UK_MONTHS_GENITIVE {
+            assert!(m.chars().all(char::is_lowercase) && !m.ends_with('ь'), "{m}");
+        }
+        for (m, d) in (1..=12).zip([31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]) {
+            let s = long_date_in("uk", (2026, m, d), true);
+            assert!(!s.contains(i18n::tr_locale("uk", MONTHS_EN[(m - 1) as usize])), "{s}");
+            assert!(s.starts_with(|c: char| c.is_lowercase()), "{s}");
+        }
+        let _guard = crate::tests::LocaleTestGuard::acquire("uk");
+        assert_eq!(format_selected_day_heading((2026, 12, 10), 2026), "четвер, 10 грудня");
+        assert_eq!(format_selected_day_heading((2027, 12, 10), 2026), "п'ятниця, 10 грудня 2027 р.");
+        assert!(today_time_and_full_date().1.ends_with(" р."));
+    }
+
+    #[test]
+    fn test_clock_footer_widths_keep_the_calendars_link_whole() {
+        let def = [92, 100, 96];
+        // Everything fits the defaults.
+        assert_eq!(fit_footer_widths([80, 90, 70], [70, 80, 60], def, 288, 40), def);
+        // Full sizes fit: they share what is left.
+        let w = fit_footer_widths([120, 104, 60], [100, 90, 50], def, 288, 40);
+        assert_eq!(w.iter().sum::<i32>(), 288);
+        assert!(w[0] >= 120 && w[1] >= 104 && w[2] >= 60, "{w:?}");
+        // Only the small sizes fit: none below its small width, none above its full one.
+        let (full, small) = ([150, 120, 80], [110, 95, 70]);
+        let w = fit_footer_widths(full, small, def, 300, 40);
+        assert_eq!(w.iter().sum::<i32>(), 300);
+        for i in 0..3 {
+            assert!(small[i] <= w[i] && w[i] <= full[i], "{w:?}");
+        }
+        // Not even the small sizes fit: the middle one keeps its small width.
+        let w = fit_footer_widths([200, 120, 150], [180, 95, 130], def, 288, 40);
+        assert_eq!(w.iter().sum::<i32>(), 288);
+        assert_eq!(w[1], 95);
+        assert!(w[0] >= 40 && w[2] >= 40, "{w:?}");
+    }
+
+    /// The clock flyout footer shows every label whole in English and Ukrainian at 100–200 %
+    /// in both styles, and the Calendars link whole in every language. Also with wider UI
+    /// fonts a user can pick, where the three labels no longer fit at their full size.
+    #[test]
+    fn test_clock_footer_labels_are_never_cut() {
+        for family in [None, Some("DejaVu Sans"), Some("Noto Sans")] {
+            let mut eng = TextEngine::new(family).map(|mut e| {
+                e.set_mode(nfua_common_rs::text::TextMode::HardPixel);
+                e
+            });
+            if eng.is_none() {
+                return;
+            }
+            for meta in i18n::LOCALES {
+                let loc = meta.code;
+                if i18n::tr_locale(loc, "Calendars...") == "Calendars..." && loc != "en" {
+                    continue;
+                }
+                let _guard = crate::tests::LocaleTestGuard::acquire(loc);
+                let every_label = matches!(loc, "en" | "uk");
+                let scales: &[f32] = if every_label { &[1.0, 1.25, 1.5, 1.75, 2.0] } else { &[1.0, 1.5, 2.0] };
+                for style in [UiStyle::Classic, UiStyle::Modern] {
+                    for &scale in scales {
+                        let ctx = format!("{family:?} {loc} {style:?} {scale}");
+                        let mut clk = ClockFlyoutPopup::new();
+                        let (w, h) = clk.compute_size(None, scale, style);
+                        clk.rect = [0, 0, w, h];
+                        let mut surf = ShmSurface::new_offscreen(w as u32, h as u32);
+                        clk.draw(&mut surf, &mut eng, None, None, 1, scale, ThemeMode::Dark, None, (0x00, 0x78, 0xd7), style);
+                        let full_pt = if style.is_modern() { 10.5 } else { 11.0 };
+                        let rects = [clk.open_clock_rect, clk.calendars_rect, clk.settings_rect];
+                        let labels = [i18n::tr("Open Clock"), i18n::tr("Calendars..."), i18n::tr("Date & time")];
+                        assert!(rects[0][0] + rects[0][2] < rects[1][0], "{ctx}");
+                        assert!(rects[1][0] + rects[1][2] < rects[2][0], "{ctx}");
+                        assert!(rects[2][0] + rects[2][2] <= w, "{ctx}");
+                        for i in 0..3 {
+                            if i != 1 && !every_label {
+                                continue;
+                            }
+                            let pt = footer_label_pt(&mut eng, labels[i], full_pt, rects[i][2], scale);
+                            let tw = eng.as_mut().map_or(0, |e| e.measure_width(labels[i], pt, scale, FontRole::UiRegular));
+                            assert!(tw <= rects[i][2] - 2, "{ctx}: {:?} {tw} px in {}", labels[i], rects[i][2]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_noise_filter_input_and_unnamed_apps_read_in_ukrainian() {
+        use nfua_common_rs::pulse::fake::FakeState;
+        let _guard = crate::tests::LocaleTestGuard::acquire("uk");
+        let mut snap = sample_snapshot(0);
+        let mut st = FakeState::default();
+        st.add_source(5, micfx::Mode::Gate.source_node(), micfx::Mode::Gate.device_description(), 100, None);
+        st.add_sink_input(70, "", "", 1, 50);
+        st.sink_inputs[0].props = Default::default();
+        snap.sources = st.sources;
+        snap.sink_inputs = st.sink_inputs;
+        let mut vol = VolumeFlyoutPopup::new();
+        vol.set_snapshot(&snap, &Routes::new());
+        assert_eq!(vol.sources[0].desc, micfx::Mode::Gate.device_label("uk"));
+        assert_eq!(vol.streams[0].name, i18n::tr_locale("uk", "Application"));
     }
 }

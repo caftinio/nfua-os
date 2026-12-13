@@ -196,11 +196,12 @@ impl Clock {
     }
 
     /// Value to put into the next `_NET_WM_SYNC_REQUEST`; `None` while one is still unanswered.
-    pub fn request(&mut self, now: Instant) -> Option<i64> {
+    /// `refresh` is the period of the output the window is on (sizes the extended counter lead).
+    pub fn request(&mut self, now: Instant, refresh: Duration) -> Option<i64> {
         if self.expect.is_some_and(|(_, since)| now < since + FALLBACK) {
             return None;
         }
-        let next = crate::framesync::next_sync_value(self.value, self.last_requested, self.extended);
+        let next = crate::framesync::next_sync_value(self.value, self.last_requested, self.extended, refresh);
         self.last_requested = Some(next);
         self.expect = Some((next, now));
         Some(next)
@@ -308,6 +309,8 @@ pub struct Engine {
     glx: Glx,
     screen: Screen,
     formats: HashMap<u32, u32>,
+    /// Global suspend active while a fullscreen game runs (unredirects selective/glass surfaces).
+    fullscreen_suspend: bool,
 }
 
 impl Engine {
@@ -353,12 +356,28 @@ impl Engine {
                     .collect(),
             },
             formats,
+            fullscreen_suspend: false,
         }
     }
 
     /// For windows redirected from now on.
     pub fn set_choice(&mut self, choice: Choice) {
         self.choice = choice;
+    }
+
+    /// Suspend selective/glass redirection globally while a fullscreen client is active.
+    /// Returns `true` when the suspended state changed.
+    pub fn set_fullscreen_suspend(&mut self, active: bool) -> bool {
+        if self.fullscreen_suspend == active {
+            return false;
+        }
+        self.fullscreen_suspend = active;
+        true
+    }
+
+    /// Whether selective/glass redirection is currently suspended for fullscreen gameplay.
+    pub fn is_fullscreen_suspended(&self) -> bool {
+        self.fullscreen_suspend
     }
 
     fn presenter(&mut self) -> Option<Rc<Presenter>> {
@@ -382,7 +401,7 @@ impl Engine {
         &mut self, x: &Ewmh, win: Window, frame: Window, inner: Rect, counter: Option<(bool, i64)>, now: Instant,
         copy_first: bool,
     ) -> Option<Redirect> {
-        if !self.composite {
+        if !self.composite || self.fullscreen_suspend {
             return None;
         }
         self.manual(x, win, frame, inner, counter, now, copy_first).or_else(|| {
@@ -796,10 +815,10 @@ impl Redirect {
 
     /// `_NET_WM_SYNC_REQUEST` value for a resize that is about to happen, and whether it is meant for
     /// the extended counter.
-    pub fn resize_request(&mut self, now: Instant) -> Option<(i64, bool)> {
+    pub fn resize_request(&mut self, now: Instant, refresh: Duration) -> Option<(i64, bool)> {
         let m = self.manual.as_mut().filter(|m| m.followed)?;
         let extended = m.clock.extended;
-        m.clock.request(now).map(|v| (v, extended))
+        m.clock.request(now, refresh).map(|v| (v, extended))
     }
 
     /// The client area moved or changed size inside the frame.
@@ -1224,21 +1243,23 @@ mod tests {
         assert_eq!(c.due(), Some(t + ms(24)), "constant drawing still shows 40 frames a second");
     }
 
+    const HZ144: Duration = Duration::from_nanos(6_944_444);
+
     #[test]
     fn resize_requests_hold_the_old_frame_until_answered() {
         let t = Instant::now();
         let mut c = Clock::new(false, 7);
-        assert_eq!(c.request(t), Some(8));
-        assert_eq!(c.request(t + ms(5)), None, "one at a time");
+        assert_eq!(c.request(t, HZ144), Some(8));
+        assert_eq!(c.request(t + ms(5), HZ144), None, "one at a time");
         c.damage(A, false, t + ms(6));
         assert_eq!(c.due(), Some(t + ms(6) + FALLBACK));
         assert!(c.counter(8, t + ms(7)));
         c.take();
-        assert_eq!(c.request(t + ms(8)), Some(9));
-        let retry = c.request(t + ms(8) + FALLBACK);
+        assert_eq!(c.request(t + ms(8), HZ144), Some(9));
+        let retry = c.request(t + ms(8) + FALLBACK, HZ144);
         assert!(retry.is_some_and(|v| v > 9), "timeout fallback must advance monotonically past 9, got {retry:?}");
         let mut e = Clock::new(true, 5);
-        let v = e.request(t).unwrap();
+        let v = e.request(t, HZ144).unwrap();
         assert!(v > 5 && v % 2 == 0);
         e.damage(A, false, t);
         assert!(!e.counter(6, t), "an ordinary frame in between is not the answer");
@@ -1353,7 +1374,7 @@ mod tests {
         let mut c = Clock::new(true, 4);
         // Damage existed before the resize request at t + 35ms.
         c.damage(A, false, t);
-        let v = c.request(t + ms(35)).unwrap();
+        let v = c.request(t + ms(35), HZ144).unwrap();
         assert!(v > 4 && v % 2 == 0);
         // Full 50 ms fallback window must run from t + 35ms, not expire at t + 50ms.
         assert_eq!(c.due(), Some(t + ms(35) + FALLBACK));
@@ -1363,5 +1384,31 @@ mod tests {
             Some(Rect::new(0, 0, 1000, 700)),
         );
         assert_eq!(clamp_copy_area(Rect::new(1050, 0, 100, 100), (1000, 700)), None);
+    }
+
+    #[test]
+    fn fullscreen_suspend_toggles_cleanly_on_transitions_only() {
+        let mut engine = Engine {
+            composite: true,
+            damage: true,
+            present: true,
+            choice: Choice::Auto,
+            glx: Glx::Missing,
+            screen: Screen {
+                number: 0,
+                depth: 24,
+                root_visual: 0,
+                depths: HashMap::new(),
+            },
+            formats: HashMap::new(),
+            fullscreen_suspend: false,
+        };
+        assert!(!engine.is_fullscreen_suspended());
+        assert!(!engine.set_fullscreen_suspend(false));
+        assert!(engine.set_fullscreen_suspend(true));
+        assert!(engine.is_fullscreen_suspended());
+        assert!(!engine.set_fullscreen_suspend(true));
+        assert!(engine.set_fullscreen_suspend(false));
+        assert!(!engine.is_fullscreen_suspended());
     }
 }

@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,7 @@ use nfua_common_rs::theme::{self, FontSmoothing, ThemeMode};
 use nfua_common_rs::wheel::WheelCoalescer;
 use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
+use nfua_common_rs::xkb;
 use serde_json::{json, Map, Value};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{ConnectionExt, EventMask, KeyButMask};
@@ -58,6 +60,55 @@ use crate::theme_esports::{
     stroke_chamfer_rect, wrap_lines, ChamferCorners, ClipRect, EsportsPalette, UiIcon,
 };
 
+/// Cached check (1 s TTL) for whether `nfua-sched` is actively loaded via `sched_ext`.
+fn is_nfua_sched_active() -> bool {
+    static CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    if let Ok(guard) = CACHE.lock() {
+        if let Some((at, val)) = *guard {
+            if at.elapsed() < Duration::from_secs(1) {
+                return val;
+            }
+        }
+    }
+    let active = std::fs::read_to_string("/sys/kernel/sched_ext/state")
+        .map(|s| s.trim() == "enabled")
+        .unwrap_or(false)
+        && std::fs::read_to_string("/sys/kernel/sched_ext/root/ops")
+            .map(|s| s.trim() == "nfua_sched")
+            .unwrap_or(false);
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((Instant::now(), active));
+    }
+    active
+}
+
+/// Display label for Row 2 `CPUs for the game` (combo box and dropdown menu).
+/// When `nfua-sched` is active and the mode is `"default"` (with auto/unset global mode) or
+/// `"auto"`, display `"Auto (NFUA Scheduler)"` instead of `"Leave as it is (auto)"`.
+fn cpu_mode_display_label(
+    mode: &str,
+    linked_cpu_mode: Option<&str>,
+    nfua_sched_active: bool,
+) -> String {
+    if mode == "default" {
+        if nfua_sched_active && matches!(linked_cpu_mode, None | Some("auto")) {
+            return i18n::tr("Auto (NFUA Scheduler)").to_string();
+        }
+        return match linked_cpu_mode {
+            Some(c) => format!("{} ({c})", i18n::tr("Leave as it is")),
+            None => i18n::tr("Leave as it is").into(),
+        };
+    }
+    if mode == "auto" && nfua_sched_active {
+        return i18n::tr("Auto (NFUA Scheduler)").to_string();
+    }
+    CPU_MODES
+        .iter()
+        .find(|(k, _)| *k == mode)
+        .map(|(_, t)| i18n::tr(t).to_string())
+        .unwrap_or_else(|| mode.to_string())
+}
+
 const DEFAULT_W: i32 = 1480;
 const DEFAULT_H: i32 = 920;
 const MIN_W: i32 = 900;
@@ -67,7 +118,7 @@ const PANEL_W: i32 = 500;
 const SCROLLBAR_W: i32 = 14;
 
 const XK_BACKSPACE: u32 = 0xff08;
-
+const XK_DELETE: u32 = 0xffff;
 const XK_F1: u32 = 0xffbe;
 const XK_F5: u32 = 0xffc2;
 const XK_MENU: u32 = 0xff67;
@@ -222,7 +273,22 @@ impl HitAction {
     fn on_release(&self) -> bool {
         matches!(
             self,
-            HitAction::PlayBtn
+            HitAction::SearchClear
+                | HitAction::ShowSeg(_)
+                | HitAction::WhatToPlay
+                | HitAction::OpenSettings
+                | HitAction::Refresh
+                | HitAction::SteamSetupBtn
+                | HitAction::SteamUndoBtn
+                | HitAction::ConnectSteamBtn
+                | HitAction::SetupCardYes
+                | HitAction::SetupCardNo
+                | HitAction::PickPlay(_)
+                | HitAction::PickSnooze(_)
+                | HitAction::PickToggleNotInstalled
+                | HitAction::PickShuffle
+                | HitAction::PickClose
+                | HitAction::PlayBtn
                 | HitAction::FavToggle
                 | HitAction::PendingApplyBtn
                 | HitAction::GmSeg(_)
@@ -278,6 +344,8 @@ enum HoverTarget {
     SteamUndoBtn,
     SteamSetupBtn,
     FavToggle,
+    PendingApplyBtn,
+    SearchClear,
 }
 
 fn hover_target_for_action(action: &HitAction) -> HoverTarget {
@@ -295,6 +363,8 @@ fn hover_target_for_action(action: &HitAction) -> HoverTarget {
         HitAction::SteamUndoBtn => HoverTarget::SteamUndoBtn,
         HitAction::SteamSetupBtn => HoverTarget::SteamSetupBtn,
         HitAction::FavToggle => HoverTarget::FavToggle,
+        HitAction::PendingApplyBtn => HoverTarget::PendingApplyBtn,
+        HitAction::SearchClear => HoverTarget::SearchClear,
         _ => HoverTarget::None,
     }
 }
@@ -303,6 +373,359 @@ struct ToastState {
     text: String,
     warn: bool,
     until: Instant,
+}
+
+#[derive(Debug, Clone, Default)]
+struct LineEditState {
+    cursor: usize,
+    anchor: Option<usize>,
+    dragging: bool,
+    last_click: Option<(Instant, i32, u8)>,
+}
+
+impl LineEditState {
+    fn at_end(text: &str) -> Self {
+        Self {
+            cursor: text.chars().count(),
+            anchor: None,
+            dragging: false,
+            last_click: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.cursor = 0;
+        self.anchor = None;
+        self.dragging = false;
+        self.last_click = None;
+    }
+
+    fn sync_end(&mut self, text: &str) {
+        self.cursor = text.chars().count();
+        self.anchor = None;
+        self.dragging = false;
+    }
+
+    fn byte_idx(s: &str, char_idx: usize) -> usize {
+        s.char_indices()
+            .nth(char_idx)
+            .map(|(b, _)| b)
+            .unwrap_or(s.len())
+    }
+
+    fn sel_range(&self, text: &str) -> Option<(usize, usize)> {
+        let len = text.chars().count();
+        let a = self.anchor?.min(len);
+        let c = self.cursor.min(len);
+        if a == c {
+            None
+        } else {
+            Some((a.min(c), a.max(c)))
+        }
+    }
+
+    fn selected_text(&self, text: &str) -> Option<String> {
+        let (s, e) = self.sel_range(text)?;
+        Some(text[Self::byte_idx(text, s)..Self::byte_idx(text, e)].to_string())
+    }
+
+    fn select_all(&mut self, text: &str) {
+        let len = text.chars().count();
+        self.anchor = if len > 0 { Some(0) } else { None };
+        self.cursor = len;
+    }
+
+    fn delete_selection(&mut self, text: &mut String) -> bool {
+        if let Some((s, e)) = self.sel_range(text) {
+            let bs = Self::byte_idx(text, s);
+            let be = Self::byte_idx(text, e);
+            text.replace_range(bs..be, "");
+            self.cursor = s;
+            self.anchor = None;
+            true
+        } else {
+            self.anchor = None;
+            false
+        }
+    }
+
+    fn insert_str(&mut self, text: &mut String, ins: &str) -> bool {
+        let clean: String = ins.chars().filter(|c| !c.is_control()).collect();
+        let had_sel = self.delete_selection(text);
+        if clean.is_empty() {
+            return had_sel;
+        }
+        let len = text.chars().count();
+        let pos = self.cursor.min(len);
+        let b = Self::byte_idx(text, pos);
+        text.insert_str(b, &clean);
+        self.cursor = pos + clean.chars().count();
+        self.anchor = None;
+        true
+    }
+
+    fn insert_hex_capped(&mut self, text: &mut String, ins: &str, cap: usize) -> bool {
+        let hex: String = ins.chars().filter(char::is_ascii_hexdigit).collect();
+        if hex.is_empty() {
+            return false;
+        }
+        let had_sel = self.delete_selection(text);
+        let len = text.chars().count();
+        let room = cap.saturating_sub(len);
+        let take: String = hex.chars().take(room).collect();
+        if take.is_empty() {
+            return had_sel;
+        }
+        let pos = self.cursor.min(len);
+        let b = Self::byte_idx(text, pos);
+        text.insert_str(b, &take);
+        self.cursor = pos + take.chars().count();
+        self.anchor = None;
+        true
+    }
+
+    fn backspace(&mut self, text: &mut String) -> bool {
+        if self.delete_selection(text) {
+            return true;
+        }
+        let len = text.chars().count();
+        let pos = self.cursor.min(len);
+        if pos > 0 {
+            let bs = Self::byte_idx(text, pos - 1);
+            let be = Self::byte_idx(text, pos);
+            text.replace_range(bs..be, "");
+            self.cursor = pos - 1;
+            self.anchor = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn delete_forward(&mut self, text: &mut String) -> bool {
+        if self.delete_selection(text) {
+            return true;
+        }
+        let len = text.chars().count();
+        let pos = self.cursor.min(len);
+        if pos < len {
+            let bs = Self::byte_idx(text, pos);
+            let be = Self::byte_idx(text, pos + 1);
+            text.replace_range(bs..be, "");
+            self.anchor = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn move_cursor(&mut self, text: &str, next: usize, shift: bool) {
+        let len = text.chars().count();
+        let cur = self.cursor.min(len);
+        if shift {
+            if self.anchor.is_none() {
+                self.anchor = Some(cur);
+            }
+        } else {
+            self.anchor = None;
+        }
+        self.cursor = next.min(len);
+    }
+
+    fn move_left(&mut self, text: &str, shift: bool) {
+        if !shift {
+            if let Some((s, _)) = self.sel_range(text) {
+                self.cursor = s;
+                self.anchor = None;
+                return;
+            }
+        }
+        let cur = self.cursor.min(text.chars().count());
+        self.move_cursor(text, cur.saturating_sub(1), shift);
+    }
+
+    fn move_right(&mut self, text: &str, shift: bool) {
+        if !shift {
+            if let Some((_, e)) = self.sel_range(text) {
+                self.cursor = e;
+                self.anchor = None;
+                return;
+            }
+        }
+        let cur = self.cursor.min(text.chars().count());
+        self.move_cursor(text, cur + 1, shift);
+    }
+
+    fn move_home(&mut self, text: &str, shift: bool) {
+        self.move_cursor(text, 0, shift);
+    }
+
+    fn move_end(&mut self, text: &str, shift: bool) {
+        let len = text.chars().count();
+        self.move_cursor(text, len, shift);
+    }
+
+    fn word_bounds_at(text: &str, idx: usize) -> (usize, usize) {
+        let chars: Vec<char> = text.chars().collect();
+        let n = chars.len();
+        if n == 0 {
+            return (0, 0);
+        }
+        let pos = idx.min(n - 1);
+        let cls_of = |c: char| -> u8 {
+            if c.is_alphanumeric() || c == '_' {
+                0
+            } else if c.is_whitespace() {
+                1
+            } else {
+                2
+            }
+        };
+        let cls = cls_of(chars[pos]);
+        let mut start = pos;
+        while start > 0 && cls_of(chars[start - 1]) == cls {
+            start -= 1;
+        }
+        let mut end = pos + 1;
+        while end < n && cls_of(chars[end]) == cls {
+            end += 1;
+        }
+        (start, end)
+    }
+
+    fn scroll_x(
+        shown: &str,
+        cursor: usize,
+        max_w: i32,
+        eng: &mut TextEngine,
+        scale: f32,
+    ) -> i32 {
+        let len = shown.chars().count();
+        let cur = cursor.min(len);
+        let cw = eng.measure_width(
+            &shown[..Self::byte_idx(shown, cur)],
+            12.0,
+            scale,
+            FontRole::UiRegular,
+        );
+        let avail = (max_w - (4.0 * scale).round() as i32).max(8);
+        if cw > avail {
+            cw - avail
+        } else {
+            0
+        }
+    }
+
+    fn char_index_at_x(
+        shown: &str,
+        rel_x: i32,
+        scroll_x: i32,
+        eng: &mut TextEngine,
+        scale: f32,
+    ) -> usize {
+        let target_x = rel_x + scroll_x;
+        let len = shown.chars().count();
+        let mut best = 0usize;
+        let mut best_dist = target_x.abs();
+        for i in 1..=len {
+            let prefix = &shown[..Self::byte_idx(shown, i)];
+            let w = eng.measure_width(prefix, 12.0, scale, FontRole::UiRegular);
+            let d = (target_x - w).abs();
+            if d <= best_dist {
+                best_dist = d;
+                best = i;
+            }
+        }
+        best
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mouse_press_x(
+        &mut self,
+        value: &str,
+        shown: &str,
+        masked: bool,
+        rel_x: i32,
+        max_w: i32,
+        eng: &mut TextEngine,
+        scale: f32,
+        shift: bool,
+        now: Instant,
+    ) {
+        let sx = Self::scroll_x(shown, self.cursor, max_w, eng, scale);
+        let idx = Self::char_index_at_x(shown, rel_x, sx, eng, scale);
+        let len = value.chars().count();
+        let slop = (8.0 * scale).round().max(4.0) as i32;
+        let count = if !shift {
+            match self.last_click {
+                Some((t, prev_x, prev_count))
+                    if now.saturating_duration_since(t) <= Duration::from_millis(400)
+                        && (rel_x - prev_x).abs() <= slop =>
+                {
+                    (prev_count % 3) + 1
+                }
+                _ => 1,
+            }
+        } else {
+            1
+        };
+        self.last_click = Some((now, rel_x, count));
+
+        if shift {
+            self.move_cursor(value, idx, true);
+            self.dragging = true;
+            return;
+        }
+        match count {
+            2 if !value.is_empty() => {
+                if masked {
+                    self.select_all(value);
+                } else {
+                    let (s, e) = Self::word_bounds_at(value, idx);
+                    self.anchor = Some(s);
+                    self.cursor = e;
+                }
+                self.dragging = false;
+            }
+            3 if !value.is_empty() => {
+                self.select_all(value);
+                self.dragging = false;
+            }
+            _ => {
+                self.cursor = idx.min(len);
+                self.anchor = Some(self.cursor);
+                self.dragging = true;
+            }
+        }
+    }
+
+    fn mouse_drag_x(
+        &mut self,
+        shown: &str,
+        rel_x: i32,
+        max_w: i32,
+        eng: &mut TextEngine,
+        scale: f32,
+    ) -> bool {
+        if !self.dragging {
+            return false;
+        }
+        let sx = Self::scroll_x(shown, self.cursor, max_w, eng, scale);
+        let idx = Self::char_index_at_x(shown, rel_x, sx, eng, scale);
+        if idx != self.cursor {
+            self.cursor = idx;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn mouse_release(&mut self) {
+        self.dragging = false;
+        if self.anchor == Some(self.cursor) {
+            self.anchor = None;
+        }
+    }
 }
 
 struct AppState {
@@ -315,20 +738,30 @@ struct AppState {
     view: String,
     show_value: String,
     search_text: String,
+    search_edit: LineEditState,
+    search_rect: (i32, i32, i32, i32),
     selected_id: Option<String>,
     hover_tile: Option<String>,
     hover_nav: Option<String>,
     hover_play: bool,
     hover_target: HoverTarget,
     focus: FocusField,
+    dragging_text: Option<FocusField>,
     advanced_open: bool,
     env_edit_text: String,
+    env_edit: LineEditState,
+    env_rect: (i32, i32, i32, i32),
     env_edit_gid: Option<String>,
+    env_select_all: bool,
     picks_open: bool,
     picks: Vec<PickEntry>,
     picks_sub: String,
     grid_scroll: i32,
     grid_max_scroll: i32,
+    grid_view_h: i32,
+    grid_row_stride: i32,
+    grid_row_h: i32,
+    grid_top_margin: i32,
     panel_scroll: i32,
     panel_max_scroll: i32,
     list_sort_col: String,
@@ -391,20 +824,30 @@ impl AppState {
             view,
             show_value,
             search_text: String::new(),
+            search_edit: LineEditState::default(),
+            search_rect: (0, 0, 0, 0),
             selected_id: opts.initial_game.clone(),
             hover_tile: None,
             hover_nav: None,
             hover_play: false,
             hover_target: HoverTarget::None,
             focus: FocusField::Grid,
+            dragging_text: None,
             advanced_open: false,
             env_edit_text: String::new(),
+            env_edit: LineEditState::default(),
+            env_rect: (0, 0, 0, 0),
             env_edit_gid: None,
+            env_select_all: false,
             picks_open: false,
             picks: Vec::new(),
             picks_sub: String::new(),
             grid_scroll: 0,
             grid_max_scroll: 0,
+            grid_view_h: 0,
+            grid_row_stride: 0,
+            grid_row_h: 0,
+            grid_top_margin: 0,
             panel_scroll: 0,
             panel_max_scroll: 0,
             list_sort_col,
@@ -531,6 +974,10 @@ impl AppState {
         self.profiles.get(gid).cloned().unwrap_or_default()
     }
 
+    fn is_pressed(&self, pred: impl Fn(&HitAction) -> bool) -> bool {
+        self.pressed.as_ref().is_some_and(|h| pred(&h.action))
+    }
+
     fn sync_env_field(&mut self) {
         let gid = self.selected_id.clone();
         if gid != self.env_edit_gid {
@@ -538,8 +985,19 @@ impl AppState {
                 .as_deref()
                 .map(|id| self.profile_of(id).env)
                 .unwrap_or_default();
+            self.env_edit.sync_end(&self.env_edit_text);
             self.env_edit_gid = gid;
+            self.env_select_all = false;
         }
+    }
+
+    /// Cleanly close a running Steam client (`steam -shutdown` + wait) before writing
+    /// `localconfig.vdf` so Steam does not overwrite our launch options on exit.
+    fn close_steam_and_apply_options(&mut self) -> Result<usize, String> {
+        if library::steam_running() {
+            crate::shutdown_steam_and_wait()?;
+        }
+        library::apply_steam_options_to_disk(&self.scan, &self.settings, &self.profiles, false)
     }
 
     fn reload_library(&mut self) {
@@ -785,7 +1243,7 @@ impl AppState {
         // R23: 1-Click Apply & Play when a Steam game has pending launch options!
         let is_pending = g.source == "steam" && !g.appid.is_empty() && self.pending_steam.contains(&g.appid);
         if is_pending {
-            let res = library::apply_steam_options_to_disk(&self.scan, &self.settings, &self.profiles, false);
+            let res = self.close_steam_and_apply_options();
             match res {
                 Ok(n) => {
                     self.pending_steam.remove(&g.appid);
@@ -846,11 +1304,11 @@ impl AppState {
             let t = recipes::target_for_game(&g, library::find_steam_root(), false);
             if recipes::plan_play_step(&t, library::steam_running()) == recipes::PlayStep::ShutdownWriteLaunch {
                 self.say_toast(
-                    format!(
-                        "Starting {}: Steam closes for a moment (up to {} s) to set GE-Proton for this game, then starts it.",
-                        g.name,
-                        recipes::SHUTDOWN_WAIT.as_secs()
-                    ),
+                    i18n::tr(
+                        "Starting {name}: Steam closes for a moment (up to {secs} s) to set GE-Proton for this game, then starts it.",
+                    )
+                    .replace("{name}", &g.name)
+                    .replace("{secs}", &recipes::SHUTDOWN_WAIT.as_secs().to_string()),
                     9000,
                     false,
                 );
@@ -870,7 +1328,13 @@ impl AppState {
                 .stderr(Stdio::null());
             // Reaped by a waiter thread: an exited game never lingers as a zombie.
             if let Err(e) = nfua_common_rs::paths::spawn_reaped(&mut cmd) {
-                self.say_toast(format!("Could not start {}: {e}", g.name), 6000, true);
+                self.say_toast(
+                    i18n::tr("Could not start {name}: {error}")
+                        .replace("{name}", &g.name)
+                        .replace("{error}", &e.to_string()),
+                    6000,
+                    true,
+                );
             }
         }
     }
@@ -928,18 +1392,21 @@ impl AppState {
             "logs" => i18n::tr("Logs"),
             _ => i18n::tr("Wine settings"),
         };
-        if target.is_empty() {
-            self.say_toast(
-                format!("{tool_lbl} — {} ({})", g.name, i18n::tr("Not available")),
-                3500,
-                true,
-            );
-            return;
-        }
-        self.say_toast(format!("{tool_lbl}: {target}"), 3500, false);
+        let valid_dir = match setup::validate_open_dir(&target) {
+            Ok(p) => p,
+            Err(_) => {
+                self.say_toast(
+                    format!("{tool_lbl} — {} ({})", g.name, i18n::tr("Not available")),
+                    3500,
+                    true,
+                );
+                return;
+            }
+        };
+        self.say_toast(format!("{tool_lbl}: {}", valid_dir.display()), 3500, false);
         if env::var("NFUA_GAMES_DRYRUN").is_err() && env::var("NFUA_GAMES_FENCE").is_err() {
             let mut cmd = Command::new("xdg-open");
-            cmd.arg(&target)
+            cmd.arg(&valid_dir)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
@@ -1043,6 +1510,10 @@ fn tr_plan_item(item: &str) -> String {
         return tr.into_owned();
     }
     if let Some(n) = item.strip_suffix(" FPS Cap") {
+        let cap_tmpl = i18n::tr("{n} FPS Cap");
+        if cap_tmpl != "{n} FPS Cap" {
+            return cap_tmpl.replace("{n}", n);
+        }
         let tmpl = i18n::tr("Hz - 3 FPS Cap");
         if tmpl.contains("Hz - 3") {
             return tmpl.replacen("Hz - 3", n, 1);
@@ -1231,7 +1702,7 @@ fn render_all(
 fn render_topbar(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
-    st: &AppState,
+    st: &mut AppState,
     pal: &EsportsPalette,
     scale: f32,
     w: i32,
@@ -1377,6 +1848,7 @@ fn render_topbar(
         (w - fixed_1row).clamp(s(150), s(320))
     };
     let search_w = search_avail.min(s(320));
+    st.search_rect = (x, r1_y, search_w, ctrl_h);
     draw_text_input(
         surf,
         text,
@@ -1385,6 +1857,7 @@ fn render_topbar(
         search_w,
         ctrl_h,
         &st.search_text,
+        Some(&st.search_edit),
         i18n::tr("Search games"),
         st.focus == FocusField::Search,
         true,
@@ -1402,7 +1875,22 @@ fn render_topbar(
     });
     if !st.search_text.is_empty() {
         let cx = x + search_w - s(24);
-        surf.draw_x_mark(cx, r1_y + s(7), s(18), s(18), s(4), s(1).max(1), pal.text_dim);
+        let clear_pressed = st.is_pressed(|a| matches!(a, HitAction::SearchClear));
+        let clear_hov = st.hover_target == HoverTarget::SearchClear;
+        if clear_pressed {
+            surf.fill_rect(cx + s(2), r1_y + s(4), s(20), ctrl_h - s(8), pal.hover_tile);
+        } else if clear_hov {
+            surf.fill_rect(cx + s(2), r1_y + s(4), s(20), ctrl_h - s(8), pal.card_top);
+        }
+        surf.draw_x_mark(
+            cx,
+            r1_y + s(7),
+            s(18),
+            s(18),
+            s(4),
+            s(1).max(1),
+            if clear_pressed || clear_hov { pal.text } else { pal.text_dim },
+        );
         hits.push(HitRect {
             x: cx,
             y: r1_y,
@@ -1493,6 +1981,7 @@ fn render_topbar(
             checked: st.picks_open,
             enabled: true,
             hovered: st.hover_target == HoverTarget::WhatToPlay,
+            pressed: st.is_pressed(|a| matches!(a, HitAction::WhatToPlay)),
             ..Default::default()
         },
         pal,
@@ -1546,6 +2035,7 @@ fn render_topbar(
         ButtonVisual {
             enabled: true,
             hovered: st.hover_target == HoverTarget::OpenSettings,
+            pressed: st.is_pressed(|a| matches!(a, HitAction::OpenSettings)),
             ..Default::default()
         },
         pal,
@@ -1563,6 +2053,7 @@ fn render_topbar(
     cx += set_w + sp;
 
     // Refresh icon button (crisp matching elevated button container)
+    let ref_pressed = st.is_pressed(|a| matches!(a, HitAction::Refresh));
     draw_styled_button(
         surf,
         text,
@@ -1574,6 +2065,7 @@ fn render_topbar(
         ButtonVisual {
             enabled: true,
             hovered: st.hover_target == HoverTarget::Refresh,
+            pressed: ref_pressed,
             ..Default::default()
         },
         pal,
@@ -1587,7 +2079,7 @@ fn render_topbar(
         cx + (ref_w - ic_sz) / 2,
         cy + (ctrl_h - ic_sz) / 2,
         ic_sz,
-        if st.hover_target == HoverTarget::Refresh { pal.text } else { pal.text_dim },
+        if ref_pressed || st.hover_target == HoverTarget::Refresh { pal.text } else { pal.text_dim },
         scale,
         clip,
     );
@@ -1928,6 +2420,7 @@ fn render_sidebar(
             ButtonVisual {
                 enabled: true,
                 hovered: st.hover_target == HoverTarget::SteamSetupBtn,
+                pressed: st.is_pressed(|a| matches!(a, HitAction::SteamSetupBtn)),
                 ..Default::default()
             },
             pal,
@@ -1958,6 +2451,7 @@ fn render_sidebar(
             ButtonVisual {
                 enabled: true,
                 hovered: st.hover_target == HoverTarget::SteamUndoBtn,
+                pressed: st.is_pressed(|a| matches!(a, HitAction::SteamUndoBtn)),
                 ..Default::default()
             },
             pal,
@@ -1977,9 +2471,16 @@ fn render_sidebar(
 
     if show_connect_btn {
         let hov = st.hover_target == HoverTarget::ConnectSteamBtn;
+        let prs = st.is_pressed(|a| matches!(a, HitAction::ConnectSteamBtn));
         let online = st.settings.steam_online;
         let bcut = s(4).max(2);
-        let (bg_t, bg_b, brd) = if online {
+        let (bg_t, bg_b, brd) = if prs {
+            (
+                lerp_rgb(pal.card, pal.accent, 0.24),
+                lerp_rgb(pal.card, pal.accent, 0.14),
+                pal.accent,
+            )
+        } else if online {
             (
                 lerp_rgb(pal.card_top, pal.running, if hov { 0.14 } else { 0.08 }),
                 lerp_rgb(pal.card, pal.running, if hov { 0.09 } else { 0.04 }),
@@ -2144,7 +2645,7 @@ fn render_center(
         let no_lbl = i18n::tr("Not now");
         let yes_w = text.measure_width(yes_lbl, 12.0, scale, FontRole::UiBold) + s(28);
         let no_w = text.measure_width(no_lbl, 12.0, scale, FontRole::UiRegular) + s(28);
-        draw_push_button(
+        draw_styled_button(
             surf,
             text,
             card_x + s(20),
@@ -2152,9 +2653,12 @@ fn render_center(
             yes_w,
             btn_h,
             yes_lbl,
-            true,
-            false,
-            true,
+            ButtonVisual {
+                primary: true,
+                enabled: true,
+                pressed: st.is_pressed(|a| matches!(a, HitAction::SetupCardYes)),
+                ..Default::default()
+            },
             pal,
             scale,
             card_clip,
@@ -2167,7 +2671,7 @@ fn render_center(
             cursor: CursorKind::Pointer,
             action: HitAction::SetupCardYes,
         });
-        draw_push_button(
+        draw_styled_button(
             surf,
             text,
             card_x + s(20) + yes_w + s(8),
@@ -2175,9 +2679,11 @@ fn render_center(
             no_w,
             btn_h,
             no_lbl,
-            false,
-            false,
-            true,
+            ButtonVisual {
+                enabled: true,
+                pressed: st.is_pressed(|a| matches!(a, HitAction::SetupCardNo)),
+                ..Default::default()
+            },
             pal,
             scale,
             card_clip,
@@ -2368,7 +2874,26 @@ fn render_center(
                     .min(col_w);
                 let pb_y = row_y + content_h - btn_h * 2 - s(4);
                 let sb_y = row_y + content_h - btn_h;
-                draw_push_button(surf, text, col_x, pb_y, pb_w, btn_h, p_lbl, true, false, true, pal, scale, card_clip);
+                let pk_play_pressed = st.is_pressed(|a| matches!(a, HitAction::PickPlay(id) if id == &pk.id));
+                let pk_sn_pressed = st.is_pressed(|a| matches!(a, HitAction::PickSnooze(id) if id == &pk.id));
+                draw_styled_button(
+                    surf,
+                    text,
+                    col_x,
+                    pb_y,
+                    pb_w,
+                    btn_h,
+                    p_lbl,
+                    ButtonVisual {
+                        primary: true,
+                        enabled: true,
+                        pressed: pk_play_pressed,
+                        ..Default::default()
+                    },
+                    pal,
+                    scale,
+                    card_clip,
+                );
                 hits.push(HitRect {
                     x: col_x,
                     y: pb_y,
@@ -2377,7 +2902,23 @@ fn render_center(
                     cursor: CursorKind::Pointer,
                     action: HitAction::PickPlay(pk.id.clone()),
                 });
-                draw_push_button(surf, text, col_x, sb_y, sb_w, btn_h, sn_lbl, false, false, true, pal, scale, card_clip);
+                draw_styled_button(
+                    surf,
+                    text,
+                    col_x,
+                    sb_y,
+                    sb_w,
+                    btn_h,
+                    sn_lbl,
+                    ButtonVisual {
+                        enabled: true,
+                        pressed: pk_sn_pressed,
+                        ..Default::default()
+                    },
+                    pal,
+                    scale,
+                    card_clip,
+                );
                 hits.push(HitRect {
                     x: col_x,
                     y: sb_y,
@@ -2424,7 +2965,23 @@ fn render_center(
             action: HitAction::PickToggleNotInstalled,
         });
 
-        draw_push_button(surf, text, sh_x, bot_y, sh_w, btn_h, sh_lbl, false, false, true, pal, scale, card_clip);
+        draw_styled_button(
+            surf,
+            text,
+            sh_x,
+            bot_y,
+            sh_w,
+            btn_h,
+            sh_lbl,
+            ButtonVisual {
+                enabled: true,
+                pressed: st.is_pressed(|a| matches!(a, HitAction::PickShuffle)),
+                ..Default::default()
+            },
+            pal,
+            scale,
+            card_clip,
+        );
         hits.push(HitRect {
             x: sh_x,
             y: bot_y,
@@ -2433,7 +2990,23 @@ fn render_center(
             cursor: CursorKind::Pointer,
             action: HitAction::PickShuffle,
         });
-        draw_push_button(surf, text, cl_x, bot_y, cl_w, btn_h, cl_lbl, false, false, true, pal, scale, card_clip);
+        draw_styled_button(
+            surf,
+            text,
+            cl_x,
+            bot_y,
+            cl_w,
+            btn_h,
+            cl_lbl,
+            ButtonVisual {
+                enabled: true,
+                pressed: st.is_pressed(|a| matches!(a, HitAction::PickClose)),
+                ..Default::default()
+            },
+            pal,
+            scale,
+            card_clip,
+        );
         hits.push(HitRect {
             x: cl_x,
             y: bot_y,
@@ -2540,6 +3113,10 @@ fn render_game_grid(
     let total_h = 2 * margin + rows * (th + label_h + gap);
     st.grid_max_scroll = (total_h - h).max(0);
     st.grid_scroll = st.grid_scroll.clamp(0, st.grid_max_scroll);
+    st.grid_view_h = h;
+    st.grid_row_stride = th + label_h + gap;
+    st.grid_row_h = th + label_h;
+    st.grid_top_margin = margin;
 
     let cut = s(14).max(2);
     let now = store::now_unix();
@@ -3056,6 +3633,10 @@ fn render_game_list(
     let total_h = (st.visible_cache.len() as i32) * row_h;
     st.grid_max_scroll = (total_h - body_h).max(0);
     st.grid_scroll = st.grid_scroll.clamp(0, st.grid_max_scroll);
+    st.grid_view_h = body_h;
+    st.grid_row_stride = row_h;
+    st.grid_row_h = row_h;
+    st.grid_top_margin = 0;
 
     if st.visible_cache.is_empty() {
         let (asc, _, _) = text.line_metrics(14.0, scale, FontRole::UiRegular);
@@ -3467,6 +4048,7 @@ fn render_panel(
             checked: prof.favourite,
             enabled: true,
             hovered: st.hover_target == HoverTarget::FavToggle,
+            pressed: st.is_pressed(|a| matches!(a, HitAction::FavToggle)),
             ..Default::default()
         },
         pal,
@@ -3522,7 +4104,24 @@ fn render_panel(
             }
         }
         let bx = cx + cw - bw;
-        draw_push_button(surf, text, bx, py, bw, bh, btn_lbl, false, false, true, pal, scale, clip);
+        draw_styled_button(
+            surf,
+            text,
+            bx,
+            py,
+            bw,
+            bh,
+            btn_lbl,
+            ButtonVisual {
+                enabled: true,
+                hovered: st.hover_target == HoverTarget::PendingApplyBtn,
+                pressed: st.is_pressed(|a| matches!(a, HitAction::PendingApplyBtn)),
+                ..Default::default()
+            },
+            pal,
+            scale,
+            clip,
+        );
         if py + bh > y && py < y + h {
             hits.push(HitRect {
                 x: bx,
@@ -3665,18 +4264,11 @@ fn render_panel(
             pal.text,
         );
     }
-    let cpu_lbl = if prof.cpu_mode == "default" {
-        match st.links.cpu_mode.as_deref() {
-            Some(c) => format!("{} ({c})", i18n::tr("Leave as it is")),
-            None => i18n::tr("Leave as it is").into(),
-        }
-    } else {
-        CPU_MODES
-            .iter()
-            .find(|(k, _)| *k == prof.cpu_mode)
-            .map(|(_, t)| i18n::tr(t).to_string())
-            .unwrap_or_else(|| prof.cpu_mode.clone())
-    };
+    let cpu_lbl = cpu_mode_display_label(
+        &prof.cpu_mode,
+        st.links.cpu_mode.as_deref(),
+        is_nfua_sched_active(),
+    );
     draw_combo_box(surf, text, val_x, cy_c, val_w, row_h, &cpu_lbl, true, pal, scale, clip);
     if cy_c + row_h > y && cy_c < y + h {
         hits.push(HitRect {
@@ -3754,7 +4346,7 @@ fn render_panel(
             cx + s(16),
             cy_c + (row_h - r12_lh) / 2 + r12_asc,
             val_x - s(8),
-            "V-Sync",
+            i18n::tr("V-Sync"),
             12.0,
             scale,
             FontRole::UiRegular,
@@ -4068,6 +4660,7 @@ fn render_panel(
                 val_w,
                 row_h,
                 &g.launch_options,
+                None,
                 i18n::tr("none"),
                 false,
                 false,
@@ -4096,7 +4689,7 @@ fn render_panel(
             let copy_lbl = i18n::tr("Copy");
             let copy_w = (text.measure_width(copy_lbl, 11.5, scale, FontRole::UiRegular) + s(32)).max(s(78));
             let field_w = (val_w - copy_w - s(6)).max(s(80));
-            draw_text_input(surf, text, val_x, ly, field_w, row_h, lo, "", false, false, pal, scale, clip);
+            draw_text_input(surf, text, val_x, ly, field_w, row_h, lo, None, "", false, false, pal, scale, clip);
             draw_icon_button(
                 surf,
                 text,
@@ -4157,6 +4750,7 @@ fn render_panel(
                 pal.text,
             );
         }
+        st.env_rect = (val_x, ly, val_w, row_h);
         draw_text_input(
             surf,
             text,
@@ -4165,6 +4759,7 @@ fn render_panel(
             val_w,
             row_h,
             &st.env_edit_text,
+            Some(&st.env_edit),
             i18n::tr("NAME=value NAME2=value"),
             st.focus == FocusField::Env,
             false,
@@ -4876,16 +5471,6 @@ fn draw_easy_performance(
     draw_mode_pill(surf, text, &st.settings.ui_mode, cx + cw - s(16), cy, pal, scale, clip, band, hits);
     cy += head_h + s(12);
 
-    for ln in &custom_note {
-        if cy >= clip.y0 && cy + l11 <= clip.y1 {
-            surf.draw_text(text, ix, cy + a11, ix + iw, ln, 11.0, scale, FontRole::UiRegular, pal.note);
-        }
-        cy += l11 + s(2);
-    }
-    if !custom_note.is_empty() {
-        cy += s(6);
-    }
-
     // Profile cards with crisp active clarity: left accent stripe + tinted surface + ACTIVE micro-pill.
     let held = match &st.pressed {
         Some(HitRect { action: HitAction::EasyProfile(id), .. }) => Some(id.as_str()),
@@ -5064,7 +5649,19 @@ fn draw_easy_performance(
         push_hit(hits, ix, cy, iw, card_h, band, HitAction::EasyProfile(id.to_string()));
         cy += card_h + card_gap;
     }
-    cy += s(14) - card_gap;
+    cy -= card_gap;
+    // Render custom_note BELOW the 3 Easy-mode profile cards so clicking a card never
+    // yanks the cards upward out from under the cursor.
+    if !custom_note.is_empty() {
+        cy += s(6);
+        for ln in &custom_note {
+            if cy >= clip.y0 && cy + l11 <= clip.y1 {
+                surf.draw_text(text, ix, cy + a11, ix + iw, ln, 11.0, scale, FontRole::UiRegular, pal.note);
+            }
+            cy += l11 + s(2);
+        }
+    }
+    cy += s(14);
 
     // FPS Overlay: Off | Minimal | Full.
     let fps_ov_lbl = i18n::tr("FPS Overlay");
@@ -5379,6 +5976,7 @@ struct ButtonVisual {
     checked: bool,
     enabled: bool,
     hovered: bool,
+    pressed: bool,
     danger: bool,
 }
 
@@ -5501,17 +6099,35 @@ fn draw_styled_button_sized(
     }
     let b = (1.0 * scale).round().max(1.0) as i32;
     let (bg_top, bg_bot, border, fg, role) = if vis.primary && vis.enabled {
-        (
-            if vis.hovered { pal.play_hover } else { pal.play_top },
-            pal.play_bottom,
-            pal.play_bottom,
-            pal.gold_text,
-            FontRole::UiBold,
-        )
+        if vis.pressed {
+            (
+                lerp_rgb(pal.play_bottom, (0, 0, 0), 0.14),
+                lerp_rgb(pal.play_top, (0, 0, 0), 0.18),
+                pal.accent,
+                pal.gold_text,
+                FontRole::UiBold,
+            )
+        } else {
+            (
+                if vis.hovered { pal.play_hover } else { pal.play_top },
+                pal.play_bottom,
+                pal.play_bottom,
+                pal.gold_text,
+                FontRole::UiBold,
+            )
+        }
     } else if !vis.enabled {
         (pal.card, pal.card, pal.line, pal.text_faint, FontRole::UiRegular)
     } else if vis.danger {
-        if vis.hovered {
+        if vis.pressed {
+            (
+                lerp_rgb(pal.card, pal.danger, if pal.dark { 0.36 } else { 0.24 }),
+                lerp_rgb(pal.card_top, pal.danger, if pal.dark { 0.28 } else { 0.18 }),
+                pal.danger,
+                if pal.dark { (0xff, 0xd8, 0xde) } else { pal.danger },
+                FontRole::UiBold,
+            )
+        } else if vis.hovered {
             (
                 lerp_rgb(pal.card_top, pal.danger, if pal.dark { 0.28 } else { 0.16 }),
                 lerp_rgb(pal.card, pal.danger, if pal.dark { 0.18 } else { 0.10 }),
@@ -5528,6 +6144,14 @@ fn draw_styled_button_sized(
                 FontRole::UiRegular,
             )
         }
+    } else if vis.pressed {
+        (
+            lerp_rgb(pal.card, pal.accent, if pal.dark { 0.24 } else { 0.16 }),
+            lerp_rgb(pal.card, pal.accent, if pal.dark { 0.14 } else { 0.10 }),
+            pal.accent,
+            pal.text,
+            if vis.checked { FontRole::UiBold } else { FontRole::UiRegular },
+        )
     } else if vis.checked {
         (
             lerp_rgb(pal.card_top, pal.accent, 0.20),
@@ -5551,7 +6175,7 @@ fn draw_styled_button_sized(
     if x >= cl.x0 && y >= cl.y0 && x + w <= cl.x1 && y + h <= cl.y1 {
         surf.stroke_rect(x, y, w, h, b, border);
     }
-    if vis.enabled {
+    if vis.enabled && !vis.pressed {
         let sheen_y = y + b;
         let sx0 = (x + b).max(cl.x0);
         let sx1 = (x + w - b).min(cl.x1);
@@ -5668,42 +6292,6 @@ fn draw_dropdown_button(
         false,
         if enabled { pal.text_dim } else { pal.text_faint },
         cl,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_push_button(
-    surf: &mut ShmSurface,
-    text: &mut TextEngine,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    label: &str,
-    primary: bool,
-    checked: bool,
-    enabled: bool,
-    pal: &EsportsPalette,
-    scale: f32,
-    clip: ClipRect,
-) {
-    draw_styled_button(
-        surf,
-        text,
-        x,
-        y,
-        w,
-        h,
-        label,
-        ButtonVisual {
-            primary,
-            checked,
-            enabled,
-            ..Default::default()
-        },
-        pal,
-        scale,
-        clip,
     );
 }
 
@@ -5833,6 +6421,7 @@ fn draw_text_input(
     w: i32,
     h: i32,
     value: &str,
+    edit: Option<&LineEditState>,
     placeholder: &str,
     focused: bool,
     with_search_icon: bool,
@@ -5878,17 +6467,81 @@ fn draw_text_input(
     let (asc, _, lh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
     let base = y + (h - lh) / 2 + asc;
     let max_x = x + w - if with_search_icon && !value.is_empty() { s(26) } else { s(8) };
+    let max_w = (max_x - tx).max(16);
     if base - asc >= cl.y0 && base <= cl.y1 {
         if value.is_empty() {
             surf.draw_text(text, tx, base, max_x, placeholder, 12.0, scale, FontRole::UiRegular, pal.text_dim);
+            if focused {
+                let caret_x = tx.min(max_x);
+                surf.fill_rect(caret_x, y + s(6), s(1).max(1), (h - s(12)).max(2), pal.field_text);
+            }
+            return;
+        }
+        let len = value.chars().count();
+        let cur = edit.map(|e| e.cursor.min(len)).unwrap_or(len);
+        let sel = if focused {
+            edit.and_then(|e| e.sel_range(value))
         } else {
-            let el = text.elide_right(value, (max_x - tx).max(16), 12.0, scale, FontRole::UiRegular);
-            surf.draw_text(text, tx, base, max_x, &el, 12.0, scale, FontRole::UiRegular, pal.field_text);
+            None
+        };
+        let sx = LineEditState::scroll_x(value, cur, max_w, text, scale);
+        // Find the first char visible after sx so left-clipped text never bleeds into padding/icon
+        let mut vis_start = 0usize;
+        let mut vis_offset = 0i32;
+        if sx > 0 {
+            for i in 0..len {
+                let w_i = text.measure_width(
+                    &value[..LineEditState::byte_idx(value, i)],
+                    12.0,
+                    scale,
+                    FontRole::UiRegular,
+                );
+                if w_i >= sx {
+                    vis_start = i;
+                    vis_offset = w_i;
+                    break;
+                }
+            }
+        }
+        let vis_b = LineEditState::byte_idx(value, vis_start);
+        let vis_str = &value[vis_b..];
+        if let Some((sel_s, sel_e)) = sel {
+            let ss = sel_s.max(vis_start);
+            let se = sel_e.max(vis_start);
+            let bs = LineEditState::byte_idx(value, ss);
+            let be = LineEditState::byte_idx(value, se);
+            let pre = &value[vis_b..bs];
+            let mid = &value[bs..be];
+            let post = &value[be..];
+            let w_pre = text.measure_width(pre, 12.0, scale, FontRole::UiRegular);
+            let w_mid = text.measure_width(mid, 12.0, scale, FontRole::UiRegular);
+            let sel_x0 = (tx + w_pre).min(max_x);
+            let sel_w = w_mid.min((max_x - sel_x0).max(0));
+            if sel_w > 0 {
+                surf.fill_rect(sel_x0, y + s(4), sel_w, (h - s(8)).max(2), pal.accent);
+            }
+            if !pre.is_empty() {
+                surf.draw_text(text, tx, base, max_x, pre, 12.0, scale, FontRole::UiRegular, pal.field_text);
+            }
+            if !mid.is_empty() && sel_x0 < max_x {
+                surf.draw_text(text, sel_x0, base, max_x, mid, 12.0, scale, FontRole::UiRegular, pal.seg_on_text);
+            }
+            if !post.is_empty() && sel_x0 + w_mid < max_x {
+                surf.draw_text(text, sel_x0 + w_mid, base, max_x, post, 12.0, scale, FontRole::UiRegular, pal.field_text);
+            }
+        } else {
+            surf.draw_text(text, tx, base, max_x, vis_str, 12.0, scale, FontRole::UiRegular, pal.field_text);
         }
         if focused {
-            let cw = text.measure_width(value, 12.0, scale, FontRole::UiRegular);
-            let caret_x = (tx + cw + s(1)).min(max_x);
-            surf.fill_rect(caret_x, y + s(6), s(1).max(1), h - s(12), pal.field_text);
+            let cw = text.measure_width(
+                &value[..LineEditState::byte_idx(value, cur)],
+                12.0,
+                scale,
+                FontRole::UiRegular,
+            ) - vis_offset;
+            let caret_w = s(1).max(1);
+            let caret_x = (tx + cw.max(0)).min((max_x - caret_w).max(tx));
+            surf.fill_rect(caret_x, y + s(6), caret_w, (h - s(12)).max(2), pal.field_text);
         }
     }
 }
@@ -6095,7 +6748,7 @@ fn show_settings_dialog(
         dw,
         dh,
         Some((dw, dh)),
-        EventMask::EXPOSURE | EventMask::KEY_PRESS | EventMask::BUTTON_PRESS,
+        EventMask::EXPOSURE | EventMask::KEY_PRESS | EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE,
     ) else {
         return;
     };
@@ -6106,7 +6759,39 @@ fn show_settings_dialog(
     surf.ensure_size(conn, dw, dh);
     let mut note = String::new();
 
-    let render_dlg = |surf: &mut ShmSurface, text: &mut TextEngine, st: &AppState, note: &str| {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SettingsHit {
+        AskPass,
+        ConfirmPlay,
+        PickNotInst,
+        ForgetSnoozed,
+        Close,
+    }
+    let hit_test = |px: i32, py: i32, w: i32, h: i32, text: &mut TextEngine| -> Option<SettingsHit> {
+        let (_, _, hlh) = text.line_metrics(15.0, scale, FontRole::UiBold);
+        let y0 = s(18) + hlh + s(16);
+        let bh = s(30);
+        if py >= y0 - s(4) && py < y0 + s(24) {
+            Some(SettingsHit::AskPass)
+        } else if py >= y0 + s(30) && py < y0 + s(58) {
+            Some(SettingsHit::ConfirmPlay)
+        } else if py >= y0 + s(64) && py < y0 + s(92) {
+            Some(SettingsHit::PickNotInst)
+        } else if px >= s(20) && px < s(20) + fb_w && py >= y0 + s(100) && py < y0 + s(100) + bh {
+            Some(SettingsHit::ForgetSnoozed)
+        } else if px >= w - s(20) - cl_w && px < w - s(20) && py >= h - s(18) - bh && py < h - s(18) {
+            Some(SettingsHit::Close)
+        } else {
+            None
+        }
+    };
+    let mut pressed: Option<SettingsHit> = None;
+
+    let render_dlg = |surf: &mut ShmSurface,
+                      text: &mut TextEngine,
+                      st: &AppState,
+                      note: &str,
+                      pressed: Option<SettingsHit>| {
         let pal = st.palette();
         let w = surf.width() as i32;
         let h = surf.height() as i32;
@@ -6143,7 +6828,23 @@ fn show_settings_dialog(
 
         // 4. Forget snoozed picks button
         let bh = s(30);
-        draw_push_button(surf, text, s(20), y, fb_w, bh, forget_lbl, false, false, true, &pal, scale, clip);
+        draw_styled_button(
+            surf,
+            text,
+            s(20),
+            y,
+            fb_w,
+            bh,
+            forget_lbl,
+            ButtonVisual {
+                enabled: true,
+                pressed: pressed == Some(SettingsHit::ForgetSnoozed),
+                ..Default::default()
+            },
+            &pal,
+            scale,
+            clip,
+        );
         y += bh + s(14);
 
         if !note.is_empty() {
@@ -6151,10 +6852,27 @@ fn show_settings_dialog(
         }
 
         // Close button
-        draw_push_button(surf, text, w - s(20) - cl_w, h - s(18) - bh, cl_w, bh, close_lbl, true, false, true, &pal, scale, clip);
+        draw_styled_button(
+            surf,
+            text,
+            w - s(20) - cl_w,
+            h - s(18) - bh,
+            cl_w,
+            bh,
+            close_lbl,
+            ButtonVisual {
+                primary: true,
+                enabled: true,
+                pressed: pressed == Some(SettingsHit::Close),
+                ..Default::default()
+            },
+            &pal,
+            scale,
+            clip,
+        );
     };
 
-    render_dlg(&mut surf, text, st, &note);
+    render_dlg(&mut surf, text, st, &note, pressed);
     let _ = conn.map_window(win_h.window);
     let _ = surf.present(conn, win_h.window, win_h.gc, screen.root_depth);
     let _ = conn.flush();
@@ -6188,34 +6906,51 @@ fn show_settings_dialog(
                     let (px, py) = (bp.event_x as i32, bp.event_y as i32);
                     let w = surf.width() as i32;
                     let h = surf.height() as i32;
-                    let (_, _, hlh) = text.line_metrics(15.0, scale, FontRole::UiBold);
-                    let y0 = s(18) + hlh + s(16);
-                    let bh = s(30);
-                    if py >= y0 - s(4) && py < y0 + s(24) {
-                        let next = !st.settings.ask_password;
-                        let _ = st.settings.save_key("ask_password", json!(next));
+                    let next = hit_test(px, py, w, h, text);
+                    if next != pressed {
+                        pressed = next;
                         dirty = true;
-                    } else if py >= y0 + s(30) && py < y0 + s(58) {
-                        let next = !st.settings.confirm_play;
-                        let _ = st.settings.save_key("confirm_play", json!(next));
+                    }
+                }
+                Event::ButtonRelease(br) if br.event == win_h.window && br.detail == 1 => {
+                    if let Some(armed) = pressed.take() {
+                        let (px, py) = (br.event_x as i32, br.event_y as i32);
+                        let w = surf.width() as i32;
+                        let h = surf.height() as i32;
+                        if hit_test(px, py, w, h, text) == Some(armed) {
+                            match armed {
+                                SettingsHit::AskPass => {
+                                    let next = !st.settings.ask_password;
+                                    let _ = st.settings.save_key("ask_password", json!(next));
+                                }
+                                SettingsHit::ConfirmPlay => {
+                                    let next = !st.settings.confirm_play;
+                                    let _ = st.settings.save_key("confirm_play", json!(next));
+                                }
+                                SettingsHit::PickNotInst => {
+                                    let next = !st.settings.pick_not_installed;
+                                    let _ = st.settings.save_key("pick_not_installed", json!(next));
+                                }
+                                SettingsHit::ForgetSnoozed => {
+                                    store::forget_snoozed();
+                                    note = i18n::tr("Snoozed picks cleared.").into();
+                                }
+                                SettingsHit::Close => {
+                                    open = false;
+                                }
+                            }
+                        }
                         dirty = true;
-                    } else if py >= y0 + s(64) && py < y0 + s(92) {
-                        let next = !st.settings.pick_not_installed;
-                        let _ = st.settings.save_key("pick_not_installed", json!(next));
-                        dirty = true;
-                    } else if px >= s(20) && px < s(20) + fb_w && py >= y0 + s(100) && py < y0 + s(100) + bh {
-                        store::forget_snoozed();
-                        note = i18n::tr("Snoozed picks cleared.").into();
-                        dirty = true;
-                    } else if px >= w - s(20) - cl_w && px < w - s(20) && py >= h - s(18) - bh && py < h - s(18) {
-                        open = false;
                     }
                 }
                 _ => {}
             }
         }
-        if dirty && open {
-            render_dlg(&mut surf, text, st, &note);
+        if !open || STOP.load(Ordering::SeqCst) {
+            break;
+        }
+        if dirty {
+            render_dlg(&mut surf, text, st, &note, pressed);
             let _ = surf.present(conn, win_h.window, win_h.gc, screen.root_depth);
             let _ = conn.flush();
         }
@@ -6318,13 +7053,21 @@ fn show_installer_wizard_dialog(
         dw,
         dh,
         Some((dw, dh)),
-        EventMask::EXPOSURE | EventMask::KEY_PRESS | EventMask::BUTTON_PRESS,
+        EventMask::EXPOSURE
+            | EventMask::KEY_PRESS
+            | EventMask::BUTTON_PRESS
+            | EventMask::BUTTON_RELEASE
+            | EventMask::POINTER_MOTION,
     ) else {
         return;
     };
     window_geom::set_window_title(conn, win_h.window, i18n::tr("Add Game / Installer Wizard"));
     window_geom::set_wm_class(conn, win_h.window, APP, APP);
-    let pkeys = PhysicalKeys::from_connection(conn);
+    let mut pkeys = PhysicalKeys::from_connection(conn);
+    let xkb_event = xkb::enable_xkb_text_input(conn);
+    let mut keymap = xkb::CoreKeymap::from_connection(conn);
+    let mut level3 = xkb::level3_mask(conn, &keymap);
+    let mut modal_clip = ClipboardManager::new(conn).ok();
     let mut surf = ShmSurface::new(conn);
     surf.ensure_size(conn, dw, dh);
 
@@ -6332,6 +7075,7 @@ fn show_installer_wizard_dialog(
         .as_ref()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let mut path_edit = LineEditState::at_end(&path_str);
     let mut facts: Option<pe::InspectResult> = if !path_str.is_empty() {
         Some(pe::inspect(std::path::Path::new(&path_str)))
     } else {
@@ -6341,6 +7085,8 @@ fn show_installer_wizard_dialog(
         .as_ref()
         .map(|f| f.suggested_name.clone())
         .unwrap_or_default();
+    let mut name_edit = LineEditState::at_end(&game_name);
+    let mut drag_field: Option<usize> = None;
     let mut mode = initial_mode
         .map(String::from)
         .or_else(|| {
@@ -6383,11 +7129,73 @@ fn show_installer_wizard_dialog(
         *facts = Some(res);
     };
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum WizardHit {
+        Browse,
+        ModeInstall,
+        ModeAdd,
+        ModeRunOnce,
+        ToolCycle,
+        Sandbox,
+        Network,
+        Cancel,
+        Go,
+    }
+    let hit_test_wiz = |px: i32, py: i32, w: i32, h: i32, text: &mut TextEngine, can_go: bool| -> Option<WizardHit> {
+        let pad = s(20);
+        let (_, _, hlh) = text.line_metrics(15.0, scale, FontRole::UiBold);
+        let (_, _, rlh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
+        let fld_h = s(30);
+        let fld_w = w - pad * 2 - browse_w - s(8);
+        let y_path = s(18) + hlh + s(14) + rlh + s(6);
+        let y_name = y_path + fld_h + s(10) + s(44) + s(12) + rlh + s(6);
+        let y_mode = y_name + fld_h + s(14);
+        let y_sb = y_mode + s(40);
+        let y_net = y_sb + s(28);
+        let bh = s(32);
+        let by = h - s(18) - bh;
+        if py >= y_path && py < y_path + fld_h && px >= pad + fld_w + s(8) && px < w - pad {
+            Some(WizardHit::Browse)
+        } else if py >= y_mode && py < y_mode + s(28) {
+            if px >= pad && px < pad + seg_w[0] {
+                Some(WizardHit::ModeInstall)
+            } else if px >= pad + seg_w[0] && px < pad + seg_w[0] + seg_w[1] {
+                Some(WizardHit::ModeAdd)
+            } else if px >= pad + seg_w[0] + seg_w[1] && px < pad + seg_sum {
+                Some(WizardHit::ModeRunOnce)
+            } else if px >= pad + seg_sum + s(12) && !tools.is_empty() {
+                Some(WizardHit::ToolCycle)
+            } else {
+                None
+            }
+        } else if py >= y_sb - s(4) && py < y_sb + s(22) {
+            Some(WizardHit::Sandbox)
+        } else if py >= y_net - s(4) && py < y_net + s(22) {
+            Some(WizardHit::Network)
+        } else if py >= by && py < by + bh {
+            if px >= w - pad - cancel_w && px < w - pad {
+                Some(WizardHit::Cancel)
+            } else if px >= w - pad - cancel_w - s(10) - go_w
+                && px < w - pad - cancel_w - s(10)
+                && can_go
+            {
+                Some(WizardHit::Go)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    let mut pressed: Option<WizardHit> = None;
+
     let render_dlg = |surf: &mut ShmSurface,
                       text: &mut TextEngine,
                       pal: &EsportsPalette,
                       path_str: &str,
+                      path_edit: &LineEditState,
                       game_name: &str,
+                      name_edit: &LineEditState,
                       facts: Option<&pe::InspectResult>,
                       mode: &str,
                       sandbox_on: bool,
@@ -6395,7 +7203,8 @@ fn show_installer_wizard_dialog(
                       tool_label: &str,
                       focus_idx: usize,
                       status_msg: &str,
-                      status_err: bool| {
+                      status_err: bool,
+                      pressed: Option<WizardHit>| {
         let w = surf.width() as i32;
         let h = surf.height() as i32;
         let clip = ClipRect::full(surf);
@@ -6436,6 +7245,7 @@ fn show_installer_wizard_dialog(
             fld_w,
             fld_h,
             path_str,
+            Some(path_edit),
             "/path/to/setup.exe ...",
             focus_idx == 0,
             false,
@@ -6443,7 +7253,7 @@ fn show_installer_wizard_dialog(
             scale,
             clip,
         );
-        draw_push_button(
+        draw_styled_button(
             surf,
             text,
             pad + fld_w + s(8),
@@ -6451,9 +7261,11 @@ fn show_installer_wizard_dialog(
             browse_w,
             fld_h,
             browse_lbl,
-            false,
-            false,
-            true,
+            ButtonVisual {
+                enabled: true,
+                pressed: pressed == Some(WizardHit::Browse),
+                ..Default::default()
+            },
             pal,
             scale,
             clip,
@@ -6512,6 +7324,7 @@ fn show_installer_wizard_dialog(
             w - pad * 2,
             fld_h,
             game_name,
+            Some(name_edit),
             i18n::tr("Game title..."),
             focus_idx == 1,
             false,
@@ -6607,7 +7420,7 @@ fn show_installer_wizard_dialog(
             "add" => go_lbls[1],
             _ => go_lbls[2],
         };
-        draw_push_button(
+        draw_styled_button(
             surf,
             text,
             w - pad - cancel_w,
@@ -6615,14 +7428,16 @@ fn show_installer_wizard_dialog(
             cancel_w,
             bh,
             cancel_lbl,
-            false,
-            false,
-            true,
+            ButtonVisual {
+                enabled: true,
+                pressed: pressed == Some(WizardHit::Cancel),
+                ..Default::default()
+            },
             pal,
             scale,
             clip,
         );
-        draw_push_button(
+        draw_styled_button(
             surf,
             text,
             w - pad - cancel_w - s(10) - go_w,
@@ -6630,9 +7445,12 @@ fn show_installer_wizard_dialog(
             go_w,
             bh,
             primary_lbl,
-            true,
-            false,
-            !path_str.trim().is_empty(),
+            ButtonVisual {
+                primary: true,
+                enabled: !path_str.trim().is_empty(),
+                pressed: pressed == Some(WizardHit::Go),
+                ..Default::default()
+            },
             pal,
             scale,
             clip,
@@ -6652,7 +7470,9 @@ fn show_installer_wizard_dialog(
         text,
         &pal,
         &path_str,
+        &path_edit,
         &game_name,
+        &name_edit,
         facts.as_ref(),
         &mode,
         sandbox_on,
@@ -6661,6 +7481,7 @@ fn show_installer_wizard_dialog(
         focus_idx,
         &status_msg,
         status_err,
+        pressed,
     );
     let _ = conn.map_window(win_h.window);
     let _ = surf.present(conn, win_h.window, win_h.gc, screen.root_depth);
@@ -6685,42 +7506,188 @@ fn show_installer_wizard_dialog(
                         open = false;
                     }
                 }
+                Event::MappingNotify(_) => {
+                    pkeys = PhysicalKeys::from_connection(conn);
+                    keymap = xkb::CoreKeymap::from_connection(conn);
+                    level3 = xkb::level3_mask(conn, &keymap);
+                }
+                ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
+                    pkeys = PhysicalKeys::from_connection(conn);
+                    keymap = xkb::CoreKeymap::from_connection(conn);
+                    level3 = xkb::level3_mask(conn, &keymap);
+                }
+                Event::SelectionRequest(req) => {
+                    if let Some(ref clip) = modal_clip {
+                        clip.handle_selection_request(conn, &req);
+                    }
+                }
+                Event::SelectionClear(sc) => {
+                    if let Some(ref mut clip) = modal_clip {
+                        clip.handle_selection_clear(&sc);
+                    }
+                }
+                Event::MotionNotify(mn) if mn.event == win_h.window => {
+                    if let Some(df) = drag_field {
+                        let px = mn.event_x as i32;
+                        let w = surf.width() as i32;
+                        let pad = s(20);
+                        let fld_w = w - pad * 2 - browse_w - s(8);
+                        let changed = if df == 0 {
+                            path_edit.mouse_drag_x(
+                                &path_str,
+                                px - (pad + s(8)),
+                                (fld_w - s(16)).max(16),
+                                text,
+                                scale,
+                            )
+                        } else {
+                            name_edit.mouse_drag_x(
+                                &game_name,
+                                px - (pad + s(8)),
+                                (w - pad * 2 - s(16)).max(16),
+                                text,
+                                scale,
+                            )
+                        };
+                        if changed {
+                            dirty = true;
+                        }
+                    }
+                }
                 Event::KeyPress(kp) => {
                     let sym = pkeys.group0_keysym(kp.detail);
                     let mods: u16 = kp.state.into();
                     let ctrl = mods & u16::from(KeyButMask::CONTROL) != 0;
-                    let typed: Option<String> = if ctrl && (sym == b'v' as u32 || sym == b'V' as u32) {
-                        paste_from_clipboard(conn, win_h.window)
-                    } else {
-                        typed_char(conn, kp.detail, mods).map(String::from)
-                    };
+                    let shift = mods & u16::from(KeyButMask::SHIFT) != 0;
                     if sym == XK_ESCAPE {
                         open = false;
                     } else if sym == XK_TAB {
                         focus_idx = (focus_idx + 1) % 2;
                         dirty = true;
+                    } else if ctrl {
+                        let (val, ed) = if focus_idx == 0 {
+                            (&mut path_str, &mut path_edit)
+                        } else {
+                            (&mut game_name, &mut name_edit)
+                        };
+                        if sym == b'a' as u32 || sym == b'A' as u32 {
+                            ed.select_all(val);
+                            dirty = true;
+                        } else if sym == b'c' as u32 || sym == b'C' as u32 {
+                            if let (Some(sel), Some(cb)) = (ed.selected_text(val), modal_clip.as_mut()) {
+                                cb.set_text(conn, win_h.window, sel);
+                            }
+                        } else if sym == b'x' as u32 || sym == b'X' as u32 {
+                            if let Some(sel) = ed.selected_text(val) {
+                                if let Some(ref mut cb) = modal_clip {
+                                    cb.set_text(conn, win_h.window, sel);
+                                }
+                                ed.delete_selection(val);
+                                if focus_idx == 0 {
+                                    refresh_inspect(&path_str, &mut facts, &mut game_name, &mut mode, name_user_set);
+                                    if !name_user_set {
+                                        name_edit.sync_end(&game_name);
+                                    }
+                                } else {
+                                    name_user_set = !game_name.is_empty();
+                                }
+                                dirty = true;
+                            }
+                        } else if sym == b'v' as u32 || sym == b'V' as u32 {
+                            if let Some(t) = modal_clip
+                                .as_mut()
+                                .and_then(|c| c.read_text(conn, win_h.window, false, Duration::from_millis(150)))
+                                .map(|s| paste_line(&s))
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| paste_from_clipboard(conn, win_h.window))
+                            {
+                                if ed.insert_str(val, &t) {
+                                    if focus_idx == 0 {
+                                        refresh_inspect(&path_str, &mut facts, &mut game_name, &mut mode, name_user_set);
+                                        if !name_user_set {
+                                            name_edit.sync_end(&game_name);
+                                        }
+                                    } else {
+                                        name_user_set = true;
+                                    }
+                                    dirty = true;
+                                }
+                            }
+                        }
+                    } else if sym == XK_LEFT {
+                        if focus_idx == 0 {
+                            path_edit.move_left(&path_str, shift);
+                        } else {
+                            name_edit.move_left(&game_name, shift);
+                        }
+                        dirty = true;
+                    } else if sym == XK_RIGHT {
+                        if focus_idx == 0 {
+                            path_edit.move_right(&path_str, shift);
+                        } else {
+                            name_edit.move_right(&game_name, shift);
+                        }
+                        dirty = true;
+                    } else if sym == XK_HOME {
+                        if focus_idx == 0 {
+                            path_edit.move_home(&path_str, shift);
+                        } else {
+                            name_edit.move_home(&game_name, shift);
+                        }
+                        dirty = true;
+                    } else if sym == XK_END {
+                        if focus_idx == 0 {
+                            path_edit.move_end(&path_str, shift);
+                        } else {
+                            name_edit.move_end(&game_name, shift);
+                        }
+                        dirty = true;
                     } else if sym == XK_BACKSPACE {
                         if focus_idx == 0 {
-                            path_str.pop();
-                            refresh_inspect(&path_str, &mut facts, &mut game_name, &mut mode, name_user_set);
-                        } else {
-                            game_name.pop();
+                            if path_edit.backspace(&mut path_str) {
+                                refresh_inspect(&path_str, &mut facts, &mut game_name, &mut mode, name_user_set);
+                                if !name_user_set {
+                                    name_edit.sync_end(&game_name);
+                                }
+                                dirty = true;
+                            }
+                        } else if name_edit.backspace(&mut game_name) {
                             name_user_set = !game_name.is_empty();
+                            dirty = true;
                         }
-                        dirty = true;
-                    } else if let Some(t) = typed {
+                    } else if sym == XK_DELETE {
                         if focus_idx == 0 {
-                            path_str.push_str(&t);
-                            refresh_inspect(&path_str, &mut facts, &mut game_name, &mut mode, name_user_set);
-                        } else {
-                            game_name.push_str(&t);
-                            name_user_set = true;
+                            if path_edit.delete_forward(&mut path_str) {
+                                refresh_inspect(&path_str, &mut facts, &mut game_name, &mut mode, name_user_set);
+                                if !name_user_set {
+                                    name_edit.sync_end(&game_name);
+                                }
+                                dirty = true;
+                            }
+                        } else if name_edit.delete_forward(&mut game_name) {
+                            name_user_set = !game_name.is_empty();
+                            dirty = true;
                         }
-                        dirty = true;
+                    } else if let Some(ch) = typed_char_keymap(&keymap, level3, kp.detail, mods) {
+                        let mut buf = [0u8; 4];
+                        let s_ch = ch.encode_utf8(&mut buf);
+                        if focus_idx == 0 {
+                            if path_edit.insert_str(&mut path_str, s_ch) {
+                                refresh_inspect(&path_str, &mut facts, &mut game_name, &mut mode, name_user_set);
+                                if !name_user_set {
+                                    name_edit.sync_end(&game_name);
+                                }
+                                dirty = true;
+                            }
+                        } else if name_edit.insert_str(&mut game_name, s_ch) {
+                            name_user_set = true;
+                            dirty = true;
+                        }
                     }
                 }
                 Event::ButtonPress(bp) if bp.event == win_h.window && bp.detail == 1 => {
                     let (px, py) = (bp.event_x as i32, bp.event_y as i32);
+                    let shift = bp.state.contains(KeyButMask::SHIFT);
                     let w = surf.width() as i32;
                     let h = surf.height() as i32;
                     let pad = s(20);
@@ -6728,95 +7695,137 @@ fn show_installer_wizard_dialog(
                     let (_, _, rlh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
                     let fld_h = s(30);
                     let fld_w = w - pad * 2 - browse_w - s(8);
-
                     let y_path = s(18) + hlh + s(14) + rlh + s(6);
                     let y_name = y_path + fld_h + s(10) + s(44) + s(12) + rlh + s(6);
-                    let y_mode = y_name + fld_h + s(14);
-                    let y_sb = y_mode + s(40);
-                    let y_net = y_sb + s(28);
-                    let bh = s(32);
-                    let by = h - s(18) - bh;
 
-                    if py >= y_path && py < y_path + fld_h {
-                        if px >= pad + fld_w + s(8) && px < w - pad {
-                            if let Some(picked) = pick_via_filedialog(
-                                false,
-                                i18n::tr("Select Setup File or Game Program"),
-                                Some("Programs & Setups|*.exe;*.msi;*.sh;*.AppImage"),
-                            ) {
-                                path_str = picked.to_string_lossy().into_owned();
-                                refresh_inspect(&path_str, &mut facts, &mut game_name, &mut mode, name_user_set);
-                            }
-                            dirty = true;
-                        } else {
-                            focus_idx = 0;
-                            dirty = true;
-                        }
-                    } else if py >= y_name && py < y_name + fld_h {
+                    if py >= y_path && py < y_path + fld_h && px >= pad && px < pad + fld_w {
+                        focus_idx = 0;
+                        path_edit.mouse_press_x(
+                            &path_str,
+                            &path_str,
+                            false,
+                            px - (pad + s(8)),
+                            (fld_w - s(16)).max(16),
+                            text,
+                            scale,
+                            shift,
+                            Instant::now(),
+                        );
+                        drag_field = path_edit.dragging.then_some(0);
+                        pressed = None;
+                        dirty = true;
+                    } else if py >= y_name && py < y_name + fld_h && px >= pad && px < w - pad {
                         focus_idx = 1;
+                        name_edit.mouse_press_x(
+                            &game_name,
+                            &game_name,
+                            false,
+                            px - (pad + s(8)),
+                            (w - pad * 2 - s(16)).max(16),
+                            text,
+                            scale,
+                            shift,
+                            Instant::now(),
+                        );
+                        drag_field = name_edit.dragging.then_some(1);
+                        pressed = None;
                         dirty = true;
-                    } else if py >= y_mode && py < y_mode + s(28) {
-                        if px >= pad && px < pad + seg_w[0] {
-                            mode = "install".into();
-                        } else if px >= pad + seg_w[0] && px < pad + seg_w[0] + seg_w[1] {
-                            mode = "add".into();
-                        } else if px >= pad + seg_w[0] + seg_w[1] && px < pad + seg_sum {
-                            mode = "run-once".into();
-                        } else if px >= pad + seg_sum + s(12) && !tools.is_empty() {
-                            tool_idx = (tool_idx + 1) % tools.len();
+                    } else {
+                        drag_field = None;
+                        let next = hit_test_wiz(px, py, w, h, text, !path_str.trim().is_empty());
+                        if next != pressed {
+                            pressed = next;
+                            dirty = true;
+                        }
+                    }
+                }
+                Event::ButtonRelease(br) if br.event == win_h.window && br.detail == 1 => {
+                    if let Some(df) = drag_field.take() {
+                        if df == 0 {
+                            path_edit.mouse_release();
+                        } else {
+                            name_edit.mouse_release();
                         }
                         dirty = true;
-                    } else if py >= y_sb - s(4) && py < y_sb + s(22) {
-                        sandbox_on = !sandbox_on;
-                        dirty = true;
-                    } else if py >= y_net - s(4) && py < y_net + s(22) {
-                        network_on = !network_on;
-                        dirty = true;
-                    } else if py >= by && py < by + bh {
-                        if px >= w - pad - cancel_w && px < w - pad {
-                            open = false;
-                        } else if px >= w - pad - cancel_w - s(10) - go_w
-                            && px < w - pad - cancel_w - s(10)
-                            && !path_str.trim().is_empty()
-                        {
-                            let req = setup::SetupRequest {
-                                path: PathBuf::from(path_str.trim()),
-                                mode: Some(mode.clone()),
-                                name: Some(game_name.trim().to_string()).filter(|n| !n.is_empty()),
-                                tool: tools.get(tool_idx).map(|t| t.name.clone()),
-                                sandbox: Some(sandbox_on),
-                                network: network_on,
-                                ..Default::default()
-                            };
-                            match setup::run_setup(&req) {
-                                Ok(_) => {
-                                    st.reload_library();
-                                    st.say_toast(
-                                        format!("{} — {}", i18n::tr("Add Game"), game_name.trim()),
-                                        4000,
+                        continue;
+                    }
+                    if let Some(armed) = pressed.take() {
+                        let (px, py) = (br.event_x as i32, br.event_y as i32);
+                        let w = surf.width() as i32;
+                        let h = surf.height() as i32;
+                        if hit_test_wiz(px, py, w, h, text, !path_str.trim().is_empty()) == Some(armed) {
+                            match armed {
+                                WizardHit::Browse => {
+                                    if let Some(picked) = pick_via_filedialog(
                                         false,
-                                    );
-                                    open = false;
+                                        i18n::tr("Select Setup File or Game Program"),
+                                        Some("Programs & Setups|*.exe;*.msi;*.sh;*.AppImage"),
+                                    ) {
+                                        path_str = picked.to_string_lossy().into_owned();
+                                        path_edit.sync_end(&path_str);
+                                        refresh_inspect(&path_str, &mut facts, &mut game_name, &mut mode, name_user_set);
+                                        if !name_user_set {
+                                            name_edit.sync_end(&game_name);
+                                        }
+                                    }
                                 }
-                                Err(e) => {
-                                    status_msg = i18n::tr_dyn(&e).into_owned();
-                                    status_err = true;
-                                    dirty = true;
+                                WizardHit::ModeInstall => mode = "install".into(),
+                                WizardHit::ModeAdd => mode = "add".into(),
+                                WizardHit::ModeRunOnce => mode = "run-once".into(),
+                                WizardHit::ToolCycle => {
+                                    if !tools.is_empty() {
+                                        tool_idx = (tool_idx + 1) % tools.len();
+                                    }
+                                }
+                                WizardHit::Sandbox => sandbox_on = !sandbox_on,
+                                WizardHit::Network => network_on = !network_on,
+                                WizardHit::Cancel => open = false,
+                                WizardHit::Go => {
+                                    let req = setup::SetupRequest {
+                                        path: PathBuf::from(path_str.trim()),
+                                        mode: Some(mode.clone()),
+                                        name: Some(game_name.trim().to_string()).filter(|n| !n.is_empty()),
+                                        tool: tools.get(tool_idx).map(|t| t.name.clone()),
+                                        sandbox: Some(sandbox_on),
+                                        network: network_on,
+                                        ..Default::default()
+                                    };
+                                    match setup::run_setup(&req) {
+                                        Ok(_) => {
+                                            st.reload_library();
+                                            st.say_toast(
+                                                format!("{} — {}", i18n::tr("Add Game"), game_name.trim()),
+                                                4000,
+                                                false,
+                                            );
+                                            open = false;
+                                        }
+                                        Err(e) => {
+                                            status_msg = i18n::tr_dyn(&e).into_owned();
+                                            status_err = true;
+                                        }
+                                    }
                                 }
                             }
                         }
+                        dirty = true;
                     }
                 }
                 _ => {}
             }
         }
-        if dirty && open {
+        if !open || STOP.load(Ordering::SeqCst) {
+            break;
+        }
+        if dirty {
             render_dlg(
                 &mut surf,
                 text,
                 &pal,
                 &path_str,
+                &path_edit,
                 &game_name,
+                &name_edit,
                 facts.as_ref(),
                 &mode,
                 sandbox_on,
@@ -6825,6 +7834,7 @@ fn show_installer_wizard_dialog(
                 focus_idx,
                 &status_msg,
                 status_err,
+                pressed,
             );
             let _ = surf.present(conn, win_h.window, win_h.gc, screen.root_depth);
             let _ = conn.flush();
@@ -6880,20 +7890,31 @@ fn show_connect_steam_dialog(
         dw,
         dh,
         Some((dw, dh)),
-        EventMask::EXPOSURE | EventMask::KEY_PRESS | EventMask::BUTTON_PRESS,
+        EventMask::EXPOSURE
+            | EventMask::KEY_PRESS
+            | EventMask::BUTTON_PRESS
+            | EventMask::BUTTON_RELEASE
+            | EventMask::POINTER_MOTION,
     ) else {
         return;
     };
     window_geom::set_window_title(conn, win_h.window, i18n::tr("Connect Steam Library"));
     window_geom::set_wm_class(conn, win_h.window, APP, APP);
-    let pkeys = PhysicalKeys::from_connection(conn);
+    let mut pkeys = PhysicalKeys::from_connection(conn);
+    let xkb_event = xkb::enable_xkb_text_input(conn);
+    let mut keymap = xkb::CoreKeymap::from_connection(conn);
+    let mut level3 = xkb::level3_mask(conn, &keymap);
+    let mut modal_clip = ClipboardManager::new(conn).ok();
     let mut surf = ShmSurface::new(conn);
     surf.ensure_size(conn, dw, dh);
 
     let mut account_str = webapi::saved_account()
         .or_else(|| webapi::detect_steamid64(None))
         .unwrap_or_default();
+    let mut acc_edit = LineEditState::at_end(&account_str);
     let mut api_key_str = String::new();
+    let mut key_edit = LineEditState::default();
+    let mut drag_field: Option<usize> = None;
     let mut focus_idx: usize = if account_str.is_empty() { 0 } else { 1 };
     let mut has_saved_key = webapi::has_key();
     let mut status_msg = if has_saved_key {
@@ -6904,15 +7925,47 @@ fn show_connect_steam_dialog(
     let mut status_err = false;
     let pal = st.palette();
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ConnectHit {
+        ForgetKey,
+        Close,
+        Save,
+    }
+    let hit_test_conn = |px: i32, py: i32, w: i32, h: i32, has_saved_key: bool, can_save: bool| -> Option<ConnectHit> {
+        let pad = s(20);
+        let bh = s(32);
+        let by = h - s(18) - bh;
+        if py >= by && py < by + bh {
+            if px >= pad && px < pad + forget_w && has_saved_key {
+                Some(ConnectHit::ForgetKey)
+            } else if px >= w - pad - close_w && px < w - pad {
+                Some(ConnectHit::Close)
+            } else if px >= w - pad - close_w - s(10) - save_w
+                && px < w - pad - close_w - s(10)
+                && can_save
+            {
+                Some(ConnectHit::Save)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    let mut pressed: Option<ConnectHit> = None;
+
     let render_dlg = |surf: &mut ShmSurface,
                       text: &mut TextEngine,
                       pal: &EsportsPalette,
                       account_str: &str,
+                      acc_edit: &LineEditState,
                       api_key_str: &str,
+                      key_edit: &LineEditState,
                       has_saved_key: bool,
                       focus_idx: usize,
                       status_msg: &str,
-                      status_err: bool| {
+                      status_err: bool,
+                      pressed: Option<ConnectHit>| {
         let w = surf.width() as i32;
         let h = surf.height() as i32;
         let clip = ClipRect::full(surf);
@@ -6974,6 +8027,7 @@ fn show_connect_steam_dialog(
             w - pad * 2,
             fld_h,
             account_str,
+            Some(acc_edit),
             i18n::tr("76561198... or custom URL name"),
             focus_idx == 0,
             false,
@@ -7012,6 +8066,7 @@ fn show_connect_steam_dialog(
             w - pad * 2,
             fld_h,
             &masked,
+            Some(key_edit),
             placeholder,
             focus_idx == 1,
             false,
@@ -7039,7 +8094,7 @@ fn show_connect_steam_dialog(
         // Bottom buttons
         let bh = s(32);
         let by = h - s(18) - bh;
-        draw_push_button(
+        draw_styled_button(
             surf,
             text,
             pad,
@@ -7047,14 +8102,17 @@ fn show_connect_steam_dialog(
             forget_w,
             bh,
             forget_lbl,
-            false,
-            false,
-            has_saved_key,
+            ButtonVisual {
+                enabled: has_saved_key,
+                danger: true,
+                pressed: pressed == Some(ConnectHit::ForgetKey),
+                ..Default::default()
+            },
             pal,
             scale,
             clip,
         );
-        draw_push_button(
+        draw_styled_button(
             surf,
             text,
             w - pad - close_w,
@@ -7062,14 +8120,16 @@ fn show_connect_steam_dialog(
             close_w,
             bh,
             close_lbl,
-            false,
-            false,
-            true,
+            ButtonVisual {
+                enabled: true,
+                pressed: pressed == Some(ConnectHit::Close),
+                ..Default::default()
+            },
             pal,
             scale,
             clip,
         );
-        draw_push_button(
+        draw_styled_button(
             surf,
             text,
             w - pad - close_w - s(10) - save_w,
@@ -7077,9 +8137,12 @@ fn show_connect_steam_dialog(
             save_w,
             bh,
             &save_lbl,
-            true,
-            false,
-            has_saved_key || !api_key_str.trim().is_empty(),
+            ButtonVisual {
+                primary: true,
+                enabled: has_saved_key || !api_key_str.trim().is_empty(),
+                pressed: pressed == Some(ConnectHit::Save),
+                ..Default::default()
+            },
             pal,
             scale,
             clip,
@@ -7091,11 +8154,14 @@ fn show_connect_steam_dialog(
         text,
         &pal,
         &account_str,
+        &acc_edit,
         &api_key_str,
+        &key_edit,
         has_saved_key,
         focus_idx,
         &status_msg,
         status_err,
+        pressed,
     );
     let _ = conn.map_window(win_h.window);
     let _ = surf.present(conn, win_h.window, win_h.gc, screen.root_depth);
@@ -7120,130 +8186,338 @@ fn show_connect_steam_dialog(
                         open = false;
                     }
                 }
+                Event::MappingNotify(_) => {
+                    pkeys = PhysicalKeys::from_connection(conn);
+                    keymap = xkb::CoreKeymap::from_connection(conn);
+                    level3 = xkb::level3_mask(conn, &keymap);
+                }
+                ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
+                    pkeys = PhysicalKeys::from_connection(conn);
+                    keymap = xkb::CoreKeymap::from_connection(conn);
+                    level3 = xkb::level3_mask(conn, &keymap);
+                }
+                Event::SelectionRequest(req) => {
+                    if let Some(ref clip) = modal_clip {
+                        clip.handle_selection_request(conn, &req);
+                    }
+                }
+                Event::SelectionClear(sc) => {
+                    if let Some(ref mut clip) = modal_clip {
+                        clip.handle_selection_clear(&sc);
+                    }
+                }
+                Event::MotionNotify(mn) if mn.event == win_h.window => {
+                    if let Some(df) = drag_field {
+                        let px = mn.event_x as i32;
+                        let w = surf.width() as i32;
+                        let pad = s(20);
+                        let max_w = (w - pad * 2 - s(16)).max(16);
+                        let changed = if df == 0 {
+                            acc_edit.mouse_drag_x(&account_str, px - (pad + s(8)), max_w, text, scale)
+                        } else {
+                            let masked: String = "•".repeat(api_key_str.chars().count());
+                            key_edit.mouse_drag_x(&masked, px - (pad + s(8)), max_w, text, scale)
+                        };
+                        if changed {
+                            dirty = true;
+                        }
+                    }
+                }
                 Event::KeyPress(kp) => {
                     let sym = pkeys.group0_keysym(kp.detail);
                     let mods: u16 = kp.state.into();
                     let ctrl = mods & u16::from(KeyButMask::CONTROL) != 0;
-                    let typed: Option<String> = if ctrl && (sym == b'v' as u32 || sym == b'V' as u32) {
-                        paste_from_clipboard(conn, win_h.window)
-                    } else {
-                        typed_char(conn, kp.detail, mods).map(String::from)
-                    };
+                    let shift = mods & u16::from(KeyButMask::SHIFT) != 0;
                     if sym == XK_ESCAPE {
                         open = false;
                     } else if sym == XK_TAB {
                         focus_idx = (focus_idx + 1) % 2;
                         dirty = true;
+                    } else if ctrl {
+                        if sym == b'a' as u32 || sym == b'A' as u32 {
+                            if focus_idx == 0 {
+                                acc_edit.select_all(&account_str);
+                            } else {
+                                key_edit.select_all(&api_key_str);
+                            }
+                            dirty = true;
+                        } else if sym == b'c' as u32 || sym == b'C' as u32 {
+                            // Never copy masked API key bullets; allow copying visible account field.
+                            if focus_idx == 0 {
+                                if let (Some(sel), Some(cb)) =
+                                    (acc_edit.selected_text(&account_str), modal_clip.as_mut())
+                                {
+                                    cb.set_text(conn, win_h.window, sel);
+                                }
+                            }
+                        } else if sym == b'x' as u32 || sym == b'X' as u32 {
+                            if focus_idx == 0 {
+                                if let Some(sel) = acc_edit.selected_text(&account_str) {
+                                    if let Some(ref mut cb) = modal_clip {
+                                        cb.set_text(conn, win_h.window, sel);
+                                    }
+                                    acc_edit.delete_selection(&mut account_str);
+                                    dirty = true;
+                                }
+                            }
+                        } else if sym == b'v' as u32 || sym == b'V' as u32 {
+                            if let Some(t) = modal_clip
+                                .as_mut()
+                                .and_then(|c| c.read_text(conn, win_h.window, false, Duration::from_millis(150)))
+                                .map(|s| paste_line(&s))
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| paste_from_clipboard(conn, win_h.window))
+                            {
+                                let changed = if focus_idx == 0 {
+                                    acc_edit.insert_str(&mut account_str, &t)
+                                } else {
+                                    key_edit.insert_hex_capped(&mut api_key_str, &t, 40)
+                                };
+                                if changed {
+                                    dirty = true;
+                                }
+                            }
+                        }
+                    } else if sym == XK_LEFT {
+                        if focus_idx == 0 {
+                            acc_edit.move_left(&account_str, shift);
+                        } else {
+                            key_edit.move_left(&api_key_str, shift);
+                        }
+                        dirty = true;
+                    } else if sym == XK_RIGHT {
+                        if focus_idx == 0 {
+                            acc_edit.move_right(&account_str, shift);
+                        } else {
+                            key_edit.move_right(&api_key_str, shift);
+                        }
+                        dirty = true;
+                    } else if sym == XK_HOME {
+                        if focus_idx == 0 {
+                            acc_edit.move_home(&account_str, shift);
+                        } else {
+                            key_edit.move_home(&api_key_str, shift);
+                        }
+                        dirty = true;
+                    } else if sym == XK_END {
+                        if focus_idx == 0 {
+                            acc_edit.move_end(&account_str, shift);
+                        } else {
+                            key_edit.move_end(&api_key_str, shift);
+                        }
+                        dirty = true;
                     } else if sym == XK_BACKSPACE {
-                        if focus_idx == 0 {
-                            account_str.pop();
+                        let changed = if focus_idx == 0 {
+                            acc_edit.backspace(&mut account_str)
                         } else {
-                            api_key_str.pop();
+                            key_edit.backspace(&mut api_key_str)
+                        };
+                        if changed {
+                            dirty = true;
                         }
-                        dirty = true;
-                    } else if let Some(t) = typed {
-                        if focus_idx == 0 {
-                            account_str.push_str(&t);
+                    } else if sym == XK_DELETE {
+                        let changed = if focus_idx == 0 {
+                            acc_edit.delete_forward(&mut account_str)
                         } else {
-                            api_key_str = api_key_field_append(&api_key_str, &t);
+                            key_edit.delete_forward(&mut api_key_str)
+                        };
+                        if changed {
+                            dirty = true;
                         }
-                        dirty = true;
+                    } else if let Some(ch) = typed_char_keymap(&keymap, level3, kp.detail, mods) {
+                        let mut buf = [0u8; 4];
+                        let s_ch = ch.encode_utf8(&mut buf);
+                        let changed = if focus_idx == 0 {
+                            acc_edit.insert_str(&mut account_str, s_ch)
+                        } else {
+                            key_edit.insert_hex_capped(&mut api_key_str, s_ch, 40)
+                        };
+                        if changed {
+                            dirty = true;
+                        }
                     }
                 }
                 Event::ButtonPress(bp) if bp.event == win_h.window && bp.detail == 1 => {
                     let (px, py) = (bp.event_x as i32, bp.event_y as i32);
+                    let shift = bp.state.contains(KeyButMask::SHIFT);
                     let w = surf.width() as i32;
                     let h = surf.height() as i32;
                     let pad = s(20);
+                    let max_w = (w - pad * 2 - s(16)).max(16);
                     let (_, _, hlh) = text.line_metrics(15.0, scale, FontRole::UiBold);
                     let (_, _, rlh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
                     let fld_h = s(30);
                     let y_acc = s(18) + hlh + s(10) + rlh + s(16) + rlh + s(6);
                     let y_key = y_acc + fld_h + s(14) + rlh + s(6);
-                    let bh = s(32);
-                    let by = h - s(18) - bh;
 
-                    if py >= y_acc && py < y_acc + fld_h {
+                    if py >= y_acc && py < y_acc + fld_h && px >= pad && px < w - pad {
                         focus_idx = 0;
+                        acc_edit.mouse_press_x(
+                            &account_str,
+                            &account_str,
+                            false,
+                            px - (pad + s(8)),
+                            max_w,
+                            text,
+                            scale,
+                            shift,
+                            Instant::now(),
+                        );
+                        drag_field = acc_edit.dragging.then_some(0);
+                        pressed = None;
                         dirty = true;
-                    } else if py >= y_key && py < y_key + fld_h {
+                    } else if py >= y_key && py < y_key + fld_h && px >= pad && px < w - pad {
                         focus_idx = 1;
+                        let masked: String = "•".repeat(api_key_str.chars().count());
+                        key_edit.mouse_press_x(
+                            &api_key_str,
+                            &masked,
+                            true,
+                            px - (pad + s(8)),
+                            max_w,
+                            text,
+                            scale,
+                            shift,
+                            Instant::now(),
+                        );
+                        drag_field = key_edit.dragging.then_some(1);
+                        pressed = None;
                         dirty = true;
-                    } else if py >= by && py < by + bh {
-                        if px >= pad && px < pad + forget_w && has_saved_key {
-                            match webapi::forget_key() {
-                                Ok(()) => {
-                                    has_saved_key = false;
-                                    api_key_str.clear();
-                                    status_msg = i18n::tr("Key removed and owned cache cleared.").into();
-                                    status_err = false;
-                                    st.reload_library();
-                                }
-                                Err(e) => {
-                                    status_msg = i18n::tr_dyn(&e).into_owned();
-                                    status_err = true;
-                                }
-                            }
-                            dirty = true;
-                        } else if px >= w - pad - close_w && px < w - pad {
-                            open = false;
-                        } else if px >= w - pad - close_w - s(10) - save_w
-                            && px < w - pad - close_w - s(10)
-                        {
-                            let mut ok = true;
-                            if !account_str.trim().is_empty() {
-                                if let Err(e) = webapi::save_account(&account_str) {
-                                    status_msg = i18n::tr_dyn(&e).into_owned();
-                                    status_err = true;
-                                    ok = false;
-                                }
-                            }
-                            if ok && !api_key_str.trim().is_empty() {
-                                if let Err(e) = webapi::save_key(&api_key_str) {
-                                    status_msg = i18n::tr_dyn(&e).into_owned();
-                                    status_err = true;
-                                    ok = false;
-                                } else {
-                                    has_saved_key = true;
-                                    api_key_str.clear();
-                                }
-                            }
-                            if ok {
-                                match webapi::refresh(true, Some(account_str.as_str())) {
-                                    Ok(v) => {
-                                        let cnt = v["games"].as_array().map(Vec::len).unwrap_or(0);
-                                        st.reload_library();
-                                        st.say_toast(
-                                            format!("{} ({cnt})", i18n::tr("Steam library: connected ✓")),
-                                            4500,
-                                            false,
-                                        );
-                                        open = false;
-                                    }
-                                    Err(e) => {
-                                        status_msg = i18n::tr_dyn(&e).into_owned();
-                                        status_err = true;
-                                    }
-                                }
-                            }
+                    } else {
+                        drag_field = None;
+                        let can_save = has_saved_key || !api_key_str.trim().is_empty();
+                        let next = hit_test_conn(px, py, w, h, has_saved_key, can_save);
+                        if next != pressed {
+                            pressed = next;
                             dirty = true;
                         }
+                    }
+                }
+                Event::ButtonRelease(br) if br.event == win_h.window && br.detail == 1 => {
+                    if let Some(df) = drag_field.take() {
+                        if df == 0 {
+                            acc_edit.mouse_release();
+                        } else {
+                            key_edit.mouse_release();
+                        }
+                        dirty = true;
+                        continue;
+                    }
+                    if let Some(armed) = pressed.take() {
+                        let (px, py) = (br.event_x as i32, br.event_y as i32);
+                        let w = surf.width() as i32;
+                        let h = surf.height() as i32;
+                        let can_save = has_saved_key || !api_key_str.trim().is_empty();
+                        if hit_test_conn(px, py, w, h, has_saved_key, can_save) == Some(armed) {
+                            match armed {
+                                ConnectHit::ForgetKey => {
+                                    let light = !st.effective_dark();
+                                    let depth = screen.root_depth;
+                                    let mut repaint_dlg = || {
+                                        let _ = surf.present(conn, win_h.window, win_h.gc, depth);
+                                        let _ = conn.flush();
+                                    };
+                                    let ok = dialogs::show_confirm_dialog(
+                                        conn,
+                                        screen_num,
+                                        win_h.window,
+                                        text,
+                                        scale,
+                                        light,
+                                        &ConfirmOpts {
+                                            title: i18n::tr("Forget Key"),
+                                            heading: i18n::tr("Forget your Steam Web API key?"),
+                                            body: i18n::tr("This removes the saved Steam Web API key from your keyring and clears the cached owned games list."),
+                                            confirm_label: i18n::tr("Forget Key"),
+                                            cancel_label: i18n::tr("Cancel"),
+                                            danger: true,
+                                        },
+                                        &mut repaint_dlg,
+                                    );
+                                    if ok {
+                                        match webapi::forget_key() {
+                                            Ok(()) => {
+                                                has_saved_key = false;
+                                                api_key_str.clear();
+                                                key_edit.reset();
+                                                status_msg = i18n::tr("Key removed and owned cache cleared.").into();
+                                                status_err = false;
+                                                st.reload_library();
+                                            }
+                                            Err(e) => {
+                                                status_msg = i18n::tr_dyn(&e).into_owned();
+                                                status_err = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                ConnectHit::Close => {
+                                    open = false;
+                                }
+                                ConnectHit::Save => {
+                                    let mut ok = true;
+                                    if !account_str.trim().is_empty() {
+                                        if let Err(e) = webapi::save_account(&account_str) {
+                                            status_msg = i18n::tr_dyn(&e).into_owned();
+                                            status_err = true;
+                                            ok = false;
+                                        }
+                                    }
+                                    if ok && !api_key_str.trim().is_empty() {
+                                        if let Err(e) = webapi::save_key(&api_key_str) {
+                                            status_msg = i18n::tr_dyn(&e).into_owned();
+                                            status_err = true;
+                                            ok = false;
+                                        } else {
+                                            has_saved_key = true;
+                                            api_key_str.clear();
+                                            key_edit.reset();
+                                        }
+                                    }
+                                    if ok {
+                                        match webapi::refresh(true, Some(account_str.as_str())) {
+                                            Ok(v) => {
+                                                let cnt = v["games"].as_array().map(Vec::len).unwrap_or(0);
+                                                st.reload_library();
+                                                st.say_toast(
+                                                    format!("{} ({cnt})", i18n::tr("Steam library: connected ✓")),
+                                                    4500,
+                                                    false,
+                                                );
+                                                open = false;
+                                            }
+                                            Err(e) => {
+                                                status_msg = i18n::tr_dyn(&e).into_owned();
+                                                status_err = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        dirty = true;
                     }
                 }
                 _ => {}
             }
         }
-        if dirty && open {
+        if !open || STOP.load(Ordering::SeqCst) {
+            break;
+        }
+        if dirty {
             render_dlg(
                 &mut surf,
                 text,
                 &pal,
                 &account_str,
+                &acc_edit,
                 &api_key_str,
+                &key_edit,
                 has_saved_key,
                 focus_idx,
                 &status_msg,
                 status_err,
+                pressed,
             );
             let _ = surf.present(conn, win_h.window, win_h.gc, screen.root_depth);
             let _ = conn.flush();
@@ -7305,7 +8579,10 @@ pub fn run_window(opts: RunOptions) -> i32 {
     };
     let screen = &conn.setup().roots[screen_num];
     let scale = detect_scale_strict(Some(&conn), screen_num);
-    let pkeys = PhysicalKeys::from_connection(&conn);
+    let xkb_event = xkb::enable_xkb_text_input(&conn);
+    let mut pkeys = PhysicalKeys::from_connection(&conn);
+    let mut keymap = xkb::CoreKeymap::from_connection(&conn);
+    let mut level3 = xkb::level3_mask(&conn, &keymap);
     let Some(mut text) = TextEngine::new(None) else {
         eprintln!("{APP}: no usable font found");
         return 1;
@@ -7556,6 +8833,16 @@ pub fn run_window(opts: RunOptions) -> i32 {
                         running = false;
                     }
                 }
+                Event::MappingNotify(_) => {
+                    pkeys = PhysicalKeys::from_connection(&conn);
+                    keymap = xkb::CoreKeymap::from_connection(&conn);
+                    level3 = xkb::level3_mask(&conn, &keymap);
+                }
+                ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
+                    pkeys = PhysicalKeys::from_connection(&conn);
+                    keymap = xkb::CoreKeymap::from_connection(&conn);
+                    level3 = xkb::level3_mask(&conn, &keymap);
+                }
                 Event::SelectionRequest(req) => {
                     if let Some(ref clip) = clipboard {
                         clip.handle_selection_request(&conn, &req);
@@ -7587,6 +8874,14 @@ pub fn run_window(opts: RunOptions) -> i32 {
                     if br.detail == 1 {
                         st.drag_grid_sb = None;
                         st.drag_panel_sb = None;
+                        if let Some(df) = st.dragging_text.take() {
+                            match df {
+                                FocusField::Search => st.search_edit.mouse_release(),
+                                FocusField::Env => st.env_edit.mouse_release(),
+                                FocusField::Grid => {}
+                            }
+                            dirty = true;
+                        }
                         if let Some(held) = st.pressed.take() {
                             let (px, py) = (br.event_x as i32, br.event_y as i32);
                             // Released outside the button / card it was pressed on: cancelled.
@@ -7681,10 +8976,13 @@ pub fn run_window(opts: RunOptions) -> i32 {
                     if bp.detail == 1 {
                         // Commit env edit if clicking away from Env field
                         let prev_focus = st.focus;
+                        let shift = bp.state.contains(KeyButMask::SHIFT);
+                        let s_px = |v: i32| ((v as f32) * scale).round() as i32;
                         let hit_rect = hits.iter().rev().find(|h| h.contains(px, py)).cloned();
                         let hit_clone = hit_rect.as_ref().map(|h| h.action.clone());
                         let is_env_hit = matches!(hit_clone, Some(HitAction::EnvField));
                         if prev_focus == FocusField::Env && !is_env_hit {
+                            st.env_select_all = false;
                             commit_env_edit(&mut st);
                         }
                         st.focus = match hit_clone {
@@ -7692,6 +8990,49 @@ pub fn run_window(opts: RunOptions) -> i32 {
                             Some(HitAction::EnvField) => FocusField::Env,
                             _ => FocusField::Grid,
                         };
+                        st.dragging_text = None;
+                        if matches!(hit_clone, Some(HitAction::SearchBox)) {
+                            let (sx, _, sw, _) = st.search_rect;
+                            let tx = sx + s_px(8) + s_px(16) + s_px(6);
+                            let right_pad = if st.search_text.is_empty() { s_px(8) } else { s_px(26) };
+                            let max_w = (sx + sw - right_pad - tx).max(16);
+                            st.search_edit.mouse_press_x(
+                                &st.search_text,
+                                &st.search_text,
+                                false,
+                                px - tx,
+                                max_w,
+                                &mut text,
+                                scale,
+                                shift,
+                                Instant::now(),
+                            );
+                            st.dragging_text = st.search_edit.dragging.then_some(FocusField::Search);
+                            st.pressed = None;
+                            dirty = true;
+                            continue;
+                        }
+                        if matches!(hit_clone, Some(HitAction::EnvField)) {
+                            let (ex, _, ew, _) = st.env_rect;
+                            let tx = ex + s_px(8);
+                            let max_w = (ew - s_px(16)).max(16);
+                            st.env_edit.mouse_press_x(
+                                &st.env_edit_text,
+                                &st.env_edit_text,
+                                false,
+                                px - tx,
+                                max_w,
+                                &mut text,
+                                scale,
+                                shift,
+                                Instant::now(),
+                            );
+                            st.dragging_text = st.env_edit.dragging.then_some(FocusField::Env);
+                            st.env_select_all = false;
+                            st.pressed = None;
+                            dirty = true;
+                            continue;
+                        }
                         st.pressed = None;
                         if let Some(held) = hit_rect.filter(|h| h.action.on_release()) {
                             st.pressed = Some(held);
@@ -7720,6 +9061,7 @@ pub fn run_window(opts: RunOptions) -> i32 {
                     let sym = pkeys.group0_keysym(kp.detail);
                     let mods: u16 = kp.state.into();
                     let ctrl = (mods & u16::from(KeyButMask::CONTROL)) != 0;
+                    let shift = (mods & u16::from(KeyButMask::SHIFT)) != 0;
 
                     if sym == XK_F1 {
                         let light = !st.effective_dark();
@@ -7763,6 +9105,7 @@ pub fn run_window(opts: RunOptions) -> i32 {
                     }
                     if ctrl && (sym == b'f' as u32 || sym == b'F' as u32) {
                         st.focus = FocusField::Search;
+                        st.search_edit.select_all(&st.search_text);
                         dirty = true;
                         continue;
                     }
@@ -7782,28 +9125,80 @@ pub fn run_window(opts: RunOptions) -> i32 {
                             if sym == XK_ESCAPE {
                                 if !st.search_text.is_empty() {
                                     st.search_text.clear();
+                                    st.search_edit.reset();
                                     st.rebuild_visible();
                                 }
                                 st.focus = FocusField::Grid;
                                 dirty = true;
-                            } else if sym == XK_BACKSPACE {
-                                st.search_text.pop();
-                                st.rebuild_visible();
-                                dirty = true;
                             } else if sym == XK_RETURN || sym == XK_KP_ENTER || sym == XK_TAB {
                                 st.focus = FocusField::Grid;
                                 dirty = true;
-                            } else if ctrl && (sym == b'v' as u32 || sym == b'V' as u32) {
-                                if let Some(ref mut clip) = clipboard {
-                                    if let Some(pasted) = clip.read_text(&conn, win_h.window, false, Duration::from_millis(120)) {
-                                        st.search_text.push_str(&paste_line(&pasted));
+                            } else if ctrl {
+                                if sym == b'a' as u32 || sym == b'A' as u32 {
+                                    st.search_edit.select_all(&st.search_text);
+                                    dirty = true;
+                                } else if sym == b'c' as u32 || sym == b'C' as u32 {
+                                    if let (Some(sel), Some(clip)) = (
+                                        st.search_edit.selected_text(&st.search_text),
+                                        clipboard.as_mut(),
+                                    ) {
+                                        clip.set_text(&conn, win_h.window, sel);
+                                    }
+                                } else if sym == b'x' as u32 || sym == b'X' as u32 {
+                                    if let Some(sel) = st.search_edit.selected_text(&st.search_text) {
+                                        if let Some(ref mut clip) = clipboard {
+                                            clip.set_text(&conn, win_h.window, sel);
+                                        }
+                                        st.search_edit.delete_selection(&mut st.search_text);
                                         st.rebuild_visible();
                                         dirty = true;
                                     }
+                                } else if sym == b'v' as u32 || sym == b'V' as u32 {
+                                    if let Some(ref mut clip) = clipboard {
+                                        if let Some(pasted) = clip.read_text(
+                                            &conn,
+                                            win_h.window,
+                                            false,
+                                            Duration::from_millis(120),
+                                        ) {
+                                            if st.search_edit.insert_str(
+                                                &mut st.search_text,
+                                                &paste_line(&pasted),
+                                            ) {
+                                                st.rebuild_visible();
+                                                dirty = true;
+                                            }
+                                        }
+                                    }
                                 }
-                            } else if !ctrl {
-                                if let Some(ch) = typed_char(&conn, kp.detail, mods) {
-                                    st.search_text.push(ch);
+                            } else if sym == XK_LEFT {
+                                st.search_edit.move_left(&st.search_text, shift);
+                                dirty = true;
+                            } else if sym == XK_RIGHT {
+                                st.search_edit.move_right(&st.search_text, shift);
+                                dirty = true;
+                            } else if sym == XK_HOME {
+                                st.search_edit.move_home(&st.search_text, shift);
+                                dirty = true;
+                            } else if sym == XK_END {
+                                st.search_edit.move_end(&st.search_text, shift);
+                                dirty = true;
+                            } else if sym == XK_BACKSPACE {
+                                if st.search_edit.backspace(&mut st.search_text) {
+                                    st.rebuild_visible();
+                                    dirty = true;
+                                }
+                            } else if sym == XK_DELETE {
+                                if st.search_edit.delete_forward(&mut st.search_text) {
+                                    st.rebuild_visible();
+                                    dirty = true;
+                                }
+                            } else if let Some(ch) = typed_char_keymap(&keymap, level3, kp.detail, mods) {
+                                let mut buf = [0u8; 4];
+                                if st.search_edit.insert_str(
+                                    &mut st.search_text,
+                                    ch.encode_utf8(&mut buf),
+                                ) {
                                     st.rebuild_visible();
                                     dirty = true;
                                 }
@@ -7811,19 +9206,93 @@ pub fn run_window(opts: RunOptions) -> i32 {
                         }
                         FocusField::Env => {
                             if sym == XK_ESCAPE {
+                                st.env_edit_gid = None;
                                 st.sync_env_field();
+                                st.env_select_all = false;
                                 st.focus = FocusField::Grid;
                                 dirty = true;
                             } else if sym == XK_RETURN || sym == XK_KP_ENTER || sym == XK_TAB {
+                                st.env_select_all = false;
                                 commit_env_edit(&mut st);
                                 st.focus = FocusField::Grid;
                                 dirty = true;
-                            } else if sym == XK_BACKSPACE {
-                                st.env_edit_text.pop();
+                            } else if ctrl {
+                                if sym == b'a' as u32 || sym == b'A' as u32 {
+                                    st.env_edit.select_all(&st.env_edit_text);
+                                    st.env_select_all = st.env_edit.sel_range(&st.env_edit_text).is_some();
+                                    dirty = true;
+                                } else if sym == b'u' as u32 || sym == b'U' as u32 {
+                                    st.env_edit_text.clear();
+                                    st.env_edit.reset();
+                                    st.env_select_all = false;
+                                    dirty = true;
+                                } else if sym == b'c' as u32 || sym == b'C' as u32 {
+                                    if let (Some(sel), Some(clip)) = (
+                                        st.env_edit.selected_text(&st.env_edit_text),
+                                        clipboard.as_mut(),
+                                    ) {
+                                        clip.set_text(&conn, win_h.window, sel);
+                                    }
+                                } else if sym == b'x' as u32 || sym == b'X' as u32 {
+                                    if let Some(sel) = st.env_edit.selected_text(&st.env_edit_text) {
+                                        if let Some(ref mut clip) = clipboard {
+                                            clip.set_text(&conn, win_h.window, sel);
+                                        }
+                                        st.env_edit.delete_selection(&mut st.env_edit_text);
+                                        st.env_select_all = false;
+                                        dirty = true;
+                                    }
+                                } else if sym == b'v' as u32 || sym == b'V' as u32 {
+                                    if let Some(ref mut clip) = clipboard {
+                                        if let Some(pasted) = clip.read_text(
+                                            &conn,
+                                            win_h.window,
+                                            false,
+                                            Duration::from_millis(120),
+                                        ) {
+                                            if st.env_edit.insert_str(
+                                                &mut st.env_edit_text,
+                                                &paste_line(&pasted),
+                                            ) {
+                                                st.env_select_all = false;
+                                                dirty = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if sym == XK_LEFT {
+                                st.env_edit.move_left(&st.env_edit_text, shift);
+                                st.env_select_all = false;
                                 dirty = true;
-                            } else if !ctrl {
-                                if let Some(ch) = typed_char(&conn, kp.detail, mods) {
-                                    st.env_edit_text.push(ch);
+                            } else if sym == XK_RIGHT {
+                                st.env_edit.move_right(&st.env_edit_text, shift);
+                                st.env_select_all = false;
+                                dirty = true;
+                            } else if sym == XK_HOME {
+                                st.env_edit.move_home(&st.env_edit_text, shift);
+                                st.env_select_all = false;
+                                dirty = true;
+                            } else if sym == XK_END {
+                                st.env_edit.move_end(&st.env_edit_text, shift);
+                                st.env_select_all = false;
+                                dirty = true;
+                            } else if sym == XK_BACKSPACE {
+                                if st.env_edit.backspace(&mut st.env_edit_text) {
+                                    st.env_select_all = false;
+                                    dirty = true;
+                                }
+                            } else if sym == XK_DELETE {
+                                if st.env_edit.delete_forward(&mut st.env_edit_text) {
+                                    st.env_select_all = false;
+                                    dirty = true;
+                                }
+                            } else if let Some(ch) = typed_char_keymap(&keymap, level3, kp.detail, mods) {
+                                let mut buf = [0u8; 4];
+                                if st.env_edit.insert_str(
+                                    &mut st.env_edit_text,
+                                    ch.encode_utf8(&mut buf),
+                                ) {
+                                    st.env_select_all = false;
                                     dirty = true;
                                 }
                             }
@@ -7832,6 +9301,7 @@ pub fn run_window(opts: RunOptions) -> i32 {
                             if sym == XK_ESCAPE {
                                 if !st.search_text.is_empty() {
                                     st.search_text.clear();
+                                    st.search_edit.reset();
                                     st.rebuild_visible();
                                     dirty = true;
                                 } else if st.picks_open {
@@ -7884,7 +9354,29 @@ pub fn run_window(opts: RunOptions) -> i32 {
         if let Some((mx, my, state_bits)) = last_motion {
             let left_down = (state_bits & u16::from(KeyButMask::BUTTON1)) != 0;
             if left_down {
-                if let Some((sb, grab)) = st.drag_grid_sb {
+                if let Some(df) = st.dragging_text {
+                    let s_px = |v: i32| ((v as f32) * scale).round() as i32;
+                    let changed = match df {
+                        FocusField::Search => {
+                            let (sx, _, sw, _) = st.search_rect;
+                            let tx = sx + s_px(8) + s_px(16) + s_px(6);
+                            let right_pad = if st.search_text.is_empty() { s_px(8) } else { s_px(26) };
+                            let max_w = (sx + sw - right_pad - tx).max(16);
+                            st.search_edit.mouse_drag_x(&st.search_text, mx - tx, max_w, &mut text, scale)
+                        }
+                        FocusField::Env => {
+                            let (ex, _, ew, _) = st.env_rect;
+                            let tx = ex + s_px(8);
+                            let max_w = (ew - s_px(16)).max(16);
+                            st.env_edit.mouse_drag_x(&st.env_edit_text, mx - tx, max_w, &mut text, scale)
+                        }
+                        FocusField::Grid => false,
+                    };
+                    if changed {
+                        dirty = true;
+                    }
+                    cursors.set(&conn, win_h.window, CursorKind::Text);
+                } else if let Some((sb, grab)) = st.drag_grid_sb {
                     st.grid_scroll = sb.drag_scroll(my, grab);
                     dirty = true;
                 } else if let Some((sb, grab)) = st.drag_panel_sb {
@@ -7920,10 +9412,18 @@ pub fn run_window(opts: RunOptions) -> i32 {
             }
         }
 
-        if dirty && running {
+        if !running || STOP.load(Ordering::SeqCst) {
+            break;
+        }
+
+        if dirty {
             hits = render_all(&mut surf, &mut text, &mut covers, &mut st, scale);
             let _ = surf.present(&conn, win_h.window, win_h.gc, screen.root_depth);
             let _ = conn.flush();
+        }
+
+        if !running || STOP.load(Ordering::SeqCst) {
+            break;
         }
 
         // Wait cleanly in `poll(2)` on X11 fd + cover wakeup fd + IPC socket fd
@@ -8058,6 +9558,7 @@ fn handle_click_action(
         }
         HitAction::SearchClear => {
             st.search_text.clear();
+            st.search_edit.reset();
             st.rebuild_visible();
         }
         HitAction::ShowSeg(v) => {
@@ -8347,7 +9848,7 @@ fn handle_click_action(
             }
         }
         HitAction::PendingApplyBtn => {
-            match library::apply_steam_options_to_disk(&st.scan, &st.settings, &st.profiles, false) {
+            match st.close_steam_and_apply_options() {
                 Ok(n) => {
                     st.reload_library();
                     st.say_toast(
@@ -8367,17 +9868,11 @@ fn handle_click_action(
         HitAction::CpuCombo(ax, ay) => {
             if let Some(gid) = st.selected_id.clone() {
                 let cur = st.profile_of(&gid).cpu_mode;
+                let sched_active = is_nfua_sched_active();
                 let items: Vec<MenuItem> = CPU_MODES
                     .iter()
-                    .map(|&(k, lbl)| {
-                        let txt = if k == "default" {
-                            match st.links.cpu_mode.as_deref() {
-                                Some(c) => format!("{} ({c})", i18n::tr("Leave as it is")),
-                                None => i18n::tr(lbl).to_string(),
-                            }
-                        } else {
-                            i18n::tr(lbl).to_string()
-                        };
+                    .map(|&(k, _lbl)| {
+                        let txt = cpu_mode_display_label(k, st.links.cpu_mode.as_deref(), sched_active);
                         MenuItem::action(k, txt).with_mark(if cur == k {
                             MenuMark::Radio
                         } else {
@@ -8623,73 +10118,93 @@ fn handle_click_action(
         }
         HitAction::UninstallBtn => {
             if let Some(gid) = st.selected_id.clone() {
-                let maybe_game = st.scan.games.iter().find(|g| g.id == gid).cloned();
-                if let Some(g) = maybe_game {
-                    if g.source == "steam" {
-                        st.trigger_steam_action(&gid, "uninstall");
-                    } else {
-                        match setup::uninstall_plan(&g) {
-                            Ok(plan) => {
-                                let title = format!("{} — {}", i18n::tr("Uninstall"), g.name);
-                                let heading = format!("{} — {}?", i18n::tr("Uninstall"), g.name);
-                                let mut body = plan
-                                    .trash
-                                    .iter()
-                                    .map(|p| format!("• {}", p.to_string_lossy()))
-                                    .collect::<Vec<_>>()
-                                    .join("\n");
-                                if !plan.keeps.is_empty() {
-                                    body.push_str(i18n::tr("\n\nKept untouched:\n• "));
-                                    body.push_str(
-                                        &plan
-                                            .keeps
-                                            .iter()
-                                            .map(|p| p.to_string_lossy().into_owned())
-                                            .collect::<Vec<_>>()
-                                            .join("\n• "),
-                                    );
-                                }
-                                let mut repaint = || {
-                                    let _ = surf.present(conn, win, gc, depth);
-                                    let _ = conn.flush();
-                                };
-                                let ok = dialogs::show_confirm_dialog(
-                                    conn,
-                                    screen_num,
-                                    win,
-                                    text,
-                                    scale,
-                                    light,
-                                    &ConfirmOpts {
-                                        title: &title,
-                                        heading: &heading,
-                                        body: &body,
-                                        confirm_label: i18n::tr("Uninstall"),
-                                        cancel_label: i18n::tr("Cancel"),
-                                        danger: true,
-                                    },
-                                    &mut repaint,
-                                );
-                                if ok {
-                                    match setup::run_uninstall(&plan) {
-                                        Ok(_) => {
-                                            st.reload_library();
-                                            st.say_toast(
-                                                format!("{} — {}", g.name, i18n::tr("Uninstall")),
-                                                4000,
-                                                false,
-                                            );
-                                        }
-                                        Err(e) => st.say_toast(i18n::tr_dyn(&e).into_owned(), 5000, true),
-                                    }
-                                }
-                            }
-                            Err(e) => st.say_toast(i18n::tr_dyn(&e).into_owned(), 5000, true),
-                        }
+                let mut repaint = || {
+                    let _ = surf.present(conn, win, gc, depth);
+                    let _ = conn.flush();
+                };
+                trigger_uninstall(st, &gid, (conn, screen_num, win), text, scale, &mut repaint);
+            }
+        }
+    }
+}
+
+/// Shared uninstall path used by both the detail panel's Uninstall button and the right-click
+/// context menu. Steam games open `steam://uninstall/<appid>`; local/non-Steam games show
+/// a local confirmation dialog with the exact trash & untouched paths.
+fn trigger_uninstall(
+    st: &mut AppState,
+    gid: &str,
+    xwin: (&RustConnection, usize, u32),
+    text: &mut TextEngine,
+    scale: f32,
+    repaint: &mut dyn FnMut(),
+) {
+    let (conn, screen_num, win) = xwin;
+    let light = !st.effective_dark();
+    let Some(g) = st.scan.games.iter().find(|g| g.id == gid).cloned() else {
+        return;
+    };
+    if g.source == "steam" {
+        st.trigger_steam_action(gid, "uninstall");
+        return;
+    }
+    if let Some(why) = library::automation_gate() {
+        st.say_toast(i18n::tr_dyn(&why).into_owned(), 6000, true);
+        return;
+    }
+    match setup::uninstall_plan(&g) {
+        Ok(plan) => {
+            let title = format!("{} — {}", i18n::tr("Uninstall"), g.name);
+            let heading = format!("{} — {}?", i18n::tr("Uninstall"), g.name);
+            let mut body = plan
+                .trash
+                .iter()
+                .map(|p| format!("• {}", p.to_string_lossy()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !plan.keeps.is_empty() {
+                body.push_str(i18n::tr("\n\nKept untouched:\n• "));
+                body.push_str(
+                    &plan
+                        .keeps
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("\n• "),
+                );
+            }
+            let ok = dialogs::show_confirm_dialog(
+                conn,
+                screen_num,
+                win,
+                text,
+                scale,
+                light,
+                &ConfirmOpts {
+                    title: &title,
+                    heading: &heading,
+                    body: &body,
+                    confirm_label: i18n::tr("Uninstall"),
+                    cancel_label: i18n::tr("Cancel"),
+                    danger: true,
+                },
+                repaint,
+            );
+            if ok {
+                match setup::run_uninstall(&plan) {
+                    Ok(_) => {
+                        st.reload_library();
+                        st.say_toast(
+                            format!("{} — {}", g.name, i18n::tr("Uninstall")),
+                            4000,
+                            false,
+                        );
                     }
+                    Err(e) => st.say_toast(i18n::tr_dyn(&e).into_owned(), 5000, true),
                 }
             }
         }
+        Err(e) => st.say_toast(i18n::tr_dyn(&e).into_owned(), 5000, true),
     }
 }
 
@@ -8783,7 +10298,13 @@ fn open_game_context_menu(
             st.trigger_play(gid, (conn, screen_num, win), text, scale, &mut rp);
         }
         "install" => st.trigger_steam_action(gid, "install"),
-        "uninstall" => st.trigger_steam_action(gid, "uninstall"),
+        "uninstall" => {
+            let mut rp = || {
+                let _ = surf.present(conn, win, gc, depth);
+                let _ = conn.flush();
+            };
+            trigger_uninstall(st, gid, (conn, screen_num, win), text, scale, &mut rp);
+        }
         "fav" => st.update_profile(gid, |p| p.favourite = !p.favourite),
         "hide" => st.update_profile(gid, |p| p.hidden = !p.hidden),
         "copy_lo" => {
@@ -8860,6 +10381,17 @@ fn navigate_grid_key(st: &mut AppState, sym: u32) -> bool {
         st.selected_id = Some(gid);
         st.panel_scroll = 0;
         st.sync_env_field();
+        if st.grid_view_h > 0 && st.grid_row_stride > 0 {
+            let row = next / cols;
+            let item_top = st.grid_top_margin + row * st.grid_row_stride;
+            let item_bot = item_top + st.grid_row_h;
+            if item_top < st.grid_scroll {
+                st.grid_scroll = (item_top - st.grid_top_margin).max(0);
+            } else if item_bot > st.grid_scroll + st.grid_view_h {
+                st.grid_scroll = (item_bot + st.grid_top_margin - st.grid_view_h)
+                    .clamp(0, st.grid_max_scroll);
+            }
+        }
         return true;
     }
     false
@@ -8870,55 +10402,42 @@ fn navigate_grid_key(st: &mut AppState, sym: u32) -> bool {
 // ---------------------------------------------------------------------------
 
 // The character an X11 keysym types (None for function / modifier keys). Shared with the
-// other shell apps: Latin-1, direct Unicode keysyms and the Ukrainian alphabet only.
+// other shell apps: Latin-1, direct Unicode keysyms, NumPad, and the Ukrainian alphabet only.
+#[cfg(test)]
 use nfua_common_rs::xkb::keysym_to_char;
 
-/// The character typed by a key whose core keymap row is `syms`, with modifier `state`.
-/// Honours the active layout group (state bits 13-14), Shift and Caps Lock; returns None
-/// while Ctrl or Alt is held, so shortcuts never type letters.
-fn char_from_keysyms(syms: &[u32], state: u16) -> Option<char> {
-    let shift = state & u16::from(KeyButMask::SHIFT) != 0;
-    let caps = state & u16::from(KeyButMask::LOCK) != 0;
-    if state & u16::from(KeyButMask::CONTROL) != 0 || state & u16::from(KeyButMask::MOD1) != 0 {
+/// The character typed by a key through `nfua_common_rs::xkb::CoreKeymap` (honoring active
+/// XKB layout group bits 13-14, AltGr level 3/4, Shift, CapsLock, and NumLock keypad).
+fn typed_char_keymap(
+    keymap: &xkb::CoreKeymap,
+    level3: u16,
+    keycode: u8,
+    state: u16,
+) -> Option<char> {
+    if state & (xkb::STATE_CONTROL | xkb::STATE_MOD1) != 0 {
         return None;
     }
-    // Core keymap columns under XKB: G1L1 G1L2 G2L1 G2L2 ... (only groups 1-2 are laid out
-    // in a fixed place, which covers the US + Ukrainian setup). XKB-aware clients get the
-    // group in state bits 13-14; plain core clients like this one get the second layout as
-    // the group modifier (Mod5 under the server's default compat map; observed on Xvfb/Xorg).
-    let mut group = usize::from((state >> 13) & 0x3);
-    if group == 0 && state & u16::from(KeyButMask::MOD5) != 0 {
-        group = 1;
-    }
-    let base = if group <= 1 && syms.get(group * 2).is_some_and(|&s| s != 0) {
-        group * 2
-    } else {
-        0
-    };
-    let lower = syms.get(base).copied().unwrap_or(0);
-    let upper = syms.get(base + 1).copied().filter(|&s| s != 0).unwrap_or(lower);
-    let ch = keysym_to_char(if shift { upper } else { lower })?;
-    if caps && ch.is_alphabetic() {
-        // Caps Lock flips the case Shift would give.
-        let flipped: Option<char> = if shift {
-            ch.to_lowercase().next()
-        } else {
-            ch.to_uppercase().next()
-        };
-        return flipped;
-    }
-    Some(ch)
+    xkb::keysym_to_char(keymap.lookup_with_level3(keycode, state, level3))
 }
 
-/// The character a key press types in the user's current keyboard layout. Reads the key's
-/// row of the keymap at press time, so layout switches and keymap changes made while the
-/// window is open are always followed.
-fn typed_char(conn: &RustConnection, keycode: u8, state: u16) -> Option<char> {
-    if keycode < conn.setup().min_keycode {
+/// The character typed by a key whose core keymap row is `syms`, with modifier `state`,
+/// decoded via `nfua_common_rs::xkb::CoreKeymap` (honoring active layout group, AltGr,
+/// Shift, CapsLock, and NumLock keypad).
+#[cfg(test)]
+fn char_from_keysyms(syms: &[u32], state: u16) -> Option<char> {
+    if syms.is_empty() || state & (xkb::STATE_CONTROL | xkb::STATE_MOD1) != 0 {
         return None;
     }
-    let rep = conn.get_keyboard_mapping(keycode, 1).ok()?.reply().ok()?;
-    char_from_keysyms(&rep.keysyms, state)
+    let eff_state = if xkb::active_group(state) == 0
+        && (state & xkb::STATE_MOD5) != 0
+        && syms.len() <= 4
+    {
+        (state & !xkb::STATE_MOD5) | (1 << 13)
+    } else {
+        state
+    };
+    let map = xkb::CoreKeymap::from_parts(8, syms.len(), syms.to_vec());
+    xkb::keysym_to_char(map.lookup(8, eff_state))
 }
 
 /// Clipboard text for a one-line field: first line only, trimmed.
@@ -8937,6 +10456,7 @@ fn paste_from_clipboard(conn: &RustConnection, win: u32) -> Option<String> {
 /// The Steam Web API key field after typing or pasting `added`: keys are 32 hex digits, so
 /// spaces, dashes and other stray characters from a pasted line are dropped (case is kept)
 /// and the field stops at 40 characters.
+#[cfg(test)]
 fn api_key_field_append(current: &str, added: &str) -> String {
     let mut out = current.to_string();
     for ch in added.chars().filter(char::is_ascii_hexdigit) {
@@ -9030,9 +10550,9 @@ mod typed_text_tests {
 
     #[test]
     fn single_column_and_remapped_keys() {
-        // A key with only one keysym (no shifted column) still types it, also with Shift.
+        // A key with only one keysym (no shifted column) types it; CoreKeymap synthesizes uppercase on Shift.
         assert_eq!(char_from_keysyms(&[0x6c4], 0), Some('д'));
-        assert_eq!(char_from_keysyms(&[0x6c4], SHIFT), Some('д'));
+        assert_eq!(char_from_keysyms(&[0x6c4], SHIFT), Some('Д'));
         // Group 2 requested on a key with no group-2 keysyms falls back to group 1.
         assert_eq!(char_from_keysyms(&[0x31, 0x21, 0, 0], GROUP2), Some('1'));
         // Direct Unicode keysym (as on-the-fly remapping tools install them).
@@ -9094,6 +10614,22 @@ mod typed_text_tests {
     fn buttons_pills_and_cards_fire_on_release_fields_on_press() {
         for a in [
             HitAction::PlayBtn,
+            HitAction::PickPlay("steam:1".into()),
+            HitAction::SteamSetupBtn,
+            HitAction::SteamUndoBtn,
+            HitAction::ConnectSteamBtn,
+            HitAction::SearchClear,
+            HitAction::ShowSeg("installed".into()),
+            HitAction::WhatToPlay,
+            HitAction::Refresh,
+            HitAction::OpenSettings,
+            HitAction::PendingApplyBtn,
+            HitAction::SetupCardYes,
+            HitAction::SetupCardNo,
+            HitAction::PickSnooze("steam:1".into()),
+            HitAction::PickToggleNotInstalled,
+            HitAction::PickShuffle,
+            HitAction::PickClose,
             HitAction::UiModeSeg("easy".into()),
             HitAction::EasyProfile("smooth".into()),
             HitAction::EasyHud("off".into()),
@@ -9604,20 +11140,30 @@ mod typed_text_tests {
             view: "all".into(),
             show_value: "installed".into(),
             search_text: String::new(),
+            search_edit: LineEditState::default(),
+            search_rect: (0, 0, 0, 0),
             selected_id: Some("steam:1001".into()),
             hover_tile: None,
             hover_nav: None,
             hover_play: false,
             hover_target: HoverTarget::None,
             focus: FocusField::Grid,
+            dragging_text: None,
             advanced_open: false,
             env_edit_text: String::new(),
+            env_edit: LineEditState::default(),
+            env_rect: (0, 0, 0, 0),
             env_edit_gid: None,
+            env_select_all: false,
             picks_open: false,
             picks: Vec::new(),
             picks_sub: String::new(),
             grid_scroll: 0,
             grid_max_scroll: 0,
+            grid_view_h: 0,
+            grid_row_stride: 0,
+            grid_row_h: 0,
+            grid_top_margin: 0,
             panel_scroll: 0,
             panel_max_scroll: 0,
             list_sort_col: "none".into(),
@@ -9806,15 +11352,21 @@ mod typed_text_tests {
             view: "all".into(),
             show_value: "all".into(),
             search_text: String::new(),
+            search_edit: LineEditState::default(),
+            search_rect: (0, 0, 0, 0),
             selected_id: Some("steam:1001".into()),
             hover_tile: None,
             hover_nav: None,
             hover_play: false,
             hover_target: HoverTarget::None,
             focus: FocusField::Grid,
+            dragging_text: None,
             advanced_open: true,
             env_edit_text: String::new(),
+            env_edit: LineEditState::default(),
+            env_rect: (0, 0, 0, 0),
             env_edit_gid: None,
+            env_select_all: false,
             picks_open: true,
             picks: vec![PickEntry {
                 id: "steam:1001".into(),
@@ -9825,6 +11377,10 @@ mod typed_text_tests {
             picks_sub: "1".into(),
             grid_scroll: 0,
             grid_max_scroll: 0,
+            grid_view_h: 0,
+            grid_row_stride: 0,
+            grid_row_h: 0,
+            grid_top_margin: 0,
             panel_scroll: 0,
             panel_max_scroll: 0,
             list_sort_col: "name".into(),
@@ -9877,5 +11433,242 @@ mod typed_text_tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cpu_mode_label_reflects_nfua_scheduler_when_active() {
+        let _ = i18n::set_active_locale("en");
+        assert_eq!(
+            cpu_mode_display_label("default", Some("auto"), true),
+            "Auto (NFUA Scheduler)"
+        );
+        assert_eq!(
+            cpu_mode_display_label("default", None, true),
+            "Auto (NFUA Scheduler)"
+        );
+        assert_eq!(
+            cpu_mode_display_label("auto", Some("auto"), true),
+            "Auto (NFUA Scheduler)"
+        );
+        // Manual and Off remain untouched even when nfua-sched is active
+        assert_eq!(
+            cpu_mode_display_label("manual", Some("auto"), true),
+            "Manual (your CPU map)"
+        );
+        assert_eq!(cpu_mode_display_label("off", Some("auto"), true), "No split");
+        // When nfua-sched is NOT active, original labels are preserved
+        assert_eq!(
+            cpu_mode_display_label("default", Some("auto"), false),
+            "Leave as it is (auto)"
+        );
+        assert_eq!(
+            cpu_mode_display_label("auto", Some("auto"), false),
+            "Auto (by the CPU's layout)"
+        );
+    }
+
+    #[test]
+    fn easy_profile_cards_do_not_jump_when_custom_note_disappears() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("nfua-games-easy-jump-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut g1 = Game::for_tests("steam", Vec::new());
+        g1.id = "steam:570".into();
+        g1.appid = "570".into();
+        g1.name = "Demo Arena".into();
+        g1.sort_name = "demo arena".into();
+        g1.available = true;
+        g1.installed = true;
+
+        // Custom profile where custom_note is shown
+        let mut profiles = HashMap::new();
+        let custom = GameProfile { fps_cap: 144, ..GameProfile::default() };
+        profiles.insert("steam:570".to_string(), custom);
+
+        let mut st = AppState {
+            settings: Settings {
+                show: "all".into(),
+                ui_mode: "easy".into(),
+                theme: "dark".into(),
+                ..Default::default()
+            },
+            scan: LibraryScan {
+                games: vec![g1],
+                steam: library::SteamInfo {
+                    root: Some(dir.clone()),
+                    running: true,
+                    program_installed: true,
+                    ..Default::default()
+                },
+                counts: library::LibraryCounts::default(),
+                games_dir: dir.clone(),
+                scan_ms: 1,
+            },
+            profiles,
+            steam_records: HashMap::new(),
+            pending_steam: HashSet::new(),
+            links: LinksSnapshot {
+                has_gamemode: true,
+                has_presets: true,
+                has_overlay: true,
+                gamemode_on: true,
+                cpu_mode: Some("auto".into()),
+                hud: Some("custom".into()),
+                presets: Vec::new(),
+            },
+            view: "all".into(),
+            show_value: "all".into(),
+            search_text: String::new(),
+            search_edit: LineEditState::default(),
+            search_rect: (0, 0, 0, 0),
+            selected_id: Some("steam:570".into()),
+            hover_tile: None,
+            hover_nav: None,
+            hover_play: false,
+            hover_target: HoverTarget::None,
+            focus: FocusField::Grid,
+            dragging_text: None,
+            advanced_open: false,
+            env_edit_text: String::new(),
+            env_edit: LineEditState::default(),
+            env_rect: (0, 0, 0, 0),
+            env_edit_gid: None,
+            env_select_all: false,
+            picks_open: false,
+            picks: Vec::new(),
+            picks_sub: String::new(),
+            grid_scroll: 0,
+            grid_max_scroll: 0,
+            grid_view_h: 0,
+            grid_row_stride: 0,
+            grid_row_h: 0,
+            grid_top_margin: 0,
+            panel_scroll: 0,
+            panel_max_scroll: 0,
+            list_sort_col: "name".into(),
+            list_sort_desc: false,
+            toast: None,
+            last_click_gid: None,
+            last_click_time: Instant::now(),
+            sync_covers: false,
+            pending_demo: false,
+            force_theme: Some("dark".into()),
+            drag_grid_sb: None,
+            drag_panel_sb: None,
+            mid_rect: (0, 0, 0, 0),
+            panel_rect: (0, 0, 0, 0),
+            fps_rect: (0, 0, 0, 0),
+            visible_cache: Vec::new(),
+            visible_cols: 3,
+            pressed: None,
+            refresh_hz: Some(160),
+            launch_status: HashMap::new(),
+            launch_status_mtime: None,
+            ge_installed: true,
+            status_watch_until: None,
+        };
+        st.rebuild_visible();
+
+        let scale = 1.0f32;
+        let w = DEFAULT_W as u32;
+        let h = DEFAULT_H as u32;
+        let mut surf = ShmSurface::new_offscreen(w, h);
+        let mut covers = CoverLoader::new();
+        let hits_before = render_all(&mut surf, &mut text, &mut covers, &mut st, scale);
+        let ys_before: Vec<(String, i32)> = hits_before
+            .iter()
+            .filter_map(|r| match &r.action {
+                HitAction::EasyProfile(id) => Some((id.clone(), r.y)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ys_before.len(), 3, "expected 3 Easy profile cards");
+
+        // Now apply an Easy profile ("max-fps") so custom_note disappears
+        let prof = st.profiles.entry("steam:570".into()).or_default();
+        enforce::apply_easy_profile(prof, "max-fps");
+        let hits_after = render_all(&mut surf, &mut text, &mut covers, &mut st, scale);
+        let ys_after: Vec<(String, i32)> = hits_after
+            .iter()
+            .filter_map(|r| match &r.action {
+                HitAction::EasyProfile(id) => Some((id.clone(), r.y)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ys_before, ys_after,
+            "clicking an Easy profile card must not shift any profile card vertically"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_games_line_edit_mouse_drag_clicks_api_key_hex_and_xkb_numpad() {
+        let mut eng = TextEngine::new(None).expect("UI font");
+        let t0 = Instant::now();
+
+        // 1. Search / Env box: click, drag, Shift+click, 2x word (Ukrainian), 3x all, replace
+        let mut env_s = String::from("ПРОТОН_1 DXVK_HUD=fps");
+        let mut ed = LineEditState::at_end(&env_s);
+        let x9 = eng.measure_width(&env_s[..LineEditState::byte_idx(&env_s, 9)], 12.0, 2.0, FontRole::UiRegular);
+        let x17 = eng.measure_width(&env_s[..LineEditState::byte_idx(&env_s, 17)], 12.0, 2.0, FontRole::UiRegular);
+        ed.mouse_press_x(&env_s, &env_s, false, x9, 600, &mut eng, 2.0, false, t0);
+        assert_eq!(ed.cursor, 9);
+        assert!(ed.mouse_drag_x(&env_s, x17, 600, &mut eng, 2.0));
+        assert_eq!(ed.selected_text(&env_s).as_deref(), Some("DXVK_HUD"));
+        ed.mouse_release();
+
+        // Shift+click extends to end
+        let x_end = eng.measure_width(&env_s, 12.0, 2.0, FontRole::UiRegular);
+        ed.mouse_press_x(&env_s, &env_s, false, x_end, 600, &mut eng, 2.0, true, t0 + Duration::from_millis(600));
+        assert_eq!(ed.selected_text(&env_s).as_deref(), Some("DXVK_HUD=fps"));
+        ed.mouse_release();
+
+        // Double-click selects Ukrainian word "ПРОТОН_1"
+        let t1 = t0 + Duration::from_millis(1200);
+        let x2 = eng.measure_width(&env_s[..LineEditState::byte_idx(&env_s, 2)], 12.0, 2.0, FontRole::UiRegular);
+        ed.mouse_press_x(&env_s, &env_s, false, x2, 600, &mut eng, 2.0, false, t1);
+        ed.mouse_press_x(&env_s, &env_s, false, x2, 600, &mut eng, 2.0, false, t1 + Duration::from_millis(100));
+        assert_eq!(ed.selected_text(&env_s).as_deref(), Some("ПРОТОН_1"));
+
+        // Triple-click selects all, typing replaces selection
+        ed.mouse_press_x(&env_s, &env_s, false, x2, 600, &mut eng, 2.0, false, t1 + Duration::from_millis(200));
+        assert_eq!(ed.selected_text(&env_s).as_deref(), Some("ПРОТОН_1 DXVK_HUD=fps"));
+        assert!(ed.insert_str(&mut env_s, "VKD3D=1"));
+        assert_eq!(env_s, "VKD3D=1");
+
+        // 2. Steam API key masked field: hex filtering + selection replacement + 40-char cap
+        let mut api = String::from("AABBCC");
+        let mut ked = LineEditState::at_end(&api);
+        ked.move_left(&api, true);
+        ked.move_left(&api, true);
+        assert_eq!(ked.selected_text(&api).as_deref(), Some("CC"));
+        assert!(ked.insert_hex_capped(&mut api, " -12ZZ34 ", 40));
+        assert_eq!(api, "AABB1234");
+
+        // 3. CoreKeymap Ukrainian + AltGr + NumPad NumLock
+        let km = xkb::CoreKeymap::from_parts(
+            87,
+            6,
+            vec![
+                0xff9c, 0xffb1, 0, 0, 0, 0, // kc 87: KP_End / KP_1
+                0x0067, 0x0047, 0x06d0, 0x06f0, 0x06ad, 0x06bd, // kc 88: g G п П ґ Ґ
+            ],
+        );
+        assert_eq!(typed_char_keymap(&km, xkb::DEFAULT_LEVEL3_MASK, 87, 0), None);
+        assert_eq!(
+            typed_char_keymap(&km, xkb::DEFAULT_LEVEL3_MASK, 87, xkb::STATE_MOD2),
+            Some('1')
+        );
+        let g1 = 1u16 << 13;
+        assert_eq!(typed_char_keymap(&km, xkb::DEFAULT_LEVEL3_MASK, 88, g1), Some('п'));
+        assert_eq!(
+            typed_char_keymap(&km, xkb::DEFAULT_LEVEL3_MASK, 88, g1 | xkb::DEFAULT_LEVEL3_MASK),
+            Some('ґ')
+        );
     }
 }

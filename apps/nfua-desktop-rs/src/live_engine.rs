@@ -9,8 +9,6 @@
 //! - Battery/AC auto-pause helper (`/sys/class/power_supply/*/online`).
 
 use std::fs;
-use std::io::Write;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
@@ -166,6 +164,16 @@ impl LiveEngines {
         self.solar_system.set_color(color, accent);
     }
 
+    /// Toggle Keplerian orbit trajectory rings on the Solar System scene.
+    pub fn set_solar_orbits(&mut self, show: bool) {
+        self.solar_system.set_show_orbits(show);
+    }
+
+    /// Toggle the Main Asteroid Belt on the Solar System scene.
+    pub fn set_solar_asteroids(&mut self, show: bool) {
+        self.solar_system.set_show_asteroids(show);
+    }
+
     /// Update normalized pointer coordinates (`x`, `y` in `0.0..=1.0`, default `(0.5, 0.5)`) and
     /// active state (`false` by default) for cursor-reactive scenes.
     #[allow(dead_code)]
@@ -174,6 +182,21 @@ impl LiveEngines {
         self.bioluminescent.set_pointer(x, y, active);
         self.constellation.set_pointer(x, y, active);
         self.solar_system.set_pointer(x, y, active);
+    }
+
+    /// Rotate the interactive 3D Solar System camera by `(dyaw, dpitch)` radians.
+    pub fn adjust_solar_orbit(&mut self, dyaw: f32, dpitch: f32) {
+        self.solar_system.adjust_orbit(dyaw, dpitch);
+    }
+
+    /// Reset the interactive 3D Solar System camera back to its default angle.
+    pub fn reset_solar_orbit(&mut self) {
+        self.solar_system.reset_orbit();
+    }
+
+    #[allow(dead_code)]
+    pub fn solar_orbit(&self) -> (f32, f32) {
+        self.solar_system.user_orbit()
     }
 
     /// Render a frame of `scene` (see each engine's `render_bgra_dirty`). Non-procedural scenes
@@ -217,15 +240,34 @@ impl LiveEngines {
     }
 }
 
-/// Returns `true` ONLY when the machine has a battery that is actively discharging (AC offline).
-/// Always returns `false` on desktop PCs without batteries or on AC power!
-pub fn is_on_battery_power() -> bool {
-    let Ok(rd) = fs::read_dir("/sys/class/power_supply") else {
+/// Returns `true` when `entry_dir` is a system battery (laptop/UPS main battery),
+/// excluding peripheral batteries (`scope == "Device"`, e.g. wireless mice `hidpp_battery_*`).
+fn is_system_battery_dir(entry_dir: &Path) -> bool {
+    let kind = fs::read_to_string(entry_dir.join("type")).unwrap_or_default();
+    if kind.trim() != "Battery" {
+        return false;
+    }
+    let scope = fs::read_to_string(entry_dir.join("scope")).unwrap_or_default();
+    !scope.trim().eq_ignore_ascii_case("Device")
+}
+
+/// Returns `true` when `dir` contains at least one system battery (`type == "Battery"` and
+/// `scope != "Device"`), so desktop PCs with wireless mice never spawn `nfua-bat-probe`.
+fn has_system_battery_in(dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
         return false;
     };
-    let mut saw_battery = false;
-    let mut ac_online = false;
-    let mut discharging = false;
+    rd.flatten().any(|ent| is_system_battery_dir(&ent.path()))
+}
+
+/// Synchronous sysfs probe: returns `true` ONLY when the machine has a system battery that is
+/// actively discharging (AC offline). Checks `Mains`/`USB` online first so AC-powered laptops
+/// avoid unnecessary ACPI EC battery status transactions.
+fn probe_on_battery_power_sync_in(dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut batteries: Vec<std::path::PathBuf> = Vec::new();
     for ent in rd.flatten() {
         let p = ent.path();
         let kind = fs::read_to_string(p.join("type"))
@@ -238,23 +280,83 @@ pub fn is_on_battery_power() -> bool {
                 .trim()
                 == "1"
             {
-                ac_online = true;
+                return false;
             }
-        } else if kind == "Battery" {
-            saw_battery = true;
-            if fs::read_to_string(p.join("status"))
-                .unwrap_or_default()
-                .trim()
-                .eq_ignore_ascii_case("Discharging")
-            {
-                discharging = true;
-            }
+        } else if is_system_battery_dir(&p) {
+            batteries.push(p);
         }
     }
-    saw_battery && discharging && !ac_online
+    if batteries.is_empty() {
+        return false;
+    }
+    for p in batteries {
+        if fs::read_to_string(p.join("status"))
+            .unwrap_or_default()
+            .trim()
+            .eq_ignore_ascii_case("Discharging")
+        {
+            return true;
+        }
+    }
+    false
 }
 
-/// Returns `true` when `nfua-gamemode` runtime state file reports Game Mode active.
+fn probe_on_battery_power_sync() -> bool {
+    probe_on_battery_power_sync_in(Path::new("/sys/class/power_supply"))
+}
+
+/// Returns `true` ONLY when the machine has a battery that is actively discharging (AC offline).
+/// Always returns `false` on desktop PCs without batteries or on AC power!
+///
+/// Non-blocking on the live-wallpaper render thread: reading `/sys/class/power_supply/BAT*/status`
+/// enters uninterruptible kernel `D` state (`acpi_ec_transaction_unlocked` / `ec_guard`) for
+/// `10–16 ms` whenever Linux's 1-second `acpi_battery` cache expires, causing a periodic 1 Hz
+/// frame drop on laptops. We therefore serve the cached atomic boolean in ~1 ns and refresh
+/// asynchronously on a tiny off-thread worker at most once every 3 seconds (zero persistent
+/// background thread when idle).
+pub fn is_on_battery_power() -> bool {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::OnceLock;
+
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    static CACHED_ON_BATTERY: AtomicBool = AtomicBool::new(false);
+    static LAST_PROBE_MS: AtomicU64 = AtomicU64::new(0);
+    static PROBE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+    static HAS_POWER_SUPPLY: OnceLock<bool> = OnceLock::new();
+
+    if !*HAS_POWER_SUPPLY
+        .get_or_init(|| has_system_battery_in(Path::new("/sys/class/power_supply")))
+    {
+        return false;
+    }
+
+    let now_ms = EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64;
+    let last = LAST_PROBE_MS.load(Ordering::Relaxed);
+    if (last == 0 || now_ms.saturating_sub(last) >= 3_000)
+        && PROBE_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    {
+        LAST_PROBE_MS.store(now_ms.max(1), Ordering::Relaxed);
+        let spawned = std::thread::Builder::new()
+            .name("nfua-bat-probe".into())
+            .spawn(|| {
+                let on_bat = probe_on_battery_power_sync();
+                CACHED_ON_BATTERY.store(on_bat, Ordering::Relaxed);
+                PROBE_IN_FLIGHT.store(false, Ordering::Release);
+            });
+        if spawned.is_err() {
+            PROBE_IN_FLIGHT.store(false, Ordering::Release);
+        }
+    }
+    CACHED_ON_BATTERY.load(Ordering::Relaxed)
+}
+
+/// Returns `true` when `nfua-gamemode` runtime state file OR `nfua-sched`'s auto-game detector
+/// reports a game / esports session is currently active.
 pub fn is_game_mode_active() -> bool {
     let candidates = [
         nfua_common_rs::paths::runtime_dir().join("nfua-gamemode.json"),
@@ -269,8 +371,21 @@ pub fn is_game_mode_active() -> bool {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
                 if v.get("active").and_then(|x| x.as_bool()) == Some(true)
                     || v.get("enabled").and_then(|x| x.as_bool()) == Some(true)
+                    || v.get("on").and_then(|x| x.as_bool()) == Some(true)
+                    || v.get("game_running").and_then(|x| x.as_bool()) == Some(true)
                 {
                     return true;
+                }
+            }
+        }
+    }
+    if !cfg!(test) && !nfua_common_rs::paths::in_test() {
+        if let Ok(txt) = fs::read_to_string("/run/nfua-sched-pub/state") {
+            for line in txt.lines() {
+                if let Some(rest) = line.strip_prefix("games=") {
+                    if rest.trim().parse::<u32>().unwrap_or(0) > 0 {
+                        return true;
+                    }
                 }
             }
         }
@@ -278,23 +393,78 @@ pub fn is_game_mode_active() -> bool {
     false
 }
 
-/// How long the logind `LockedHint` answer is reused. Asking it spawns `busctl` (fork + exec + a
-/// 5 ms reap poll: 10-20 ms on a 2-core laptop), which used to run on every IPC command and every
-/// pause heartbeat. The NFUA lock screen's own markers and state.json stay checked live.
+/// Minimum interval between off-thread fallback logind `LockedHint` probes when no
+/// [`LockWatchGuard`] listener is running in this process.
 const LOGIND_LOCK_TTL: Duration = Duration::from_secs(2);
 
-/// Full lock check (markers + logind, fail closed) cached for [`LOGIND_LOCK_TTL`].
+static LOCKWATCH_ACTIVE_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// RAII guard owning the background [`nfua_common_rs::lockwatch::LockWatchListener`].
+/// While alive, [`is_session_locked_full`] reads the listener's signal-driven atomic state in
+/// ~1 ns with zero D-Bus sockets opened on the live render thread.
+pub struct LockWatchGuard {
+    _listener: nfua_common_rs::lockwatch::LockWatchListener,
+}
+
+impl Drop for LockWatchGuard {
+    fn drop(&mut self) {
+        LOCKWATCH_ACTIVE_COUNT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Start the process-wide background [`nfua_common_rs::lockwatch::LockWatchListener`].
+pub fn start_lockwatch() -> LockWatchGuard {
+    let listener = nfua_common_rs::lockwatch::LockWatchListener::spawn(
+        nfua_common_rs::lockwatch::LockWatchConfig::default(),
+        |_ev| {},
+    );
+    LOCKWATCH_ACTIVE_COUNT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    LockWatchGuard { _listener: listener }
+}
+
+/// Non-blocking logind `LockedHint` check.
+///
+/// - When [`start_lockwatch`] is active, reads `nfua_common_rs::lockwatch::is_session_locked_fast()`
+///   directly (~1 ns, zero D-Bus I/O, zero thread spawns).
+/// - Otherwise (standalone screensaver / direct callers), serves a cached `AtomicBool` and refreshes
+///   asynchronously on an off-thread `nfua-lock-probe` at most once every [`LOGIND_LOCK_TTL`] so
+///   the live render thread NEVER opens a synchronous D-Bus socket.
 fn logind_locked_cached() -> bool {
-    static CACHE: std::sync::Mutex<Option<(Instant, bool)>> = std::sync::Mutex::new(None);
-    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, v)) = *c {
-        if at.elapsed() < LOGIND_LOCK_TTL {
-            return v;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    if nfua_common_rs::lockwatch::is_session_locked_fast() {
+        return true;
+    }
+    if LOCKWATCH_ACTIVE_COUNT.load(Ordering::Acquire) > 0 {
+        return false;
+    }
+
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    static CACHED_LOCKED: AtomicBool = AtomicBool::new(false);
+    static LAST_PROBE_MS: AtomicU64 = AtomicU64::new(0);
+    static PROBE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+    let now_ms = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    let last = LAST_PROBE_MS.load(Ordering::Relaxed);
+    if (last == 0 || now_ms.saturating_sub(last) >= LOGIND_LOCK_TTL.as_millis() as u64)
+        && PROBE_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    {
+        LAST_PROBE_MS.store(now_ms.max(1), Ordering::Relaxed);
+        let spawned = std::thread::Builder::new()
+            .name("nfua-lock-probe".into())
+            .spawn(|| {
+                let locked = nfua_common_rs::lockwatch::is_session_locked();
+                CACHED_LOCKED.store(locked, Ordering::Relaxed);
+                PROBE_IN_FLIGHT.store(false, Ordering::Release);
+            });
+        if spawned.is_err() {
+            PROBE_IN_FLIGHT.store(false, Ordering::Release);
         }
     }
-    let v = nfua_common_rs::lockwatch::is_session_locked();
-    *c = Some((Instant::now(), v));
-    v
+    CACHED_LOCKED.load(Ordering::Relaxed)
 }
 
 /// Returns `true` when `nfua-lockscreen` state.json or logind LockWatch reports session locked.
@@ -491,7 +661,14 @@ impl WorkerPool {
             s.panicked = false;
             s.generation = s.generation.wrapping_add(1);
         }
-        self.shared.work.notify_all();
+        let wake_helpers = parts - 1;
+        if wake_helpers < self.helpers {
+            for _ in 0..wake_helpers {
+                self.shared.work.notify_one();
+            }
+        } else {
+            self.shared.work.notify_all();
+        }
         let mut caller_panic = None;
         loop {
             let idx = {
@@ -1266,9 +1443,9 @@ impl AuroraEngine {
         let sky = self.sky;
         let [rb1, rb2, rb3] = Self::ribbons(self.color, self.accent, phase);
         let tau = std::f32::consts::TAU;
-        let t1 = phase * (160.0 * tau / 1024.0);
-        let t2 = phase * (105.0 * tau / 1024.0);
-        let t3 = phase * (72.0 * tau / 1024.0);
+        let t1 = phase * (86.0 * tau / 1000.0);
+        let t2 = phase * (57.0 * tau / 1000.0);
+        let t3 = phase * (39.0 * tau / 1000.0);
         let dx_rad = tau / (iw as f32);
         let ih_f = ih as f32;
         let ih_i = ih as i32;
@@ -1829,21 +2006,55 @@ impl StarfieldEngine {
 
 pub struct MpvWallpaperGuard {
     child: Child,
-    ipc_sock: PathBuf,
     video_path: PathBuf,
     paused: bool,
 }
 
+const ALLOWED_VIDEO_EXTS: &[&str] = &["mp4", "webm", "mkv", "mov", "m4v", "avi", "ogv"];
+
+fn is_allowed_video_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| ALLOWED_VIDEO_EXTS.iter().any(|a| e.eq_ignore_ascii_case(a)))
+}
+
+/// Validate a video wallpaper path before spawning `mpv`:
+/// must exist, must NOT be a symlink, must be a regular file, must canonicalize to a regular
+/// file, and must carry an allowlisted video file extension.
+pub fn validate_mpv_video_path(video_path: &Path) -> Result<PathBuf, String> {
+    let sm = fs::symlink_metadata(video_path)
+        .map_err(|_| format!("video file not found: {}", video_path.display()))?;
+    if sm.file_type().is_symlink() {
+        return Err(format!("video path must not be a symlink: {}", video_path.display()));
+    }
+    if !sm.file_type().is_file() {
+        return Err(format!("video path is not a regular file: {}", video_path.display()));
+    }
+    if !is_allowed_video_ext(video_path) {
+        return Err(format!("unsupported video extension: {}", video_path.display()));
+    }
+    let canon = fs::canonicalize(video_path)
+        .map_err(|e| format!("cannot canonicalize video path {}: {e}", video_path.display()))?;
+    let cmeta = fs::symlink_metadata(&canon)
+        .map_err(|e| format!("cannot stat canonical video path {}: {e}", canon.display()))?;
+    if cmeta.file_type().is_symlink() || !cmeta.file_type().is_file() {
+        return Err(format!("canonical video path is not a regular file: {}", canon.display()));
+    }
+    if !is_allowed_video_ext(&canon) {
+        return Err(format!("unsupported canonical video extension: {}", canon.display()));
+    }
+    Ok(canon)
+}
+
 impl MpvWallpaperGuard {
-    pub fn spawn(wid: u32, video_path: &Path, runtime_dir: &Path) -> Result<Self, String> {
-        if !video_path.is_file() {
-            return Err(format!("video file not found: {}", video_path.display()));
-        }
-        let ipc_sock = runtime_dir.join(format!("nfua-desktop-mpv-{}.sock", std::process::id()));
-        let _ = fs::remove_file(&ipc_sock);
+    pub fn spawn(wid: u32, video_path: &Path, _runtime_dir: &Path) -> Result<Self, String> {
+        let canon = validate_mpv_video_path(video_path)?;
         let child = Command::new("mpv")
             .args([
                 &format!("--wid={wid}"),
+                "--no-config",
+                "--load-scripts=no",
+                "--load-auto-profiles=no",
                 "--loop-file=inf",
                 "--no-audio",
                 "--hwdec=auto-safe",
@@ -1853,9 +2064,9 @@ impl MpvWallpaperGuard {
                 "--no-terminal",
                 "--no-osc",
                 "--no-input-default-bindings",
-                &format!("--input-ipc-server={}", ipc_sock.display()),
+                "--",
             ])
-            .arg(video_path)
+            .arg(&canon)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1863,7 +2074,6 @@ impl MpvWallpaperGuard {
             .map_err(|e| format!("spawn mpv: {e}"))?;
         Ok(Self {
             child,
-            ipc_sock,
             video_path: video_path.to_path_buf(),
             paused: false,
         })
@@ -1881,32 +2091,20 @@ impl MpvWallpaperGuard {
         &self.video_path
     }
 
-    fn send_ipc(&self, json_cmd: &str) -> bool {
-        let Ok(mut s) = UnixStream::connect(&self.ipc_sock) else {
-            return false;
-        };
-        let _ = s.set_write_timeout(Some(Duration::from_millis(80)));
-        writeln!(s, "{json_cmd}").is_ok()
-    }
-
-    /// Strict 0.00% CPU/GPU auto-pause: sends mpv JSON IPC `set_property pause` + `SIGSTOP`/`SIGCONT` fallback!
+    /// Strict 0.00% CPU/GPU auto-pause via `SIGSTOP`/`SIGCONT` (no unrestricted mpv IPC socket).
     pub fn set_paused(&mut self, want_paused: bool) {
         if self.paused == want_paused {
             return;
         }
         let pid = self.child.id() as libc::pid_t;
         if want_paused {
-            let ipc_ok = self.send_ipc(r#"{"command":["set_property","pause",true]}"#);
-            if !ipc_ok {
-                unsafe {
-                    libc::kill(pid, libc::SIGSTOP);
-                }
+            unsafe {
+                libc::kill(pid, libc::SIGSTOP);
             }
         } else {
             unsafe {
                 libc::kill(pid, libc::SIGCONT);
             }
-            let _ = self.send_ipc(r#"{"command":["set_property","pause",false]}"#);
         }
         self.paused = want_paused;
     }
@@ -1919,10 +2117,8 @@ impl Drop for MpvWallpaperGuard {
         unsafe {
             libc::kill(pid, libc::SIGCONT);
         }
-        let _ = self.send_ipc(r#"{"command":["quit"]}"#);
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = fs::remove_file(&self.ipc_sock);
     }
 }
 
@@ -1981,7 +2177,7 @@ mod tests {
     /// Exact per-pixel aurora (no subgrid) for parity checks.
     fn aurora_reference(w: usize, h: usize, phase: f32) -> Vec<u8> {
         let tau = std::f32::consts::TAU;
-        let (t1, t2, t3) = (phase * (160.0 * tau / 1024.0), phase * (105.0 * tau / 1024.0), phase * (72.0 * tau / 1024.0));
+        let (t1, t2, t3) = (phase * (86.0 * tau / 1000.0), phase * (57.0 * tau / 1000.0), phase * (39.0 * tau / 1000.0));
         let (hf, hi) = (h as f32, h as i32);
         let bs = [((hi / 9).max(32)) << 8, ((hi / 11).max(28)) << 8, ((hi / 13).max(24)) << 8];
         let mut out = vec![0u8; w * h * 4];
@@ -2161,7 +2357,7 @@ mod tests {
     #[test]
     fn test_aurora_hue_shift_turns_smoothly_with_exact_bands() {
         let (w, h) = (320u32, 270u32);
-        let deg = |d: f32| d / (360.0 * 86.0 / 1000.0);
+        let deg = |d: f32| d / (360.0 * 12.0 / 1000.0);
         let a = ribbon_tint(&aurora_frame(LiveColor::HueShift, w, h, 0.0));
         let near = ribbon_tint(&aurora_frame(LiveColor::HueShift, w, h, deg(0.5)));
         let far = ribbon_tint(&aurora_frame(LiveColor::HueShift, w, h, deg(120.0)));
@@ -2537,6 +2733,123 @@ mod tests {
                 }
             });
             eprintln!("BENCH {} full {full:.2} ms | incremental {inc:.3} ms, {n} strips, {:.1} % dirty", scene.label(), area as f64 * 100.0 / f64::from(w * h));
+        }
+    }
+
+    #[test]
+    fn aurora_and_borealis_wrap_seamlessly_at_phase_1000() {
+        let (w, h) = (320u32, 180u32);
+        let len = (w * h * 4) as usize;
+        for color in [LiveColor::Default, LiveColor::Borealis] {
+            let mut e0 = AuroraEngine::new();
+            let mut e1 = AuroraEngine::new();
+            e0.set_color(color, [0, 120, 215]);
+            e1.set_color(color, [0, 120, 215]);
+            let mut b0 = vec![0u8; len];
+            let mut b1 = vec![0u8; len];
+            e0.render_bgra(&mut b0, w, h, 0.0);
+            e1.render_bgra(&mut b1, w, h, 1000.0);
+            let max_diff = b0.iter().zip(&b1).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap();
+            assert!(
+                max_diff <= 1,
+                "{color:?} jumped on phase=1000 wrap: max channel diff {max_diff}"
+            );
+        }
+    }
+
+    #[test]
+    fn mpv_video_path_validation_rejects_symlinks_and_non_video_exts() {
+        let dir = std::env::temp_dir().join(format!("nfua-mpv-sec3-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let good = dir.join("loop.mp4");
+        fs::write(&good, b"fake mp4 bytes").unwrap();
+        assert!(validate_mpv_video_path(&good).is_ok());
+
+        let sym = dir.join("link.mp4");
+        std::os::unix::fs::symlink(&good, &sym).unwrap();
+        assert!(validate_mpv_video_path(&sym).is_err(), "symlink must be rejected");
+
+        let bad_ext = dir.join("script.lua");
+        fs::write(&bad_ext, b"os.execute('id')").unwrap();
+        assert!(validate_mpv_video_path(&bad_ext).is_err(), "non-video ext must be rejected");
+
+        assert!(validate_mpv_video_path(&dir).is_err(), "directory must be rejected");
+        assert!(validate_mpv_video_path(&dir.join("missing.mp4")).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn system_battery_detection_ignores_peripheral_device_batteries() {
+        let root = std::env::temp_dir().join(format!(
+            "nfua-desktop-ps-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // Empty power_supply dir -> no system battery.
+        assert!(!has_system_battery_in(&root));
+        assert!(!probe_on_battery_power_sync_in(&root));
+
+        // Desktop PC with Logitech wireless mouse (`hidpp_battery_0`, scope=Device, Discharging):
+        // must NOT count as a system battery and must NOT report on-battery power!
+        let mouse = root.join("hidpp_battery_0");
+        fs::create_dir_all(&mouse).unwrap();
+        fs::write(mouse.join("type"), "Battery\n").unwrap();
+        fs::write(mouse.join("scope"), "Device\n").unwrap();
+        fs::write(mouse.join("status"), "Discharging\n").unwrap();
+        assert!(!has_system_battery_in(&root));
+        assert!(!probe_on_battery_power_sync_in(&root));
+
+        // Mains-only supply (no battery) -> still no system battery.
+        let ac = root.join("AC");
+        fs::create_dir_all(&ac).unwrap();
+        fs::write(ac.join("type"), "Mains\n").unwrap();
+        fs::write(ac.join("online"), "0\n").unwrap();
+        assert!(!has_system_battery_in(&root));
+        assert!(!probe_on_battery_power_sync_in(&root));
+
+        // Real laptop system battery (scope=System, Discharging) -> detected!
+        let bat = root.join("BAT0");
+        fs::create_dir_all(&bat).unwrap();
+        fs::write(bat.join("type"), "Battery\n").unwrap();
+        fs::write(bat.join("scope"), "System\n").unwrap();
+        fs::write(bat.join("status"), "Discharging\n").unwrap();
+        assert!(has_system_battery_in(&root));
+        assert!(probe_on_battery_power_sync_in(&root));
+
+        // AC plugged back in -> still has system battery, but not discharging on battery.
+        fs::write(ac.join("online"), "1\n").unwrap();
+        assert!(has_system_battery_in(&root));
+        assert!(!probe_on_battery_power_sync_in(&root));
+
+        // Missing `scope` file on BAT0 (older kernels) still counts as system battery.
+        let _ = fs::remove_file(bat.join("scope"));
+        fs::write(ac.join("online"), "0\n").unwrap();
+        assert!(has_system_battery_in(&root));
+        assert!(probe_on_battery_power_sync_in(&root));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn worker_pool_small_part_counts_use_selective_wake() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let pool = WorkerPool::new(4);
+        for parts in [1usize, 2, 3, 4, 7] {
+            for round in 0..20 {
+                let hits: Vec<AtomicUsize> = (0..parts).map(|_| AtomicUsize::new(0)).collect();
+                pool.run(parts, &|i| {
+                    hits[i].fetch_add(round + 1, Ordering::Relaxed);
+                });
+                assert!(
+                    hits.iter().all(|h| h.load(Ordering::Relaxed) == round + 1),
+                    "parts={parts} round={round}"
+                );
+            }
         }
     }
 }

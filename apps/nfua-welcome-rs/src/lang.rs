@@ -2,7 +2,7 @@
 //!
 //! Exposes all 111 supported global locales (Ukrainian, English, and 109 other
 //! languages; Russian is strictly excluded), quick top-language pills, search
-//! filtering, and CLAUDE* / fence-guarded `persist_active_locale()` calls.
+//! filtering, and agent-session / fence-guarded `persist_active_locale()` calls.
 
 use crate::safety::{self, Refused};
 use nfua_common_rs::i18n::{self, LocaleMeta, MsgKey, LOCALES};

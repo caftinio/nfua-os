@@ -174,7 +174,7 @@ impl Act {
         let words: &[&str] = match self {
             Self::Sleep => &["systemctl", "suspend"],
             Self::Lock => &["nfua-lockscreen", "--lock"],
-            Self::SwitchUser => &["dm-tool", "switch-to-greeter"],
+            Self::SwitchUser => &["nfua-lockscreen", "--switch-user"],
             other => return session::leave_argv(other.leave().unwrap_or(Leave::Poweroff)),
         };
         words.iter().map(|w| (*w).to_string()).collect()
@@ -200,7 +200,13 @@ impl Act {
                     paths::spawn_reaped(&mut c)
                 })
             }
-            Self::Sleep | Self::SwitchUser => {
+            Self::SwitchUser => {
+                let mut c = paths::applet_command("nfua-lockscreen");
+                c.arg("--switch-user");
+                quiet(&mut c);
+                paths::spawn_reaped(&mut c)
+            }
+            Self::Sleep => {
                 let argv = self.argv();
                 let mut c = Command::new(&argv[0]);
                 c.args(&argv[1..]);
@@ -1163,7 +1169,7 @@ mod tests {
     fn every_tile_runs_a_real_command() {
         assert_eq!(Act::Sleep.argv(), words(&["systemctl", "suspend"]));
         assert_eq!(Act::Lock.argv(), words(&["nfua-lockscreen", "--lock"]));
-        assert_eq!(Act::SwitchUser.argv(), words(&["dm-tool", "switch-to-greeter"]));
+        assert_eq!(Act::SwitchUser.argv(), words(&["nfua-lockscreen", "--switch-user"]));
         for (a, how) in [(Act::Shutdown, Leave::Poweroff), (Act::Restart, Leave::Reboot), (Act::SignOut, Leave::Logout)] {
             assert_eq!(a.leave(), Some(how));
             assert!(!a.argv().is_empty());

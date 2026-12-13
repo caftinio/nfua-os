@@ -206,12 +206,11 @@
     "write_hosts_file": true
   },
   "display_manager": {
-    "name": "lightdm",
+    "name": "nfua-dm",
     "session": "nfua",
     "session_executable": "nfua-sessiond",
     "preferred_greeters": [
-      "nfua-greeter",
-      "lightdm-gtk-greeter"
+      "nfua-greeter"
     ]
   },
   "grub": {

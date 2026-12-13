@@ -12,6 +12,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+use nfua_common_rs::display_hz::{mode_refresh_hz, sane_hz};
 use nfua_common_rs::i18n;
 use nfua_common_rs::paths::{self, XdgKind};
 use serde_json::{json, Map, Value};
@@ -106,13 +107,14 @@ pub enum ApplyOutcome {
     },
 }
 
-/// Whole-number refresh rate matching `display.clean_rate` (tolerance `<= 0.05 Hz`).
+/// Whole-number refresh rate matching `display.clean_rate`: within 0.05 Hz, or 0.01 % of the
+/// rate on fast panels (a 1000.08 Hz mode is a clean 1000). Corrupt rates give `None`.
 pub fn clean_rate(rate: f64) -> Option<i32> {
-    if !rate.is_finite() || rate <= 0.0 {
+    if !sane_hz(rate) {
         return None;
     }
     let r = rate.round() as i32;
-    if r > 0 && (rate - f64::from(r)).abs() <= 0.05 {
+    if r > 0 && (rate - f64::from(r)).abs() <= 0.05_f64.max(rate * 1e-4) {
         Some(r)
     } else {
         None
@@ -339,6 +341,16 @@ fn parse_clock_hz(line: &str) -> Option<f64> {
     num.parse::<f64>().ok()
 }
 
+/// RandR mode id -> (width, height, Hz). Interlaced modes are left out (the `xrandr` text parser
+/// drops them too) and so are corrupt ones: an unknown rate is never guessed.
+fn randr_mode_map(modes: &[randr::ModeInfo]) -> HashMap<u32, (u32, u32, f64)> {
+    modes
+        .iter()
+        .filter(|m| !m.mode_flags.contains(randr::ModeFlag::INTERLACE))
+        .filter_map(|m| Some((m.id, (u32::from(m.width), u32::from(m.height), mode_refresh_hz(m)?))))
+        .collect()
+}
+
 /// Fallback native X11 RandR topology query when `xrandr` binary is unavailable.
 pub fn probe_randr_x11(conn: &RustConnection, root: Window) -> Vec<OutputInfo> {
     let mut outs = Vec::new();
@@ -355,16 +367,7 @@ pub fn probe_randr_x11(conn: &RustConnection, root: Window) -> Vec<OutputInfo> {
         .map(|r| r.output)
         .unwrap_or(0);
 
-    let mut mode_map: HashMap<u32, (u32, u32, f64)> = HashMap::new();
-    for m in &res.modes {
-        let total = f64::from(m.htotal) * f64::from(m.vtotal);
-        let hz = if total > 0.0 {
-            f64::from(m.dot_clock) / total
-        } else {
-            60.0
-        };
-        mode_map.insert(m.id, (u32::from(m.width), u32::from(m.height), hz));
-    }
+    let mode_map = randr_mode_map(&res.modes);
 
     for &oid in &res.outputs {
         let Ok(info) = randr::get_output_info(conn, oid, res.config_timestamp)
@@ -602,20 +605,38 @@ pub fn compute_rate_choices(outs: &[OutputInfo], main: Option<&str>) -> RateChoi
     if sorted_r.len() <= 1 {
         return (Some(m.output.clone()), Some((w, h)), Some(cur_r), Vec::new());
     }
-    if sorted_r.len() > 6 {
-        const WANTED: [i32; 9] = [60, 75, 100, 120, 144, 160, 165, 180, 240];
-        let picked: Vec<i32> = sorted_r
-            .iter()
-            .copied()
-            .filter(|r| WANTED.contains(r) || *r == cur_r)
-            .collect();
-        if picked.len() >= 2 {
-            sorted_r = picked.into_iter().take(6).collect();
-        } else {
-            sorted_r.truncate(6);
-        }
+    if sorted_r.len() > MAX_RATE_PILLS {
+        sorted_r = pick_rate_pills(&sorted_r, cur_r);
     }
     (Some(m.output.clone()), Some((w, h)), Some(cur_r), sorted_r)
+}
+
+/// Most rate pills the flyout ever offers.
+pub const MAX_RATE_PILLS: usize = 6;
+
+/// At most [`MAX_RATE_PILLS`] rates out of an ascending list: the current one, the top one, 60 Hz
+/// when offered, then the fastest of the rest. The result stays ascending.
+pub fn pick_rate_pills(asc: &[i32], cur: i32) -> Vec<i32> {
+    if asc.len() <= MAX_RATE_PILLS {
+        return asc.to_vec();
+    }
+    let mut keep = BTreeSet::new();
+    if asc.contains(&cur) {
+        keep.insert(cur);
+    }
+    if let Some(&top) = asc.last() {
+        keep.insert(top);
+    }
+    if asc.contains(&60) {
+        keep.insert(60);
+    }
+    for &r in asc.iter().rev() {
+        if keep.len() >= MAX_RATE_PILLS {
+            break;
+        }
+        keep.insert(r);
+    }
+    keep.into_iter().collect()
 }
 
 pub fn build_snapshot(
@@ -1333,7 +1354,7 @@ fn ensure_vrr_policy_in_metamode(text: &str) -> String {
     out.join(", ")
 }
 
-/// Automated-agent write gate: a session started by an agent (`CLAUDE*`, `NFUA_AUTOMATION`, ...)
+/// Automated-agent write gate: a session started by an agent (agent-session env, `NFUA_AUTOMATION`, ...)
 /// may only drive mocked display tools (`NFUA_PROJECT_XRANDR` / `NFUA_PROJECT_NVIDIA_SETTINGS`)
 /// or dry runs; it never changes the real display layout.
 pub fn automation_refuses(tool_is_mocked: bool, in_automation: bool) -> bool {
@@ -1639,6 +1660,56 @@ HDMI-2 connected (normal left inverted right x axis y axis)
         assert_eq!(clean_rate(60.0), Some(60));
         assert_eq!(clean_rate(59.94), None);
         assert_eq!(clean_rate(119.88), None);
+        assert_eq!(clean_rate(1024.0), Some(1024));
+        assert_eq!(clean_rate(3999.98), Some(4000));
+        assert_eq!(clean_rate(1000.08), Some(1000));
+        assert_eq!(clean_rate(2e5), None);
+        assert_eq!(clean_rate(f64::INFINITY), None);
+        assert_eq!(clean_rate(f64::NAN), None);
+    }
+
+    #[test]
+    fn rate_pills_keep_the_fastest_rates() {
+        let ten = [60, 100, 120, 144, 165, 240, 360, 480, 540, 1000];
+        assert_eq!(pick_rate_pills(&ten, 1000), vec![60, 240, 360, 480, 540, 1000]);
+        assert_eq!(pick_rate_pills(&ten, 100), vec![60, 100, 360, 480, 540, 1000]);
+        let fast = [60, 120, 240, 480, 1024, 2000, 4000];
+        assert_eq!(pick_rate_pills(&fast, 60), vec![60, 240, 480, 1024, 2000, 4000]);
+        assert_eq!(pick_rate_pills(&[60, 144], 144), vec![60, 144]);
+        // No 60 Hz offered: the current rate plus the five fastest.
+        let no60 = [75, 100, 120, 144, 165, 240, 360];
+        assert_eq!(pick_rate_pills(&no60, 75), vec![75, 120, 144, 165, 240, 360]);
+    }
+
+    #[test]
+    fn randr_modes_use_exact_rates_and_skip_interlace_and_corrupt() {
+        let mode = |id: u32, clk: u32, ht: u16, vt: u16, flags: randr::ModeFlag| randr::ModeInfo {
+            id,
+            width: 1920,
+            height: 1080,
+            dot_clock: clk,
+            hsync_start: 0,
+            hsync_end: 0,
+            htotal: ht,
+            hskew: 0,
+            vsync_start: 0,
+            vsync_end: 0,
+            vtotal: vt,
+            name_len: 0,
+            mode_flags: flags,
+        };
+        let none = randr::ModeFlag::from(0u32);
+        let map = randr_mode_map(&[
+            mode(1, 1_680_000_000, 800, 525, none),
+            mode(2, 2_366_341_120, 2080, 1111, none),
+            mode(3, 74_250_000, 2200, 1125, randr::ModeFlag::INTERLACE),
+            mode(4, 0, 2200, 1125, none),
+            mode(5, 25_175_000, 800, 525, randr::ModeFlag::DOUBLE_SCAN),
+        ]);
+        assert_eq!(clean_rate(map[&1].2), Some(4000));
+        assert_eq!(clean_rate(map[&2].2), Some(1024));
+        assert!(!map.contains_key(&3) && !map.contains_key(&4), "interlaced and corrupt modes are skipped");
+        assert!((map[&5].2 - 29.97).abs() < 0.01, "DoubleScan halves the rate like xrandr");
     }
 
     #[test]

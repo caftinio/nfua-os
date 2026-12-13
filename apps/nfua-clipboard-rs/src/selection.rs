@@ -204,6 +204,9 @@ pub struct Selection {
     draining: HashSet<Atom>,
     deferred: VecDeque<Event>,
     max_property: usize,
+    /// The owner change a capture is reading for (`owner`, `selection_timestamp`): its own
+    /// XFixes notice is not a change of hands.
+    expected: Option<(Window, u32)>,
 }
 
 impl Selection {
@@ -242,6 +245,7 @@ impl Selection {
             draining: HashSet::new(),
             deferred: VecDeque::new(),
             max_property: conn.maximum_request_bytes().saturating_sub(256).max(4096),
+            expected: None,
         })
     }
 
@@ -560,10 +564,25 @@ impl Selection {
         let Some(ev) = self.filter_transfer_event(conn, ev) else {
             return false;
         };
-        let changed =
-            matches!(&ev, Event::XfixesSelectionNotify(n) if n.selection == self.clipboard);
+        let changed = matches!(
+            &ev,
+            Event::XfixesSelectionNotify(n) if n.selection == self.clipboard
+                && self.expected != Some((n.owner, n.selection_timestamp))
+        );
         self.push_deferred(ev);
         changed
+    }
+
+    /// Reads from now on belong to this owner change (see [`Self::read`]: any other change of
+    /// hands ends them as `Superseded`).
+    pub fn expect_owner(&mut self, owner: Option<(Window, u32)>) {
+        self.expected = owner;
+    }
+
+    /// Drop every queued event: a reader-only connection has no use for old ones. Steps of
+    /// abandoned `INCR` transfers are still drained on the way, so their owners can finish.
+    pub fn discard_pending(&mut self, conn: &RustConnection) {
+        while self.next_event(conn).is_some() {}
     }
 
     /// Read and delete a property in one bounded `GetProperty` request (`cap/4 + 1` 32-bit words).
@@ -613,6 +632,27 @@ impl Selection {
     pub fn own_text(&mut self, conn: &RustConnection, text: String) -> bool {
         let offers = build_offers(vec![(M_TEXT.into(), text.into_bytes())], false, false);
         self.own(conn, offers, x11rb::CURRENT_TIME)
+    }
+
+    /// Read plain UTF-8 text from `CLIPBOARD` (fast-pathing self-owned payload).
+    pub fn read_text_sync(&mut self, conn: &RustConnection) -> Option<String> {
+        let utf8 = self.atom(conn, "UTF8_STRING");
+        let string_atom = Atom::from(AtomEnum::STRING);
+        if self.current_owner(conn) == Some(self.win) {
+            for &(target, _, ref data) in &self.payload {
+                if target == utf8 || target == string_atom {
+                    return Some(decode_text(data));
+                }
+            }
+            return None;
+        }
+        let lim = ReadLimits::new(120, 200, 16 * 1024);
+        if let Some(bytes) = self.read(conn, utf8, lim).data() {
+            return Some(decode_text(&bytes));
+        }
+        self.read(conn, string_atom, lim)
+            .data()
+            .map(|bytes| decode_text(&bytes))
     }
 
     /// Our own ownership change came back with the real server time.

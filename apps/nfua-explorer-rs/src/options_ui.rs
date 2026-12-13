@@ -332,7 +332,7 @@ pub fn show_folder_options_dialog(
                     let s_open = i18n::tr("Open File Explorer to");
                     draw_section(&mut dlg.surf, text, s_open, &mut y);
                     let open_pc = i18n::tr("My PC");
-                    let open_qa = i18n::tr("Quick access");
+                    let open_qa = i18n::tr("Fast Access");
                     for (id, val, lbl) in [
                         (101, "this_pc", open_pc),
                         (102, "quick_access", open_qa),

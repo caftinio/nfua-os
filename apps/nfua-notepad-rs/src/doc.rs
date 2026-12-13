@@ -13,6 +13,13 @@ use crate::syntax::{self, SyntaxLang};
 
 pub const MAX_DOC_BYTES: u64 = 128 * 1024 * 1024;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+/// Source of [`Document::rev`]: unique across every document of the process, so a layout cache
+/// keyed on it never mistakes a freshly opened file for the previous one.
+static REV_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_rev() -> u64 {
+    REV_SEQ.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub struct Pos {
@@ -266,6 +273,7 @@ pub struct Document {
     undo_stack: Vec<UndoRecord>,
     undo_idx: usize,
     clean_idx: isize,
+    rev: u64,
 }
 
 impl Document {
@@ -282,6 +290,7 @@ impl Document {
             undo_stack: Vec::new(),
             undo_idx: 0,
             clean_idx: 0,
+            rev: next_rev(),
         }
     }
 
@@ -300,6 +309,7 @@ impl Document {
             undo_stack: Vec::new(),
             undo_idx: 0,
             clean_idx: 0,
+            rev: next_rev(),
         };
         // Classic Notepad `.LOG` feature: append timestamp when opening a `.LOG` file
         if doc.lines.first().map(|s| s.as_str()) == Some(".LOG") && doc.path.is_some() {
@@ -345,6 +355,7 @@ impl Document {
             undo_stack: Vec::new(),
             undo_idx: 0,
             clean_idx: -1,
+            rev: next_rev(),
         };
         let clamped = doc.clamp_pos(cur);
         doc.cur = clamped;
@@ -391,6 +402,11 @@ impl Document {
 
     pub fn mark_unsaved(&mut self) {
         self.clean_idx = -1;
+    }
+
+    /// Text revision: changes on every edit (and differs between documents), never repeats.
+    pub fn rev(&self) -> u64 {
+        self.rev
     }
 
     pub fn line_char_len(&self, line: usize) -> usize {
@@ -499,38 +515,39 @@ impl Document {
     fn apply_raw_replace(&mut self, a: Pos, b: Pos, replacement: &str) -> Pos {
         let a = self.clamp_pos(a);
         let b = self.clamp_pos(b);
-        let prefix = {
-            let s = &self.lines[a.line];
-            s[..char_to_byte(s, a.col)].to_string()
-        };
-        let suffix = {
-            let s = &self.lines[b.line];
-            s[char_to_byte(s, b.col)..].to_string()
-        };
+        self.rev = next_rev();
+        let ba = char_to_byte(&self.lines[a.line], a.col);
+        let bb = char_to_byte(&self.lines[b.line], b.col);
         let norm = replacement.replace("\r\n", "\n").replace('\r', "\n");
         let parts: Vec<&str> = norm.split('\n').collect();
-        let end = if parts.len() == 1 {
-            let mut merged = String::with_capacity(prefix.len() + parts[0].len() + suffix.len());
-            merged.push_str(&prefix);
-            merged.push_str(parts[0]);
-            merged.push_str(&suffix);
-            let end_col = a.col + parts[0].chars().count();
-            self.lines.splice(a.line..=b.line, std::iter::once(merged));
-            Pos::new(a.line, end_col)
-        } else {
-            let mut new_lines = Vec::with_capacity(parts.len());
-            new_lines.push(format!("{prefix}{}", parts[0]));
-            for mid in &parts[1..parts.len() - 1] {
-                new_lines.push((*mid).to_string());
-            }
-            let last_part = parts[parts.len() - 1];
-            let end_col = last_part.chars().count();
-            new_lines.push(format!("{last_part}{suffix}"));
-            let end_line = a.line + parts.len() - 1;
-            self.lines.splice(a.line..=b.line, new_lines);
-            Pos::new(end_line, end_col)
-        };
-        end
+        if parts.len() == 1 && a.line == b.line {
+            // Edit inside one line in place: typing into a multi-megabyte line must not copy it
+            // three times (prefix, suffix, merged) on every key.
+            self.lines[a.line].replace_range(ba..bb, parts[0]);
+            return Pos::new(a.line, a.col + parts[0].chars().count());
+        }
+        let suffix = self.lines[b.line].split_off(bb);
+        self.lines.drain(a.line + 1..=b.line);
+        let first = &mut self.lines[a.line];
+        first.truncate(ba);
+        first.push_str(parts[0]);
+        if parts.len() == 1 {
+            first.push_str(&suffix);
+            return Pos::new(a.line, a.col + parts[0].chars().count());
+        }
+        let last_part = parts[parts.len() - 1];
+        let end_col = last_part.chars().count();
+        let mut new_lines = Vec::with_capacity(parts.len() - 1);
+        for mid in &parts[1..parts.len() - 1] {
+            new_lines.push((*mid).to_string());
+        }
+        let mut last = String::with_capacity(last_part.len() + suffix.len());
+        last.push_str(last_part);
+        last.push_str(&suffix);
+        new_lines.push(last);
+        let end_line = a.line + parts.len() - 1;
+        self.lines.splice(a.line + 1..a.line + 1, new_lines);
+        Pos::new(end_line, end_col)
     }
 
     pub fn replace_range(&mut self, a: Pos, b: Pos, text: &str, typing: TypingKind) -> Pos {
@@ -725,6 +742,8 @@ impl Document {
         }
     }
 
+    // Word motions walk the line from the caret's byte offset instead of collecting it into a
+    // `Vec<char>`: on a multi-megabyte line that vector alone was 4 bytes per character.
     pub fn word_left(&self, p: Pos) -> Pos {
         if p.col == 0 {
             return if p.line > 0 {
@@ -733,36 +752,42 @@ impl Document {
                 p
             };
         }
-        let chars: Vec<char> = self.lines[p.line].chars().collect();
-        let mut c = p.col.min(chars.len());
-        while c > 0 && chars[c - 1].is_whitespace() {
+        let p = self.clamp_pos(p);
+        let line = &self.lines[p.line];
+        let mut c = p.col;
+        let mut it = line[..char_to_byte(line, c)].chars().rev().peekable();
+        while it.next_if(|ch| ch.is_whitespace()).is_some() {
             c -= 1;
         }
-        if c == 0 {
+        let Some(&first) = it.peek() else {
             return Pos::new(p.line, 0);
-        }
-        let cls = Self::char_class(chars[c - 1]);
-        while c > 0 && Self::char_class(chars[c - 1]) == cls {
+        };
+        let cls = Self::char_class(first);
+        while it.next_if(|&ch| Self::char_class(ch) == cls).is_some() {
             c -= 1;
         }
         Pos::new(p.line, c)
     }
 
     pub fn word_right(&self, p: Pos) -> Pos {
-        let chars: Vec<char> = self.lines[p.line].chars().collect();
-        let mut c = p.col.min(chars.len());
-        if c >= chars.len() {
+        let p = self.clamp_pos(p);
+        let line = &self.lines[p.line];
+        let mut it = line[char_to_byte(line, p.col)..].chars().peekable();
+        let Some(&first) = it.peek() else {
             return if p.line + 1 < self.lines.len() {
                 Pos::new(p.line + 1, 0)
             } else {
                 p
             };
+        };
+        let mut c = p.col;
+        let cls = Self::char_class(first);
+        if cls != 0 {
+            while it.next_if(|&ch| Self::char_class(ch) == cls).is_some() {
+                c += 1;
+            }
         }
-        let cls = Self::char_class(chars[c]);
-        while c < chars.len() && cls != 0 && Self::char_class(chars[c]) == cls {
-            c += 1;
-        }
-        while c < chars.len() && chars[c].is_whitespace() {
+        while it.next_if(|ch| ch.is_whitespace()).is_some() {
             c += 1;
         }
         Pos::new(p.line, c)
@@ -771,27 +796,36 @@ impl Document {
     /// Double-click word selection matching `editor.py::word_at`.
     pub fn word_at(&self, p: Pos) -> (Pos, Pos) {
         let p = self.clamp_pos(p);
-        let chars: Vec<char> = self.lines[p.line].chars().collect();
-        if chars.is_empty() {
+        let line = &self.lines[p.line];
+        if line.is_empty() {
             return (p, p);
         }
-        let mut i = p.col.min(chars.len() - 1);
-        if p.col > 0
-            && (p.col >= chars.len()
-                || (Self::char_class(chars[p.col]) == 0 && Self::char_class(chars[p.col - 1]) != 0))
-        {
-            i = p.col - 1;
-        }
-        let cls = Self::char_class(chars[i]);
-        let mut a = i;
-        while a > 0 && Self::char_class(chars[a - 1]) == cls {
-            a -= 1;
-        }
-        let mut b = i + 1;
-        while b < chars.len() && Self::char_class(chars[b]) == cls {
-            b += 1;
-        }
-        (Pos::new(p.line, a), Pos::new(p.line, b))
+        let b = char_to_byte(line, p.col);
+        let at = line[b..].chars().next();
+        let before = line[..b].chars().next_back();
+        // Start on the character before the caret at the end of the line, or when the caret
+        // sits on whitespace right after a word.
+        let (i, ib) = match (at, before) {
+            (Some(ch), Some(pr)) if Self::char_class(ch) == 0 && Self::char_class(pr) != 0 => {
+                (p.col - 1, b - pr.len_utf8())
+            }
+            (None, Some(pr)) => (p.col - 1, b - pr.len_utf8()),
+            _ => (p.col, b),
+        };
+        let Some(ich) = line[ib..].chars().next() else {
+            return (p, p);
+        };
+        let cls = Self::char_class(ich);
+        let a = i - line[..ib]
+            .chars()
+            .rev()
+            .take_while(|&ch| Self::char_class(ch) == cls)
+            .count();
+        let e = i + line[ib..]
+            .chars()
+            .take_while(|&ch| Self::char_class(ch) == cls)
+            .count();
+        (Pos::new(p.line, a), Pos::new(p.line, e))
     }
 
     /// Triple-click line selection (selects entire line).
@@ -802,62 +836,122 @@ impl Document {
 
     // ---- Find & Replace ------------------------------------------------------------------------
 
+    #[cfg(test)]
     pub fn find_matches_in_line(&self, line_idx: usize, query: &str, match_case: bool) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
-        if query.is_empty() || line_idx >= self.lines.len() {
-            return out;
-        }
-        let line = &self.lines[line_idx];
-        if match_case {
-            let q_chars = query.chars().count();
-            let mut search_from = 0usize;
-            while search_from <= line.len() {
-                if let Some(rel) = line[search_from..].find(query) {
-                    let bpos = search_from + rel;
-                    let cpos = line[..bpos].chars().count();
-                    out.push((cpos, cpos + q_chars));
-                    search_from = bpos + query.len().max(1);
-                } else {
-                    break;
-                }
-            }
-        } else {
-            let line_chars: Vec<char> = line.chars().flat_map(char::to_lowercase).collect();
-            let q_chars: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
-            if q_chars.is_empty() || q_chars.len() > line_chars.len() {
-                return out;
-            }
-            // Fast char-indexed scan (handles Latin + Ukrainian Cyrillic exact 1:1 case folding)
-            let orig_chars: Vec<char> = line.chars().collect();
-            let orig_lower: Vec<String> = orig_chars.iter().map(|c| c.to_lowercase().to_string()).collect();
-            let q_lower: String = query.to_lowercase();
-            let q_char_len = query.chars().count();
-            if orig_chars.len() >= q_char_len {
-                let mut idx = 0usize;
-                while idx + q_char_len <= orig_chars.len() {
-                    let mut cand = String::new();
-                    for s in &orig_lower[idx..idx + q_char_len] {
-                        cand.push_str(s);
-                    }
-                    if cand == q_lower {
-                        out.push((idx, idx + q_char_len));
-                        idx += q_char_len.max(1);
-                    } else {
-                        idx += 1;
-                    }
-                }
-            }
-        }
+        self.for_each_match_in_line(line_idx, query, match_case, |c0, c1| {
+            out.push((c0, c1));
+            true
+        });
         out
+    }
+
+    /// Visit the non-overlapping matches of `query` on one line left to right as char columns
+    /// `(start, end)`, until `f` returns `false`. Streams the line: no per-character buffers, and
+    /// the column of each hit is counted on from the previous hit, so a megabyte line full of
+    /// hits stays linear.
+    pub fn for_each_match_in_line(
+        &self,
+        line_idx: usize,
+        query: &str,
+        match_case: bool,
+        mut f: impl FnMut(usize, usize) -> bool,
+    ) {
+        if query.is_empty() || line_idx >= self.lines.len() {
+            return;
+        }
+        let line = self.lines[line_idx].as_str();
+        let q_chars = query.chars().count();
+        if match_case {
+            let mut from_b = 0usize;
+            let mut from_c = 0usize;
+            while let Some(rel) = line[from_b..].find(query) {
+                let bpos = from_b + rel;
+                let cpos = from_c + line[from_b..bpos].chars().count();
+                if !f(cpos, cpos + q_chars) {
+                    return;
+                }
+                from_b = bpos + query.len();
+                from_c = cpos + q_chars;
+            }
+            return;
+        }
+        // Case-insensitive: the `q_chars` characters starting at a column, each lowercased, must
+        // spell the lowercased query (exact 1:1 folding for Latin and Ukrainian Cyrillic). Only
+        // columns whose character folds to the query's first letter are tried in full.
+        let q_lower = query.to_lowercase();
+        let Some(q_first) = q_lower.chars().next() else {
+            return;
+        };
+        // Byte length of the match starting at `rest`, if there is one.
+        let match_len = |rest: &str| -> Option<usize> {
+            let mut want = q_lower.chars();
+            let mut len = 0usize;
+            let mut taken = 0usize;
+            for ch in rest.chars().take(q_chars) {
+                if !ch.to_lowercase().all(|lc| want.next() == Some(lc)) {
+                    return None;
+                }
+                len += ch.len_utf8();
+                taken += 1;
+            }
+            (taken == q_chars && want.next().is_none()).then_some(len)
+        };
+        let bytes = line.as_bytes();
+        let q_ascii = q_lower.is_ascii() && query.is_ascii();
+        let mut col = 0usize;
+        let mut b = 0usize;
+        while b < bytes.len() {
+            let byte = bytes[b];
+            let (ch, ch_len) = if byte < 0x80 {
+                (char::from(byte), 1)
+            } else {
+                let ch = line[b..].chars().next().unwrap_or('\u{FFFD}');
+                (ch, ch.len_utf8())
+            };
+            let first_ok = if byte < 0x80 {
+                q_first.is_ascii() && byte.to_ascii_lowercase() == q_first as u8
+            } else {
+                ch.to_lowercase().next() == Some(q_first)
+            };
+            if first_ok {
+                // All-ASCII window against an ASCII query: plain byte compare. Anything else
+                // (e.g. the Kelvin sign folding to `k`) takes the full folding check.
+                let ascii_win = if q_ascii {
+                    bytes.get(b..b + q_lower.len()).filter(|w| w.is_ascii())
+                } else {
+                    None
+                };
+                let hit = match ascii_win {
+                    Some(w) => w.eq_ignore_ascii_case(q_lower.as_bytes()).then_some(w.len()),
+                    None => match_len(&line[b..]),
+                };
+                if let Some(len) = hit {
+                    if !f(col, col + q_chars) {
+                        return;
+                    }
+                    b += len;
+                    col += q_chars;
+                    continue;
+                }
+            }
+            b += ch_len;
+            col += 1;
+        }
     }
 
     pub fn count_matches(&self, query: &str, match_case: bool) -> usize {
         if query.is_empty() {
             return 0;
         }
-        (0..self.lines.len())
-            .map(|l| self.find_matches_in_line(l, query, match_case).len())
-            .sum()
+        let mut n = 0usize;
+        for l in 0..self.lines.len() {
+            self.for_each_match_in_line(l, query, match_case, |_, _| {
+                n += 1;
+                true
+            });
+        }
+        n
     }
 
     pub fn find(
@@ -875,21 +969,32 @@ impl Document {
         let start = start_override.unwrap_or(if forward { s1 } else { s0 });
 
         let search_from = |from: Pos, fwd: bool| -> Option<(Pos, Pos)> {
+            let mut hit = None;
             if fwd {
                 for l in from.line..self.lines.len() {
-                    for (c0, c1) in self.find_matches_in_line(l, query, match_case) {
+                    self.for_each_match_in_line(l, query, match_case, |c0, c1| {
                         if l > from.line || c0 >= from.col {
-                            return Some((Pos::new(l, c0), Pos::new(l, c1)));
+                            hit = Some((Pos::new(l, c0), Pos::new(l, c1)));
+                            return false;
                         }
+                        true
+                    });
+                    if hit.is_some() {
+                        return hit;
                     }
                 }
             } else {
-                for l in (0..=from.line).rev() {
-                    let matches = self.find_matches_in_line(l, query, match_case);
-                    for &(c0, c1) in matches.iter().rev() {
+                for l in (0..=from.line.min(self.lines.len().saturating_sub(1))).rev() {
+                    // Hits come left to right: keep the last one that ends before the caret.
+                    self.for_each_match_in_line(l, query, match_case, |c0, c1| {
                         if l < from.line || c1 <= from.col {
-                            return Some((Pos::new(l, c0), Pos::new(l, c1)));
+                            hit = Some((Pos::new(l, c0), Pos::new(l, c1)));
+                            return true;
                         }
+                        false
+                    });
+                    if hit.is_some() {
+                        return hit;
                     }
                 }
             }
@@ -942,22 +1047,22 @@ impl Document {
             if l > 0 {
                 new_full.push('\n');
             }
-            let matches = self.find_matches_in_line(l, query, match_case);
-            if matches.is_empty() {
-                new_full.push_str(&self.lines[l]);
-            } else {
-                let s = &self.lines[l];
-                let mut last_c = 0usize;
-                for (c0, c1) in matches {
-                    let b0 = char_to_byte(s, last_c);
-                    let b1 = char_to_byte(s, c0);
-                    new_full.push_str(&s[b0..b1]);
-                    new_full.push_str(repl);
-                    last_c = c1;
-                    total += 1;
-                }
-                new_full.push_str(&s[char_to_byte(s, last_c)..]);
-            }
+            let s = self.lines[l].as_str();
+            // Copy the text between hits with a running (column, byte) cursor: no per-hit
+            // rescans from the start of the line.
+            let mut last_c = 0usize;
+            let mut last_b = 0usize;
+            self.for_each_match_in_line(l, query, match_case, |c0, c1| {
+                let b0 = last_b + char_to_byte(&s[last_b..], c0 - last_c);
+                let b1 = b0 + char_to_byte(&s[b0..], c1 - c0);
+                new_full.push_str(&s[last_b..b0]);
+                new_full.push_str(repl);
+                last_c = c1;
+                last_b = b1;
+                total += 1;
+                true
+            });
+            new_full.push_str(&s[last_b..]);
         }
         if total > 0 {
             let end = self.doc_end();
@@ -1008,11 +1113,28 @@ impl Document {
     }
 }
 
+/// Byte offset of char column `col` in `s` (`s.len()` past the end). Counts UTF-8 lead bytes
+/// instead of decoding characters, with an ASCII shortcut: carets in a multi-megabyte line are
+/// looked up several times per key.
 pub fn char_to_byte(s: &str, col: usize) -> usize {
     if col == 0 {
         return 0;
     }
-    s.char_indices().nth(col).map(|(b, _)| b).unwrap_or(s.len())
+    let bytes = s.as_bytes();
+    if col < bytes.len() && bytes[..col].is_ascii() {
+        return col;
+    }
+    let mut seen = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        // Not a continuation byte (0b10xx_xxxx): a character starts here.
+        if (b as i8) >= -0x40 {
+            if seen == col {
+                return i;
+            }
+            seen += 1;
+        }
+    }
+    s.len()
 }
 
 fn advance_pos(start: Pos, text: &str) -> Pos {
@@ -1772,5 +1894,106 @@ pub fn current_time_date() -> String {
             tm.tm_mon + 1,
             tm.tm_year + 1900
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 8 MiB with no newline and a few words in the middle.
+    fn huge_line() -> String {
+        let half = "A".repeat(4 * 1024 * 1024);
+        format!("{half} Київ word\tend {half}")
+    }
+
+    #[test]
+    fn multi_megabyte_line_edits_finds_and_saves_losslessly() {
+        let text = huge_line();
+        let n = text.chars().count();
+        let mid = 4 * 1024 * 1024;
+        let mut doc = Document::from_str(&text, None);
+        assert_eq!(doc.lines.len(), 1);
+        assert_eq!(doc.line_char_len(0), n);
+
+        // Word motions and double-click around the middle words.
+        assert_eq!(doc.word_right(Pos::new(0, mid + 1)), Pos::new(0, mid + 6));
+        assert_eq!(doc.word_left(Pos::new(0, mid + 6)), Pos::new(0, mid + 1));
+        assert_eq!(doc.word_at(Pos::new(0, mid + 3)), (Pos::new(0, mid + 1), Pos::new(0, mid + 5)));
+        assert_eq!(doc.word_at(Pos::new(0, mid + 5)), (Pos::new(0, mid + 1), Pos::new(0, mid + 5)));
+        assert_eq!(doc.word_left(Pos::new(0, mid)), Pos::new(0, 0));
+        assert_eq!(doc.word_right(Pos::new(0, n)), Pos::new(0, n));
+        assert_eq!(doc.word_at(Pos::new(0, n)), (Pos::new(0, n - mid), Pos::new(0, n)));
+
+        // Find streams the line: counts, forward/backward hits, case folding.
+        assert_eq!(doc.count_matches("київ", false), 1);
+        assert_eq!(doc.count_matches("київ", true), 0);
+        assert_eq!(doc.count_matches("AAAA", true), 2 * (mid / 4));
+        let hit = doc.find("WORD", false, true, false, Some(Pos::new(0, 0)));
+        assert_eq!(hit, Some((Pos::new(0, mid + 6), Pos::new(0, mid + 10))));
+        let back = doc.find("Київ", true, false, false, Some(Pos::new(0, n)));
+        assert_eq!(back, Some((Pos::new(0, mid + 1), Pos::new(0, mid + 5))));
+        assert_eq!(doc.find("AAA", true, false, false, Some(Pos::new(0, 5))), Some((Pos::new(0, 0), Pos::new(0, 3))));
+
+        // Typing in the middle edits in place and undoes back to the original text.
+        doc.set_cursor(Pos::new(0, mid), false);
+        doc.insert_text("xyz", TypingKind::Type);
+        assert_eq!(doc.cur, Pos::new(0, mid + 3));
+        assert_eq!(doc.line_char_len(0), n + 3);
+        assert!(doc.undo());
+        assert_eq!(doc.lines[0], text);
+        assert!(doc.redo());
+        assert!(doc.undo());
+
+        // Replace All across the huge line, then undo.
+        assert_eq!(doc.replace_all("word", "W", false), 1);
+        assert_eq!(doc.line_char_len(0), n - 3);
+        assert!(doc.undo());
+        assert_eq!(doc.lines[0], text);
+
+        // Save round trip is byte-exact.
+        let dir = std::env::temp_dir().join(format!("nfua-np-longline-ut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("long.txt");
+        doc.save_to(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), text.as_bytes());
+        let again = Document::load_file(&path, Eol::Lf).unwrap();
+        assert_eq!(again.lines, vec![text]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn char_to_byte_matches_char_indices() {
+        for s in ["", "abc", "Київ є ґ", "a\tб🙂c", "🙂🙂x"] {
+            let n = s.chars().count();
+            for col in 0..=n + 2 {
+                let want = s.char_indices().nth(col).map_or(s.len(), |(b, _)| b);
+                assert_eq!(char_to_byte(s, col), want, "{s:?} {col}");
+            }
+        }
+    }
+
+    #[test]
+    fn multi_line_replacements_keep_the_text_around_them() {
+        let mut doc = Document::from_str("one two\nthree four\nfive", None);
+        doc.select(Pos::new(0, 4), Pos::new(2, 2));
+        doc.insert_text("A\nB\nC", TypingKind::Other);
+        assert_eq!(doc.lines, vec!["one A", "B", "Cve"]);
+        assert_eq!(doc.cur, Pos::new(2, 1));
+        doc.select(Pos::new(0, 3), Pos::new(2, 1));
+        doc.insert_text("-", TypingKind::Other);
+        assert_eq!(doc.lines, vec!["one-ve"]);
+        doc.set_cursor(Pos::new(0, 3), false);
+        doc.insert_text("\n", TypingKind::Other);
+        assert_eq!(doc.lines, vec!["one", "-ve"]);
+        assert!(doc.undo() && doc.undo() && doc.undo());
+        assert_eq!(doc.lines, vec!["one two", "three four", "five"]);
+        assert_eq!(doc.find_matches_in_line(1, "E", false), vec![(3, 4), (4, 5)]);
+        // Case folding beyond ASCII: Cyrillic, and the Kelvin sign folding to an ASCII `k`.
+        let doc = Document::from_str("ҐРУНТ ґрунт \u{212A}ey key KEY", None);
+        assert_eq!(doc.find_matches_in_line(0, "ґрунт", false), vec![(0, 5), (6, 11)]);
+        assert_eq!(doc.find_matches_in_line(0, "key", false), vec![(12, 15), (16, 19), (20, 23)]);
+        assert_eq!(doc.find_matches_in_line(0, "key", true), vec![(16, 19)]);
     }
 }

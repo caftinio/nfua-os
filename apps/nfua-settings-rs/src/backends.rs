@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 
 use nfua_common_rs::cli::{KeySpec, KeyTable};
 use nfua_common_rs::config;
+use nfua_common_rs::glass::{self, GlassConfig};
 use nfua_common_rs::modern_ui::{current_palette_id, ModernPaletteId};
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::theme::{self, UiStyle};
@@ -46,7 +47,7 @@ pub fn own_key_table() -> KeyTable {
         KeySpec::word(
             "classic",
             &["classic", "modern"],
-            "shell and menu UI style: classic (sharp 90° flyouts & menus) or modern (Soft Fluent rounded floating cards)",
+            "shell and menu UI style: classic (sharp 90° flyouts & menus) or modern (Modern (Soft) rounded floating cards)",
         ),
     );
     t.insert(
@@ -62,6 +63,29 @@ pub fn own_key_table() -> KeyTable {
                 "high_sep_graphite",
             ],
             "Modern UI dark color palette: titanium_neon, oled_obsidian, midnight_cobalt, carbon_pitch, velvet_abyss, or high_sep_graphite",
+        ),
+    );
+    t.insert(
+        "glass_enabled",
+        KeySpec::bool(
+            false,
+            "enable optional uncomposited glass transparency across taskbar, menus, and shell flyouts",
+        ),
+    );
+    t.insert(
+        "glass_strength",
+        KeySpec::word(
+            "balanced",
+            &["subtle", "balanced", "frosted"],
+            "uncomposited glass blur strength: subtle, balanced, or frosted",
+        ),
+    );
+    t.insert(
+        "glass_live_wallpaper",
+        KeySpec::word(
+            "live144hz",
+            &["live144hz", "static_snapshot"],
+            "live wallpaper glass mode: live144hz (tracks live wallpapers, auto-pauses in fullscreen) or static_snapshot",
         ),
     );
     t
@@ -92,7 +116,8 @@ pub fn is_sandboxed() -> bool {
     if cfg.starts_with("/tmp") {
         return true;
     }
-    env::vars().any(|(k, _)| k.starts_with("CLAUDE"))
+    nfua_common_rs::agent_gate::current_env_is_agent()
+        || !nfua_common_rs::agent_gate::agent_env_keys().is_empty()
 }
 
 /// Read a nested JSON value by dotted path (e.g. `"wallpaper.live"`).
@@ -385,6 +410,13 @@ impl SettingBinding {
         let p = self.path();
         write_dotted(&p, self.key, val.clone())?;
 
+        // Snap Assist is enforced by both nfua-alttab (picker) and nfua-wm (snap trigger).
+        if self.app == "alttab" && self.key == "snap_assist" {
+            let wm_path = app_cfg_path("wm", "config.json");
+            let _ = write_dotted(&wm_path, "snap_assist", val.clone());
+            notify_frames();
+        }
+
         if !is_sandboxed() {
             match self.hook {
                 SettingHook::None => {}
@@ -474,14 +506,26 @@ pub fn own_write(key: &str, val: Value) -> Result<(), String> {
     write_dotted(&own_cfg_path(), key, val)
 }
 
-/// Read/write shell theme (`~/.config/nfua/shell/theme.json`) and sync accent-following frames.
+/// Read/write shell theme (`~/.config/nfua/shell/theme.json`), clear preset taskbar overrides
+/// (`taskbar_bg`, `colors.background`, `colors.text`), and sync accent-following frames.
 pub fn write_shell_theme(shell_mode: &str, apps_mode: &str, accent: &str) -> Result<(), String> {
     let mut obj = Map::new();
     obj.insert("shell".into(), json!(shell_mode));
     obj.insert("apps".into(), json!(apps_mode));
     obj.insert("accent".into(), json!(accent));
-    config::merge_write(&theme::theme_file(), &obj, &[], true)
+    config::merge_write(&theme::theme_file(), &obj, &["taskbar_bg"], true)
         .map_err(|e| e.to_string())?;
+    let tb_path = app_cfg_path("taskbar", "config.json");
+    if tb_path.exists() {
+        let _ = config::merge_write(
+            &tb_path,
+            &Map::new(),
+            &["colors.background", "colors.text"],
+            true,
+        );
+    }
+    run_detached("nfua-taskbar", &["--set", "colors.background=null"]);
+    run_detached("nfua-taskbar", &["--set", "colors.text=null"]);
     notify_frames();
     Ok(())
 }
@@ -508,15 +552,45 @@ pub fn read_modern_palette() -> ModernPaletteId {
     current_palette_id()
 }
 
-/// Atomically update `"modern_palette"` in `~/.config/nfua/shell/theme.json` while preserving
-/// `shell`, `apps`, `accent`, `ui_style`, `modern_colors`, and any other sibling keys, and
-/// trigger the live-refresh notification path (`nfua-wm --reload`).
+/// Atomically update `"modern_palette"` in `~/.config/nfua/shell/theme.json`, removing
+/// preset-injected `"modern_colors"` and `"active_preset"` overrides so the chosen palette
+/// takes effect immediately while preserving `shell`, `apps`, `accent`, `ui_style`, and
+/// any other sibling keys, and trigger the live-refresh notification path (`nfua-wm --reload`).
 pub fn write_modern_palette(palette: ModernPaletteId) -> Result<(), String> {
     let mut patch = Map::new();
     patch.insert("modern_palette".into(), json!(palette.as_str()));
-    config::merge_write(&theme::theme_file(), &patch, &[], true)
-        .map_err(|e| e.to_string())?;
+    config::merge_write(
+        &theme::theme_file(),
+        &patch,
+        &["modern_colors", "active_preset"],
+        true,
+    )
+    .map_err(|e| e.to_string())?;
     notify_frames();
+    Ok(())
+}
+
+/// Read current uncomposited glass transparency config from `~/.config/nfua/shell/theme.json`.
+pub fn read_glass_config() -> GlassConfig {
+    glass::current_config()
+}
+
+/// Atomically persist glass transparency config into `~/.config/nfua/shell/theme.json` while
+/// preserving all sibling keys, and live-reload running shell daemons outside test sandboxes.
+pub fn write_glass_config(cfg: GlassConfig) -> Result<(), String> {
+    glass::write_config_to(&theme::theme_file(), cfg)?;
+    if !is_sandboxed() {
+        notify_frames();
+        for daemon in [
+            "nfua-desktop",
+            "nfua-taskbar",
+            "nfua-startmenu",
+            "nfua-actioncenter",
+            "nfua-search-ui",
+        ] {
+            run_detached(daemon, &["--reload"]);
+        }
+    }
     Ok(())
 }
 

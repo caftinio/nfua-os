@@ -4,10 +4,11 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use nfua_common_rs::i18n::{self, t, MsgKey};
 use nfua_common_rs::shm_surface::{
-    self, PhysicalKeys, ShmSurface, XK_ESCAPE, XK_RETURN,
+    self, PhysicalKeys, ShmSurface, XK_ESCAPE, XK_LEFT, XK_RETURN, XK_RIGHT, XK_SPACE, XK_TAB,
 };
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_ui::widgets::{self, ButtonKind, WidgetState};
@@ -37,16 +38,16 @@ enum AffHit {
 }
 
 #[derive(Debug, Clone)]
-struct RectHit<T> {
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    tag: T,
+pub(crate) struct RectHit<T> {
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) w: i32,
+    pub(crate) h: i32,
+    pub(crate) tag: T,
 }
 
 impl<T: Clone> RectHit<T> {
-    fn hit_at(hits: &[Self], x: i32, y: i32) -> Option<T> {
+    pub(crate) fn hit_at(hits: &[Self], x: i32, y: i32) -> Option<T> {
         hits.iter()
             .rev()
             .find(|r| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
@@ -60,6 +61,26 @@ impl<T: Clone> RectHit<T> {
 /// closed the dialog. `poll()` is never restarted, and the 1 s timeout covers a
 /// signal that lands between the flag check and the poll. Returns `None` on a
 /// stop request or a broken connection; callers treat that as Cancel.
+/// [`wait_modal_event`] that gives up after `ms`: `Ok(None)` then, `Err` when the dialog must end.
+fn wait_modal_event_for(conn: &RustConnection, ms: i32) -> Result<Option<x11rb::protocol::Event>, ()> {
+    use std::os::fd::AsRawFd;
+    if crate::stop_requested() {
+        return Err(());
+    }
+    match conn.poll_for_event() {
+        Ok(Some(ev)) => return Ok(Some(ev)),
+        Ok(None) => {}
+        Err(_) => return Err(()),
+    }
+    conn.flush().map_err(|_| ())?;
+    let mut pfd = libc::pollfd { fd: conn.stream().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    let r = unsafe { libc::poll(&mut pfd, 1, ms) };
+    if r > 0 && (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 && (pfd.revents & libc::POLLIN) == 0 {
+        return Err(());
+    }
+    conn.poll_for_event().map_err(|_| ())
+}
+
 fn wait_modal_event(conn: &RustConnection) -> Option<x11rb::protocol::Event> {
     use std::os::fd::AsRawFd;
     loop {
@@ -460,7 +481,7 @@ fn render_affinity_frame(
     let (a, _, lh) = text.line_metrics(9.2, scale * PT_TO_PX, FontRole::UiRegular);
     let mut y = pad;
 
-    let prompt = format!("Which processors are allowed to run \"{proc_name}\"?");
+    let prompt = crate::memtools::tr_with(crate::memtools::Str::AffinityPrompt, &[("name", proc_name)]);
     let prompt_ell = ellipsize(text, &prompt, pw - pad * 2, 9.2, scale * PT_TO_PX);
     surf.draw_text(text, pad, y + a, pw - pad, &prompt_ell, 9.2, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
     y += lh + s(12);
@@ -1263,8 +1284,21 @@ pub fn show_confirm_dialog(
     let cancel_x = w as i32 - pad - btn_w;
     let ok_x = cancel_x - s(8) - btn_w;
     let mut hover_xy = (-1i32, -1i32);
+    // Focus starts on Cancel (1) when danger is true, Confirm (0) otherwise.
+    let mut focused_btn: u8 = if danger { 1 } else { 0 };
+    let mut pressed_btn: Option<u8> = None;
 
-    let paint = |surf: &mut ShmSurface, text: &mut TextEngine, hxy: (i32, i32)| {
+    let hit_btn = |x: i32, y: i32| -> Option<u8> {
+        if pt_in(x, y, ok_x, btn_y, btn_w, btn_h) {
+            Some(0)
+        } else if pt_in(x, y, cancel_x, btn_y, btn_w, btn_h) {
+            Some(1)
+        } else {
+            None
+        }
+    };
+
+    let paint = |surf: &mut ShmSurface, text: &mut TextEngine, hxy: (i32, i32), foc: u8, prs: Option<u8>| {
         surf.clear(pal.bg);
         if danger {
             surf.fill_rect(0, 0, w as i32, s(4), (0xd8, 0x3b, 0x3b));
@@ -1301,20 +1335,46 @@ pub fn show_confirm_dialog(
         surf.fill_rect(0, btn_y - s(10), w as i32, 1, pal.line);
         let ok_hov = pt_in(hxy.0, hxy.1, ok_x, btn_y, btn_w, btn_h);
         let ca_hov = pt_in(hxy.0, hxy.1, cancel_x, btn_y, btn_w, btn_h);
-        draw_button(surf, text, ok_x, btn_y, btn_w, btn_h, confirm_label, !danger, ok_hov, scale, &pal);
-        draw_button(surf, text, cancel_x, btn_y, btn_w, btn_h, t(MsgKey::Cancel), danger, ca_hov, scale, &pal);
+        let ok_primary = foc == 0;
+        let ca_primary = foc == 1;
+        draw_button(
+            surf,
+            text,
+            ok_x,
+            btn_y,
+            btn_w,
+            btn_h,
+            confirm_label,
+            ok_primary,
+            ok_hov || prs == Some(0),
+            scale,
+            &pal,
+        );
+        draw_button(
+            surf,
+            text,
+            cancel_x,
+            btn_y,
+            btn_w,
+            btn_h,
+            t(MsgKey::Cancel),
+            ca_primary,
+            ca_hov || prs == Some(1),
+            scale,
+            &pal,
+        );
         let _ = surf.present(conn, win, gc, depth);
         let _ = conn.flush();
     };
 
-    paint(&mut surf, text, hover_xy);
+    paint(&mut surf, text, hover_xy, focused_btn, pressed_btn);
     let _ = conn.map_window(win);
     let _ = conn.flush();
 
     let mut accepted = false;
     while let Some(ev) = wait_modal_event(conn) {
         match ev {
-            Event::Expose(e) if e.window == win => paint(&mut surf, text, hover_xy),
+            Event::Expose(e) if e.window == win => paint(&mut surf, text, hover_xy, focused_btn, pressed_btn),
             Event::Expose(e) if e.window == parent => on_parent_expose(),
             Event::ClientMessage(e) if e.window == win => {
                 if e.type_ == atoms.wm_protocols && e.data.as_data32()[0] == atoms.wm_delete {
@@ -1323,27 +1383,39 @@ pub fn show_confirm_dialog(
             }
             Event::MotionNotify(e) if e.event == win => {
                 hover_xy = (e.event_x as i32, e.event_y as i32);
-                paint(&mut surf, text, hover_xy);
+                paint(&mut surf, text, hover_xy, focused_btn, pressed_btn);
+            }
+            Event::ButtonPress(e) if e.event == win && e.detail == 1 => {
+                let (mx, my) = (e.event_x as i32, e.event_y as i32);
+                hover_xy = (mx, my);
+                pressed_btn = hit_btn(mx, my);
+                if let Some(b) = pressed_btn {
+                    focused_btn = b;
+                }
+                paint(&mut surf, text, hover_xy, focused_btn, pressed_btn);
             }
             Event::ButtonRelease(e) if e.event == win && e.detail == 1 => {
                 let (mx, my) = (e.event_x as i32, e.event_y as i32);
-                if pt_in(mx, my, ok_x, btn_y, btn_w, btn_h) {
-                    accepted = true;
+                let was = pressed_btn.take();
+                let now = hit_btn(mx, my);
+                if was.is_some() && was == now {
+                    if now == Some(0) {
+                        accepted = true;
+                    }
                     break;
                 }
-                if pt_in(mx, my, cancel_x, btn_y, btn_w, btn_h) {
-                    break;
-                }
+                paint(&mut surf, text, hover_xy, focused_btn, pressed_btn);
             }
             Event::KeyPress(e) if e.event == win => {
                 let ks = pkeys.shifted_keysym(e.detail, false);
                 if ks == XK_ESCAPE {
                     break;
                 }
-                if ks == XK_RETURN || ks == 0xff8d {
-                    if !danger {
-                        accepted = true;
-                    }
+                if matches!(ks, XK_TAB | 0xfe20 | XK_LEFT | XK_RIGHT) {
+                    focused_btn = 1 - focused_btn;
+                    paint(&mut surf, text, hover_xy, focused_btn, pressed_btn);
+                } else if matches!(ks, XK_RETURN | 0xff8d | XK_SPACE) {
+                    accepted = focused_btn == 0;
                     break;
                 }
             }
@@ -1476,7 +1548,7 @@ fn flatten_wait_tree(node: &WaitChainNode, depth: usize, out: &mut Vec<FlatWaitR
         depth,
         pid: node.pid,
         label: node.label.clone(),
-        waiting_for: node.waiting_for.clone(),
+        waiting_for: crate::memtools::wait_chain_text(&node.waiting_for),
         blocked: node.blocked,
     });
     for ch in &node.children {
@@ -1585,7 +1657,7 @@ pub fn show_wait_chain_dialog(
         let _ = conn.flush();
     };
 
-    paint(&mut surf, text, &res.summary, &flat, selected_row, scroll, hover_xy);
+    paint(&mut surf, text, &crate::memtools::wait_chain_text(&res.summary), &flat, selected_row, scroll, hover_xy);
     let _ = conn.map_window(win);
     let _ = conn.flush();
 
@@ -1649,7 +1721,7 @@ pub fn show_wait_chain_dialog(
             _ => {}
         }
         if dirty {
-            paint(&mut surf, text, &res.summary, &flat, selected_row, scroll, hover_xy);
+            paint(&mut surf, text, &crate::memtools::wait_chain_text(&res.summary), &flat, selected_row, scroll, hover_xy);
         }
     }
 
@@ -1661,6 +1733,294 @@ pub fn show_wait_chain_dialog(
     on_parent_expose();
     shm_surface::trim_heap();
     end_pid
+}
+
+// ---------------------------------------------------------------------------
+// `Trim Idle Apps` Modal (Performance -> Memory)
+// ---------------------------------------------------------------------------
+
+/// One app of the `Trim Idle Apps` dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrimRow {
+    /// Index of the app in the caller's list: rows leave the dialog, the index stays.
+    pub id: usize,
+    /// The name the Processes tab gives the app (`Paint`, not `nfua-paint`).
+    pub name: String,
+    pub mem_kb: u64,
+    /// Asked to close already: the button is gone, the row says so.
+    pub closing: bool,
+    /// When it was asked (the "Closing…" state times out).
+    pub closing_at: Option<Instant>,
+    /// Not closed: it changed since the list was made or cannot be closed safely.
+    pub skipped: bool,
+}
+
+impl TrimRow {
+    pub fn new(id: usize, name: String, mem_kb: u64) -> Self {
+        Self { id, name, mem_kb, closing: false, closing_at: None, skipped: false }
+    }
+}
+
+/// How long a row says "Closing…" before its `Close` button comes back: the app may be asking
+/// whether to save, or did not answer the request.
+pub const TRIM_CLOSING_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often the open dialog looks whether its apps are still running.
+const TRIM_POLL_MS: i32 = 500;
+
+/// Rows of apps that have ended leave the list; a row closing for longer than
+/// [`TRIM_CLOSING_TIMEOUT`] gets its button back. `true` when anything changed.
+pub fn refresh_trim_rows(rows: &mut Vec<TrimRow>, now: Instant, mut alive: impl FnMut(usize) -> bool) -> bool {
+    let before = rows.len();
+    rows.retain(|r| alive(r.id));
+    let mut changed = rows.len() != before;
+    for r in rows.iter_mut() {
+        if r.closing && r.closing_at.is_none_or(|t| now.saturating_duration_since(t) >= TRIM_CLOSING_TIMEOUT) {
+            r.closing = false;
+            r.closing_at = None;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// What a `Close` click did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrimClose {
+    /// The app was asked to close.
+    Sent,
+    /// Left alone on purpose; the row says so.
+    Skipped,
+    /// Nothing happened (no request could be made here); the button stays.
+    NotSent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrimHit {
+    Close(usize),
+    Done,
+}
+
+/// Lines reserved for the explanation under the list (the window never resizes on hover).
+pub(crate) const TRIM_NOTE_LINES: usize = 4;
+
+/// How many lines `wrap_lines` makes of `s` (for the layout tests).
+#[cfg(test)]
+pub(crate) fn wrap_lines_for_test(text: &mut TextEngine, s: &str, max_w: i32, pt: f32, scale: f32) -> usize {
+    wrap_lines(text, s, max_w, pt, scale).len()
+}
+
+/// Physical size of the `Trim Idle Apps` dialog for `rows` apps at `scale`.
+pub fn trim_dialog_size(text: &mut TextEngine, rows: usize, scale: f32) -> (u32, u32) {
+    let s = |v: i32| ((v as f32) * scale).round() as i32;
+    let (_, _, lh) = text.line_metrics(9.0, scale * PT_TO_PX, FontRole::UiRegular);
+    let body = if rows == 0 { s(44) } else { rows as i32 * s(30) };
+    let note = TRIM_NOTE_LINES as i32 * (lh + s(3));
+    let h = s(16) * 2 + s(28) + body + s(10) + note + s(12) + s(28);
+    (s(480) as u32, h as u32)
+}
+
+/// Paint the `Trim Idle Apps` dialog into `surf` (already sized `w`x`h`); returns the click targets.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_trim_frame(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    pal: &TmPalette,
+    scale: f32,
+    w: i32,
+    h: i32,
+    rows: &[TrimRow],
+    hover: (i32, i32),
+) -> Vec<RectHit<TrimHit>> {
+    use crate::memtools::{tr, Str};
+    let s = |v: i32| ((v as f32) * scale).round() as i32;
+    let px = scale * PT_TO_PX;
+    let uk = crate::memtools::is_uk();
+    let pad = s(16);
+    let mut hits = Vec::new();
+    surf.clear(pal.bg);
+    let (a, _, lh) = text.line_metrics(9.0, px, FontRole::UiRegular);
+    let (ha, _, hlh) = text.line_metrics(10.5, px, FontRole::UiBold);
+    surf.draw_text(text, pad, pad + (s(24) - hlh) / 2 + ha, w - pad, tr(Str::TrimHeading), 10.5, px, FontRole::UiBold, pal.text);
+
+    let list_y = pad + s(28);
+    let row_h = s(30);
+    let btn_h = s(24);
+    // One width for "Close", "Closing…" and "Skipped", so the right column never moves.
+    let close_w = text
+        .measure_width(tr(Str::Close), 9.0, px, FontRole::UiRegular)
+        .max(text.measure_width(tr(Str::Closing), 9.0, px, FontRole::UiRegular))
+        .max(text.measure_width(tr(Str::Skipped), 9.0, px, FontRole::UiRegular))
+        .max(s(60))
+        + s(24);
+    let close_x = w - pad - close_w;
+    let mut note: Option<String> = None;
+    if rows.is_empty() {
+        let lines = wrap_lines(text, tr(Str::TrimEmpty), w - pad * 2, 9.0, px);
+        for (i, l) in lines.iter().take(2).enumerate() {
+            surf.draw_text(text, pad, list_y + s(6) + i as i32 * (lh + s(3)) + a, w - pad, l, 9.0, px, FontRole::UiRegular, pal.dim);
+        }
+    }
+    for (i, r) in rows.iter().enumerate() {
+        let ry = list_y + i as i32 * row_h;
+        surf.fill_rect(pad, ry + row_h - 1, w - pad * 2, 1, pal.line);
+        let mem = crate::trim::format_mem_kb(r.mem_kb, uk);
+        let mem_w = text.measure_width(&mem, 9.0, px, FontRole::UiRegular);
+        let mem_right = close_x - s(14);
+        let by = ry + (row_h - lh) / 2 + a;
+        let name_max = (mem_right - mem_w - s(12) - pad).max(s(40));
+        let name = ellipsize(text, &r.name, name_max, 9.0, px);
+        surf.draw_text(text, pad, by, mem_right - mem_w - s(8), &name, 9.0, px, FontRole::UiRegular, pal.text);
+        surf.draw_text(text, mem_right - mem_w, by, mem_right, &mem, 9.0, px, FontRole::UiRegular, pal.text);
+        let bt = ry + (row_h - btn_h) / 2;
+        if r.closing || r.skipped {
+            let lbl = tr(if r.skipped { Str::Skipped } else { Str::Closing });
+            let tw = text.measure_width(lbl, 9.0, px, FontRole::UiRegular);
+            surf.draw_text(text, close_x + (close_w - tw) / 2, by, w - pad, lbl, 9.0, px, FontRole::UiRegular, pal.dim);
+            if r.skipped && pt_in(hover.0, hover.1, pad, ry, w - pad * 2, row_h) {
+                note = Some(tr(Str::SkippedBody).replace("{name}", &r.name));
+            }
+        } else {
+            let hovered = pt_in(hover.0, hover.1, close_x, bt, close_w, btn_h);
+            draw_button(surf, text, close_x, bt, close_w, btn_h, tr(Str::Close), false, hovered, scale, pal);
+            hits.push(RectHit { x: close_x, y: bt, w: close_w, h: btn_h, tag: TrimHit::Close(i) });
+            if hovered {
+                note = Some(tr(Str::CloseBody).replace("{name}", &r.name));
+            }
+        }
+    }
+
+    let body_h = if rows.is_empty() { s(44) } else { rows.len() as i32 * row_h };
+    let note_y = list_y + body_h + s(10);
+    if let Some(n) = note {
+        let lines = wrap_lines(text, &n, w - pad * 2, 9.0, px);
+        for (i, l) in lines.iter().take(TRIM_NOTE_LINES).enumerate() {
+            surf.draw_text(text, pad, note_y + i as i32 * (lh + s(3)) + a, w - pad, l, 9.0, px, FontRole::UiRegular, pal.dim);
+        }
+    }
+
+    let done_lbl = tr(Str::TrimDone);
+    let done_w = s(90).max(text.measure_width(done_lbl, 9.0, px, FontRole::UiRegular) + s(24));
+    let done_h = s(28);
+    let (dx, dy) = (w - pad - done_w, h - pad - done_h);
+    draw_button(surf, text, dx, dy, done_w, done_h, done_lbl, true, pt_in(hover.0, hover.1, dx, dy, done_w, done_h), scale, pal);
+    hits.push(RectHit { x: dx, y: dy, w: done_w, h: done_h, tag: TrimHit::Done });
+    hits
+}
+
+/// Native `Trim Idle Apps` modal: the apps using the most memory, each with a one-click `Close`.
+/// `close(i)` asks app `i` to close and says what came of it.
+#[allow(clippy::too_many_arguments)]
+pub fn show_trim_dialog(
+    conn: &RustConnection,
+    screen_num: usize,
+    parent: Window,
+    text: &mut TextEngine,
+    pkeys: &PhysicalKeys,
+    scale: f32,
+    light: bool,
+    mut rows: Vec<TrimRow>,
+    mut close: impl FnMut(usize) -> TrimClose,
+    mut alive: impl FnMut(usize) -> bool,
+    mut on_parent_expose: impl FnMut(),
+) {
+    let Some(atoms) = DialogAtoms::intern(conn) else {
+        return;
+    };
+    let pal = TmPalette::current(light);
+    let (mut w, mut h) = trim_dialog_size(text, rows.len(), scale);
+    let title = crate::memtools::tr(crate::memtools::Str::TrimTitle);
+    let Some((win, gc, depth)) = create_modal_window(conn, screen_num, parent, title, w, h, &atoms) else {
+        return;
+    };
+    let mut surf = ShmSurface::new(conn);
+    surf.ensure_size(conn, w, h);
+    let mut hover = (-1i32, -1i32);
+    let paint = |surf: &mut ShmSurface, text: &mut TextEngine, rows: &[TrimRow], hover: (i32, i32), (w, h): (u32, u32)| {
+        let hits = render_trim_frame(surf, text, &pal, scale, w as i32, h as i32, rows, hover);
+        let _ = surf.present(conn, win, gc, depth);
+        let _ = conn.flush();
+        hits
+    };
+    let mut hits = paint(&mut surf, text, &rows, hover, (w, h));
+    let _ = conn.map_window(win);
+    let _ = conn.flush();
+
+    loop {
+        let ev = match wait_modal_event_for(conn, TRIM_POLL_MS) {
+            Err(()) => break,
+            Ok(ev) => ev,
+        };
+        let mut dirty = false;
+        // Apps that ended leave the list (whoever closed them); "Closing…" times out.
+        if refresh_trim_rows(&mut rows, Instant::now(), &mut alive) {
+            let (nw, nh) = trim_dialog_size(text, rows.len(), scale);
+            if (nw, nh) != (w, h) {
+                (w, h) = (nw, nh);
+                let _ = conn.configure_window(win, &ConfigureWindowAux::new().width(w).height(h));
+                surf.ensure_size(conn, w, h);
+            }
+            dirty = true;
+        }
+        let Some(ev) = ev else {
+            if dirty {
+                hits = paint(&mut surf, text, &rows, hover, (w, h));
+            }
+            continue;
+        };
+        match ev {
+            Event::Expose(e) if e.window == win => dirty = true,
+            Event::Expose(e) if e.window == parent => on_parent_expose(),
+            Event::ClientMessage(e) if e.window == win => {
+                if e.type_ == atoms.wm_protocols && e.data.as_data32()[0] == atoms.wm_delete {
+                    break;
+                }
+            }
+            Event::MotionNotify(e) if e.event == win => {
+                hover = (e.event_x as i32, e.event_y as i32);
+                dirty = true;
+            }
+            Event::LeaveNotify(e) if e.event == win => {
+                hover = (-1, -1);
+                dirty = true;
+            }
+            Event::ButtonPress(e) if e.event == win && e.detail == 1 => {
+                match RectHit::hit_at(&hits, e.event_x as i32, e.event_y as i32) {
+                    Some(TrimHit::Done) => break,
+                    Some(TrimHit::Close(i)) if rows.get(i).is_some_and(|r| !r.closing && !r.skipped) => {
+                        match close(rows[i].id) {
+                            TrimClose::Sent => {
+                                rows[i].closing = true;
+                                rows[i].closing_at = Some(Instant::now());
+                            }
+                            TrimClose::Skipped => rows[i].skipped = true,
+                            TrimClose::NotSent => {}
+                        }
+                        dirty = true;
+                    }
+                    Some(TrimHit::Close(_)) | None => {}
+                }
+            }
+            Event::KeyPress(e) if e.event == win => {
+                let ks = pkeys.shifted_keysym(e.detail, false);
+                if ks == XK_ESCAPE || ks == XK_RETURN || ks == 0xff8d {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        if dirty {
+            hits = paint(&mut surf, text, &rows, hover, (w, h));
+        }
+    }
+
+    surf.release(conn);
+    let _ = conn.unmap_window(win);
+    let _ = conn.free_gc(gc);
+    let _ = conn.destroy_window(win);
+    let _ = conn.flush();
+    on_parent_expose();
+    shm_surface::trim_heap();
 }
 
 // ---------------------------------------------------------------------------
@@ -1904,7 +2264,7 @@ pub fn show_startup_properties_dialog(
         (i18n::tr("Publisher:"), if item.publisher.is_empty() { i18n::tr("Unknown").into() } else { i18n::tr_dyn(&item.publisher).into_owned() }),
         (i18n::tr("Status:"), if item.enabled { i18n::tr("Enabled").into() } else { i18n::tr("Disabled").into() }),
         (i18n::tr("Startup impact:"), i18n::tr_dyn(&item.impact).into_owned()),
-        (i18n::tr("Scope:"), if item.is_user { "Current user (~/.config/autostart)".into() } else { "System-wide (/etc/xdg/autostart)".into() }),
+        (i18n::tr("Scope:"), crate::memtools::tr(if item.is_user { crate::memtools::Str::ScopeUser } else { crate::memtools::Str::ScopeSystem }).into()),
         (i18n::tr("Command:"), item.exec_cmd.clone()),
         (i18n::tr("File path:"), item.path.to_string_lossy().into_owned()),
         (i18n::tr("File size:"), size_str),

@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use nfua_common_rs::{config as store, paths, session};
 use serde::{Deserialize, Serialize};
@@ -215,7 +216,6 @@ pub fn default_hotkeys() -> Vec<Hotkey> {
         ("<Super>a", "nfua-actioncenter", "Action center"),
         ("<Super>x", "nfua-taskbar --winx", "Power menu"),
         ("<Super>i", "nfua-settings", "Settings"),
-        ("<Alt>z", "nfua-overlay --toggle", "Overlay"),
         ("<Super>g", "nfua-gamemode --toggle", "Game Mode"),
         ("<Super>period", "nfua-clipboard --emoji", "Emoji picker"),
         ("<Super>semicolon", "nfua-clipboard --emoji", "Emoji picker"),
@@ -239,14 +239,137 @@ pub fn default_hotkeys() -> Vec<Hotkey> {
         ("XF86RFKill", "nfua-osd airplane key", "Airplane mode"),
         ("XF86Display", "nfua-settings --project", "Display switcher"),
         ("<Super><Shift>s", "nfua-snip", "Screen snip"),
+        // The guarded shutdown: a 5 s notice with Cancel focused, one instance at a time.
+        ("<Alt>Pause", "nfua-power --countdown", "Shut down with notice"),
     ]
     .iter()
     .map(|(a, c, n)| Hotkey::new(a, c, n))
+    .chain(CAPTURE_HOTKEYS.iter().map(|(a, c, n)| Hotkey {
+        raw: true,
+        ..Hotkey::new(a, c, n)
+    }))
     .collect()
 }
 
-/// The list to grab for what [`load_hotkeys`] read: a missing or empty `hotkeys.json` means the
-/// built-in defaults (turning every hotkey off is the `"hotkeys": false` flag, never an empty file).
+/// NFUA Capture's keys, exactly as a new account gets them (`/etc/skel`): they work over games.
+/// Alt+Z opens the Capture Bar; the retired desktop overlay is never a default again.
+const CAPTURE_HOTKEYS: &[(&str, &str, &str)] = &[
+    ("<Alt>z", "nfua-capture-ctl menu", "nfua-capture: Capture Bar (in game)"),
+    ("<Alt>F10", "nfua-capture-ctl save", "nfua-capture: Save Instant Replay"),
+    ("<Alt>F9", "nfua-capture-ctl record toggle", "nfua-capture: Start / Stop Recording"),
+    ("<Alt><Shift>F10", "nfua-capture-ctl replay toggle", "nfua-capture: Instant Replay On / Off"),
+    ("<Alt>F11", "nfua-capture-ctl shot", "nfua-capture: Lossless Screenshot"),
+];
+
+/// The packaged hotkey list a new account starts with.
+pub const SKEL_HOTKEYS: &str = "/etc/skel/.config/nfua/session/hotkeys.json";
+
+/// How `hotkeys.json` read for use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotkeyList {
+    pub list: Vec<Hotkey>,
+    /// Set when the file could not be used and the defaults stand in for it.
+    pub problem: Option<String>,
+}
+
+/// Where a broken `hotkeys.json` is kept.
+pub fn bad_copy_path(path: &Path) -> std::path::PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".bad");
+    path.with_file_name(name)
+}
+
+/// Parse a hotkey list; a list where not one entry has a usable key combination is as broken
+/// as a cut-off file (every key off is the `"hotkeys": false` flag, never such a list).
+fn parse_hotkey_list(bytes: &[u8]) -> Result<Vec<Hotkey>, String> {
+    let list: Vec<Hotkey> = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    if !list.is_empty() && !list.iter().any(|h| Accel::parse(&h.accel).is_ok()) {
+        return Err("no entry has a usable key combination".into());
+    }
+    Ok(list)
+}
+
+/// What a broken or unreadable `hotkeys.json` falls back to: the packaged list at `skel` when it
+/// is usable, else the built-in one.
+pub fn fallback_hotkeys(skel: &Path) -> Vec<Hotkey> {
+    fs::read(skel)
+        .ok()
+        .and_then(|b| parse_hotkey_list(&b).ok())
+        .filter(|l| !l.is_empty())
+        .unwrap_or_else(default_hotkeys)
+}
+
+/// Read `hotkeys.json` for use; never fails and never changes anything. Missing or `[]` gives
+/// the built-in list (see [`effective_hotkeys`]); a broken or unreadable file gives the defaults
+/// plus the reason, so no reader ever ends up with zero hotkeys.
+pub fn read_for_use(path: &Path, skel: &Path) -> HotkeyList {
+    let problem = match fs::read(path) {
+        Ok(bytes) => match parse_hotkey_list(&bytes) {
+            Ok(list) => {
+                return HotkeyList {
+                    list: effective_hotkeys(Some(list)),
+                    problem: None,
+                }
+            }
+            Err(e) => format!("{} is broken ({e}); the default hotkeys are in use", path.display()),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return HotkeyList {
+                list: default_hotkeys(),
+                problem: None,
+            }
+        }
+        Err(e) => format!("{} cannot be read ({e}); the default hotkeys are in use", path.display()),
+    };
+    HotkeyList {
+        list: fallback_hotkeys(skel),
+        problem: Some(problem),
+    }
+}
+
+/// Move a broken `hotkeys.json` aside to `hotkeys.json.bad` (an older copy there is replaced)
+/// and put the defaults in its place, so every key works again at once. The file is re-read
+/// right before it is moved: one that is fine by now (a save that just finished) is kept.
+/// Never fails: a read-only folder leaves the file where it is and the defaults still apply.
+pub fn recover_broken(path: &Path, skel: &Path) -> HotkeyList {
+    let read = read_for_use(path, skel);
+    let Some(why) = read.problem else { return read };
+    let bad = bad_copy_path(path);
+    let moved = if fs::read(path).is_err() {
+        Err("the file cannot be read".to_string())
+    } else {
+        fs::rename(path, &bad).map_err(|e| e.to_string())
+    };
+    let note = match moved {
+        Ok(()) => match save_hotkeys(path, &read.list) {
+            Ok(()) => format!("{why}; the broken file is kept as {} and the defaults were restored", bad.display()),
+            Err(e) => format!("{why}; the broken file is kept as {} (defaults not saved: {e})", bad.display()),
+        },
+        Err(e) => format!("{why}; the file was left in place ({e})"),
+    };
+    HotkeyList {
+        list: read.list,
+        problem: Some(note),
+    }
+}
+
+/// Notices for the hotkey list: a broken file in use right now, or a broken file that was
+/// replaced by the defaults and still waits in `hotkeys.json.bad` (delete it to dismiss).
+pub fn hotkey_notices(path: &Path, skel: &Path) -> Vec<String> {
+    let mut out: Vec<String> = read_for_use(path, skel).problem.into_iter().collect();
+    let bad = bad_copy_path(path);
+    if bad.exists() {
+        out.push(format!(
+            "a broken hotkey list was replaced by the defaults; it is kept as {} (delete it to dismiss this notice)",
+            bad.display()
+        ));
+    }
+    out
+}
+
+/// The list to grab for what [`load_hotkeys`] read: a missing `hotkeys.json` and an empty `[]`
+/// both mean the built-in defaults. Turning every hotkey off is the `"hotkeys": false` flag, and a
+/// single hotkey is switched off with `"enabled": false`; an empty file never means "none".
 pub fn effective_hotkeys(loaded: Option<Vec<Hotkey>>) -> Vec<Hotkey> {
     loaded.filter(|v| !v.is_empty()).unwrap_or_else(default_hotkeys)
 }
@@ -588,6 +711,7 @@ struct Keymap {
     meta: u16,
     hyper: u16,
     locks: Vec<u16>,
+    mod_bits: [u16; 256],
 }
 
 impl Keymap {
@@ -606,6 +730,7 @@ impl Keymap {
             meta: 0,
             hyper: 0,
             locks: Vec::new(),
+            mod_bits: [0; 256],
         };
         let per_mod = usize::from(mm.keycodes_per_modifier()).max(1);
         let find = |wanted: &[u32]| -> u16 {
@@ -631,6 +756,18 @@ impl Keymap {
             find(&[XK_SCROLL_LOCK]),
         ];
         (km.alt, km.superr, km.meta, km.hyper, km.locks) = (alt, superr, meta, hyper, locks);
+        let lock_mask = km.lock_mask();
+        for (i, codes) in mm.keycodes.chunks(per_mod).enumerate().take(8) {
+            let bit = (1u16 << i) & !lock_mask;
+            if bit == 0 {
+                continue;
+            }
+            for &c in codes {
+                if c != 0 {
+                    km.mod_bits[usize::from(c)] |= bit;
+                }
+            }
+        }
         Ok(km)
     }
 
@@ -695,12 +832,18 @@ impl Keymap {
 pub struct Binding {
     pub accel: String,
     pub argv: Vec<String>,
+    /// Why the hotkey cannot work at all (bad accelerator, duplicate, no such key). A grab another
+    /// program holds is not such an error: see `conflicts`.
     pub error: Option<String>,
     /// Also taken from raw events.
     pub raw: bool,
     parsed: Option<Accel>,
     codes: Vec<u8>,
     mask: u16,
+    /// Passive grabs (keycode and modifier combinations) this hotkey needs.
+    tuples: usize,
+    /// Of those, the ones another program holds.
+    conflicts: usize,
 }
 
 impl Binding {
@@ -714,6 +857,8 @@ impl Binding {
             parsed: None,
             codes: Vec::new(),
             mask: 0,
+            tuples: 0,
+            conflicts: 0,
         };
         let command = |a: &Accel| {
             if !cad_free && a.is_security_chord() {
@@ -741,9 +886,57 @@ impl Binding {
         (self.accel.clone(), self.argv.clone())
     }
 
-    /// Keys another program has grabbed are its own, so a failed binding never acts on them.
+    /// Raw presses count for every usable raw hotkey, whatever happened to its passive grabs: the
+    /// system keys must work over fullscreen programs even when one of them grabbed a combination
+    /// (or a lock-state variant of it) passively.
     fn takes_raw(&self) -> bool {
-        self.raw && self.parsed.is_some() && self.error.is_none()
+        self.raw && self.parsed.is_some() && self.error.is_none() && !self.codes.is_empty()
+    }
+
+    /// Why the hotkey does not fully work, for `--status`.
+    fn problem(&self) -> Option<String> {
+        if let Some(e) = &self.error {
+            return Some(e.clone());
+        }
+        (self.conflicts > 0).then(|| {
+            if self.conflicts < self.tuples {
+                format!(
+                    "another program has grabbed these keys in {} of {} lock states",
+                    self.conflicts, self.tuples
+                )
+            } else {
+                "another program has grabbed these keys".to_string()
+            }
+        })
+    }
+}
+
+/// First pause before grabs another program held are asked for again; it doubles each time.
+const GRAB_RETRY_BASE: Duration = Duration::from_secs(2);
+/// Timed retries after one change (reload or keyboard mapping); then only the next change retries.
+const GRAB_RETRY_LIMIT: u32 = 6;
+
+/// When the timed retry number `attempt` (0-based) is due after `now`.
+pub fn grab_retry_at(now: Instant, attempt: u32) -> Option<Instant> {
+    (attempt < GRAB_RETRY_LIMIT).then(|| now + GRAB_RETRY_BASE.saturating_mul(1 << attempt))
+}
+
+/// Keycodes held down, as seen in the raw event stream.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct KeySet([u64; 4]);
+
+impl KeySet {
+    fn has(&self, code: u8) -> bool {
+        self.0[usize::from(code >> 6)] & (1u64 << (code & 63)) != 0
+    }
+    /// Mark `code` down; `true` when it was down already.
+    fn insert(&mut self, code: u8) -> bool {
+        let was = self.has(code);
+        self.0[usize::from(code >> 6)] |= 1u64 << (code & 63);
+        was
+    }
+    fn remove(&mut self, code: u8) {
+        self.0[usize::from(code >> 6)] &= !(1u64 << (code & 63));
     }
 }
 
@@ -752,11 +945,26 @@ pub struct HotkeyEngine {
     root: Window,
     bindings: Vec<Binding>,
     lock_mask: u16,
+    /// Non-lock modifier bits per keycode from `GetModifierMapping`.
+    mod_bits: [u16; 256],
+    /// Bitset of modifier keycodes currently held down.
+    held_mod_codes: [u64; 4],
+    /// Cached OR of `mod_bits[c]` for all keycodes in `held_mod_codes`.
+    held_mods: u16,
     /// Keycode and modifiers of every grab the server gave us.
     held: HashSet<(u8, u16)>,
     /// Keycode, modifiers and time of the last key release.
     last_release: Option<(u8, u16, u32)>,
+    /// Keys down in the raw event stream: a raw press of a key that is down already is a repeat.
+    raw_down: KeySet,
+    /// True after a lone Super press with no other modifier held, cleared on any other key or click.
+    super_tap_armed: bool,
+    /// Keycode and time of the last raw release (a repeat can come as a release and a press).
+    last_raw_release: Option<(u8, u32)>,
     raw: RawKeys,
+    /// When grabs another program held are asked for again, and how often that happened already.
+    retry_at: Option<Instant>,
+    retries: u32,
 }
 
 impl HotkeyEngine {
@@ -765,9 +973,17 @@ impl HotkeyEngine {
             root,
             bindings: Vec::new(),
             lock_mask: 0,
+            mod_bits: [0; 256],
+            held_mod_codes: [0; 4],
+            held_mods: 0,
             held: HashSet::new(),
             last_release: None,
+            raw_down: KeySet::default(),
+            super_tap_armed: false,
+            last_raw_release: None,
             raw: RawKeys::default(),
+            retry_at: None,
+            retries: 0,
         }
     }
 
@@ -789,18 +1005,28 @@ impl HotkeyEngine {
             }
             self.bindings.push(b);
         }
+        self.retries = 0;
         self.regrab(conn)
     }
 
     /// Bring the grabs in line with the hotkeys and the keyboard mapping. Only differences are
     /// sent: the server reports a new mapping whenever another keyboard is used, and a grab
     /// that is let go for a moment would lose the key being pressed.
+    ///
+    /// Ownership is kept per (keycode, modifiers) grab: when another program holds one lock-state
+    /// variant, the other variants stay ours and the held one is asked for again later.
     pub fn regrab(&mut self, conn: &RustConnection) -> Result<(), Box<dyn std::error::Error>> {
+        self.regrab_at(conn, Instant::now())
+    }
+
+    fn regrab_at(&mut self, conn: &RustConnection, now: Instant) -> Result<(), Box<dyn std::error::Error>> {
         let km = Keymap::load(conn)?;
         self.lock_mask = km.lock_mask();
         let locks = lock_permutations(&km.locks);
         let mut wanted: Vec<(usize, (u8, u16))> = Vec::new();
         for (i, b) in self.bindings.iter_mut().enumerate() {
+            b.tuples = 0;
+            b.conflicts = 0;
             let Some(accel) = &b.parsed else { continue };
             let (codes, shifted) = km.codes(accel.keysym);
             b.mask = km.mask(accel, shifted) & !self.lock_mask;
@@ -810,6 +1036,7 @@ impl HotkeyEngine {
             for &code in &codes {
                 wanted.extend(locks.iter().map(|extra| (i, (code, b.mask | extra))));
             }
+            b.tuples = codes.len() * locks.len();
             b.codes = codes;
         }
         let keep: HashSet<(u8, u16)> = wanted.iter().map(|(_, g)| *g).collect();
@@ -836,20 +1063,222 @@ impl HotkeyEngine {
             if cookie.check().is_ok() {
                 self.held.insert(grab);
             } else {
-                self.bindings[i].error = Some("another program has grabbed these keys".into());
+                self.bindings[i].conflicts += 1;
             }
         }
+        self.schedule_retry(now);
+        self.mod_bits = km.mod_bits;
+        let was = self.raw.selected();
         self.raw.watch(conn, self.root, self.bindings.iter().any(Binding::takes_raw));
+        if !was && self.raw.selected() {
+            self.resync_mods(conn);
+        } else {
+            // The modifier mapping may have changed; the keys held stay what the events said.
+            // (The server's state now is ahead of the queued events: a keyboard switch reports a
+            // new mapping while presses of that keyboard still wait in the queue.)
+            self.recompute_held_mods();
+        }
         conn.flush()?;
         Ok(())
     }
 
-    /// A raw key press. Nearly all of them are plain typing and cost no request.
-    pub fn on_raw(&mut self, conn: &RustConnection, code: u32, time: u32) {
-        let Ok(code) = u8::try_from(code) else { return };
-        if self.bindings.iter().any(|b| b.takes_raw() && b.codes.contains(&code)) {
-            self.raw.press(conn, self.root, code, time);
+    /// Plan the next timed retry when another program holds some of our grabs.
+    fn schedule_retry(&mut self, now: Instant) {
+        if self.bindings.iter().any(|b| b.conflicts > 0) {
+            self.retry_at = grab_retry_at(now, self.retries);
+        } else {
+            self.retry_at = None;
+            self.retries = 0;
         }
+    }
+
+    /// When [`Self::retry_grabs`] is due; `None` once every grab is ours or the retries ran out.
+    pub fn retry_deadline(&self) -> Option<Instant> {
+        self.retry_at
+    }
+
+    /// Ask again for the grabs another program held, when that is due.
+    pub fn retry_grabs(&mut self, conn: &RustConnection, now: Instant) -> Result<(), Box<dyn std::error::Error>> {
+        if self.retry_at.is_none_or(|at| now < at) {
+            return Ok(());
+        }
+        self.retries += 1;
+        self.retry_at = None;
+        self.regrab_at(conn, now)
+    }
+
+    /// A new keyboard mapping (a keyboard was plugged in or another program changed the layout):
+    /// the retries start over, a held grab may be free now.
+    pub fn on_mapping_change(&mut self, conn: &RustConnection) -> Result<(), Box<dyn std::error::Error>> {
+        self.retries = 0;
+        self.regrab(conn)
+    }
+
+    /// Read which modifier keys are down from the server when raw events start to be watched
+    /// (their releases were not seen until now).
+    fn resync_mods(&mut self, conn: &RustConnection) {
+        if let Some(reply) = conn.query_keymap().ok().and_then(|c| c.reply().ok()) {
+            self.sync_held_mods_from_keymap(&reply.keys);
+        } else {
+            self.held_mod_codes = [0; 4];
+            self.held_mods = 0;
+            self.raw_down = KeySet::default();
+        }
+    }
+
+    fn recompute_held_mods(&mut self) {
+        let mut mask = 0u16;
+        for (word_idx, &word) in self.held_mod_codes.iter().enumerate() {
+            let mut w = word;
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                mask |= self.mod_bits[word_idx * 64 + bit];
+                w &= w - 1;
+            }
+        }
+        self.held_mods = mask;
+    }
+
+    fn note_mod_press(&mut self, code: u8) {
+        let bits = self.mod_bits[usize::from(code)];
+        if bits != 0 {
+            self.held_mod_codes[usize::from(code >> 6)] |= 1u64 << (code & 63);
+            self.held_mods |= bits;
+        }
+    }
+
+    fn note_mod_release(&mut self, code: u8) {
+        let word = &mut self.held_mod_codes[usize::from(code >> 6)];
+        let bit = 1u64 << (code & 63);
+        if (*word & bit) != 0 {
+            *word &= !bit;
+            self.recompute_held_mods();
+        }
+    }
+
+    /// Seed the held modifier keys from a `QueryKeymap` bitmap. Ordinary keys are not seeded: their
+    /// presses may still wait in the queue, and would then look like repeats.
+    fn sync_held_mods_from_keymap(&mut self, bitmap: &[u8]) {
+        self.held_mod_codes = [0; 4];
+        self.raw_down = KeySet::default();
+        let mut mask = 0u16;
+        for code in 0u8..=255 {
+            let bits = self.mod_bits[usize::from(code)];
+            if bits != 0 {
+                let down = bitmap
+                    .get(usize::from(code >> 3))
+                    .is_some_and(|b| (b & (1u8 << (code & 7))) != 0);
+                if down {
+                    self.held_mod_codes[usize::from(code >> 6)] |= 1u64 << (code & 63);
+                    mask |= bits;
+                }
+            }
+        }
+        self.held_mods = mask;
+    }
+
+    fn reconcile_held_mods(&mut self, actual_mods: u16) {
+        let stale = self.held_mods & !actual_mods;
+        if stale == 0 {
+            return;
+        }
+        for (word_idx, word) in self.held_mod_codes.iter_mut().enumerate() {
+            let mut w = *word;
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                let code = word_idx * 64 + bit;
+                if (self.mod_bits[code] & stale) != 0 {
+                    *word &= !(1u64 << bit);
+                }
+                w &= w - 1;
+            }
+        }
+        self.recompute_held_mods();
+    }
+
+    #[cfg(test)]
+    fn should_query_raw(&self, code: u8) -> bool {
+        self.raw_candidate(code, self.held_mods)
+    }
+
+    /// A raw hotkey on `code` whose modifiers are all part of `mods`.
+    fn raw_candidate(&self, code: u8, mods: u16) -> bool {
+        self.bindings.iter().any(|b| {
+            b.takes_raw() && b.codes.contains(&code) && (mods & b.mask) == b.mask
+        })
+    }
+
+    /// A raw key press. Nearly all of them are plain typing/gaming and cost no X11 request.
+    ///
+    /// The modifiers come from the raw event stream itself (modifier keys pressed and released
+    /// before this key, in event order), never from the server's state when the press is handled:
+    /// by then a quick chord may be released already. `repeat` is the XI2 repeat flag.
+    pub fn on_raw(&mut self, conn: &RustConnection, code: u32, time: u32, repeat: bool) {
+        let Ok(code) = u8::try_from(code) else { return };
+        let Some(state) = self.raw_press(code, time, repeat) else { return };
+        // The round trip also makes sure the ordinary event of this press, if there is one, is
+        // queued before the raw one is handed out. Its modifier state only prunes modifier keys
+        // whose release was missed; it never decides this press.
+        if let Some(mask) = self.raw.press(conn, self.root, code, time, state) {
+            self.reconcile_held_mods(mask & !self.lock_mask);
+        }
+    }
+
+    /// Book a raw press. `Some(modifiers)` when it may be a raw hotkey and has to be looked at;
+    /// `None` for typing, gaming and held-down keys (unless the hotkey repeats).
+    fn raw_press(&mut self, code: u8, time: u32, repeat: bool) -> Option<u16> {
+        let state = self.held_mods;
+        let was_down = self.raw_down.insert(code);
+        let is_super = (self.mod_bits[usize::from(code)] & u16::from(ModMask::M4)) != 0;
+        if !repeat && !was_down {
+            self.super_tap_armed = is_super && state == 0;
+        } else if !is_super {
+            self.super_tap_armed = false;
+        }
+        self.note_mod_press(code);
+        if !self.raw_candidate(code, state) {
+            return None;
+        }
+        let repeated = repeat || was_down || self.last_raw_release == Some((code, time));
+        if repeated && !self.repeating_raw_hit(code, state) {
+            return None;
+        }
+        Some(state)
+    }
+
+    /// The raw hotkey this held-down press belongs to repeats its command (volume, brightness).
+    fn repeating_raw_hit(&self, code: u8, state: u16) -> bool {
+        self.find(code, state)
+            .is_some_and(|b| b.takes_raw() && b.parsed.as_ref().is_some_and(Accel::repeats))
+    }
+
+    /// A raw key release: keeps the held modifier keycode set in sync.
+    /// Returns `true` when a lone Super key tap completed on release.
+    pub fn on_raw_release(&mut self, code: u32, time: u32) -> bool {
+        if let Ok(code) = u8::try_from(code) {
+            self.raw_down.remove(code);
+            self.last_raw_release = Some((code, time));
+            let is_super = (self.mod_bits[usize::from(code)] & u16::from(ModMask::M4)) != 0;
+            let tap = is_super && std::mem::take(&mut self.super_tap_armed);
+            self.note_mod_release(code);
+            return tap;
+        }
+        false
+    }
+
+    /// Any mouse button press cancels a pending lone-Super tap (Super+click).
+    pub fn on_raw_button(&mut self) {
+        self.super_tap_armed = false;
+    }
+
+    /// True while a lone Super press is armed and button presses must be observed to cancel it.
+    pub fn super_tap_armed(&self) -> bool {
+        self.super_tap_armed
+    }
+
+    /// True when XI2 raw events are currently selected on root.
+    pub fn raw_selected(&self) -> bool {
+        self.raw.selected()
     }
 
     /// The binding of the next press that only came as a raw event, once the event queue is empty.
@@ -868,13 +1297,21 @@ impl HotkeyEngine {
         u16::from(ev.state) & 0xff & !self.lock_mask
     }
 
+    /// An ordinary key release. While one of our grabs is active the server sends the release of
+    /// that key only this way (no raw release reaches the grabbing client), so the raw key state
+    /// is kept here too.
     pub fn on_release(&mut self, ev: &KeyPressEvent) {
+        self.note_mod_release(ev.detail);
+        self.raw_down.remove(ev.detail);
+        self.last_raw_release = Some((ev.detail, ev.time));
         self.last_release = Some((ev.detail, self.mods_of(ev), ev.time));
     }
 
     /// The binding a key press belongs to. Auto-repeat (a release and a press at the
     /// same time with the same modifiers) only counts for volume and brightness keys.
     pub fn on_press(&mut self, ev: &KeyPressEvent) -> Option<&Binding> {
+        self.super_tap_armed = false;
+        self.note_mod_press(ev.detail);
         if !self.raw.ordinary(ev.detail, ev.time) {
             return None;
         }
@@ -886,9 +1323,19 @@ impl HotkeyEngine {
 
     /// Select (or drop) the raw events of the layout switcher, next to the hotkeys' raw presses.
     pub fn watch_layout_switch(&mut self, conn: &RustConnection, on: bool) -> bool {
+        let was = self.raw.selected();
         self.raw.watch_switch(conn, self.root, on);
+        if !was && self.raw.selected() {
+            // Raw releases were not seen until now.
+            self.resync_mods(conn);
+        }
         let _ = conn.flush();
         self.raw.switching() == on
+    }
+
+    /// Arm or disarm `XIEventMask::RAW_BUTTON_PRESS` on the shared XI2 raw selection.
+    pub fn set_raw_button_armed(&mut self, conn: &RustConnection, armed: bool) {
+        self.raw.set_button_armed(conn, self.root, armed);
     }
 
     /// `--status` section.
@@ -896,13 +1343,18 @@ impl HotkeyEngine {
         let failed: Vec<Value> = self
             .bindings
             .iter()
-            .filter_map(|b| Some(json!({"accel": b.accel, "error": b.error.as_ref()?})))
+            .filter_map(|b| {
+                let why = b.problem()?;
+                let partial = b.error.is_none() && b.conflicts < b.tuples;
+                Some(json!({"accel": b.accel, "error": why, "partial": partial, "raw": b.takes_raw()}))
+            })
             .collect();
         json!({
             "total": self.bindings.len(),
             "grabbed": self.bindings.len() - failed.len(),
             "failed": failed,
             "raw": self.raw.watching(),
+            "retrying": self.retry_at.is_some(),
         })
     }
 }
@@ -1096,10 +1548,10 @@ mod tests {
     }
 
     #[test]
-    fn default_hotkeys_include_overlay_game_mode_emoji_and_terminal() {
+    fn default_hotkeys_include_capture_game_mode_emoji_and_terminal() {
         let list = default_hotkeys();
         for (accel, command) in [
-            ("<Alt>z", "nfua-overlay --toggle"),
+            ("<Alt>z", "nfua-capture-ctl menu"),
             ("<Super>g", "nfua-gamemode --toggle"),
             ("<Super>period", "nfua-clipboard --emoji"),
             ("<Super>semicolon", "nfua-clipboard --emoji"),
@@ -1108,6 +1560,123 @@ mod tests {
         ] {
             assert!(list.iter().any(|h| h.accel == accel && h.command == command), "{accel} -> {command}");
         }
+    }
+
+    #[test]
+    fn defaults_carry_the_capture_keys_and_never_the_retired_overlay() {
+        let list = default_hotkeys();
+        assert_eq!(list.len(), 40, "the list a new account gets");
+        assert!(list.iter().all(|h| !h.command.contains("nfua-overlay")), "reset must not revive the overlay");
+        let cap: Vec<(&str, &str)> = list
+            .iter()
+            .filter(|h| h.command.starts_with("nfua-capture-ctl "))
+            .map(|h| (h.accel.as_str(), h.command.as_str()))
+            .collect();
+        assert_eq!(
+            cap,
+            [
+                ("<Alt>z", "nfua-capture-ctl menu"),
+                ("<Alt>F10", "nfua-capture-ctl save"),
+                ("<Alt>F9", "nfua-capture-ctl record toggle"),
+                ("<Alt><Shift>F10", "nfua-capture-ctl replay toggle"),
+                ("<Alt>F11", "nfua-capture-ctl shot"),
+            ]
+        );
+        assert!(list.iter().filter(|h| h.command.starts_with("nfua-capture-ctl ")).all(|h| h.raw && h.enabled));
+        let combos: Vec<Accel> = list.iter().map(|h| Accel::parse(&h.accel).unwrap()).collect();
+        for (i, a) in combos.iter().enumerate() {
+            assert!(!combos[..i].iter().any(|b| b.same_combo(a)), "{} twice", list[i].accel);
+        }
+    }
+
+    fn recovery_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("nfua-hk-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The torture-test file: a good list cut off mid-entry, then random bytes.
+    fn truncated_with_garbage() -> Vec<u8> {
+        let good = serde_json::to_vec_pretty(&default_hotkeys()).unwrap();
+        let mut b = good[..180].to_vec();
+        b.extend((0..64u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8 | 0x80));
+        b
+    }
+
+    #[test]
+    fn a_truncated_hotkey_file_is_kept_as_bad_and_every_default_key_comes_back() {
+        let dir = recovery_dir("trunc");
+        let (file, skel) = (dir.join("hotkeys.json"), dir.join("no-skel.json"));
+        let broken = truncated_with_garbage();
+        fs::write(&file, &broken).unwrap();
+
+        // Readers never see zero hotkeys, and say why.
+        let read = read_for_use(&file, &skel);
+        assert!(read.list.len() > 30, "{}", read.list.len());
+        assert!(read.problem.as_deref().unwrap().contains("is broken"));
+        assert_eq!(fs::read(&file).unwrap(), broken, "reading changes nothing");
+
+        let rec = recover_broken(&file, &skel);
+        assert_eq!(rec.list, default_hotkeys());
+        let note = rec.problem.unwrap();
+        assert!(note.contains("hotkeys.json.bad") && note.contains("defaults were restored"), "{note}");
+        assert_eq!(fs::read(bad_copy_path(&file)).unwrap(), broken, "the broken bytes are kept");
+        assert_eq!(load_hotkeys(&file).unwrap().unwrap(), default_hotkeys(), "a working file again");
+        assert!(read_for_use(&file, &skel).problem.is_none());
+        // The notice stays until the .bad copy is dealt with.
+        let notices = hotkey_notices(&file, &skel);
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("hotkeys.json.bad"));
+        fs::remove_file(bad_copy_path(&file)).unwrap();
+        assert!(hotkey_notices(&file, &skel).is_empty());
+
+        // A second breakage replaces the older .bad copy.
+        fs::write(&file, b"{not json").unwrap();
+        recover_broken(&file, &skel);
+        assert_eq!(fs::read(bad_copy_path(&file)).unwrap(), b"{not json");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn broken_lists_fall_back_to_the_packaged_defaults_when_present() {
+        let dir = recovery_dir("skel");
+        let (file, skel) = (dir.join("hotkeys.json"), dir.join("skel.json"));
+        let packaged = vec![Hotkey::new("<Super>e", "nfua-explorer", "Files"), Hotkey::new("<Super>r", "nfua-run", "Run")];
+        save_hotkeys(&skel, &packaged).unwrap();
+        for junk in [&b"[{\"accel\": 5}]"[..], b"{\"accel\": \"<Super>e\"}", b"[{\"accel\":\"<Bogus>??\",\"command\":\"x\"}]", b"\xff\xfe\x00"] {
+            fs::write(&file, junk).unwrap();
+            let read = read_for_use(&file, &skel);
+            assert_eq!(read.list, packaged, "{:?}", String::from_utf8_lossy(junk));
+            assert!(read.problem.is_some());
+        }
+        // A broken packaged list is never used either.
+        fs::write(&skel, b"[").unwrap();
+        assert_eq!(read_for_use(&file, &skel).list, default_hotkeys());
+        // Missing file and [] keep meaning "the built-in list", with no notice.
+        fs::remove_file(&file).unwrap();
+        assert_eq!(read_for_use(&file, &skel), HotkeyList { list: default_hotkeys(), problem: None });
+        fs::write(&file, b"[]").unwrap();
+        assert_eq!(read_for_use(&file, &skel), HotkeyList { list: default_hotkeys(), problem: None });
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_in_a_read_only_folder_keeps_the_defaults_and_never_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = recovery_dir("ro");
+        let (file, skel) = (dir.join("hotkeys.json"), dir.join("no-skel.json"));
+        fs::write(&file, truncated_with_garbage()).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let rec = recover_broken(&file, &skel);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(rec.list, default_hotkeys());
+        // Root ignores the folder mode; either way nothing fails and the keys are the defaults.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(rec.problem.unwrap().contains("left in place"));
+            assert!(file.exists() && !bad_copy_path(&file).exists());
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1193,5 +1762,248 @@ mod tests {
         // Files without the field stay as they are.
         let text = serde_json::to_string(&list).unwrap();
         assert_eq!(text.matches("raw").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn raw_modifier_tracking_skips_plain_keys_and_matches_chords() {
+        let shift_bit = u16::from(ModMask::SHIFT);
+        let ctrl_bit = u16::from(ModMask::CONTROL);
+        let alt_bit = u16::from(ModMask::M1);
+        let super_bit = u16::from(ModMask::M4);
+
+        let mut eng = HotkeyEngine::new(1);
+        eng.mod_bits[50] = shift_bit; // Shift_L
+        eng.mod_bits[62] = shift_bit; // Shift_R
+        eng.mod_bits[37] = ctrl_bit;  // Control_L
+        eng.mod_bits[64] = alt_bit;   // Alt_L
+        eng.mod_bits[133] = super_bit; // Super_L
+
+        let make_binding = |accel_s: &str, code: u8, mask: u16| {
+            let mut b = Binding::new(&Hotkey::new(accel_s, "true", ""), false);
+            b.codes = vec![code];
+            b.mask = mask;
+            b
+        };
+        eng.bindings = vec![
+            make_binding("<Super><Shift>s", 39, super_bit | shift_bit),
+            make_binding("<Alt>q", 24, alt_bit),
+            make_binding("<Alt>z", 52, alt_bit),
+            make_binding("<Super>l", 46, super_bit),
+            make_binding("<Primary><Shift>Escape", 9, ctrl_bit | shift_bit),
+            make_binding("XF86AudioRaiseVolume", 123, 0),
+        ];
+
+        // Plain typing/gaming keys must never trigger a synchronous query_pointer round-trip.
+        for code in [39u8, 24, 52, 46, 9] {
+            assert!(!eng.should_query_raw(code), "plain keycode {code} must not query");
+        }
+        // Unmodified raw keys (mask == 0) always query.
+        assert!(eng.should_query_raw(123));
+
+        // Holding only Shift (e.g., sprinting + S in a game) must not query <Super><Shift>s or <Ctrl><Shift>Esc.
+        eng.note_mod_press(50);
+        assert!(!eng.should_query_raw(39));
+        assert!(!eng.should_query_raw(9));
+
+        // Pressing both Shift_L and Shift_R, then releasing Shift_L keeps Shift held.
+        eng.note_mod_press(62);
+        eng.note_mod_release(50);
+        assert_eq!(eng.held_mods, shift_bit);
+
+        // Adding Super_L now satisfies <Super><Shift>s and <Super>l.
+        eng.note_mod_press(133);
+        assert!(eng.should_query_raw(39), "<Super><Shift>s must query");
+        assert!(eng.should_query_raw(46), "<Super>l must query");
+        assert!(!eng.should_query_raw(24), "<Alt>q still must not query");
+
+        // Releasing Shift_R drops Shift, keeping Super.
+        eng.note_mod_release(62);
+        assert!(!eng.should_query_raw(39));
+        assert!(eng.should_query_raw(46));
+
+        // Reconciling against server state showing no modifiers prunes stale Super_L.
+        eng.reconcile_held_mods(0);
+        assert_eq!(eng.held_mods, 0);
+        assert!(!eng.should_query_raw(46));
+
+        // Syncing from keymap bitmap seeds held modifiers accurately (Alt_L = 64 -> byte 8 bit 0).
+        let mut bitmap = [0u8; 32];
+        bitmap[64 / 8] |= 1 << (64 % 8);
+        eng.sync_held_mods_from_keymap(&bitmap);
+        assert_eq!(eng.held_mods, alt_bit);
+        assert!(eng.should_query_raw(24));
+        assert!(eng.should_query_raw(52));
+        eng.on_raw_release(64, 1);
+        assert_eq!(eng.held_mods, 0);
+        assert!(!eng.should_query_raw(24));
+    }
+
+    fn engine_with(list: &[(&str, u8, u16)]) -> HotkeyEngine {
+        let mut eng = HotkeyEngine::new(1);
+        eng.mod_bits[50] = u16::from(ModMask::SHIFT);
+        eng.mod_bits[64] = u16::from(ModMask::M1);
+        eng.mod_bits[133] = u16::from(ModMask::M4);
+        eng.bindings = list
+            .iter()
+            .map(|&(a, code, mask)| {
+                let mut b = Binding::new(&Hotkey { raw: true, ..Hotkey::new(a, "true", "") }, false);
+                b.codes = vec![code];
+                b.mask = mask;
+                b.tuples = 8;
+                b
+            })
+            .collect();
+        eng
+    }
+
+    #[test]
+    fn partial_grab_conflicts_keep_the_raw_path_and_say_how_much_is_missing() {
+        let alt = u16::from(ModMask::M1);
+        let mut eng = engine_with(&[("<Alt>z", 52, alt), ("F12", 96, 0)]);
+        eng.bindings[0].conflicts = 1;
+        eng.bindings[1].conflicts = 8;
+        assert!(eng.bindings[0].takes_raw(), "one held lock-state variant never turns raw off");
+        assert!(eng.bindings[1].takes_raw(), "a fully held combination still works over a game");
+        assert_eq!(
+            eng.bindings[0].problem().as_deref(),
+            Some("another program has grabbed these keys in 1 of 8 lock states")
+        );
+        assert_eq!(eng.bindings[1].problem().as_deref(), Some("another program has grabbed these keys"));
+        let st = eng.status();
+        assert_eq!((st["total"].as_u64(), st["grabbed"].as_u64()), (Some(2), Some(0)));
+        assert_eq!(st["failed"][0]["partial"], json!(true));
+        assert_eq!(st["failed"][1]["partial"], json!(false));
+        // A real error (no such key) does turn the raw path off.
+        eng.bindings[0].error = Some("this keyboard has no such key".into());
+        assert!(!eng.bindings[0].takes_raw());
+        eng.bindings[1].codes.clear();
+        assert!(!eng.bindings[1].takes_raw());
+    }
+
+    #[test]
+    fn held_grabs_are_retried_with_a_bounded_backoff() {
+        let now = Instant::now();
+        let secs = |n: u64| Some(now + Duration::from_secs(n));
+        let plan: Vec<_> = (0..=GRAB_RETRY_LIMIT).map(|a| grab_retry_at(now, a)).collect();
+        assert_eq!(plan, [secs(2), secs(4), secs(8), secs(16), secs(32), secs(64), None]);
+
+        let mut eng = engine_with(&[("F12", 96, 0)]);
+        eng.bindings[0].conflicts = 1;
+        eng.schedule_retry(now);
+        assert_eq!(eng.retry_deadline(), secs(2));
+        eng.retries = GRAB_RETRY_LIMIT;
+        eng.schedule_retry(now);
+        assert_eq!(eng.retry_deadline(), None, "the budget ran out: no timer at all");
+        // Every grab ours: no timer and a fresh budget for the next conflict.
+        eng.bindings[0].conflicts = 0;
+        eng.schedule_retry(now);
+        assert_eq!((eng.retry_deadline(), eng.retries), (None, 0));
+    }
+
+    #[test]
+    fn raw_chords_use_the_modifiers_in_event_order_and_skip_repeats() {
+        let (alt, superr, shift) = (u16::from(ModMask::M1), u16::from(ModMask::M4), u16::from(ModMask::SHIFT));
+        let mut eng = engine_with(&[
+            ("<Alt>Pause", 127, alt),
+            ("<Super><Shift>s", 39, superr | shift),
+            ("XF86AudioRaiseVolume", 123, 0),
+        ]);
+        // Alt down, Pause down: the chord counts even when Alt is let go before the press is handled.
+        assert_eq!(eng.raw_press(64, 10, false), None, "a modifier alone is nothing");
+        assert_eq!(eng.raw_press(127, 11, false), Some(alt));
+        eng.on_raw_release(64, 12);
+        // Held down: the server's repeat (flagged, or as a release and a press at the same time).
+        assert_eq!(eng.raw_press(127, 40, true), None, "flagged repeat");
+        assert_eq!(eng.raw_press(127, 41, false), None, "still down");
+        eng.on_raw_release(127, 50);
+        eng.raw_press(64, 49, false);
+        assert_eq!(eng.raw_press(127, 50, false), None, "release and press at the same time");
+        eng.on_raw_release(127, 60);
+        assert_eq!(eng.raw_press(127, 70, false), Some(alt), "a new press");
+        eng.on_raw_release(127, 71);
+        eng.on_raw_release(64, 72);
+        // Pause without Alt is no hotkey; Shift+S without Super is typing.
+        assert_eq!(eng.raw_press(127, 80, false), None);
+        eng.on_raw_release(127, 81);
+        eng.raw_press(50, 90, false);
+        assert_eq!(eng.raw_press(39, 91, false), None);
+        eng.raw_press(133, 92, false);
+        eng.on_raw_release(39, 93);
+        assert_eq!(eng.raw_press(39, 94, false), Some(superr | shift));
+        // Volume keys repeat on purpose.
+        // With Super+Shift held it is looked at; the exact match later finds no hotkey for it.
+        assert_eq!(eng.raw_press(123, 100, false), Some(superr | shift));
+        assert!(eng.find(123, superr | shift).is_none());
+        eng.on_raw_release(50, 101);
+        eng.on_raw_release(133, 102);
+        eng.on_raw_release(123, 103);
+        assert_eq!(eng.raw_press(123, 110, false), Some(0));
+        assert_eq!(eng.raw_press(123, 140, true), Some(0), "volume repeats while held");
+    }
+
+    #[test]
+    fn keymap_sync_seeds_only_the_modifiers_held_before_raw_events_were_watched() {
+        let alt = u16::from(ModMask::M1);
+        let mut eng = engine_with(&[("<Alt>Pause", 127, alt)]);
+        eng.raw_press(127, 1, false);
+        let mut bitmap = [0u8; 32];
+        for code in [64u8, 127] {
+            bitmap[usize::from(code / 8)] |= 1 << (code % 8);
+        }
+        eng.sync_held_mods_from_keymap(&bitmap);
+        assert_eq!(eng.held_mods, alt);
+        // Pause is down in the server already, but its press may still be queued: it counts.
+        assert!(!eng.raw_down.has(127));
+        assert_eq!(eng.raw_press(127, 5, false), Some(alt));
+        assert_eq!(eng.raw_press(127, 6, false), None, "held down: a repeat");
+    }
+
+    #[test]
+    fn alt_pause_is_bound_to_the_guarded_countdown_and_works_over_games() {
+        let defaults = default_hotkeys();
+        let h = defaults
+            .iter()
+            .find(|h| accel(&h.accel).same_combo(&accel("<Alt>Pause")))
+            .expect("<Alt>Pause is a default hotkey");
+        assert_eq!(h.command, "nfua-power --countdown");
+        let b = Binding::new(h, false);
+        assert!(b.error.is_none() && b.raw, "raw by default");
+        assert!(!accel("<Alt>Pause").repeats(), "held down it never opens a second countdown");
+    }
+
+    #[test]
+    fn lone_super_tap_tracks_arming_and_cancels_on_chord_or_click() {
+        let mut eng = HotkeyEngine::new(0);
+        eng.mod_bits[50] = u16::from(ModMask::SHIFT);
+        eng.mod_bits[133] = u16::from(ModMask::M4);
+
+        // Plain Super press -> release fires once.
+        eng.raw_press(133, 10, false);
+        assert!(eng.super_tap_armed());
+        assert!(eng.on_raw_release(133, 20));
+        assert!(!eng.super_tap_armed());
+        assert!(!eng.on_raw_release(133, 25));
+
+        // Super + another key cancels the tap.
+        eng.raw_press(133, 30, false);
+        assert!(eng.super_tap_armed());
+        eng.raw_press(39, 35, false);
+        assert!(!eng.super_tap_armed());
+        assert!(!eng.on_raw_release(39, 40));
+        assert!(!eng.on_raw_release(133, 45));
+
+        // Super + mouse click cancels the tap.
+        eng.raw_press(133, 50, false);
+        assert!(eng.super_tap_armed());
+        eng.on_raw_button();
+        assert!(!eng.super_tap_armed());
+        assert!(!eng.on_raw_release(133, 55));
+
+        // Shift + Super never arms.
+        eng.raw_press(50, 60, false);
+        eng.raw_press(133, 65, false);
+        assert!(!eng.super_tap_armed());
+        assert!(!eng.on_raw_release(133, 70));
+        assert!(!eng.on_raw_release(50, 75));
     }
 }

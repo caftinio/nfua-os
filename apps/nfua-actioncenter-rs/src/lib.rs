@@ -37,8 +37,13 @@ use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
+use nfua_common_rs::glass::{
+    self, PopupGlassCache, WallpaperBlurReader, ATOM_FULLSCREEN_ACTIVE, ATOM_GLASS_BACKDROP_GEN,
+    ATOM_WALLPAPER_BLUR_SEQ,
+};
 use nfua_common_rs::lockwatch;
 use nfua_common_rs::modern_ui::ModernTokens;
+use nfua_common_rs::monitor_scale;
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::shm_surface::{
     self, create_popup_window, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DELETE, XK_DOWN,
@@ -52,7 +57,8 @@ use nfua_common_rs::xcursor::{CursorKind, CursorManager};
 use serde_json::{json, Map, Value};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    Allow, ConfigureWindowAux, ConnectionExt, EventMask, GrabMode, GrabStatus, StackMode, Window,
+    Allow, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt, EventMask, GrabMode,
+    GrabStatus, StackMode, Window,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -61,11 +67,14 @@ use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 pub use crate::dbus::read_image_file_bounded;
 use crate::dbus::{DbusHandle, DbusToMain, IncomingNotification, MainToDbus, SharedQueue};
 use crate::look::{panel_look, panel_rect_phys_styled, taskbar_geom_path, toast_look, toast_spots_phys};
+#[cfg(test)]
+use crate::render::render_panel;
 use crate::render::{
-    app_track, compute_panel_layout, compute_toast_layout, fmt_hhmm, render_panel, render_toast,
-    save_surface_png, shape_panel_window, shape_toast_window, PanelHit, PanelLayout,
-    PanelRenderState, SubPanel, ToastHit, ToastLayout, DEFAULT_PANEL_W, SWIPE_DISMISS, SWIPE_START,
-    TOAST_GAP, TOAST_MARGIN, TOAST_MAX_VISIBLE, TOAST_QUEUE_MAX, TOAST_WIDTH, WHEEL_STEP,
+    app_track, compute_panel_layout, compute_toast_layout, fmt_hhmm, render_panel_with_glass,
+    render_toast, save_surface_png, shape_panel_window, shape_toast_window, PanelHit, PanelLayout,
+    PanelRenderState, RowKind, SubPanel, ToastHit, ToastLayout, DEFAULT_PANEL_W, SL_H,
+    SWIPE_DISMISS, SWIPE_START, TOAST_GAP, TOAST_MARGIN, TOAST_MAX_VISIBLE, TOAST_QUEUE_MAX,
+    TOAST_WIDTH, WHEEL_STEP,
 };
 use crate::store::{now_unix, Entry, Store};
 use crate::system::{
@@ -699,6 +708,34 @@ pub fn follows_newest(scroll: i32, max_scroll: i32) -> bool {
     scroll >= max_scroll
 }
 
+/// Compute the scroll offset that keeps a group's `More` row at `anchor_sy` after expanding/collapsing.
+pub fn scroll_for_more_anchor(lay: &PanelLayout, key: &str, anchor_sy: i32) -> Option<i32> {
+    let row = lay.rows.iter().find(|r| {
+        matches!(&r.kind, RowKind::More { key: k, .. } if k == key)
+    })?;
+    let pad = (lay.view_rect.h - lay.content_h).max(0);
+    Some((lay.view_rect.y + pad + row.y - anchor_sy).clamp(0, lay.max_scroll))
+}
+
+/// Adjust `scroll` minimally so the selected notification card `uid` is fully visible inside `view_rect`.
+pub fn scroll_to_reveal_card(lay: &PanelLayout, scroll: i32, uid: u64) -> i32 {
+    let Some(row) = lay.rows.iter().find(|r| {
+        matches!(&r.kind, RowKind::Card { entry, .. } if entry.uid == uid)
+    }) else {
+        return scroll;
+    };
+    let card_top = lay.list_top + row.y;
+    let card_bot = card_top + row.h;
+    let vr = lay.view_rect;
+    if card_top < vr.y {
+        (scroll - (vr.y - card_top)).clamp(0, lay.max_scroll)
+    } else if card_bot > vr.bottom() {
+        (scroll + (card_bot - vr.bottom())).clamp(0, lay.max_scroll)
+    } else {
+        scroll
+    }
+}
+
 fn snooze_choices(now: f64) -> Vec<(&'static str, f64)> {
     let t = now as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
@@ -905,9 +942,7 @@ fn run_daemon(show_immediately: bool) -> i32 {
     let queue = Arc::new(SharedQueue::new(wake_w.as_raw_fd()));
     let _signal_wake = SignalWakeGuard::arm(wake_w.as_raw_fd());
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let lock_trigger = Arc::new(AtomicBool::new(false));
     let lock_watch = {
-        let trig = Arc::clone(&lock_trigger);
         let wake_lw = Arc::clone(&wake_w);
         let lw_cfg = if env::var("NFUA_AC_NO_DBUS").as_deref() == Ok("1") {
             lockwatch::LockWatchConfig {
@@ -919,7 +954,6 @@ fn run_daemon(show_immediately: bool) -> i32 {
             lockwatch::LockWatchConfig::default()
         };
         lockwatch::LockWatchListener::spawn(lw_cfg, move |_ev| {
-            trig.store(true, Ordering::Release);
             let byte = [1u8; 1];
             unsafe {
                 let _ = libc::write(wake_lw.as_raw_fd(), byte.as_ptr().cast(), 1);
@@ -936,7 +970,24 @@ fn run_daemon(show_immediately: bool) -> i32 {
         ))
     };
 
-    let scale = detect_scale_strict(Some(&conn), screen_num);
+    let base_scale = detect_scale_strict(Some(&conn), screen_num);
+    let mut scale = base_scale;
+    let scale_cell = std::cell::Cell::new(base_scale);
+    let _ = conn.change_window_attributes(
+        root_win,
+        &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+    );
+    let intern_atom = |name: &[u8]| -> u32 {
+        conn.intern_atom(false, name)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map_or(0, |r| r.atom)
+    };
+    let atom_glass_gen = intern_atom(ATOM_GLASS_BACKDROP_GEN);
+    let atom_blur_seq = intern_atom(ATOM_WALLPAPER_BLUR_SEQ);
+    let atom_fs_active = intern_atom(ATOM_FULLSCREEN_ACTIVE);
+    let mut fullscreen_active = glass::is_fullscreen_active(&conn, root_win);
+    let mut blur_reader = WallpaperBlurReader::new();
     let mut active_locale = i18n::reload_active_locale();
     let phys_keys = PhysicalKeys::from_connection(&conn);
     let keys = key_table();
@@ -1008,6 +1059,8 @@ fn run_daemon(show_immediately: bool) -> i32 {
         .to_string();
 
     let mut theme_cache = ThemeCache::new();
+    let mut panel_glass = PopupGlassCache::new();
+    let mut panel_card_surf: Option<ShmSurface> = None;
 
     let (init_px, init_py, mut panel_w_phys, mut panel_h_phys) = panel_rect_phys_styled(
         scr_w,
@@ -1311,6 +1364,9 @@ fn run_daemon(show_immediately: bool) -> i32 {
     }
 
     let mut edit_tiles = false;
+    let mut tile_order_dirty = false;
+    let mut screen_off_armed_until: Option<Instant> = None;
+    let mut pending_scroll_anchor: Option<(String, i32)> = None;
     let mut filter = String::new();
     let mut sel: Option<u64> = None;
     let mut open_groups: HashSet<String> = HashSet::new();
@@ -1402,6 +1458,7 @@ fn run_daemon(show_immediately: bool) -> i32 {
                                    toast_corner: &str,
                                    theme_cache: &mut ThemeCache| {
         theme_cache.refresh();
+        let scale = scale_cell.get();
         let th = theme_cache.snapshot().clone();
         let ui_style = theme_cache.ui_style();
         let modern = ui_style.is_modern();
@@ -1778,7 +1835,7 @@ fn run_daemon(show_immediately: bool) -> i32 {
                 &items,
                 gx,
                 gy,
-                scale,
+                scale_cell.get(),
                 None,
                 Some(is_light),
                 None,
@@ -1928,6 +1985,7 @@ fn run_daemon(show_immediately: bool) -> i32 {
                 drag_tile_id: tile_drag
                     .as_ref()
                     .and_then(|(id, _, active)| if *active { Some(id.as_str()) } else { None }),
+                screen_off_armed: screen_off_armed_until.is_some_and(|t| Instant::now() < t),
                 scroll,
                 now,
             };
@@ -1938,31 +1996,71 @@ fn run_daemon(show_immediately: bool) -> i32 {
                 }
             }
             layout = compute_panel_layout(&store, &state, &mut text_engine, scale);
+            if let Some((anchor_key, anchor_sy)) = pending_scroll_anchor.take() {
+                if let Some(anchored) = scroll_for_more_anchor(&layout, &anchor_key, anchor_sy) {
+                    scroll = anchored;
+                    let anchored_state = PanelRenderState { scroll, ..state.clone() };
+                    layout = compute_panel_layout(&store, &anchored_state, &mut text_engine, scale);
+                }
+            }
             scroll = scroll.clamp(0, layout.max_scroll);
             let state2 = PanelRenderState { scroll, ..state };
             let is_light = th.shell_mode == ThemeMode::Light;
             let plook = panel_look(is_light, &th.accent);
             let tok = look::resolve_shell_modern_tokens(is_light, &th.accent);
-            panel_surf.ensure_size(&conn, panel_w_phys, panel_h_phys);
-            render_panel(
-                &mut panel_surf,
-                &store,
-                &state2,
-                &layout,
-                &mut text_engine,
-                &mut icon_loader,
-                &plook,
-                &tok,
-                scale,
-            );
-            let target_r = if ui_style.is_modern() {
+            let use_glass_composite = panel_glass.is_active()
+                && panel_glass.card_size() == (panel_w_phys, panel_h_phys);
+            let (win_w_phys, win_h_phys) = if use_glass_composite {
+                panel_glass.window_size()
+            } else {
+                (panel_w_phys, panel_h_phys)
+            };
+            panel_surf.ensure_size(&conn, win_w_phys, win_h_phys);
+            if use_glass_composite {
+                let need_new = panel_card_surf
+                    .as_ref()
+                    .is_none_or(|s| s.width() != panel_w_phys || s.height() != panel_h_phys);
+                if need_new {
+                    panel_card_surf = Some(ShmSurface::new_offscreen(panel_w_phys, panel_h_phys));
+                }
+                let card_s = panel_card_surf.as_mut().unwrap();
+                render_panel_with_glass(
+                    card_s,
+                    &store,
+                    &state2,
+                    &layout,
+                    &mut text_engine,
+                    &mut icon_loader,
+                    &plook,
+                    &tok,
+                    scale,
+                    Some(&panel_glass),
+                );
+                panel_glass.composite_card_into(card_s, &mut panel_surf);
+            } else {
+                render_panel_with_glass(
+                    &mut panel_surf,
+                    &store,
+                    &state2,
+                    &layout,
+                    &mut text_engine,
+                    &mut icon_loader,
+                    &plook,
+                    &tok,
+                    scale,
+                    None,
+                );
+            }
+            let target_r = if use_glass_composite {
+                0
+            } else if ui_style.is_modern() {
                 ModernTokens::radius_px(tok.r_window, panel_w_phys as i32, panel_h_phys as i32, scale)
             } else {
                 0
             };
-            let want_shape = (panel_w_phys, panel_h_phys, target_r);
+            let want_shape = (win_w_phys, win_h_phys, target_r);
             if panel_shaped_state != want_shape && (target_r > 0 || panel_shaped_state.2 > 0) {
-                shape_panel_window(&conn, panel_win, panel_w_phys as i32, panel_h_phys as i32, target_r);
+                shape_panel_window(&conn, panel_win, win_w_phys as i32, win_h_phys as i32, target_r);
                 panel_shaped_state = want_shape;
             }
             let _ = panel_surf.present(&conn, panel_win, panel_gc, depth);
@@ -1972,7 +2070,7 @@ fn run_daemon(show_immediately: bool) -> i32 {
 
     macro_rules! open_panel_now {
         () => {{
-            if !lockwatch::is_session_locked() {
+            if !lock_watch.is_locked_hint() && !lockwatch::is_session_locked() {
                 let t0 = Instant::now();
                 hide_all_toasts(&conn, &mut toast_slots, &mut toast_queue, true, &mut icon_loader);
                 theme_cache.refresh();
@@ -1984,6 +2082,19 @@ fn run_daemon(show_immediately: bool) -> i32 {
                     text_mode = new_mode;
                     if let Some(ref mut eng) = text_engine {
                         eng.set_mode(new_mode);
+                    }
+                }
+                // Per-monitor DPI: resolve exact native scale of the monitor Action Center opens on.
+                let anchor = monitor_scale::query_pointer_root(&conn, screen_num)
+                    .unwrap_or((scr_w - 1, scr_h - 1));
+                let next_scale =
+                    monitor_scale::resolve_surface_scale(&conn, screen_num, anchor, base_scale);
+                if (next_scale - scale).abs() > 0.001 {
+                    scale = next_scale;
+                    scale_cell.set(scale);
+                    if let Some(ref mut cm) = cursors {
+                        cm.release(&conn);
+                        *cm = CursorManager::new(&conn, screen_num, scale);
                     }
                 }
                 let (px, py, pw, ph) = panel_rect_phys_styled(
@@ -2019,6 +2130,8 @@ fn run_daemon(show_immediately: bool) -> i32 {
                 sb_drag = None;
                 swipe = None;
                 tile_drag = None;
+                screen_off_armed_until = None;
+                pending_scroll_anchor = None;
                 sub_panel = SubPanel::None;
                 filter.clear();
                 sel = None;
@@ -2039,13 +2152,42 @@ fn run_daemon(show_immediately: bool) -> i32 {
                     }
                 }
 
+                let (wx, wy, ww, wh) = if !panel_open {
+                    let gcfg = glass::current_config();
+                    let g_light = theme_cache.snapshot().shell_mode == ThemeMode::Light;
+                    let g_modern = theme_cache.ui_style().is_modern();
+                    let g_r = glass::popup_corner_radius(g_modern, pw as i32, ph as i32, scale);
+                    match panel_glass.capture_card_with_pad(
+                        &conn,
+                        screen_num,
+                        px,
+                        py,
+                        pw,
+                        ph,
+                        g_modern,
+                        g_r,
+                        scale,
+                        g_light,
+                        gcfg,
+                    ) {
+                        Some(pr) => (pr.win_x, pr.win_y, pr.win_w, pr.win_h),
+                        None => (px, py, pw, ph),
+                    }
+                } else if panel_glass.is_active() && panel_glass.card_size() == (pw, ph) {
+                    let (gox, goy) = panel_glass.card_offset();
+                    let (ww, wh) = panel_glass.window_size();
+                    (px - gox, py - goy, ww, wh)
+                } else {
+                    panel_glass.clear();
+                    (px, py, pw, ph)
+                };
                 let _ = conn.configure_window(
                     panel_win,
                     &ConfigureWindowAux::new()
-                        .x(px)
-                        .y(py)
-                        .width(pw)
-                        .height(ph)
+                        .x(wx)
+                        .y(wy)
+                        .width(ww)
+                        .height(wh)
                         .stack_mode(StackMode::ABOVE),
                 );
                 repaint_panel_now!();
@@ -2084,11 +2226,15 @@ fn run_daemon(show_immediately: bool) -> i32 {
 
     while !STOP_REQUESTED.load(Ordering::Relaxed) {
         let mut need_panel_repaint = false;
+        if !panel_open && panel_glass.is_active() {
+            panel_glass.clear();
+            panel_card_surf = None;
+        }
 
         // 0. Lock screen / sleep fail-closed: close panel, drop X11 grabs, and hide toasts immediately
-        let lock_triggered = lock_trigger.swap(false, Ordering::AcqRel);
+        let session_locked_now = lock_watch.is_locked_hint() || lockwatch::is_session_locked();
         if (panel_open || toast_slots.iter().any(|s| s.visible) || grab_guard.is_some())
-            && (lock_triggered || lockwatch::is_session_locked())
+            && session_locked_now
         {
             hide_panel(
                 &conn,
@@ -2210,6 +2356,7 @@ fn run_daemon(show_immediately: bool) -> i32 {
                         &quiet_apps,
                         &focus_dnd,
                         panel_open,
+                        lock_watch.is_locked_hint(),
                         &conn,
                         root_win,
                         &mut toast_slots,
@@ -2244,8 +2391,8 @@ fn run_daemon(show_immediately: bool) -> i32 {
                         &dbus_handle,
                     );
                 }
-                DbusToMain::CloseByApp(nid) => {
-                    if let Some(uid) = store.find_nid("", nid).map(|e| e.uid) {
+                DbusToMain::CloseByApp { nid, caller } => {
+                    if let Some(uid) = store.find_nid(&caller, nid).map(|e| e.uid) {
                         remove_toast_uid(
                             uid,
                             &conn,
@@ -2464,6 +2611,7 @@ fn run_daemon(show_immediately: bool) -> i32 {
             save_due = Some(now_inst + Duration::from_millis(400));
             for e in due_snoozed {
                 if !panel_open
+                    && !lock_watch.is_locked_hint()
                     && !lockwatch::is_session_locked()
                     && (!dnd_active(&focus_dnd) || e.urgency >= 2)
                 {
@@ -2502,6 +2650,14 @@ fn run_daemon(show_immediately: bool) -> i32 {
                 save_due = None;
                 if store.dirty {
                     let _ = store.save();
+                }
+            }
+        }
+        if let Some(armed_until) = screen_off_armed_until {
+            if now_inst >= armed_until {
+                screen_off_armed_until = None;
+                if panel_open {
+                    need_panel_repaint = true;
                 }
             }
         }
@@ -2617,9 +2773,34 @@ fn run_daemon(show_immediately: bool) -> i32 {
                         );
                     }
                 }
+                Event::PropertyNotify(pn) if pn.window == root_win => {
+                    if pn.atom == atom_fs_active && atom_fs_active != 0 {
+                        fullscreen_active = glass::is_fullscreen_active(&conn, root_win);
+                    } else if (pn.atom == atom_glass_gen || pn.atom == atom_blur_seq)
+                        && panel_open
+                        && panel_glass.is_active()
+                    {
+                        let gcfg = glass::current_config();
+                        if glass::should_refresh_glass(gcfg.glass_enabled, fullscreen_active)
+                            && panel_glass.refresh_from_wallpaper_shm(
+                                &mut blur_reader,
+                                panel_geom.0,
+                                panel_geom.1,
+                                gcfg,
+                            )
+                        {
+                            need_panel_repaint = true;
+                        }
+                    }
+                }
                 Event::MotionNotify(e) => {
-                    let lx = (e.event_x as f32 / scale).round() as i32;
-                    let ly = (e.event_y as f32 / scale).round() as i32;
+                    let (gox, goy) = if e.event == panel_win {
+                        panel_glass.card_offset()
+                    } else {
+                        (0, 0)
+                    };
+                    let lx = ((e.event_x as i32 - gox) as f32 / scale).round() as i32;
+                    let ly = ((e.event_y as i32 - goy) as f32 / scale).round() as i32;
                     if e.event == panel_win && panel_open {
                         // The release can be lost with the grab: never keep dragging without button 1.
                         if u16::from(e.state) & 0x0100 == 0
@@ -2727,6 +2908,7 @@ fn run_daemon(show_immediately: bool) -> i32 {
                                             tile_order.insert(to_i, moved);
                                             let moved_t = tiles.remove(from_i);
                                             tiles.insert(to_i, moved_t);
+                                            tile_order_dirty = true;
                                             need_panel_repaint = true;
                                         }
                                     }
@@ -2779,8 +2961,13 @@ fn run_daemon(show_immediately: bool) -> i32 {
                     }
                 }
                 Event::ButtonPress(e) => {
-                    let lx = (e.event_x as f32 / scale).round() as i32;
-                    let ly = (e.event_y as f32 / scale).round() as i32;
+                    let (gox, goy) = if e.event == panel_win {
+                        panel_glass.card_offset()
+                    } else {
+                        (0, 0)
+                    };
+                    let lx = ((e.event_x as i32 - gox) as f32 / scale).round() as i32;
+                    let ly = ((e.event_y as i32 - goy) as f32 / scale).round() as i32;
                     // Check toast windows first
                     if let Some(idx) =
                         toast_slots.iter().position(|s| s.win == e.event && s.visible)
@@ -2857,7 +3044,7 @@ fn run_daemon(show_immediately: bool) -> i32 {
                     // Click outside panel bounds closes the panel (just like Qt::Popup), whichever
                     // of our windows the press was reported on.
                     let local = (e.event == panel_win)
-                        .then_some((e.event_x as i32, e.event_y as i32));
+                        .then_some((e.event_x as i32 - gox, e.event_y as i32 - goy));
                     if press_is_outside_panel(
                         panel_geom,
                         (e.root_x as i32, e.root_y as i32),
@@ -2894,6 +3081,12 @@ fn run_daemon(show_immediately: bool) -> i32 {
                             hover = layout.hit_test(lx, ly);
                             need_panel_repaint = true;
                         } else if wheel.accept(dir, e.time) {
+                            let in_vol_row = volume.is_some()
+                                && ly >= layout.vol_y
+                                && ly < layout.vol_y + SL_H;
+                            let in_bri_row = brightness.is_some()
+                                && ly >= layout.bri_y
+                                && ly < layout.bri_y + SL_H;
                             match h {
                                 Some(PanelHit::Vol) | Some(PanelHit::Speaker) if volume.is_some() => {
                                     let (v, m) = volume.unwrap();
@@ -2916,6 +3109,20 @@ fn run_daemon(show_immediately: bool) -> i32 {
                                         let _ = action_req_tx.send(ActionReq::SetAppVolume(aid, a.volume));
                                         need_panel_repaint = true;
                                     }
+                                }
+                                _ if in_vol_row => {
+                                    let (v, m) = volume.unwrap();
+                                    let nv = (v.min(1.0) + if up { 0.02 } else { -0.02 }).clamp(0.0, 1.0);
+                                    let nv = (nv * 100.0).round() / 100.0;
+                                    volume = Some((nv, m));
+                                    let _ = action_req_tx.send(ActionReq::SetVolume(nv));
+                                    need_panel_repaint = true;
+                                }
+                                _ if in_bri_row => {
+                                    let nb = (brightness.unwrap() + if up { 5 } else { -5 }).clamp(0, 100);
+                                    brightness = Some(nb);
+                                    let _ = action_req_tx.send(ActionReq::SetBrightness(nb));
+                                    need_panel_repaint = true;
                                 }
                                 _ => {}
                             }
@@ -3337,8 +3544,13 @@ fn run_daemon(show_immediately: bool) -> i32 {
                     need_panel_repaint = true;
                 }
                 Event::ButtonRelease(e) => {
-                    let lx = (e.event_x as f32 / scale).round() as i32;
-                    let ly = (e.event_y as f32 / scale).round() as i32;
+                    let (gox, goy) = if e.event == panel_win {
+                        panel_glass.card_offset()
+                    } else {
+                        (0, 0)
+                    };
+                    let lx = ((e.event_x as i32 - gox) as f32 / scale).round() as i32;
+                    let ly = ((e.event_y as i32 - goy) as f32 / scale).round() as i32;
 
                     // Toast button release (interactive action buttons + close + body click!)
                     if let Some(idx) =
@@ -3474,6 +3686,9 @@ fn run_daemon(show_immediately: bool) -> i32 {
                     if e.event != panel_win || !panel_open {
                         continue;
                     }
+                    if e.detail != 1 {
+                        continue;
+                    }
 
                     if sb_drag.is_some() {
                         sb_drag = None;
@@ -3526,6 +3741,10 @@ fn run_daemon(show_immediately: bool) -> i32 {
                     }
                     if let Some((_, _, dragged)) = tile_drag.take() {
                         if dragged {
+                            if tile_order_dirty {
+                                save_cfg_fields(&[("tiles", json!(tile_order))]);
+                                tile_order_dirty = false;
+                            }
                             pressed = None;
                             need_panel_repaint = true;
                             continue;
@@ -3534,14 +3753,15 @@ fn run_daemon(show_immediately: bool) -> i32 {
 
                     let pr = pressed.take();
                     need_panel_repaint = true;
-                    if e.detail != 1 {
-                        continue;
-                    }
                     let h = layout.hit_test(lx, ly);
                     if h.is_none() || h != pr {
                         continue;
                     }
-                    match h.unwrap() {
+                    let clicked_hit = h.unwrap();
+                    if !matches!(&clicked_hit, PanelHit::Tile(id) if id == "screen_off") {
+                        screen_off_armed_until = None;
+                    }
+                    match clicked_hit {
                         PanelHit::Card(uid) => {
                             if let Some(ent) = store.get(uid).cloned() {
                                 hide_panel(&conn, &mut panel_surf, &mut grab_guard, &mut panel_open, &mut edit_tiles, &toast_slots, &mut icon_loader);
@@ -3595,6 +3815,12 @@ fn run_daemon(show_immediately: bool) -> i32 {
                             }
                         }
                         PanelHit::More(key) => {
+                            pending_scroll_anchor = layout.rows.iter().find_map(|r| match &r.kind {
+                                RowKind::More { key: k, .. } if k == &key => {
+                                    Some((key.clone(), layout.list_top + r.y))
+                                }
+                                _ => None,
+                            });
                             if !open_groups.remove(&key) {
                                 open_groups.insert(key);
                             }
@@ -3841,6 +4067,7 @@ fn run_daemon(show_immediately: bool) -> i32 {
                             if edit_tiles {
                                 edit_tiles = false;
                                 save_cfg_fields(&[("tiles", json!(tile_order))]);
+                                tile_order_dirty = false;
                             } else {
                                 collapsed = !collapsed;
                                 save_cfg_fields(&[("collapsed", json!(collapsed))]);
@@ -3851,12 +4078,15 @@ fn run_daemon(show_immediately: bool) -> i32 {
                             edit_tiles = !edit_tiles;
                             if !edit_tiles {
                                 save_cfg_fields(&[("tiles", json!(tile_order))]);
+                                tile_order_dirty = false;
                             }
                             hover = None;
                         }
                         PanelHit::Unpin(tid) => {
                             tile_order.retain(|x| x != &tid);
                             tiles.retain(|t| t.id != tid);
+                            save_cfg_fields(&[("tiles", json!(tile_order))]);
+                            tile_order_dirty = false;
                             hover = None;
                         }
                         PanelHit::AddTile => {
@@ -3879,6 +4109,8 @@ fn run_daemon(show_immediately: bool) -> i32 {
                                         e.root_x as i32, e.root_y as i32, scale, None, Some(is_light), Some(&mut repaint_host),
                                     ) {
                                         tile_order.push(ch.clone());
+                                        save_cfg_fields(&[("tiles", json!(tile_order))]);
+                                        tile_order_dirty = false;
                                         let dnd_on = dnd_active(&focus_dnd);
                                         tiles.push(make_initial_tile(&ch, dnd_on, dnd_sub(&focus_dnd)));
                                         let _ = refresh_req_tx.send(RefreshReq {
@@ -3908,6 +4140,19 @@ fn run_daemon(show_immediately: bool) -> i32 {
                                         let _ = action_req_tx.send(ActionReq::ReadBtPicker);
                                     }
                                     hover = None;
+                                } else if tid == "screen_off" {
+                                    // 2-click safety arm (3 s window) so misclicking next to Microphone/Clipboard
+                                    // never blanks the monitor accidentally.
+                                    let armed = screen_off_armed_until
+                                        .is_some_and(|until| Instant::now() < until);
+                                    if armed {
+                                        screen_off_armed_until = None;
+                                        hide_panel(&conn, &mut panel_surf, &mut grab_guard, &mut panel_open, &mut edit_tiles, &toast_slots, &mut icon_loader);
+                                        let _ = action_req_tx.send(ActionReq::ActivateTile { tid, cur: None });
+                                    } else {
+                                        screen_off_armed_until =
+                                            Some(Instant::now() + Duration::from_secs(3));
+                                    }
                                 } else if let Some(idx) = tiles.iter().position(|t| t.id == tid) {
                                     let cur = tiles[idx].on;
                                     let close_first = tiles[idx].close_first || tiles[idx].opens || !tiles[idx].toggle;
@@ -4037,6 +4282,10 @@ fn run_daemon(show_immediately: bool) -> i32 {
                                         save_cfg_fields(&[("low_urgency_toasts", json!(!low_t))]);
                                     } else if ch == "edit_tiles" {
                                         edit_tiles = !edit_tiles;
+                                        if !edit_tiles {
+                                            save_cfg_fields(&[("tiles", json!(tile_order))]);
+                                            tile_order_dirty = false;
+                                        }
                                     } else if ch == "notif_settings" {
                                         hide_panel(&conn, &mut panel_surf, &mut grab_guard, &mut panel_open, &mut edit_tiles, &toast_slots, &mut icon_loader);
                                         spawn_detached("nfua-settings", &["--page", "notifications"]);
@@ -4062,6 +4311,16 @@ fn run_daemon(show_immediately: bool) -> i32 {
                             sub_panel = SubPanel::None;
                             hover = None;
                             need_panel_repaint = true;
+                        } else if edit_tiles {
+                            edit_tiles = false;
+                            tile_drag = None;
+                            save_cfg_fields(&[("tiles", json!(tile_order))]);
+                            tile_order_dirty = false;
+                            hover = None;
+                            need_panel_repaint = true;
+                        } else if screen_off_armed_until.is_some() {
+                            screen_off_armed_until = None;
+                            need_panel_repaint = true;
                         } else if !filter.is_empty() {
                             filter.clear();
                             sel = None;
@@ -4078,7 +4337,9 @@ fn run_daemon(show_immediately: bool) -> i32 {
                                 Some(i) => ((i as i32) + step).clamp(0, uids.len() as i32 - 1) as usize,
                                 None => if step < 0 { uids.len() - 1 } else { 0 },
                             };
-                            sel = Some(uids[idx]);
+                            let target_uid = uids[idx];
+                            sel = Some(target_uid);
+                            scroll = scroll_to_reveal_card(&layout, scroll, target_uid);
                             need_panel_repaint = true;
                         }
                     } else if phys_keys.is_keycode(kc, XK_DELETE) {
@@ -4129,8 +4390,7 @@ fn run_daemon(show_immediately: bool) -> i32 {
                             need_panel_repaint = true;
                         }
                     } else if phys_keys.is_keycode(kc, XK_TAB) {
-                        edit_tiles = !edit_tiles;
-                        need_panel_repaint = true;
+                        // Tab must not toggle tile edit mode unexpectedly.
                     } else if !ctrl_alt_super {
                         if let Some(ch) = keycode_to_char(&conn, kc, shift) {
                             if !ch.is_control() && !(filter.is_empty() && ch.is_whitespace()) && filter.chars().count() < 60 {
@@ -4477,6 +4737,19 @@ fn run_daemon(show_immediately: bool) -> i32 {
             quiet_list = parse_source_keys(settings.get("quiet"));
             quiet_apps = parse_string_list(settings.get("quiet_apps"));
             if panel_open {
+                // Per-monitor DPI: resolve exact native scale of the monitor Action Center opens on.
+                let anchor = monitor_scale::query_pointer_root(&conn, screen_num)
+                    .unwrap_or((scr_w - 1, scr_h - 1));
+                let next_scale =
+                    monitor_scale::resolve_surface_scale(&conn, screen_num, anchor, base_scale);
+                if (next_scale - scale).abs() > 0.001 {
+                    scale = next_scale;
+                    scale_cell.set(scale);
+                    if let Some(ref mut cm) = cursors {
+                        cm.release(&conn);
+                        *cm = CursorManager::new(&conn, screen_num, scale);
+                    }
+                }
                 let (px, py, pw, ph) = panel_rect_phys_styled(
                     scr_w,
                     scr_h,
@@ -4487,6 +4760,7 @@ fn run_daemon(show_immediately: bool) -> i32 {
                 panel_w_phys = pw;
                 panel_h_phys = ph;
                 panel_geom = (px, py, pw, ph);
+                panel_glass.clear();
                 let _ = conn.configure_window(
                     panel_win,
                     &ConfigureWindowAux::new().x(px).y(py).width(pw).height(ph),
@@ -4548,6 +4822,19 @@ fn run_daemon(show_immediately: bool) -> i32 {
                 }
             }
             if panel_open {
+                // Per-monitor DPI: resolve exact native scale of the monitor Action Center opens on.
+                let anchor = monitor_scale::query_pointer_root(&conn, screen_num)
+                    .unwrap_or((scr_w - 1, scr_h - 1));
+                let next_scale =
+                    monitor_scale::resolve_surface_scale(&conn, screen_num, anchor, base_scale);
+                if (next_scale - scale).abs() > 0.001 {
+                    scale = next_scale;
+                    scale_cell.set(scale);
+                    if let Some(ref mut cm) = cursors {
+                        cm.release(&conn);
+                        *cm = CursorManager::new(&conn, screen_num, scale);
+                    }
+                }
                 let (px, py, pw, ph) = panel_rect_phys_styled(
                     scr_w,
                     scr_h,
@@ -4558,6 +4845,7 @@ fn run_daemon(show_immediately: bool) -> i32 {
                 panel_w_phys = pw;
                 panel_h_phys = ph;
                 panel_geom = (px, py, pw, ph);
+                panel_glass.clear();
                 let _ = conn.configure_window(
                     panel_win,
                     &ConfigureWindowAux::new().x(px).y(py).width(pw).height(ph),
@@ -4579,7 +4867,13 @@ fn run_daemon(show_immediately: bool) -> i32 {
         }
 
         if !panel_open {
-            // Whatever closed the panel, no drag may survive it.
+            // Whatever closed the panel, persist any in-flight tile reorder and clear transient drags/arms.
+            if tile_order_dirty {
+                save_cfg_fields(&[("tiles", json!(tile_order))]);
+                tile_order_dirty = false;
+            }
+            screen_off_armed_until = None;
+            pending_scroll_anchor = None;
             drag = None;
             sb_drag = None;
             swipe = None;
@@ -4596,6 +4890,9 @@ fn run_daemon(show_immediately: bool) -> i32 {
             let clamped = ms.clamp(10, 60_000) as i32;
             next_ms = Some(next_ms.map_or(clamped, |cur| cur.min(clamped)));
         };
+        if let Some(armed_until) = screen_off_armed_until {
+            consider(armed_until.saturating_duration_since(Instant::now()).as_millis());
+        }
         for sl in &toast_slots {
             if let Some(exp) = sl.expires_at {
                 consider(exp.saturating_duration_since(Instant::now()).as_millis());
@@ -4668,6 +4965,9 @@ fn run_daemon(show_immediately: bool) -> i32 {
     if store.dirty {
         let _ = store.save();
     }
+    if tile_order_dirty {
+        save_cfg_fields(&[("tiles", json!(tile_order))]);
+    }
     hide_panel(&conn, &mut panel_surf, &mut grab_guard, &mut panel_open, &mut edit_tiles, &toast_slots, &mut icon_loader);
     for sl in &mut toast_slots {
         sl.destroy(&conn);
@@ -4708,6 +5008,7 @@ fn handle_incoming_notification<F1, F2>(
     quiet_apps: &[String],
     focus_dnd: &FocusDndState,
     panel_open: bool,
+    locked_hint: bool,
     conn: &RustConnection,
     root_win: Window,
     toast_slots: &mut [ToastSlot],
@@ -4832,7 +5133,7 @@ fn handle_incoming_notification<F1, F2>(
     let is_quiet = quiet_list.iter().any(|(k, _)| k.to_lowercase() == key_l)
         || is_app_in_list(quiet_apps, &stored.app, &key);
 
-    let locked = lockwatch::is_session_locked();
+    let locked = locked_hint || lockwatch::is_session_locked();
     if locked {
         *toasts_suppressed += 1;
         return;
@@ -4860,12 +5161,13 @@ fn handle_incoming_notification<F1, F2>(
         return;
     }
 
-    // Replace existing shown toast if replaces_id matches
+    // Replace existing shown toast if replaces_id matches (same owner)
     if inc.replaces_id != 0 {
-        if let Some(sl) = toast_slots
-            .iter_mut()
-            .find(|s| s.entry.as_ref().is_some_and(|e| e.nid == inc.replaces_id))
-        {
+        if let Some(sl) = toast_slots.iter_mut().find(|s| {
+            s.entry
+                .as_ref()
+                .is_some_and(|e| e.nid == inc.replaces_id && e.owner == stored.owner)
+        }) {
             let cfg_ms = settings.get("toast_ms").and_then(|v| v.as_u64()).unwrap_or(0);
             sl.ms = if inc.expire_timeout > 0 {
                 inc.expire_timeout as u64
@@ -4959,7 +5261,8 @@ fn spawn_detached_daemon() -> bool {
 }
 
 fn cmd_restart(sock: &Path) -> i32 {
-    if env::vars().any(|(k, _)| k.starts_with("CLAUDE"))
+    if (nfua_common_rs::agent_gate::current_env_is_agent()
+        || !nfua_common_rs::agent_gate::agent_env_keys().is_empty())
         && env::var("NFUA_AC_SERVER").map(|v| v.is_empty()).unwrap_or(true)
     {
         eprintln!("{APP}: --restart refused inside an automation session without $NFUA_AC_SERVER");
@@ -5445,6 +5748,7 @@ mod tests {
                 sb_drag: false,
                 swipe: None,
                 drag_tile_id: None,
+                screen_off_armed: false,
                 scroll: 0,
                 now: 1200.0,
             };
@@ -5669,6 +5973,7 @@ mod tests {
             sb_drag: false,
             swipe: None,
             drag_tile_id: None,
+            screen_off_armed: false,
             scroll: 0,
             now: 1200.0,
         };
@@ -5733,6 +6038,7 @@ mod tests {
             sb_drag: false,
             swipe: None,
             drag_tile_id: None,
+            screen_off_armed: false,
             scroll: 0,
             now: 1200.0,
         };
@@ -6077,6 +6383,7 @@ mod tests {
                 sb_drag: false,
                 swipe: None,
                 drag_tile_id: None,
+                screen_off_armed: false,
                 scroll: 0,
                 now: 1200.0,
             };
@@ -6241,6 +6548,7 @@ mod tests {
                 sb_drag: false,
                 swipe: None,
                 drag_tile_id: None,
+                screen_off_armed: false,
                 scroll: 0,
                 now: 1200.0,
             };
@@ -6351,6 +6659,7 @@ mod tests {
                 sb_drag: false,
                 swipe: None,
                 drag_tile_id: None,
+                screen_off_armed: false,
                 scroll: 0,
                 now: 1200.0,
             };
@@ -6429,6 +6738,7 @@ mod tests {
                 sb_drag: false,
                 swipe: None,
                 drag_tile_id: None,
+                screen_off_armed: false,
                 scroll: 0,
                 now: 1200.0,
             };
@@ -6466,6 +6776,139 @@ mod tests {
         std::os::unix::fs::symlink(&img_target, &sym_dest).unwrap();
         assert!(!write_private_new_file(&sym_dest, b"overwrite"));
         assert_eq!(fs::read(&img_target).unwrap(), b"keep");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_actioncenter_ux_fixes_clipping_anchor_scroll_and_screen_off_slot() {
+        assert_eq!(
+            DEFAULT_TILES.last(),
+            Some(&"screen_off"),
+            "screen_off must sit in the last default tile slot"
+        );
+
+        let tmp = env::temp_dir().join(format!("nfua-ac-ux-ut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let mut st = Store::new(Some(tmp.clone()));
+        for i in 0..12 {
+            let uid = st.new_uid();
+            st.add(
+                Entry {
+                    uid,
+                    nid: 100 + i,
+                    owner: ":1.1".into(),
+                    key: "appone".into(),
+                    app: "AppOne".into(),
+                    desktop: "".into(),
+                    icon: "".into(),
+                    summary: format!("Msg {i}"),
+                    body: "Body line for testing clipped hit rects and anchor scroll".into(),
+                    actions: vec![],
+                    time: 1000.0 + i as f64,
+                    image: "".into(),
+                    image_icon: "".into(),
+                    urgency: 1,
+                    pid: 0,
+                    resident: false,
+                    snooze_until: 0.0,
+                    reminded: false,
+                    value: None,
+                    links: vec![],
+                },
+                0,
+            );
+        }
+        let load = SystemLoad::default();
+        let glance = RoomGlance::default();
+        let mixer = MixerSnapshot::default();
+        let wifi = WifiSnapshot::default();
+        let bt = BtSnapshot::default();
+        let tiles: Vec<TileState> = DEFAULT_TILES
+            .iter()
+            .map(|id| make_initial_tile(id, false, None))
+            .collect();
+        let mut open_groups = HashSet::new();
+        let expanded = HashSet::new();
+        let mut eng = TextEngine::new(None);
+
+        // Expand group so content overflows view_rect, then scroll partway down.
+        open_groups.insert("appone".into());
+        let state = PanelRenderState {
+            width: DEFAULT_PANEL_W,
+            height: 680,
+            ui_style: nfua_common_rs::theme::UiStyle::Modern,
+            tile_cols: 4,
+            tile_h: 58,
+            accent_tiles: true,
+            collapsed: false,
+            edit_tiles: false,
+            awake: false,
+            awake_until: 0.0,
+            auto_focus_active: false,
+            load: &load,
+            glance: &glance,
+            volume: Some((0.5, false)),
+            brightness: Some(70),
+            mixer_open: false,
+            mixer: &mixer,
+            sub_panel: SubPanel::None,
+            wifi: &wifi,
+            bt: &bt,
+            media: None,
+            tiles: &tiles,
+            hidden_tile_count: 0,
+            filter: "",
+            undo_n: 0,
+            sel: None,
+            open_groups: &open_groups,
+            expanded: &expanded,
+            hover: &None,
+            pressed: &None,
+            drag: &None,
+            sb_drag: false,
+            swipe: None,
+            drag_tile_id: None,
+            screen_off_armed: true,
+            scroll: 80,
+            now: 1200.0,
+        };
+        let lay = compute_panel_layout(&st, &state, &mut eng, 2.0);
+        assert!(lay.max_scroll > 100, "expanded list must scroll");
+        // Every scrollable-list hit rect must be strictly contained inside lay.view_rect!
+        for (h, r) in &lay.hits {
+            if matches!(
+                h,
+                PanelHit::Group(_)
+                    | PanelHit::GroupClose(_)
+                    | PanelHit::More(_)
+                    | PanelHit::Card(_)
+                    | PanelHit::CardClose(_)
+                    | PanelHit::CardChev(_)
+                    | PanelHit::CardLink(_, _)
+                    | PanelHit::CardBtn(_, _)
+            ) {
+                assert!(
+                    r.y >= lay.view_rect.y && r.bottom() <= lay.view_rect.bottom(),
+                    "scrollable hit {h:?} rect {r:?} escaped view_rect {:?}",
+                    lay.view_rect
+                );
+            }
+        }
+
+        // Scroll-to-reveal brings off-screen selected card into view
+        let uids = lay.card_uids();
+        let first_uid = uids[0];
+        let last_uid = *uids.last().unwrap();
+        let s_top = scroll_to_reveal_card(&lay, state.scroll, first_uid);
+        assert!(s_top <= state.scroll, "revealing top card must scroll upward");
+        let s_bot = scroll_to_reveal_card(&lay, 0, last_uid);
+        assert!(s_bot > 0, "revealing bottom card must scroll downward");
+
+        // Scroll anchor keeps More row at the exact same screen Y
+        let anchor_sy = lay.view_rect.y + 40;
+        let anchored = scroll_for_more_anchor(&lay, "appone", anchor_sy);
+        assert!(anchored.is_some());
 
         let _ = fs::remove_dir_all(&tmp);
     }

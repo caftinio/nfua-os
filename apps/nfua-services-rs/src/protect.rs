@@ -7,7 +7,7 @@
 //! - Red warnings for important services (NetworkManager, GPU driver, journald, udev,
 //!   PipeWire, keyring, portals, shell resident apps).
 //! - Typed service-name confirmation for critical services when setting Startup Type to Disabled.
-//! - Fail-closed read-only gate whenever `CLAUDE*`, `ANTIGRAVITY*`, or other automation markers
+//! - Fail-closed read-only gate whenever agent-session (see `agent_gate`) or other automation markers
 //!   appear in this process or any ancestor in `/proc/<pid>/environ`.
 
 use std::collections::BTreeMap;
@@ -125,6 +125,7 @@ const CRITICAL_SYSTEM: &[&str] = &[
     "dbus-broker.service",
     "systemd-logind.service",
     "display-manager.service",
+    "nfua-dm.service",
     "lightdm.service",
     "gdm*.service",
     "sddm.service",
@@ -140,6 +141,7 @@ const WARNINGS_SYSTEM: &[(&[&str], &str)] = &[
     (
         &[
             "display-manager.service",
+            "nfua-dm.service",
             "lightdm.service",
             "gdm*.service",
             "sddm.service",
@@ -271,6 +273,7 @@ pub fn hard_blocks_for(scope: Scope, names: &[&str]) -> BTreeMap<String, String>
                 (
                     vec![
                         "display-manager.service",
+                        "nfua-dm.service",
                         "lightdm.service",
                         "gdm*.service",
                         "sddm.service",
@@ -351,12 +354,10 @@ pub fn blocked_text(why: &str) -> String {
     format!("Why: {cap}.\n\nServices does not do this: it would break the running session at once.")
 }
 
+/// Agent-session, vendor-credential or tool-family key (hashed prefixes, see `agent_gate`).
 fn is_automation_key(key: &str) -> bool {
-    key.starts_with("CLAUDE")
-        || key.starts_with("ANTIGRAVITY")
-        || key.starts_with("CODEX")
-        || key == "ANTHROPIC_API_KEY"
-        || key == "GEMINI_CLI"
+    nfua_common_rs::agent_gate::is_secret_env_key(key.as_bytes())
+        || nfua_common_rs::agent_gate::is_family_env_key(key.as_bytes())
 }
 
 fn env_blob_has_agent(data: &[u8]) -> bool {
@@ -365,8 +366,10 @@ fn env_blob_has_agent(data: &[u8]) -> bool {
             continue;
         }
         let s = String::from_utf8_lossy(entry);
-        let key = s.split('=').next().unwrap_or("");
-        if is_automation_key(key) {
+        let (key, value) = s.split_once('=').unwrap_or((s.as_ref(), ""));
+        if is_automation_key(key)
+            || nfua_common_rs::agent_gate::is_agent_env_pair(key.as_bytes(), value.as_bytes())
+        {
             return true;
         }
     }
@@ -408,7 +411,7 @@ fn is_user_systemd(base: &Path) -> bool {
 
 /// Fail-closed automation session detector walking `/proc/<pid>/environ` up to PID 1.
 pub fn agent_in_chain() -> Option<String> {
-    if env::vars().any(|(k, _)| is_automation_key(&k)) {
+    if env::vars().any(|(k, _)| is_automation_key(&k)) || nfua_common_rs::agent_gate::current_env_is_agent() {
         return Some(format!("{} (this process)", std::process::id()));
     }
     // SAFETY: `getppid()` and `geteuid()` have no preconditions.
@@ -521,6 +524,14 @@ mod tests {
         assert!(b.contains_key("pause"));
         assert!(!b.contains_key("disabled"));
         assert!(is_critical(Scope::System, "lightdm.service"));
+
+        let bdm = hard_blocks(Scope::System, "nfua-dm.service");
+        assert!(bdm.contains_key("stop"));
+        assert!(bdm.contains_key("restart"));
+        assert!(bdm.contains_key("pause"));
+        assert!(!bdm.contains_key("disabled"));
+        assert!(is_critical(Scope::System, "nfua-dm.service"));
+        assert!(warning_reason(Scope::System, "nfua-dm.service", None).is_some());
 
         let bj = hard_blocks(Scope::System, "systemd-journald.service");
         assert!(bj.contains_key("pause"));

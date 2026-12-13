@@ -23,6 +23,8 @@ enum {
     ATOM_NET_WM_STATE_FULLSCREEN,
     ATOM_NET_WM_STATE_MAXIMIZED_VERT,
     ATOM_NET_WM_STATE_MAXIMIZED_HORZ,
+    ATOM_NET_WM_STATE_HIDDEN,
+    ATOM_WM_STATE,
     ATOM_NET_WM_PID,
     ATOM_NET_WM_NAME,
     ATOM_UTF8_STRING,
@@ -47,6 +49,8 @@ static const char *k_atom_names[ATOM_COUNT] = {
     "_NET_WM_STATE_FULLSCREEN",
     "_NET_WM_STATE_MAXIMIZED_VERT",
     "_NET_WM_STATE_MAXIMIZED_HORZ",
+    "_NET_WM_STATE_HIDDEN",
+    "WM_STATE",
     "_NET_WM_PID",
     "_NET_WM_NAME",
     "UTF8_STRING",
@@ -256,6 +260,16 @@ static bool prop_atoms_contain_any(xcb_connection_t *xcb, xcb_window_t win,
     return found;
 }
 
+#define GC_ICCCM_ICONIC_STATE 3
+
+bool gc_x11_window_listable(bool viewable, bool iconic, bool hidden, int width, int height)
+{
+    if (width < 64 || height < 64) {
+        return false;
+    }
+    return viewable || iconic || hidden;
+}
+
 bool gc_rect_covers_monitor(const struct gc_monitor_rect *m, int x, int y, int w, int h)
 {
     if (!m || m->width <= 0 || m->height <= 0 || w <= 0 || h <= 0) return false;
@@ -329,7 +343,19 @@ bool gc_x11_watch_snapshot(gc_x11_watch_t *w, struct gc_x11_snapshot *snap)
             free(geom_r);
             free(tr_r);
 
-            if (!mapped || gw < 64 || gh < 64) {
+            bool iconic = false;
+            bool hidden = false;
+            if (!mapped) {
+                // Minimized windows are unmapped by the WM but stay in
+                // _NET_CLIENT_LIST (WM_STATE Iconic / _NET_WM_STATE_HIDDEN), e.g. an
+                // exclusive-fullscreen game after Alt-Tab.  Keep them listed.
+                uint32_t wm_state = 0;
+                iconic = get_prop_u32(w->xcb, win, w->atoms[ATOM_WM_STATE], w->atoms[ATOM_WM_STATE], &wm_state) &&
+                         wm_state == GC_ICCCM_ICONIC_STATE;
+                hidden = prop_atoms_contain_any(
+                    w->xcb, win, w->atoms[ATOM_NET_WM_STATE], &w->atoms[ATOM_NET_WM_STATE_HIDDEN], 1);
+            }
+            if (!gc_x11_window_listable(mapped, iconic, hidden, gw, gh)) {
                 continue;
             }
 
@@ -374,7 +400,9 @@ bool gc_x11_watch_snapshot(gc_x11_watch_t *w, struct gc_x11_snapshot *snap)
                     break;
                 }
             }
-            out->is_fullscreen = !out->is_ignored && (ewmh_fs || (geom_fs && !is_maximized));
+            out->is_minimized = !mapped;
+            out->is_fullscreen = !out->is_ignored && !out->is_minimized &&
+                                 (ewmh_fs || (geom_fs && !is_maximized));
             snap->window_count++;
         }
         free(cl_r);
