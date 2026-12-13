@@ -4742,7 +4742,9 @@ fn run_daemon(show_immediately: bool) -> i32 {
                     .unwrap_or((scr_w - 1, scr_h - 1));
                 let next_scale =
                     monitor_scale::resolve_surface_scale(&conn, screen_num, anchor, base_scale);
+                let mut scale_changed = false;
                 if (next_scale - scale).abs() > 0.001 {
+                    scale_changed = true;
                     scale = next_scale;
                     scale_cell.set(scale);
                     if let Some(ref mut cm) = cursors {
@@ -4757,14 +4759,17 @@ fn run_daemon(show_immediately: bool) -> i32 {
                     scale,
                     theme_cache.ui_style().is_modern(),
                 );
+                let geometry_changed = scale_changed || (px, py, pw, ph) != panel_geom;
                 panel_w_phys = pw;
                 panel_h_phys = ph;
                 panel_geom = (px, py, pw, ph);
-                panel_glass.clear();
-                let _ = conn.configure_window(
-                    panel_win,
-                    &ConfigureWindowAux::new().x(px).y(py).width(pw).height(ph),
-                );
+                if should_reset_panel_glass(theme_changed, geometry_changed) {
+                    panel_glass.clear();
+                    let _ = conn.configure_window(
+                        panel_win,
+                        &ConfigureWindowAux::new().x(px).y(py).width(pw).height(ph),
+                    );
+                }
                 need_panel_repaint = true;
             }
             if toast_slots.iter().any(|s| s.visible) {
@@ -4827,7 +4832,9 @@ fn run_daemon(show_immediately: bool) -> i32 {
                     .unwrap_or((scr_w - 1, scr_h - 1));
                 let next_scale =
                     monitor_scale::resolve_surface_scale(&conn, screen_num, anchor, base_scale);
+                let mut scale_changed = false;
                 if (next_scale - scale).abs() > 0.001 {
+                    scale_changed = true;
                     scale = next_scale;
                     scale_cell.set(scale);
                     if let Some(ref mut cm) = cursors {
@@ -4842,14 +4849,17 @@ fn run_daemon(show_immediately: bool) -> i32 {
                     scale,
                     theme_cache.ui_style().is_modern(),
                 );
+                let geometry_changed = scale_changed || (px, py, pw, ph) != panel_geom;
                 panel_w_phys = pw;
                 panel_h_phys = ph;
                 panel_geom = (px, py, pw, ph);
-                panel_glass.clear();
-                let _ = conn.configure_window(
-                    panel_win,
-                    &ConfigureWindowAux::new().x(px).y(py).width(pw).height(ph),
-                );
+                if should_reset_panel_glass(theme_changed, geometry_changed) {
+                    panel_glass.clear();
+                    let _ = conn.configure_window(
+                        panel_win,
+                        &ConfigureWindowAux::new().x(px).y(py).width(pw).height(ph),
+                    );
+                }
                 need_panel_repaint = true;
             }
             if toast_slots.iter().any(|s| s.visible) {
@@ -5403,6 +5413,11 @@ fn __nfua_orig_main() {
             std::process::exit(2);
         }
     }
+}
+
+#[inline]
+fn should_reset_panel_glass(theme_changed: bool, geometry_changed: bool) -> bool {
+    theme_changed || geometry_changed
 }
 
 #[cfg(test)]
@@ -6911,5 +6926,13 @@ mod tests {
         assert!(anchored.is_some());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn panel_glass_preserved_on_cfg_save_without_theme_or_geometry_change() {
+        assert!(!should_reset_panel_glass(false, false));
+        assert!(should_reset_panel_glass(true, false));
+        assert!(should_reset_panel_glass(false, true));
+        assert!(should_reset_panel_glass(true, true));
     }
 }

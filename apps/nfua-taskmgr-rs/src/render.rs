@@ -834,6 +834,75 @@ fn draw_user_icon(surf: &mut ShmSurface, x: i32, y: i32, sz: i32, col: Rgb) {
     surf.fill_rect(cx - sh_w / 2, sh_y, sh_w, sh_h, col);
 }
 
+/// Relative sRGB luminance (0.0..=255.0).
+#[inline]
+fn rgb_luma(r: u8, g: u8, b: u8) -> f32 {
+    0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32
+}
+
+/// Guard monochrome/symbolic icons against invisible low-contrast rendering on Light or Dark rows.
+///
+/// If all visible pixels (`alpha > 40`) are monochrome/low-saturation (`max_chroma < 28`) AND
+/// their average luminance is too close to the row background (`avg_luma > 210` on Light row
+/// `bg_luma > 180`, or `avg_luma < 55` on Dark row `bg_luma < 80`), returns a re-tinted copy in
+/// crisp high-contrast theme ink (`#2B2B2B` on Light, `#E6E6E6` on Dark) while preserving exact
+/// anti-aliased alpha. Full-color icons (`max_chroma >= 28`) and already-contrasting icons return
+/// `None` so callers blit the original pixmap untouched with zero allocation.
+pub(crate) fn contrast_guard_icon(
+    ic: &nfua_common_rs::icon_loader::IconPixmap,
+    bg: Rgb,
+) -> Option<nfua_common_rs::icon_loader::IconPixmap> {
+    let bg_luma = rgb_luma(bg.0, bg.1, bg.2);
+    let check_light = bg_luma > 180.0;
+    let check_dark = bg_luma < 80.0;
+    if !check_light && !check_dark {
+        return None;
+    }
+
+    let mut vis_count = 0u64;
+    let mut sum_luma = 0.0f64;
+    let mut max_chroma = 0u8;
+    for px in ic.rgba.as_chunks::<4>().0 {
+        if px[3] > 40 {
+            let (r, g, b) = (px[0], px[1], px[2]);
+            let chroma = r.max(g).max(b) - r.min(g).min(b);
+            if chroma > max_chroma {
+                max_chroma = chroma;
+                if max_chroma >= 28 {
+                    return None;
+                }
+            }
+            sum_luma += rgb_luma(r, g, b) as f64;
+            vis_count += 1;
+        }
+    }
+    if vis_count == 0 {
+        return None;
+    }
+    let avg_luma = (sum_luma / vis_count as f64) as f32;
+    let target_rgb: Rgb = if check_light && avg_luma > 210.0 {
+        (0x2B, 0x2B, 0x2B)
+    } else if check_dark && avg_luma < 55.0 {
+        (0xE6, 0xE6, 0xE6)
+    } else {
+        return None;
+    };
+
+    let mut rgba = ic.rgba.clone();
+    for px in rgba.as_chunks_mut::<4>().0 {
+        if px[3] > 0 {
+            px[0] = target_rgb.0;
+            px[1] = target_rgb.1;
+            px[2] = target_rgb.2;
+        }
+    }
+    Some(nfua_common_rs::icon_loader::IconPixmap {
+        w: ic.w,
+        h: ic.h,
+        rgba,
+    })
+}
+
 /// Draw real app icon via `IconLoader`, gear icon for `:service` / `Service Host:`, or C++ blue-header mini-window fallback!
 #[allow(clippy::too_many_arguments)]
 fn draw_item_icon(
@@ -852,7 +921,11 @@ fn draw_item_icon(
     }
     if !icon_key.is_empty() {
         if let Some(ic) = icons.load(icon_key, sz as u32) {
-            surf.blit_icon(x, y, ic);
+            if let Some(tinted) = contrast_guard_icon(ic, pal.bg) {
+                surf.blit_icon(x, y, &tinted);
+            } else {
+                surf.blit_icon(x, y, ic);
+            }
             return;
         }
     }
@@ -1780,11 +1853,16 @@ pub fn render_frame_into(
             } else if hov {
                 surf.fill_rect(0, y, pw, row_h, pal.hover);
             }
-            if let Some(ic) = icons.load(&g.icon_key, s(16) as u32) {
-                surf.blit_icon(s(10), y + (row_h - s(16)) / 2, ic);
-            } else {
-                draw_generic_app_icon(surf, s(10), y + (row_h - s(16)) / 2, s(16), &pal);
-            }
+            draw_item_icon(
+                surf,
+                icons,
+                &g.icon_key,
+                &g.display_name,
+                s(10),
+                y + (row_h - s(16)) / 2,
+                s(16),
+                &pal,
+            );
             let disp = i18n::tr_dyn(&g.display_name);
             surf.draw_text(text, s(34), y + (row_h - rlh) / 2 + ra, pw - s(16), &disp, 9.5, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
             hits.push(HitRect { x: 0, y, w: pw, h: row_h, target: HitTarget::FewerRow(pid) });

@@ -662,7 +662,14 @@ impl AppState {
             self.shape_drag = None;
             return;
         }
+        let undoing_full_stack = self.canvas.active_stroke.is_none()
+            && matches!(self.canvas.undo_stack.last(), Some(crate::canvas::UndoEntry::FullStack { .. }));
         if self.canvas.do_undo() {
+            if undoing_full_stack {
+                self.select.rect = None;
+                self.select.free_pts.clear();
+                self.select.lasso = None;
+            }
             self.view.clamp_offset(self.canvas.w, self.canvas.h, self.scale);
             self.status_note.clear();
             self.title_dirty = true;
@@ -4823,5 +4830,40 @@ mod tests {
         assert_eq!((st.canvas.w, st.canvas.h), (32, 32));
         assert_eq!(st.canvas.layers.len(), 2);
         assert!(st.canvas.layers[1].rgba.iter().all(|&b| b == 0));
+        assert!(st.select.rect.is_none(), "undoing committed FullStack paste must clear stale select.rect");
+    }
+
+    #[test]
+    fn test_undo_committed_paste_clears_stale_select_rect() {
+        use nfua_common_rs::text::TextEngine;
+
+        let mut text = TextEngine::new(None).expect("text engine");
+        let mut st = test_app(64, 64);
+        st.canvas.untouched = false;
+        let patch = vec![255u8; 20 * 20 * 4];
+        st.paste_rgba(20, 20, patch, "Paste", false, &mut text);
+        st.commit_pending(&mut text);
+        assert_eq!(st.select.rect, Some(IRect::new(0, 0, 20, 20)));
+
+        // Undoing the committed FullStack paste clears the stale selection marquee.
+        st.do_undo();
+        assert!(st.select.rect.is_none());
+        assert!(st.select.lasso.is_none());
+        assert!(st.select.free_pts.is_empty());
+
+        // Undoing a regular Patch operation keeps an active user selection rect intact.
+        st.select.rect = Some(IRect::new(4, 4, 24, 24));
+        st.canvas.commit_shape(
+            ToolKind::Rect,
+            (6.0, 6.0),
+            (18.0, 18.0),
+            2,
+            (255, 0, 0),
+            (255, 255, 255),
+            ShapeMode::Outline,
+            false,
+        );
+        st.do_undo();
+        assert_eq!(st.select.rect, Some(IRect::new(4, 4, 24, 24)));
     }
 }

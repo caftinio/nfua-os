@@ -7202,6 +7202,162 @@ Memory Device
     }
 
     #[test]
+    fn test_t108_truncated_comm_and_deleted_multicall_nfua_daemons() {
+        let reg = crate::telemetry::DesktopRegistry::default();
+        // 1. Bare 15-char truncated comm with empty exe/cmdline -> Action Center + valid icon
+        assert_eq!(
+            crate::telemetry::derive_friendly_name_and_icon("nfua-actioncent", "", "", &reg),
+            ("Action Center".to_string(), "nfua-actioncenter".to_string())
+        );
+        // 2. Live in-place-upgraded multicall daemon with ` (deleted)` suffix on /proc/<pid>/exe
+        assert_eq!(
+            crate::telemetry::derive_friendly_name_and_icon(
+                "nfua-actioncent",
+                "nfua-actioncenter --daemon",
+                "/home/user/.local/libexec/nfua/nfua-shell-bin (deleted)",
+                &reg,
+            ),
+            ("Action Center".to_string(), "nfua-actioncenter".to_string())
+        );
+        // 3. Other 15-char truncated comm prefixes + Beta 10 daemons
+        let cases: &[(&str, &str, &str, &str)] = &[
+            ("nfua-polkit-age", "", "Authentication Agent", "nfua-accounts"),
+            ("nfua-input-guar", "", "Input Guard", "nfua-keybinder"),
+            ("nfua-network-ag", "", "Network Agent", "nfua-network"),
+            ("nfua-scroll-wat", "", "Scroll Watch", "nfua-settings"),
+            ("nfua-hud-settin", "", "HUD Settings", "nfua-hud-settings"),
+            ("nfua-window-mem", "", "Window Memory", "nfua-settings"),
+            ("nfua-capture-ct", "", "Capture Control", "nfua-recorder"),
+            ("nfua-latency-pr", "", "Latency Probe", "nfua-bench"),
+            ("nfua-lockscreen", "", "Lock Screen", "nfua-lockscreen"),
+            ("nfua-lockscreend", "", "Lock Screen Service", "nfua-lockscreen"),
+            ("nfua-portal", "", "Portal", "applications-system-symbolic"),
+            ("nfua-sched", "", "Esports Scheduler", "nfua-gamemode"),
+            ("nfua-dm", "", "Display Manager", "nfua-greeter"),
+            ("nfua-sessiond", "", "Session Manager", "nfua-settings"),
+            ("nfua-helperd", "", "System Helper Service", "nfua-services"),
+            ("nfua-capture-d", "", "Capture Service", "nfua-recorder"),
+            ("nfua-snapshot", "", "System Snapshot", "nfua-restore"),
+            ("nfua-bootctl", "", "Boot Manager", "nfua-settings"),
+            ("nfua-splash", "", "Boot Splash", "nfua-settings"),
+            ("nfua-wm", "", "Window Manager", "nfua-settings"),
+        ];
+        for &(comm, cmd, exp_name, exp_icon) in cases {
+            assert_eq!(
+                crate::telemetry::derive_friendly_name_and_icon(comm, cmd, "", &reg),
+                (exp_name.to_string(), exp_icon.to_string()),
+                "failed for comm={comm}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_t108_monochrome_icon_contrast_guard_light_and_dark() {
+        use nfua_common_rs::icon_loader::{IconLoader, IconPixmap};
+
+        let avg_visible_luma = |ic: &IconPixmap| -> f32 {
+            let mut sum = 0.0f64;
+            let mut cnt = 0u64;
+            for px in ic.rgba.as_chunks::<4>().0 {
+                if px[3] > 40 {
+                    sum += 0.299 * px[0] as f64 + 0.587 * px[1] as f64 + 0.114 * px[2] as f64;
+                    cnt += 1;
+                }
+            }
+            assert!(cnt > 0, "icon must have visible pixels");
+            (sum / cnt as f64) as f32
+        };
+
+        let light_bg = (0xFF, 0xFF, 0xFF);
+        let dark_bg = (0x20, 0x20, 0x20);
+
+        // 1. Synthetic white symbolic icon (#FCFCFC, like breeze-dark system-lock-screen / portal)
+        let mut white_rgba = vec![0u8; 16 * 16 * 4];
+        for y in 4..12 {
+            for x in 4..12 {
+                let o = (y * 16 + x) * 4;
+                white_rgba[o] = 0xFC;
+                white_rgba[o + 1] = 0xFC;
+                white_rgba[o + 2] = 0xFC;
+                white_rgba[o + 3] = if x == 4 { 128 } else { 255 };
+            }
+        }
+        let white_ic = IconPixmap { w: 16, h: 16, rgba: white_rgba };
+        let light_tinted = crate::render::contrast_guard_icon(&white_ic, light_bg)
+            .expect("white monochrome icon must be re-tinted on Light row");
+        assert!(avg_visible_luma(&light_tinted) <= 110.0);
+        // Alpha must be preserved identically (including anti-aliased edge pixel)
+        assert_eq!(light_tinted.rgba[(4 * 16 + 4) * 4 + 3], 128);
+        assert_eq!(light_tinted.rgba[(5 * 16 + 5) * 4 + 3], 255);
+        // On Dark row, white symbolic icon already has crisp contrast -> untouched
+        assert!(crate::render::contrast_guard_icon(&white_ic, dark_bg).is_none());
+
+        // 2. Synthetic dark symbolic icon (#232629, like breeze light theme)
+        let mut dark_rgba = vec![0u8; 16 * 16 * 4];
+        for y in 4..12 {
+            for x in 4..12 {
+                let o = (y * 16 + x) * 4;
+                dark_rgba[o] = 0x23;
+                dark_rgba[o + 1] = 0x26;
+                dark_rgba[o + 2] = 0x29;
+                dark_rgba[o + 3] = 255;
+            }
+        }
+        let dark_ic = IconPixmap { w: 16, h: 16, rgba: dark_rgba };
+        let dark_tinted = crate::render::contrast_guard_icon(&dark_ic, dark_bg)
+            .expect("dark monochrome icon must be re-tinted on Dark row");
+        assert!(avg_visible_luma(&dark_tinted) >= 200.0);
+        // On Light row, dark symbolic icon already has crisp contrast -> untouched
+        assert!(crate::render::contrast_guard_icon(&dark_ic, light_bg).is_none());
+
+        // 3. Real system icons for Lock Screen & Portal (when installed on host)
+        let mut loader = IconLoader::new();
+        for key in ["nfua-lockscreen", "applications-system-symbolic"] {
+            if let Some(ic) = loader.load(key, 32) {
+                let light_eff = crate::render::contrast_guard_icon(ic, light_bg);
+                let light_pix = light_eff.as_ref().unwrap_or(ic);
+                assert!(
+                    avg_visible_luma(light_pix) <= 110.0,
+                    "{key} on Light row must have dark contrast (got {})",
+                    avg_visible_luma(light_pix)
+                );
+                let dark_eff = crate::render::contrast_guard_icon(ic, dark_bg);
+                let dark_pix = dark_eff.as_ref().unwrap_or(ic);
+                assert!(
+                    avg_visible_luma(dark_pix) >= 150.0,
+                    "{key} on Dark row must have light contrast (got {})",
+                    avg_visible_luma(dark_pix)
+                );
+            }
+        }
+
+        // 4. Full-color icon (synthetic + real `nfua-power` when present) MUST NOT be altered
+        let mut color_rgba = vec![0u8; 16 * 16 * 4];
+        for y in 2..14 {
+            for x in 2..14 {
+                let o = (y * 16 + x) * 4;
+                color_rgba[o] = 0xF5;
+                color_rgba[o + 1] = 0xB8;
+                color_rgba[o + 2] = 0x10;
+                color_rgba[o + 3] = 255;
+            }
+        }
+        let color_ic = IconPixmap { w: 16, h: 16, rgba: color_rgba };
+        assert!(crate::render::contrast_guard_icon(&color_ic, light_bg).is_none());
+        assert!(crate::render::contrast_guard_icon(&color_ic, dark_bg).is_none());
+        if let Some(power_ic) = loader.load("nfua-power", 32) {
+            assert!(
+                crate::render::contrast_guard_icon(power_ic, light_bg).is_none(),
+                "full-color nfua-power icon must not be modified on Light row"
+            );
+            assert!(
+                crate::render::contrast_guard_icon(power_ic, dark_bg).is_none(),
+                "full-color nfua-power icon must not be modified on Dark row"
+            );
+        }
+    }
+
+    #[test]
     fn test_apps_section_includes_self_when_mapped() {
         let my_pid = std::process::id();
         let mut ap = HashSet::new();
