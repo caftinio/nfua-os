@@ -5039,6 +5039,8 @@ fn __nfua_orig_main() {
     let mut cur_w = ww;
     let mut cur_h = wh;
     // Cached `_NET_WM_STATE` maximize state updated on `PropertyNotify` (zero per-frame round-trips).
+    let radius_atom = nfua_ui::shape::wm_radius_atom(&conn, root);
+    let mut window_radius = 0;
     let wm_atoms = WmStateAtoms::intern(&conn);
     let mut win_maximized = wm_atoms
         .as_ref()
@@ -5162,7 +5164,7 @@ fn __nfua_orig_main() {
             quick_look: quick_look.as_ref(),
             autoscroll_anchor: None,
         };
-        layout = render::render_explorer(&mut surf, &mut text, &mut icons, &pal, scale, &st);
+        layout = render::render_window(&mut surf, &mut text, &mut icons, &pal, scale, &st, window_radius);
         let _ = surf.present_async(&conn, win, gc, depth);
         let _ = conn.map_window(win);
         let _ = surf.present_and_swap(&conn, win, gc, depth);
@@ -6145,7 +6147,7 @@ fn __nfua_orig_main() {
                         quick_look: quick_look.as_ref(),
                         autoscroll_anchor: None,
                     };
-                    layout = render::render_explorer(&mut surf, &mut text, &mut icons, &pal, scale, &st);
+                    layout = render::render_window(&mut surf, &mut text, &mut icons, &pal, scale, &st, window_radius);
                     let shot_res = save_surface_png(&surf, &out_p);
                     if visible && mapped {
                         let _ = surf.present_and_swap(&conn, win, gc, depth);
@@ -6569,6 +6571,12 @@ fn __nfua_orig_main() {
                             }
                         }
                         Event::PropertyNotify(pn) if pn.window == win => {
+                            if Some(pn.atom) == radius_atom {
+                                if let Some(v) = nfua_common_rs::monitor_scale::read_cardinals(&conn, win, pn.atom, 1) {
+                                    window_radius = v[0].min(cur_w.min(cur_h) / 2) as i32;
+                                    need_redraw = true;
+                                }
+                            }
                             if xdnd.is_incr_active() {
                                 if let Some(dropped) = xdnd.handle_property_notify(&conn, win, &pn) {
                                     apply_explorer_xdnd_drop(
@@ -9283,7 +9291,7 @@ fn __nfua_orig_main() {
                     };
                     surf.ensure_size(&conn, cur_w, cur_h);
                     let _ = surf.sync_before_draw(&conn);
-                    layout = render::render_explorer(&mut surf, &mut text, &mut icons, &pal, scale, &st);
+                    layout = render::render_window(&mut surf, &mut text, &mut icons, &pal, scale, &st, window_radius);
                     let _ = surf.present_and_swap(&conn, win, gc, depth);
                     let _ = conn.flush();
                 }
@@ -9382,7 +9390,7 @@ fn __nfua_orig_main() {
                 };
                 surf.ensure_size(&conn, cur_w, cur_h);
                 let _ = surf.sync_before_draw(&conn);
-                layout = render::render_explorer(&mut surf, &mut text, &mut icons, &pal, scale, &st);
+                layout = render::render_window(&mut surf, &mut text, &mut icons, &pal, scale, &st, window_radius);
                 let _ = surf.present_and_swap(&conn, win, gc, depth);
                 let _ = conn.flush();
             }
@@ -12994,7 +13002,7 @@ fn __nfua_orig_main() {
                 quick_look: quick_look.as_ref(),
                 autoscroll_anchor: autoscroll.as_ref().map(|a| (a.anchor_x, a.anchor_y)),
             };
-            layout = render::render_explorer(&mut surf, &mut text, &mut icons, &pal, scale, &st);
+            layout = render::render_window(&mut surf, &mut text, &mut icons, &pal, scale, &st, window_radius);
             nav_scroll = nav_scroll.clamp(0, layout.nav_max_scroll);
             if !mapped {
                 let _ = surf.present_async(&conn, win, gc, depth);

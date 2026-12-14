@@ -359,6 +359,8 @@ pub struct Wm {
     pending_corner_settle: HashSet<Window>,
     /// One-shot deadline to flush `pending_corner_settle` (`None` when idle -> 0 idle wakeups).
     corner_settle_due: Option<Instant>,
+    /// Desktop drawable and NON_EMPTY damage watch while live AA rims are visible.
+    corner_desktop: Option<(Window, u32)>,
     /// `_NFUA_WM_RELOAD` arrived: the main loop reads the settings again.
     pub reload_requested: bool,
     /// Windows gliding to their geometry (`window_physics`); empty = no frame timer at all.
@@ -450,6 +452,7 @@ impl Wm {
             ui_style,
             pending_corner_settle: HashSet::new(),
             corner_settle_due: None,
+            corner_desktop: None,
             reload_requested: false,
             motion: false,
             throw: None,
@@ -873,6 +876,11 @@ impl Wm {
         if self.max_hover_due.is_some_and(|(w, _)| w == win) {
             self.max_hover_due = None;
         }
+        if self.corner_desktop.is_some_and(|(desktop, _)| desktop == win) && how == Leave::Gone {
+            // X destroys the associated damage object with its drawable.
+            self.corner_desktop = None;
+        }
+        self.sync_corner_desktop();
         self.frames.remove(&c.frame);
         self.grips.remove(&c.grip);
         self.recheck.remove(&win);
@@ -1541,10 +1549,16 @@ impl Wm {
         if self.ui_style == UiStyle::Modern && self.engine.is_fullscreen_suspended() {
             return None;
         }
-        let floating = !c.is_snapped() && !c.state.max_h && !c.state.max_v && !c.state.fullscreen && !c.shaped;
+        let floating = c.kind.framed()
+            && !self.is_borderless_fullscreen(c)
+            && (c.extents != Extents::NONE || self.ui_style == UiStyle::Modern)
+            && !c.is_snapped() && !c.state.max_h && !c.state.max_v && !c.state.fullscreen && !c.shaped;
         let mut r = self.metrics_of(c).corner_radius_for((c.outer.w, c.outer.h), c.extents, floating);
         if self.ui_style == UiStyle::Modern && r > 0 {
-            let max_patch = c.extents.top.min(c.outer.w / 2).min(c.outer.h / 2);
+            let mut max_patch = c.outer.w.min(c.outer.h) / 2;
+            if c.extents != Extents::NONE {
+                max_patch = max_patch.min(c.extents.top);
+            }
             r = frame::clamp_g2_radius_for_patch(r, max_patch);
         }
         (r > 0).then_some((c.outer.w, c.outer.h, r))
@@ -1703,7 +1717,7 @@ impl Wm {
         let Some(c) = self.clients.get(&win) else { return };
         let Some((w, h, r)) = self.rounding_for(c) else { return };
         let patch = frame::g2_corner_patch_side(r).min(w / 2).min(h / 2);
-        let border = self.metrics_of(c).border.min(c.extents.left).max(1);
+        let border = self.metrics_of(c).border.min(c.extents.left);
         if c.rounding.applied == Some((w, h, r))
             && c.rounding.phase == CornerPhase::ModernDragShape
             && c.rounding.border == border
@@ -1804,18 +1818,14 @@ impl Wm {
                 let _ = shape::rectangles(conn, SO::SET, SK::BOUNDING, ClipOrdering::UNSORTED, piece, 0, 0, &band);
                 let _ = shape::rectangles(conn, SO::SET, SK::INPUT, ClipOrdering::UNSORTED, piece, 0, 0, &[]);
             }
-            let interior_rgb = match corner {
-                Corner::TopLeft | Corner::TopRight => title_rgb,
-                Corner::BottomLeft => cache.bottom_interiors[0],
-                Corner::BottomRight => cache.bottom_interiors[1],
-            };
+            let interior_rgb = if border > 0 && i < 2 { title_rgb } else { cache.interiors[i] };
             let bgra = frame::render_aa_corner_bgra(
                 corner,
                 r,
                 patch,
                 border,
                 &cache.backdrops[i],
-                border_rgb,
+                if border == 0 { interior_rgb } else { border_rgb },
                 interior_rgb,
                 msb_first,
             );
@@ -1836,7 +1846,7 @@ impl Wm {
             return self.update_rounding(win);
         };
         let patch = frame::g2_corner_patch_side(r).min(w / 2).min(h / 2);
-        let border = self.metrics_of(c).border.min(c.extents.left).max(1);
+        let border = self.metrics_of(c).border.min(c.extents.left);
         let outer = c.outer;
         let frame_win = c.frame;
         let focused = c.state.focused;
@@ -1875,39 +1885,24 @@ impl Wm {
                 fallback_bg,
             )
         });
-        let bottom_fallback = self.renderer.palette.title_inactive;
-        let bottom_interiors = [
-            if client_ready {
+        // A CSD window paints its own edges. Overlay just the fractional
+        // coverage pixels and leave its title, buttons and border untouched.
+        let interiors = std::array::from_fn(|i| {
+            let fallback = prev_backdrops.map_or(fallback_bg, |cache| cache.interiors[i]);
+            if client_ready && (border == 0 || i >= 2) {
                 frame::sample_client_corner_interior(
-                    Corner::BottomLeft,
-                    r,
-                    patch,
-                    border,
-                    captures[2].as_ref(),
-                    bottom_fallback,
+                    Corner::ALL[i], r, patch, border, captures[i].as_ref(), fallback,
                 )
             } else {
-                bottom_fallback
-            },
-            if client_ready {
-                frame::sample_client_corner_interior(
-                    Corner::BottomRight,
-                    r,
-                    patch,
-                    border,
-                    captures[3].as_ref(),
-                    bottom_fallback,
-                )
-            } else {
-                bottom_fallback
-            },
-        ];
+                fallback
+            }
+        });
         let cache = AaCornerCache {
             r,
             patch,
             outer: (outer.x, outer.y, w, h),
             backdrops,
-            bottom_interiors,
+            interiors,
         };
         let update_shapes = prev_phase != CornerPhase::ModernSettledAa
             || self.clients.get(&win).is_none_or(|c| c.rounding.applied != Some((w, h, r)) || c.rounding.border != border);
@@ -1921,6 +1916,54 @@ impl Wm {
                 aa_cache: Some(cache),
             };
         }
+        if self.corner_desktop.is_none() && shown {
+            self.sync_corner_desktop();
+        }
+    }
+
+    /// Animated wallpaper changes the backdrop under fractional pixels.
+    /// Watch the desktop itself, never the root (which includes our own writes).
+    fn sync_corner_desktop(&mut self) {
+        let wanted = self.ui_style == UiStyle::Modern
+            && self.engine.has_damage()
+            && !self.engine.is_fullscreen_suspended()
+            && self.clients.values().any(|c| c.shown && c.rounding.phase == CornerPhase::ModernSettledAa);
+        let desktop = if wanted {
+            self.clients.values().find(|c| c.shown && c.kind == WinType::Desktop).map(|c| c.win)
+        } else {
+            None
+        };
+        if desktop == self.corner_desktop.map(|(win, _)| win) {
+            return;
+        }
+        if let Some((_, watch)) = self.corner_desktop.take() {
+            let _ = damage::destroy(&self.x.conn, watch);
+        }
+        if let Some(win) = desktop {
+            if let Ok(watch) = self.x.conn.generate_id() {
+                if damage::create(&self.x.conn, watch, win, ReportLevel::NON_EMPTY).is_ok() {
+                    self.corner_desktop = Some((win, watch));
+                }
+            }
+        }
+    }
+
+    pub fn desktop_damaged(&mut self, win: Window, watch: u32) -> bool {
+        if self.corner_desktop != Some((win, watch)) {
+            return false;
+        }
+        let _ = damage::subtract(&self.x.conn, watch, x11rb::NONE, x11rb::NONE);
+        // Coalesce bursts without postponing an existing deadline. Repainting
+        // settled pieces only replaces their pixmaps, never their geometry.
+        for (&id, c) in &self.clients {
+            if c.shown && c.rounding.phase == CornerPhase::ModernSettledAa && !self.is_window_in_motion(id) {
+                self.pending_corner_settle.insert(id);
+            }
+        }
+        if !self.pending_corner_settle.is_empty() {
+            self.corner_settle_due.get_or_insert_with(|| Instant::now() + Duration::from_millis(16));
+        }
+        true
     }
 
     fn flush_pending_corner_settles(&mut self) {
@@ -1942,6 +1985,11 @@ impl Wm {
     fn update_rounding(&mut self, win: Window) {
         let Some(c) = self.clients.get(&win) else { return };
         let want = self.rounding_for(c);
+        let old_csd = c.rounding.applied.filter(|_| c.rounding.border == 0).map(|v| v.2);
+        let new_csd = want.filter(|_| c.extents == Extents::NONE).map(|v| v.2);
+        if old_csd != new_csd {
+            self.x.set_cardinals(win, self.x.atoms._NFUA_CSD_RADIUS, &[new_csd.unwrap_or(0) as u32]);
+        }
         let Some((w, h, r)) = want else {
             if c.rounding.applied.is_some() || c.rounding.phase != CornerPhase::None {
                 let _ = shape::mask(&self.x.conn, SO::SET, SK::BOUNDING, c.frame, 0, 0, x11rb::NONE);
@@ -1949,7 +1997,7 @@ impl Wm {
             }
             return;
         };
-        let border = self.metrics_of(c).border.min(c.extents.left).max(1);
+        let border = self.metrics_of(c).border.min(c.extents.left);
         let phase = desired_corner_phase_for(
             self.ui_style,
             r,
@@ -2039,6 +2087,7 @@ impl Wm {
         c.rounding.border = 0;
         c.rounding.phase = CornerPhase::None;
         c.rounding.aa_cache = None;
+        self.sync_corner_desktop();
     }
 
     // -----------------------------------------------------------------------------------------
@@ -2099,7 +2148,7 @@ impl Wm {
                         w,
                         h,
                         r,
-                        c.rounding.border.max(1),
+                        c.rounding.border,
                         c.state.focused,
                         cache,
                         false,
@@ -2407,6 +2456,7 @@ impl Wm {
             }
         }
         if vis_changed {
+            self.sync_corner_desktop();
             self.bump_glass_backdrop_gen();
             if self.ui_style == UiStyle::Modern && !self.engine.is_fullscreen_suspended() {
                 let visible_modern: Vec<Window> = self
@@ -5218,6 +5268,7 @@ impl Wm {
             self.sync_raw_suspension();
             if self.engine.set_fullscreen_suspend(active) {
                 if active {
+                    self.sync_corner_desktop();
                     self.pending_corner_settle.clear();
                     self.corner_settle_due = None;
                     let redirected: Vec<Window> = self

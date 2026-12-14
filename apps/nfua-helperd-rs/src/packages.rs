@@ -123,6 +123,11 @@ pub struct Change {
 }
 
 impl Change {
+    pub fn corefonts(&self) -> bool {
+        matches!(self.op.as_str(), "install" | "reinstall" | "change" | "update")
+            && self.packages.iter().any(|p| base(p) == "ttf-mscorefonts-installer")
+    }
+
     pub fn new(op: &str, packages: Vec<String>, accept: Accept) -> Self {
         Self { op: op.into(), packages, accept, ..Self::default() }
     }
@@ -138,6 +143,7 @@ pub struct Request {
     /// Path and the hash the user saw.
     pub deb: Option<(String, String)>,
     pub debconf: bool,
+    pub mscorefonts_accepted: bool,
     pub components: Vec<String>,
     pub expect: Option<Expect>,
     pub note: String,
@@ -223,7 +229,7 @@ fn is_sha(s: &str) -> bool {
 pub fn check_request(text: &str) -> Result<Request> {
     let (m, token) = object(text, &[
         "op", "packages", "versions", "deb", "sha256", "accept", "debconf", "components", "expect", "remove", "note",
-        "restore", "kernel_override", "download",
+        "restore", "kernel_override", "download", "mscorefonts_accepted",
     ])?;
     let op = m.get("op").and_then(Value::as_str).unwrap_or("");
     if !OPS.contains(&op) {
@@ -285,6 +291,10 @@ pub fn check_request(text: &str) -> Result<Request> {
         r.note = t.ok_or_else(|| HelperError::invalid("note: one line of at most 300 characters"))?.to_string();
     }
     r.debconf = flag(m.get("debconf"), "debconf")?;
+    r.mscorefonts_accepted = flag(m.get("mscorefonts_accepted"), "mscorefonts_accepted")?;
+    if r.mscorefonts_accepted && !(r.debconf && r.change.corefonts()) {
+        return invalid("mscorefonts_accepted requires a core fonts install with debconf");
+    }
     if let Some(v) = m.get("kernel_override") {
         let ok = v.as_str().filter(|a| (1..=64).contains(&a.len()) && a.bytes().all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b)));
         if !matches!(op, "remove" | "purge") || ok.is_none() {
@@ -408,6 +418,9 @@ pub fn command(c: &Change, simulate: bool, status_fd: Option<i32>) -> Result<Vec
         a.extend(["-o".into(), format!("APT::Status-Fd={fd}")]);
     }
     let op = c.op.as_str();
+    if c.corefonts() {
+        a.push("--no-install-recommends".into());
+    }
     // The simulation shows removals; the real run stops instead of removing what nobody accepted.
     if !simulate && c.accept.remove.is_empty() && !["refresh", "remove", "purge", "autoremove"].contains(&op) {
         a.push("--no-remove".into());

@@ -347,10 +347,10 @@ pub enum CornerPhase {
     None,
     /// Classic explicit `corner_radius > 0`: 1-bit `n = 4` squircle XShape + solid border pieces.
     ClassicShape,
-    /// Modern (Soft) active drag / resize / glide: fast `n = 3` superellipse XShape + solid
+    /// Modern (Soft) active drag / resize / glide: fast `n = 3.10` superellipse XShape + solid
     /// border pieces (zero backdrop capture, zero stale trails at 144 Hz).
     ModernDragShape,
-    /// Modern (Soft) settled state: silky 8-bit anti-aliased `n = 3` superellipse corners blended
+    /// Modern (Soft) settled state: silky 8-bit anti-aliased `n = 3.10` superellipse corners blended
     /// against captured behind-frame backdrops + crisp 1-lpx inner border contour.
     ModernSettledAa,
 }
@@ -373,7 +373,7 @@ pub struct AaCornerCache {
     pub patch: i32,
     pub outer: (i32, i32, i32, i32),
     pub backdrops: [Vec<crate::frame::Rgb>; 4],
-    pub bottom_interiors: [crate::frame::Rgb; 2],
+    pub interiors: [crate::frame::Rgb; 4],
 }
 
 /// Rounded-corner state of a frame.

@@ -2194,6 +2194,24 @@ pub(crate) fn size_cell_text(e: &DirEntryItem) -> String {
     }
 }
 
+/// The window manager owns the floating clip. Match its radius on the
+/// inside of Explorer's one-logical-pixel client border.
+pub fn render_window(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut ExplorerIcons,
+    pal: &ExplorerPalette,
+    scale: f32,
+    st: &RenderState<'_>,
+    radius: i32,
+) -> LayoutOutput {
+    let layout = render_explorer(surf, text, icons, pal, scale, st);
+    if !st.native_frame && !st.maximized {
+        nfua_ui::math_ui::paint_csd_corners(surf, radius, sp(1, scale).max(1), pal.window_frame);
+    }
+    layout
+}
+
 pub fn render_explorer(
     surf: &mut ShmSurface,
     text: &mut TextEngine,

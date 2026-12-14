@@ -60,6 +60,65 @@ proc="${NFUA_INSTALL_PROC:-/proc}"
 # the initramfs drop-in of the installed system (README 6, "Installed initramfs")
 modconf=etc/initramfs-tools/conf.d/nfua-modules.conf
 in_target() { chroot "$root" env DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 LANG=C.UTF-8 LANGUAGE= "$@"; }
+# O1/O2: installer apt-get wrapper — suppress throwaway update-initramfs rebuilds (bind-mask to
+# /bin/true + INITRD=No), disable per-file dpkg fsyncs (--force-unsafe-io), and clear apt hooks
+# (80-nfua-btrfs-snapshot) during install via a transient -c config file.
+_apt_masked=""
+_apt_conf=""
+_apt_conf_rmdir=""
+apt_cleanup() {
+    if [ -n "$_apt_masked" ]; then
+        umount "$_apt_masked" 2>/dev/null || umount -l "$_apt_masked" 2>/dev/null || true
+        _apt_masked=""
+    fi
+    if [ -n "$_apt_conf" ]; then
+        rm -f -- "$_apt_conf" 2>/dev/null || true
+        _apt_conf=""
+    fi
+    if [ -n "$_apt_conf_rmdir" ]; then
+        rmdir -- "$_apt_conf_rmdir" 2>/dev/null || true
+        _apt_conf_rmdir=""
+    fi
+}
+trap apt_cleanup EXIT
+trap 'apt_cleanup; exit 130' INT
+trap 'apt_cleanup; exit 143' TERM
+apt_in_target() {
+    _apt_rc=0
+    _apt_uinit="$root/usr/sbin/update-initramfs"
+    if [ "$(id -u)" -eq 0 ] && [ -f "$_apt_uinit" ] && [ -e /bin/true ]; then
+        if mount --bind /bin/true "$_apt_uinit" 2>/dev/null; then
+            _apt_masked="$_apt_uinit"
+        fi
+    fi
+    if [ -d "$root/run" ]; then
+        _apt_rel="/run/nfua-install-apt.$$.conf"
+    else
+        if [ ! -d "$root/tmp" ]; then
+            mkdir -p "$root/tmp"
+            _apt_conf_rmdir="$root/tmp"
+        fi
+        _apt_rel="/tmp/.nfua-install-apt.$$.conf"
+    fi
+    _apt_conf="$root$_apt_rel"
+    printf '#clear DPkg::Pre-Invoke;\n#clear DPkg::Pre-Install-Pkgs;\n#clear DPkg::Post-Invoke;\n' > "$_apt_conf"
+    chroot "$root" env DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 LANG=C.UTF-8 LANGUAGE= \
+        INITRD=No NFUA_SNAPSHOT_SKIP=1 \
+        apt-get -c "$_apt_rel" -o Dpkg::Options::=--force-unsafe-io "$@" || _apt_rc=$?
+    apt_cleanup
+    return "$_apt_rc"
+}
+# VM detection helper: returns "none" on bare metal or the hypervisor name inside a VM
+detect_virt() {
+    if [ -n "${NFUA_INSTALL_VIRT:-}" ]; then
+        printf '%s\n' "$NFUA_INSTALL_VIRT"
+    elif command -v systemd-detect-virt >/dev/null 2>&1; then
+        _dv="$(systemd-detect-virt --vm 2>/dev/null || true)"
+        printf '%s\n' "${_dv:-none}"
+    else
+        echo none
+    fi
+}
 # packages dpkg lists as installed in the target (read from its status file, no chroot)
 installed() {
     awk 'BEGIN { RS = ""; FS = "\n" }
@@ -194,23 +253,28 @@ clock)
     mkdir -p "$root/var/log" "${rec%/*}"
     note() { echo "install-step: $*"; echo "$*" >> "$log"; }
     warn() { echo "install-step: $*" >&2; echo "WARNING: $*" >> "$log"; }
-    # 1 os-prober (the archive's detector; the GRUB config step runs it again): lines
+    # 1 fast check (<5 ms): another system's boot manager file on the target EFI partition
+    #   (shared ESP; os-prober can also miss an encrypted partition)
+    found=""
+    if [ -d "$root/boot/efi" ]; then
+        bm="$(find "$root/boot/efi" -maxdepth 4 -ipath "$root/boot/efi/efi/*/boot/bootmgfw.efi" -print 2>/dev/null | head -n 1 || true)"
+        [ -z "$bm" ] || found="its boot manager on this EFI partition (${bm#"$root/boot/efi"})"
+    fi
+    # 2 os-prober (skipped when step 1 already matched, or when the installer verified no other
+    #   OS partitions exist on any disk via NFUA_OTHER_OS_POSSIBLE=0): lines
     #   DEVICE[@LOADER]:LONG NAME:SHORT NAME:TYPE. Type chain (BIOS) or efi (UEFI) is a system that
     #   starts through its own boot manager, and those keep the hardware clock in local time;
     #   linux, macosx and hurd entries keep it in UTC
-    found=""
-    if command -v os-prober >/dev/null 2>&1; then
-        probed="$(os-prober 2>/dev/null || true)"
-        found="$(printf '%s\n' "$probed" | awk -F: 'NF >= 4 && ($NF == "chain" || $NF == "efi") {
-            d = $1; sub(/@.*/, "", d); printf "%s%s (%s)", (n++ ? ", " : ""), d, $2 }')"
-    else
-        warn "clock: os-prober is missing: other systems were not looked for"
-    fi
-    # 2 that boot manager's file on the target EFI partition (shared with that system; os-prober
-    #   can miss the system itself, e.g. when its own partition is encrypted)
-    if [ -z "$found" ] && [ -d "$root/boot/efi" ]; then
-        bm="$(find "$root/boot/efi" -maxdepth 4 -ipath "$root/boot/efi/efi/*/boot/bootmgfw.efi" -print 2>/dev/null | head -n 1 || true)"
-        [ -z "$bm" ] || found="its boot manager on this EFI partition (${bm#"$root/boot/efi"})"
+    if [ -z "$found" ]; then
+        if [ "${NFUA_OTHER_OS_POSSIBLE:-}" = "0" ]; then
+            note "clock: skipped os-prober (NFUA_OTHER_OS_POSSIBLE=0)"
+        elif command -v os-prober >/dev/null 2>&1; then
+            probed="$(os-prober 2>/dev/null || true)"
+            found="$(printf '%s\n' "$probed" | awk -F: 'NF >= 4 && ($NF == "chain" || $NF == "efi") {
+                d = $1; sub(/@.*/, "", d); printf "%s%s (%s)", (n++ ? ", " : ""), d, $2 }')"
+        else
+            warn "clock: os-prober is missing: other systems were not looked for"
+        fi
     fi
     if [ -z "$found" ]; then
         if ! hwclock --systohc --utc >> "$log" 2>&1; then
@@ -314,7 +378,11 @@ bootpkg)
     mkdir -p "$root/var/cache/nfua-pool"
     cp "$pool"/*.deb "$root/var/cache/nfua-pool/"
     # local .deb files: apt 3 refuses them with --no-download; their dependencies are installed
-    in_target sh -c 'apt-get install -y /var/cache/nfua-pool/*.deb'
+    set --
+    for deb in "$root"/var/cache/nfua-pool/*.deb; do
+        [ -f "$deb" ] && set -- "$@" "${deb#"$root"}"
+    done
+    apt_in_target install -y "$@"
     rm -rf -- "$root/var/cache/nfua-pool"
     ;;
 removelive)
@@ -330,10 +398,27 @@ removelive)
             done
         done < "$live/remove-packages.list"
     fi
+    # Bare-metal install: purge VM guest agents in the same single apt-get purge pass so
+    # defaults sees them already gone (defaults keeps its fallback check if run standalone).
+    vm_pkgs=""
+    if [ "$(detect_virt)" = "none" ]; then
+        for p in open-vm-tools-desktop open-vm-tools spice-vdagent qemu-guest-agent; do
+            if printf '%s\n' "$have" | grep -qxF -- "$p"; then
+                vm_pkgs="$vm_pkgs $p"
+                case " $pkgs " in *" $p "*) ;; *) pkgs="$pkgs $p" ;; esac
+            fi
+        done
+    fi
     pkgs="${pkgs# }"
+    vm_pkgs="${vm_pkgs# }"
     if [ -n "$pkgs" ]; then
         # shellcheck disable=SC2086
-        in_target apt-get purge -y --no-download $pkgs
+        apt_in_target purge -y --no-download $pkgs
+        if [ -n "$vm_pkgs" ]; then
+            mkdir -p "$root/var/log"
+            echo "install-step: guest agents: purged on bare metal ($vm_pkgs)"
+            echo "guest agents: purged on bare metal ($vm_pkgs)" >> "$root/var/log/nfua-install.log"
+        fi
     fi
     if [ -f "$live/remove-files.list" ]; then
         while IFS= read -r f; do
@@ -441,7 +526,7 @@ gpudriver|gpudriver-plan)
         rc=0
         echo "apt-get purge -y --no-download $pkgs" >> "$log"
         # shellcheck disable=SC2086
-        in_target apt-get purge -y --no-download $pkgs >> "$log" 2>&1 || rc=$?
+        apt_in_target purge -y --no-download $pkgs >> "$log" 2>&1 || rc=$?
         if [ "$rc" -ne 0 ]; then
             # the packages stay inert: nfua-hwsetup (defaults step) gives their units the GPU condition
             failed=1
@@ -549,13 +634,7 @@ s/([^ ])  +/\\1 /g
         note "keyboard: removed empty XkbVariant from /etc/X11/xorg.conf.d/00-keyboard.conf"
     fi
     # 5 Bare-metal install: purge VM guest agents (kept inside VMs for clipboard/display integration).
-    if [ -n "${NFUA_INSTALL_VIRT:-}" ]; then
-        virt="$NFUA_INSTALL_VIRT"
-    elif command -v systemd-detect-virt >/dev/null 2>&1; then
-        virt="$(systemd-detect-virt --vm 2>/dev/null || echo none)"
-    else
-        virt="none"
-    fi
+    virt="$(detect_virt)"
     if [ "$virt" = "none" ]; then
         have_pkgs="$(installed)"
         vm_pkgs=""
@@ -569,7 +648,7 @@ s/([^ ])  +/\\1 /g
             rc=0
             echo "apt-get purge -y --no-download $vm_pkgs" >> "$log"
             # shellcheck disable=SC2086
-            in_target apt-get purge -y --no-download $vm_pkgs >> "$log" 2>&1 || rc=$?
+            apt_in_target purge -y --no-download $vm_pkgs >> "$log" 2>&1 || rc=$?
             if [ "$rc" -eq 0 ]; then
                 note "guest agents: purged on bare metal ($vm_pkgs)"
             else

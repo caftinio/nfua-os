@@ -47,21 +47,6 @@ pub const CORNER_EXPONENT: f32 = 4.0;
 /// Default logical corner radius in Modern (Soft) mode (`8–10 lpx` matching Modern Soft frame
 /// proportions cleanly against the 31 lpx titlebar and 12 lpx glass popups).
 pub const MODERN_CORNER_RADIUS_LPX: i32 = 10;
-/// G2 curvature-continuous corner tangent extent along each straight edge (`1.528665 * R`),
-/// easing curvature strictly monotonically from `κ = 0` on the straight edge into the central arc.
-pub const G2_CORNER_EXTENT: f32 = 1.528_665;
-/// Exact G2 curvature-continuous unit-radius (`R = 1.0`) corner parameters:
-/// symmetric cubic Bezier clothoid ease-in (`P0..P3`) + central circular arc `(C, C, RA)`
-/// spanning `[ALPHA, π/2 - ALPHA]` + mirrored cubic Bezier ease-out (`Q3..Q0`).
-/// Guaranteed exact C0 + C1 + C2 continuity at both joins (`κ(0) = 0`, `κ(1) = 1/RA`, `κ'(t) >= 0`).
-const G2_ARC_CENTER: f32 = 1.002;
-const G2_ARC_RADIUS: f32 = 0.965;
-const G2_ARC_ALPHA: f32 = 0.497_418_84; // 28.50 deg
-const G2_P0_X: f32 = G2_CORNER_EXTENT;
-const G2_P1_X: f32 = 1.164_134_6;
-const G2_P2_X: f32 = 0.825_066_75;
-const G2_P3_X: f32 = 0.541_541_8;
-const G2_P3_Y: f32 = 0.153_941_5;
 /// Coverage threshold below which a pixel contributes 0/255 in 8-bit RGB and is cut out of XShape.
 const AA_OUTER_CUT_EPS: f32 = 0.5 / 255.0;
 /// Coverage threshold above which a pixel is 255/255 interior and cut out of corner pieces so live
@@ -265,14 +250,13 @@ impl Metrics {
         self
     }
 
-    /// Corner radius for a frame of `outer` size, or 0 when it has to stay square: no radius set,
-    /// no decoration, no side borders (maximized or fullscreen), or snapped / tiled.
+    /// Floating CSD frames have no titlebar. Only decorated frames need the title height cap.
     pub fn corner_radius_for(&self, outer: (i32, i32), e: Extents, floating: bool) -> i32 {
-        if self.radius <= 0 || !floating || e == Extents::NONE || e.left == 0 || e.bottom == 0 {
+        if !floating || (e != Extents::NONE && (e.left == 0 || e.bottom == 0)) {
             return 0;
         }
-        // Never more than a third of the title bar or half the short side.
-        self.radius.min(e.top / 2).min(outer.0.min(outer.1) / 2).max(0)
+        let radius = self.radius.min(outer.0.min(outer.1) / 2).max(0);
+        if e == Extents::NONE { radius } else { radius.min(e.top / 2) }
     }
 
     /// `logical` px in physical ones; 0 stays 0.
@@ -549,129 +533,23 @@ pub fn effective_corner_radius_lpx(ui_style: UiStyle, configured_lpx: i32) -> i3
     }
 }
 
-/// Corner AA patch side in physical pixels for a G2 curvature-continuous corner of nominal radius `r`:
-/// `ceil(1.60 * r) + 2` so the full `1.528665 * r` ease-in/ease-out plus straight-edge margin sits
-/// inside the AA patch with ZERO 1-px notch at the straight-to-curve join.
-#[inline]
+/// Two straight pixels beyond the tangent for sampling the client edge.
 pub fn g2_corner_patch_side(r: i32) -> i32 {
-    if r <= 0 {
-        return 0;
-    }
-    ((r as f32) * 1.60).ceil() as i32 + 2
+    if r > 0 { r + 2 } else { 0 }
 }
 
-/// Largest nominal radius `r` whose G2 corner patch fits cleanly inside `max_patch` pixels.
-#[inline]
 pub fn clamp_g2_radius_for_patch(r: i32, max_patch: i32) -> i32 {
-    if r <= 0 || max_patch < 4 {
-        return 0;
-    }
-    if g2_corner_patch_side(r) <= max_patch {
-        return r;
-    }
-    let mut cand = (((max_patch - 2) as f32) / 1.60).floor() as i32;
-    while cand > 0 && g2_corner_patch_side(cand) > max_patch {
-        cand -= 1;
-    }
-    cand.max(0)
+    r.min(max_patch - 2).max(0)
 }
 
-/// Evaluate the unit-radius G2 ease-in cubic Bezier `B1(t)` and its 1st/2nd derivatives at `t ∈ [0, 1]`.
-/// `P0, P1, P2` lie on `y = 0` (`κ(0) = 0` exact!) and `P3` meets the central circular arc with exact
-/// C0 + C1 + C2 continuity (`κ(1) = 1 / G2_ARC_RADIUS`).
-#[inline]
-fn g2_bezier_eval(t: f32) -> (f32, f32, f32, f32, f32, f32) {
-    let u = 1.0 - t;
-    let uu = u * u;
-    let tt = t * t;
-    let x = uu * u * G2_P0_X + 3.0 * uu * t * G2_P1_X + 3.0 * u * tt * G2_P2_X + tt * t * G2_P3_X;
-    let y = tt * t * G2_P3_Y;
-    let dx = 3.0 * uu * (G2_P1_X - G2_P0_X)
-        + 6.0 * u * t * (G2_P2_X - G2_P1_X)
-        + 3.0 * tt * (G2_P3_X - G2_P2_X);
-    let dy = 3.0 * tt * G2_P3_Y;
-    let ddx = 6.0 * u * (G2_P2_X - 2.0 * G2_P1_X + G2_P0_X) + 6.0 * t * (G2_P3_X - 2.0 * G2_P2_X + G2_P1_X);
-    let ddy = 6.0 * t * G2_P3_Y;
-    (x, y, dx, dy, ddx, ddy)
-}
-
-/// Exact Euclidean signed distance (in unit-`R` coordinates) from canonical Top-Left point `(px, py)`
-/// (origin `(0, 0)` at outer vertex, `+x` right, `+y` down) to the G2 curvature-continuous corner.
-/// Negative inside the rounded frame, `0.0` on the boundary, positive outside (`|∇sdf| == 1.0`).
-#[inline]
-pub fn g2_corner_sdf_unit(px: f32, py: f32) -> f32 {
-    // Symmetric across the 45° diagonal: fold into upper half `u >= v`.
-    let (u, v) = if px >= py { (px, py) } else { (py, px) };
-
-    // 1. Straight top edge ray: x >= G2_CORNER_EXTENT, y = 0.
-    let rx = u.max(G2_CORNER_EXTENT);
-    let d_ray = (u - rx).hypot(v);
-    let s_ray = if v < 0.0 { 1.0f32 } else { -1.0f32 };
-
-    // 2. Central circular arc centered at (G2_ARC_CENTER, G2_ARC_CENTER), radius G2_ARC_RADIUS,
-    // spanning angle [G2_ARC_ALPHA, π/4] measured from vertical top.
-    let adx = u - G2_ARC_CENTER;
-    let ady = v - G2_ARC_CENTER;
-    let raw_ang = if adx < 0.0 || ady < 0.0 {
-        (-adx).atan2(-ady)
-    } else {
-        std::f32::consts::FRAC_PI_4
-    };
-    let ang = raw_ang.clamp(G2_ARC_ALPHA, std::f32::consts::FRAC_PI_4);
-    let ax = G2_ARC_CENTER - G2_ARC_RADIUS * ang.sin();
-    let ay = G2_ARC_CENTER - G2_ARC_RADIUS * ang.cos();
-    let d_arc = (u - ax).hypot(v - ay);
-    let s_arc = if adx.hypot(ady) > G2_ARC_RADIUS { 1.0f32 } else { -1.0f32 };
-
-    // 3. Ease-in cubic Bezier B1(t), t ∈ [0, 1]: 9 coarse samples + 5 Newton-Raphson iterations
-    // for exact Euclidean closest point (< 1e-6 px accuracy).
-    let mut best_t = 0.0f32;
-    let mut best_d2 = f32::INFINITY;
-    for i in 0..=8 {
-        let t = (i as f32) * 0.125;
-        let (bx, by, _, _, _, _) = g2_bezier_eval(t);
-        let d2 = (u - bx) * (u - bx) + (v - by) * (v - by);
-        if d2 < best_d2 {
-            best_d2 = d2;
-            best_t = t;
-        }
-    }
-    let mut t = best_t;
-    for _ in 0..5 {
-        let (bx, by, dx, dy, ddx, ddy) = g2_bezier_eval(t);
-        let (ex, ey) = (bx - u, by - v);
-        let g = ex * dx + ey * dy;
-        let gp = dx * dx + dy * dy + ex * ddx + ey * ddy;
-        if gp.abs() > 1e-10 {
-            t = (t - g / gp).clamp(0.0, 1.0);
-        }
-    }
-    let (bx, by, dx, dy, _, _) = g2_bezier_eval(t);
-    let d_bez = (u - bx).hypot(v - by);
-    let outward = (u - bx) * (-dy) + (v - by) * dx;
-    let s_bez = if outward > 0.0 { 1.0f32 } else { -1.0f32 };
-
-    // Closest Euclidean boundary segment determines the exact signed distance.
-    let (mut best_d, mut best_s) = (d_ray, s_ray);
-    if d_bez < best_d {
-        best_d = d_bez;
-        best_s = s_bez;
-    }
-    if d_arc < best_d {
-        best_d = d_arc;
-        best_s = s_arc;
-    }
-    best_s * best_d
-}
-
-/// Exact Euclidean signed distance (in physical pixels) from canonical Top-Left pixel coordinate
-/// `(px, py)` to a G2 curvature-continuous corner of nominal physical radius `r`.
+/// Signed distance near the upper-left superellipse rim. Beyond the tangent
+/// the nearest edge is straight, even for samples outside the patch.
 #[inline]
 pub fn g2_corner_sdf(px: f32, py: f32, r: f32) -> f32 {
-    if r <= 0.0 {
-        return (-px).max(-py);
+    if r <= 0.0 || px >= r || py >= r {
+        return -px.min(py);
     }
-    g2_corner_sdf_unit(px / r, py / r) * r
+    nfua_ui::math_ui::sdf_squircle_box(px, py, r, r, r, r, r, nfua_ui::math_ui::WINDOW_N)
 }
 
 /// Map local `(lx, ly)` in a `patch × patch` corner square to canonical TopLeft `(ux, uy)` where
@@ -681,6 +559,23 @@ fn canonical_corner_xy(corner: Corner, lx: i32, ly: i32, patch: i32) -> (i32, i3
     let ux = if matches!(corner, Corner::TopRight | Corner::BottomRight) { patch - 1 - lx } else { lx };
     let uy = if matches!(corner, Corner::BottomLeft | Corner::BottomRight) { patch - 1 - ly } else { ly };
     (ux, uy)
+}
+
+/// Integrate the superellipse over the pixel along its shallower axis.
+/// Only rim pixels need quadrature. Folding about x=y keeps mirrors identical.
+fn outer_coverage(x: i32, y: i32, r: i32, distance: f32) -> f32 {
+    if distance.abs() > std::f32::consts::FRAC_1_SQRT_2 || x.max(y) >= r {
+        return aa_coverage(distance);
+    }
+    let u = (r - x.max(y)) as f32;
+    let v = (r - y.min(x)) as f32;
+    let mut area = 0.0;
+    for i in 0..8 {
+        let offset = u - (i as f32 + 0.5) / 8.0;
+        let span = superellipse_dx(r as f32, offset, nfua_ui::math_ui::WINDOW_N);
+        area += (span - v + 1.0).clamp(0.0, 1.0);
+    }
+    area / 8.0
 }
 
 /// Anti-aliased `(outer_cov, inner_cov)` coverages in `[0.0, 1.0]` for local pixel `(lx, ly)` of
@@ -696,12 +591,13 @@ pub fn corner_pixel_coverage(corner: Corner, lx: i32, ly: i32, r: i32, patch: i3
     }
     let (ux, uy) = canonical_corner_xy(corner, lx, ly, patch);
     let sd_outer = g2_corner_sdf(ux as f32 + 0.5, uy as f32 + 0.5, r as f32);
-    let sd_inner = sd_outer + border.max(1) as f32;
-    (aa_coverage(sd_outer), aa_coverage(sd_inner))
+    let outer = outer_coverage(ux, uy, r, sd_outer);
+    let inner = if border > 0 { aa_coverage(sd_outer + border as f32) } else { outer };
+    (outer, inner)
 }
 
 /// Exact outward unit normal `(nx, ny)` in local corner pixel coordinates pointing from inside the
-/// corner outward toward the cut backdrop region (central-difference gradient of exact Euclidean SDF).
+/// corner outward toward the cut backdrop region (central-difference gradient of the distance field).
 #[inline]
 fn corner_outward_normal(corner: Corner, lx: i32, ly: i32, r: i32, patch: i32) -> (f32, f32) {
     let (ux, uy) = canonical_corner_xy(corner, lx, ly, patch);
@@ -976,7 +872,7 @@ fn is_true_backdrop_pixel(
     match exclude {
         BackdropExclude::None => true,
         BackdropExclude::DragShape => sd_outer > 0.0,
-        BackdropExclude::SettledAaShape => aa_coverage(sd_outer) < AA_OUTER_CUT_EPS,
+        BackdropExclude::SettledAaShape => outer_coverage(ux, uy, r, sd_outer) < AA_OUTER_CUT_EPS,
     }
 }
 
@@ -1072,11 +968,14 @@ pub fn sample_client_corner_interior(
     let Some(cap) = capture else {
         return fallback;
     };
-    let b = border.max(1);
-    let diag = ((r as f32) * (G2_ARC_CENTER - G2_ARC_RADIUS * std::f32::consts::FRAC_1_SQRT_2)
-        + b as f32
-        + 1.5)
-        .ceil() as i32;
+    if border == 0 {
+        // CSD owns the border. Sample the straight edge outside our AA overlay.
+        let (x, y) = canonical_corner_xy(corner, patch - 1, 0, patch);
+        return cap.get(x, y).unwrap_or(fallback);
+    }
+    let b = border;
+    let diagonal = 1.0 - 0.5_f32.powf(1.0 / nfua_ui::math_ui::WINDOW_N);
+    let diag = (r as f32 * diagonal + b as f32 + 1.5).ceil() as i32;
     let probe = diag.clamp(b + 1, (patch - 1).max(0));
     let candidates = [
         (probe, probe),
@@ -2088,7 +1987,7 @@ mod tests {
         assert_eq!(m.corner_radius_for((800, 600), e, true), 16);
         assert_eq!(m.corner_radius_for((800, 600), e, false), 0, "snapped / tiled");
         assert_eq!(m.corner_radius_for((800, 600), m.extents(true, true), true), 0, "maximized");
-        assert_eq!(m.corner_radius_for((800, 600), Extents::NONE, true), 0, "fullscreen / undecorated");
+        assert_eq!(m.corner_radius_for((800, 600), Extents::NONE, true), 16, "floating CSD");
         assert_eq!(m.corner_radius_for((20, 600), e, true), 10, "never more than half the short side");
         assert_eq!(m2().corner_radius_for((800, 600), e, true), 0, "off by default");
     }
@@ -2812,14 +2711,14 @@ mod tests {
 
     #[test]
     fn modern_g2_aa_corners_produce_smooth_8bit_ramp_with_zero_join_notch() {
-        // Classic stays 0 by default; Modern defaults to 10 lpx (20 px at 200%, patch = 34 px).
+        // Classic stays 0 by default; Modern defaults to 10 lpx (20 px at 200%, patch = 22 px).
         assert_eq!(effective_corner_radius_lpx(UiStyle::Classic, 0), 0);
         assert_eq!(effective_corner_radius_lpx(UiStyle::Classic, 8), 8);
         assert_eq!(effective_corner_radius_lpx(UiStyle::Modern, 0), MODERN_CORNER_RADIUS_LPX);
         assert_eq!(effective_corner_radius_lpx(UiStyle::Modern, 12), 12);
-        assert_eq!(g2_corner_patch_side(20), 34, "ceil(1.60 * 20) + 2 = 34 px");
+        assert_eq!(g2_corner_patch_side(20), 22);
 
-        // Verify exact Euclidean SDF (|grad sdf| == 1.0) and zero 1-px notch at y=R and y=L!
+        // Verify the superellipse and the straight-edge join.
         let r20 = 20.0f32;
         let patch20 = g2_corner_patch_side(20);
         let mut prev_oc = 1.0f32;
@@ -2842,10 +2741,10 @@ mod tests {
             prev_oc = oc;
         }
         assert!(
-            saw_subpixel_ease >= 10,
-            "G2 clothoid ease-in along top edge must span >= 10 smooth subpixel steps, got {saw_subpixel_ease}"
+            saw_subpixel_ease >= 7,
+            "G2 ease-in along top edge must span >= 7 smooth subpixel steps, got {saw_subpixel_ease}"
         );
-        // At x = patch20 - 1 (past 1.528665 * R = 30.57 px), curve meets straight edge identically!
+        // At x = patch20 - 1 (past R), curve meets straight edge identically!
         let sd_join = g2_corner_sdf((patch20 - 1) as f32 + 0.5, 0.5, r20);
         assert!((sd_join + 0.5).abs() < 1e-5, "exact straight-edge join sd={sd_join}");
 
@@ -2881,13 +2780,16 @@ mod tests {
                         let (oc, ic) = corner_pixel_coverage(corner, lx, ly, r, patch, b);
                         let o = ((ly * patch + lx) * 4) as usize;
                         let px = (bgra[o + 2], bgra[o + 1], bgra[o]);
+                        if px.0 > border_col.0 && px.0 < backdrop_col.0 {
+                            distinct_reds.insert(px.0);
+                        }
                         if oc > 0.02 && oc < 0.98 {
                             intermediate_outer += 1;
                             assert!(
                                 px.0 > border_col.0 && px.0 < backdrop_col.0,
                                 "scale {scale} {corner:?} ({lx},{ly}) oc={oc:.3} px={px:?}"
                             );
-                            distinct_reds.insert(px.0);
+
                         } else if oc >= 0.999 && ic <= 0.001 {
                             assert_eq!(px, border_col, "solid border band");
                         } else if ic >= 0.999 {
@@ -2918,6 +2820,35 @@ mod tests {
                 };
                 assert!(!covers(vx, vy), "{corner:?}: outer vertex cut");
                 assert!(!covers(patch - 1 - vx, patch - 1 - vy), "{corner:?}: inner interior cut");
+            }
+        }
+    }
+
+    #[test]
+    fn csd_pieces_cover_only_the_fractional_superellipse_rim() {
+        let r = 20;
+        let patch = g2_corner_patch_side(r);
+        let shape = g2_aa_outer_shape(800, 600, r);
+        let drag = g2_drag_shape(800, 600, r);
+        for corner in Corner::ALL {
+            let band = g2_aa_corner_piece_shape(corner, r, patch, 0);
+            let (ox, oy) = corner.origin(800, 600, patch);
+            for y in 0..patch {
+                for x in 0..patch {
+                    let (u, v) = canonical_corner_xy(corner, x, y, patch);
+                    let inside = |a: f32, b: f32| {
+                        let term = |d: f32| (1.0 - d / 20.0).max(0.0).powf(3.10);
+                        term(a) + term(b) <= 1.0
+                    };
+                    assert_eq!(covered(&drag, ox + x, oy + y), inside(u as f32 + 0.5, v as f32 + 0.5));
+                    let (oc, ic) = corner_pixel_coverage(corner, x, y, r, patch, 0);
+                    assert_eq!(oc, ic);
+                    assert_eq!(covered(&shape, ox + x, oy + y), oc >= AA_OUTER_CUT_EPS);
+                    assert_eq!(covered(&band, x, y), (AA_OUTER_CUT_EPS..AA_INNER_SOLID_EPS).contains(&oc));
+                    if !inside((u + 1) as f32, (v + 1) as f32) {
+                        assert_eq!(oc, 0.0, "outside pixel {u},{v}");
+                    }
+                }
             }
         }
     }

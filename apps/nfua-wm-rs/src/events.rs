@@ -256,7 +256,7 @@ impl Wm {
                 if self.alpha_damaged(e.damage, e.drawable, e.area) {
                     return Flow::Continue;
                 }
-                if self.client_painted(e.drawable, e.damage) {
+                if self.desktop_damaged(e.drawable, e.damage) || self.client_painted(e.drawable, e.damage) {
                     return Flow::Continue;
                 }
                 if let Some(r) = self.clients.get_mut(&e.drawable).and_then(|c| c.redirect.as_mut()) {

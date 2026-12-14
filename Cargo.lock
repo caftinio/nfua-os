@@ -2004,6 +2004,7 @@ dependencies = [
  "image",
  "libc",
  "nfua-common-rs",
+ "nfua-ui",
  "serde",
  "serde_json",
  "x11rb",
@@ -2025,6 +2026,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "nfua-common-rs",
+ "nfua-ui",
  "serde_json",
  "x11rb",
 ]

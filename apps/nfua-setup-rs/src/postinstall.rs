@@ -1557,6 +1557,10 @@ mod tests {
         let mut p = plan(TargetMode::EraseDisk { disk: "/dev/sda".into() });
         p.region.kb_extra = Some("ua(winkeys)".into());
         let files = user_home_files(&p);
+        // Live TextEngine and new accounts inherit the same AA default. Leave
+        // both preference files alone so a kept home retains its own choice.
+        assert!(nfua_common_rs::theme::DEFAULT_FONT_SMOOTHING.is_smooth());
+        assert!(!files.iter().any(|(path, _)| path.ends_with("fonts.json") || path.ends_with("fonts.conf")));
         assert_eq!(files.len(), 2, "keyboard + locale.json");
         let (rel, kb) = &files[0];
         assert_eq!(rel, ".config/nfua/session/keyboard.json");

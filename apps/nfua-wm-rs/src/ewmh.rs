@@ -57,6 +57,8 @@ x11rb::atom_manager! {
         _NFUA_MONITOR_SCALES,
         // CARDINAL[2] an app sets before map ([version, created pct]) / CARDINAL[3] the WM pushes.
         _NFUA_DPI_AWARE, _NFUA_WINDOW_SCALE,
+        // Physical radius of the WM-owned floating CSD clip.
+        _NFUA_CSD_RADIUS,
         // RandR output property with the monitor's EDID bytes.
         EDID,
         _NET_SUPPORTED, _NET_SUPPORTING_WM_CHECK,
@@ -91,7 +93,7 @@ impl Atoms {
     /// Everything advertised in `_NET_SUPPORTED`.
     pub fn supported(&self) -> Vec<u32> {
         vec![
-            self._NET_SUPPORTED, self._NET_SUPPORTING_WM_CHECK,
+            self._NET_SUPPORTED, self._NET_SUPPORTING_WM_CHECK, self._NFUA_CSD_RADIUS,
             self._NET_CLIENT_LIST, self._NET_CLIENT_LIST_STACKING, self._NET_ACTIVE_WINDOW,
             self._NET_NUMBER_OF_DESKTOPS, self._NET_CURRENT_DESKTOP, self._NET_DESKTOP_NAMES,
             self._NET_DESKTOP_GEOMETRY, self._NET_DESKTOP_VIEWPORT, self._NET_WORKAREA,

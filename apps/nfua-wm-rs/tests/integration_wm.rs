@@ -53,7 +53,7 @@ x11rb::atom_manager! {
         _NET_WM_STATE, _NET_WM_STATE_FULLSCREEN, _NET_WM_STATE_MAXIMIZED_HORZ,
         _NET_WM_STATE_MAXIMIZED_VERT, _NET_WM_STATE_HIDDEN, _NET_WM_STATE_ABOVE, _NET_WM_STATE_BELOW,
         _NET_WM_STATE_FOCUSED, _NET_WM_STATE_SKIP_TASKBAR, _NET_WM_STATE_SKIP_PAGER,
-        _NFUA_SHELL_POPUP, _NFUA_WM_SNAP_RECT, _NFUA_FULLSCREEN_ACTIVE, _NFUA_FULLSCREEN_PID,
+        _NFUA_CSD_RADIUS, _NFUA_SHELL_POPUP, _NFUA_WM_SNAP_RECT, _NFUA_FULLSCREEN_ACTIVE, _NFUA_FULLSCREEN_PID,
     }
 }
 
@@ -2350,6 +2350,17 @@ fn super_z_layout_flyout_snaps_frameless_csd_window_into_three_columns() {
     lab.message(csd, lab.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
     lab.settle();
 
+    let frame = lab.parent(csd);
+    assert!(!lab.bounding_shaped(frame), "Classic starts sharp");
+    let theme = lab.dir.join("config/nfua/shell/theme.json");
+    fs::create_dir_all(theme.parent().unwrap()).unwrap();
+    fs::write(theme, r#"{"ui_style":"modern"}"#).unwrap();
+    assert!(lab.cli(&["--reload"]).status.success());
+    until("floating CSD gets the Modern clip", || lab.rounded(csd) == Some(20));
+    assert_eq!(lab.prop32(csd, lab.a._NFUA_CSD_RADIUS), [20]);
+    assert!(lab.bounding_shaped(frame));
+    assert!(!lab.bounding_shaped(csd), "the WM clips the parent only");
+
     // Press Super+Z -> press '3' (ThreeCol card, slot 0) -> press Return!
     const XK_SUPER_L: u32 = 0xffeb;
     const XK_Z: u32 = 0x7a;
@@ -2369,6 +2380,9 @@ fn super_z_layout_flyout_snaps_frameless_csd_window_into_three_columns() {
 
     let want_w = (3840 * 3333) / 10000;
     assert_eq!(lab.outer(csd), (0, 0, want_w, 2160), "CSD window snapped to ThreeCol slot 0 via Super+Z");
+
+    assert!(!lab.bounding_shaped(frame), "no residual mask when tiled");
+    assert_eq!(lab.prop32(csd, lab.a._NFUA_CSD_RADIUS), [0]);
 
     let mut msg = String::new();
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -2916,13 +2930,13 @@ fn modern_soft_corners_blend_8bit_aa_drag_shape_and_clear_on_classic_or_fullscre
     assert_eq!(lab.pixel(ox, oy + fh - 1), backdrop_rgb);
     assert_eq!(lab.pixel(ox + fw - 1, oy + fh - 1), backdrop_rgb);
 
-    // Scan the full G2 34x34 top-left corner patch on screen: MUST contain true 8-bit intermediate
-    // AA pixels (NOT binary backdrop_rgb / border_rgb) AND ease smoothly along y=0 past x=R=20!
+    // Scan the full G2 22x22 top-left corner patch on screen: MUST contain true 8-bit intermediate
+    // AA pixels (NOT binary backdrop_rgb / border_rgb) AND ease smoothly along y=0 up to x=R=20!
     let border_px = lab.pixel(ox + fw / 2, oy);
     let title_px = lab.pixel(ox + 100, oy + 10);
     let mut aa_pixels = std::collections::HashSet::new();
-    for dy in 0..34 {
-        for dx in 0..34 {
+    for dy in 0..22 {
+        for dx in 0..22 {
             let p = lab.pixel(ox + dx, oy + dy);
             if p != backdrop_rgb && p != border_px && p != title_px {
                 aa_pixels.insert(p);
@@ -2934,13 +2948,12 @@ fn modern_soft_corners_blend_8bit_aa_drag_shape_and_clear_on_classic_or_fullscre
         "expected >= 12 distinct 8-bit anti-aliased RGB levels in G2 top-left corner, got {} (border={border_px:#08x}, title={title_px:#08x})",
         aa_pixels.len()
     );
-    // Verify G2 ease-in extends past x=R (20 px) with smooth subpixel blending (ZERO notch at x=20)!
-    let px_at_r = lab.pixel(ox + 20, oy);
-    assert!(
-        px_at_r != backdrop_rgb && px_at_r != border_px,
-        "G2 curve at x=R=20,y=0 must be smoothly anti-aliased (got {px_at_r:#08x}, bg={backdrop_rgb:#08x}, border={border_px:#08x})"
-    );
-    assert_eq!(lab.pixel(ox + 33, oy), border_px, "straight top border joins seamlessly at x=patch-1");
+    // The n=3.10 superellipse joins the straight edge at x=R.
+    let rim = lab.pixel(ox + 12, oy);
+    assert!(rim != backdrop_rgb && rim != border_px, "fractional coverage near the tangent");
+    for dx in 19..=22 {
+        assert_eq!(lab.pixel(ox + dx, oy), border_px, "seamless join at {dx}");
+    }
 
     // 2. Drag the window: transitions through ModernDragShape during drag, then re-settles to
     // `modern_settled_aa` ~80 ms after drag ends.
