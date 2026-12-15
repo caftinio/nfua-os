@@ -1,5 +1,5 @@
 Package: nfua-setup
-Version: 26.04~beta10.0
+Version: 26.04~beta11.0
 Architecture: amd64
 Maintainer: NoobFromUA-YT <358082442+NoobFromUA-YT@users.noreply.github.com>
 Depends: libc6, libgcc-s1, libfontconfig1, libfreetype6, libxcursor1, squashfs-tools, rsync, dosfstools, e2fsprogs, btrfs-progs, cryptsetup, gdisk, parted, fdisk, util-linux-extra, grub2-common, grub-efi-amd64-bin, grub-pc-bin, grub-efi-amd64-signed, shim-signed, efibootmgr, os-prober, initramfs-tools

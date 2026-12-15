@@ -43,9 +43,9 @@ All official NFUA OS ISOs and APT repository metadata are signed using a dedicat
 
 ---
 
-## Built-In Security Model (Hardened through Beta 10.0)
+## Built-In Security Model (Hardened through Beta 11.0)
 
-NFUA OS 26.04 Beta 10.0 ships with defense-in-depth hardening across all **103 Rust crates**, zero personal build-path leaks in release binaries, and an automated offline security baseline (`scripts/security-gate.sh` + `nfua-syscheck --security-baseline --json`):
+NFUA OS 26.04 Beta 11.0 ships with defense-in-depth hardening across all **103 Rust crates**, zero personal build-path leaks in release binaries, and an automated offline security baseline (`scripts/security-gate.sh` + `nfua-syscheck --security-baseline --json`):
 
 - **Capability confinement (`nfua-cap`):** Native Linux Landlock (ABI v1–v11), seccomp-bpf syscall filters, capability dropping, `SO_PEERPIDFD` peer verification, and fail-closed manifests.
 - **Native kernel `nftables` firewall enabled by default:** Fresh installs boot with a direct kernel `nftables` firewall managed by `nfua-helperd` using a **default-deny incoming** policy and explicit allow rules — no `ufw` or Python firewall layer.

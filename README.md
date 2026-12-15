@@ -4,17 +4,17 @@
   <img src="docs/assets/hero-banner.png" alt="NFUA OS — Fast, Familiar Gaming Linux Desktop" width="100%">
 </a>
 
-### A fast, familiar gaming desktop built from scratch in Rust. Zero-compositor fullscreen with direct GPU scanout, Native Glass with continuous `G²` corners, live Dual-DPI, `0.4 GB` in-use idle RAM, and 1-click signed updates.
+### A fast, familiar gaming desktop built from scratch in Rust. Zero-compositor fullscreen with direct GPU scanout, live `G²` corners, `0.4 GB` in-use idle RAM, disposable Btrfs sandboxes, and 1-click signed updates.
 
-**[Website &amp; Downloads](https://nfuaos.org)** · **[Desktop Source](https://github.com/nfuaos/nfua-shell-rs)** · **[All Apps](https://nfuaos.org/inside)** · **[Beta 10.0 Patch Notes](https://nfuaos.org/patches#beta-10.0)** · **[Latency Probe](https://nfuaos.org/probe)** · **[Community Themes](https://nfuaos.org/themes)** · **[Bench Leaderboard](https://nfuaos.org/leaderboard)** · **[Discord](https://nfuaos.org/discord)** · **[Support](https://nfuaos.org/support)**
+**[Website &amp; Downloads](https://nfuaos.org)** · **[Desktop Source](https://github.com/nfuaos/nfua-shell-rs)** · **[All Apps](https://nfuaos.org/inside)** · **[Beta 11.0 Patch Notes](https://nfuaos.org/patches#beta-11.0)** · **[Latency Probe](https://nfuaos.org/probe)** · **[Community Themes](https://nfuaos.org/themes)** · **[Bench Leaderboard](https://nfuaos.org/leaderboard)** · **[Discord](https://nfuaos.org/discord)** · **[Support](https://nfuaos.org/support)**
 
-[![Release](https://img.shields.io/badge/release-26.04%20Beta%2010.0-1f6feb?style=flat-square)](https://github.com/nfuaos/nfua-os/releases/tag/v26.04-beta10.0)
-[![Patch Notes](https://img.shields.io/badge/patch%20notes-Beta%2010.0-0ea5e9?style=flat-square)](https://nfuaos.org/patches#beta-10.0)
+[![Release](https://img.shields.io/badge/release-26.04%20Beta%2011.0-1f6feb?style=flat-square)](https://github.com/nfuaos/nfua-os/releases/tag/v26.04-beta11.0)
+[![Patch Notes](https://img.shields.io/badge/patch%20notes-Beta%2011.0-0ea5e9?style=flat-square)](https://nfuaos.org/patches#beta-11.0)
 [![Downloads](https://img.shields.io/github/downloads/nfuaos/nfua-os/total?label=downloads&style=flat-square&color=2ea043)](https://github.com/nfuaos/nfua-os/releases)
 [![Last Commit](https://img.shields.io/github/last-commit/nfuaos/nfua-os?style=flat-square&color=0ea5e9)](https://github.com/nfuaos/nfua-os/commits/main)
-[![Velocity](https://img.shields.io/badge/velocity-1%2C639%20commits%20%2F%2013%20days-38bdf8?style=flat-square)](#engineering-velocity)
-[![Codebase](https://img.shields.io/badge/codebase-1.92M%20LOC%20%C2%B7%20103%20crates-f97316?style=flat-square)](#engineering-velocity)
-[![Tests](https://img.shields.io/badge/tests-7%2C207%20automated-10b981?style=flat-square)](#engineering-velocity)
+[![Velocity](https://img.shields.io/badge/velocity-1%2C691%20commits%20%2F%2015%20days-38bdf8?style=flat-square)](#engineering-velocity)
+[![Codebase](https://img.shields.io/badge/codebase-1.95M%20LOC%20%C2%B7%20103%20crates-f97316?style=flat-square)](#engineering-velocity)
+[![Tests](https://img.shields.io/badge/tests-7%2C385%20automated-10b981?style=flat-square)](#engineering-velocity)
 [![License](https://img.shields.io/badge/license-Unlicense%20%2F%20GPL--2.0-2ea043?style=flat-square)](LICENSE)
 [![Discord](https://img.shields.io/badge/community-Discord-5865F2?style=flat-square)](https://nfuaos.org/discord)
 
@@ -27,12 +27,13 @@
 </div>
 
 > [!IMPORTANT]
-> **NFUA OS 26.04 Beta 10.0** (`v26.04-beta10.0`) brings **Native Glass**, **live per-monitor Dual-DPI**, **`nfua-cap` Landlock + seccomp confinement**, **Silicon Link v1 scheduling**, and the custom **`7.3.8-nfua4`** kernel ([read the Beta 10.0 Patch Notes](https://nfuaos.org/patches#beta-10.0)):
-> - **Native Glass &amp; Continuous `G²` Corners (Zero Compositor Overhead):** Real-time `144 Hz` blurred backdrop glass across Start Menu, Taskbar, Action Center, Search, OSD, and context menus — paired with exact `G²` Bezier+arc rounded corners, single-rim Fresnel highlights, compact zero-cutoff drop shadows, and automatic fullscreen suspend when a game launches.
-> - **Live Per-Monitor Dual-DPI Across 30+ Apps &amp; Shell:** Drag windows between a 4K `200%` display and a 1080p `100%` display with live relayout, crisp hard pixels, and preserved scroll positions.
-> - **`nfua-cap` Confinement &amp; Defense-in-Depth Security:** Native Linux Landlock (ABI v1–v11) + seccomp-bpf + capability confinement crate, per-service ambient capability splitting across `nfua-helperd`, native kernel `nftables` firewall ON by default, fail-closed `nfua-phonelink` cert pinning, and offline `nfua-syscheck --security-baseline --json`.
-> - **Custom Linux `7.3.8-nfua4` Kernel &amp; Silicon Link v1 (`nfua-sched`):** Universal Clang 21 ThinLTO kernel + automatic Secure Boot fallback (`7.0.0-48-generic`), strict VIP game threads (`TID_FLAG_STRICT_VIP`) with bounded `250 µs` lock immunity, `PERF_BOOST` telemetry, and GPU IRQ CCD0 pinning synced with fullscreen game state.
-> - **Creative &amp; Personalization Upgrades:** Interactive **HSV / Hue / RGB / Hex Color Picker** across Settings &amp; Personalization, **PhotoViewer Highlight &amp; Sketch Annotation Toolbar** with per-slide persistence and atomic save overwrite, and **Paint** active-layer paste with live layer thumbnails.
+> **NFUA OS 26.04 Beta 11.0** (`v26.04-beta11.0`) polishes first-run setup, graphics driver management, safe testing, and day-to-day responsiveness across all 93 apps ([read the Beta 11.0 Patch Notes](https://nfuaos.org/patches#beta-11.0)):
+> - **Redesigned First-Run Welcome ("Look &amp; Style"):** Balanced `16:10` theme &amp; appearance cards, live-rendered artwork for all 5 signature wallpapers (Crimson Chevron, Aurora Borealis, Twilight Comets, Midnight Rain, Sakura Night), and clean open-source font antialiasing enabled by default on fresh installs.
+> - **1-Click Graphics Drivers Switcher:** Clean single-card branch picker in **Settings → System → Graphics Drivers** for Open-Kernel NVIDIA, Pre-1600 Proprietary NVIDIA, Secure Boot 595 fallback, and Mesa/AMD/Intel — plus 1-click rollback.
+> - **1-Click Disposable Btrfs Sandbox Boot:** Test risky updates or tweaks inside a disposable Btrfs snapshot from **NFUA Restore** — reboot back clean or promote your changes in 1 click.
+> - **Live Window Corner Roundness Slider:** Smooth `G²` corner roundness control (`0–24 px`) in Settings, updating open windows live.
+> - **Game Mode Background Freezer &amp; Task Manager Process Tree:** Optional opt-in `cgroup v2` background freezer during games (zero background CPU jitter) plus collapsible parent/child process tree folding in Task Manager.
+> - **System-Wide Optical &amp; Scrollbar Polish (Waves 1–4):** Optical glyph centering, genuinely draggable interactive scrollbars across 30+ built-in apps, narrow-window overflow fixes, and full `100%–200%` HiDPI scaling fixes.
 > - **1-click upgrade on any existing install:** Open **Settings → Updates** or run `sudo apt update && sudo apt full-upgrade`.
 >
 > Found a bug or hardware quirk? [Open an issue](https://github.com/nfuaos/nfua-os/issues/new/choose) or stop by [Discord](https://nfuaos.org/discord).
@@ -40,9 +41,24 @@
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/assets/beta10-glass-startmenu.webp" alt="NFUA OS Beta 10.0 Modern Soft Native Glass Start Menu and Translucent Taskbar over 4K wallpaper" width="100%">
+      <img src="docs/assets/beta11-welcome-look.webp" alt="NFUA OS Beta 11.0 Welcome Look and Style screen with 16:10 cards and live wallpaper artwork at 4K 200% HiDPI" width="100%">
       <br>
-      <sub><strong>Native Glass Start Menu &amp; Translucent Taskbar (Beta 10.0)</strong> — Real-time uncomposited blurred backdrop glass, continuous <code>G²</code> corners, and crisp 4K 200% icons with zero compositor lag.</sub>
+      <sub><strong>Redesigned Welcome ("Look &amp; Style") (Beta 11.0)</strong> — Balanced 16:10 appearance cards, live-rendered signature wallpaper artwork, and open-source font antialiasing on fresh installs.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/assets/beta11-gpu-drivers.webp" alt="NFUA OS Beta 11.0 Settings System Graphics Drivers single-card branch switcher at 200% HiDPI" width="100%">
+      <br>
+      <sub><strong>1-Click Graphics Drivers Switcher (Beta 11.0)</strong> — Switch Open-Kernel NVIDIA, Pre-1600 Proprietary NVIDIA, Secure Boot 595 fallback, or Mesa/AMD/Intel in one place with 1-click rollback.</sub>
+    </td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/assets/beta10-glass-startmenu.webp" alt="NFUA OS Modern Soft Native Glass Start Menu and Translucent Taskbar over 4K wallpaper" width="100%">
+      <br>
+      <sub><strong>Native Glass Start Menu &amp; Translucent Taskbar</strong> — Real-time uncomposited blurred backdrop glass, continuous <code>G²</code> corners, and crisp 4K 200% icons with zero compositor lag.</sub>
     </td>
     <td width="50%" valign="top">
       <img src="docs/assets/beta10-photoviewer-annotate.webp" alt="NFUA Photo Viewer Highlight and Sketch Annotation Toolbar with live strokes at 4K 200% HiDPI" width="100%">
@@ -52,20 +68,14 @@
   </tr>
 </table>
 
-<p align="center">
-  <img src="docs/assets/beta10-color-picker.webp" alt="NFUA Settings Personalisation Colours page with Glass Transparency controls and interactive HSV Hue RGB Hex Custom Color Picker" width="88%">
-  <br>
-  <sub><strong>Interactive HSV Color Picker &amp; Glass Controls</strong> — Live Hue/Saturation/Value wheel, RGB/Hex editing, Modern Soft palette presets, and uncomposited Glass Transparency controls.</sub>
-</p>
-
 <a id="engineering-velocity"></a>
 
-## Engineering Velocity — 1,639 Commits &amp; 1.92M LOC in 13 Days
+## Engineering Velocity — 1,691 Commits &amp; 1.95M LOC in 15 Days
 
 Public releases are mirrored as clean sanitized snapshots alongside live workspace telemetry:
 
 <p align="center">
-  <img src="docs/assets/dev-velocity.svg" alt="NFUA OS Engineering Velocity: 1,639 commits in 13 days, 1.92M lines of code, 7,207 automated tests, 21 public releases" width="100%">
+  <img src="docs/assets/dev-velocity.svg" alt="NFUA OS Engineering Velocity: 1,691 commits in 15 days, 1.95M lines of code, 7,385 automated tests, 22 public releases" width="100%">
 </p>
 
 ---
@@ -80,7 +90,7 @@ The window manager, display manager, desktop shell, OS installer, and built-in a
   <sub><strong>Same 2012 4 GB laptop, exact same 16 open apps + Task Manager:</strong> Beta 1.3 (Python/Qt) used <code>1.6 / 3.7 GB (44%)</code> vs. the native shell using <code>0.8 / 3.7 GB (22%)</code> with <code>0 B</code> swap — <strong>157.9 MB True PSS for all 38 desktop processes combined (~4.9 MB/app)</strong>.</sub>
 </p>
 
-| Machine | Metric | Beta 1.3 (Python/Qt) | Beta 2.0–10.0 (Native) | Improvement |
+| Machine | Metric | Beta 1.3 (Python/Qt) | Beta 2.0–11.0 (Native) | Improvement |
 | :--- | :--- | ---: | ---: | ---: |
 | **4 GB RAM Laptop (1366×768)** | Idle OS RAM (in-use / `free -m`) | `1,703 MB` (`44.8%`) | **`416 MB` in-use · `~610 MB` `free -m`** | **−1,093 MB (`2.79×` less)** |
 | | Idle Shell Only (23 daemons) | — | **`79.5 MB` True PSS** (`0` Python) | **`desktop` 7.1 MB · `taskbar` 6.5 MB · `startmenu` 4.8 MB** |
@@ -148,14 +158,14 @@ The window manager, display manager, desktop shell, OS installer, and built-in a
 
 ---
 
-## Two Signed ISO Editions (Beta 10.0 + 1-Click Signed OTA)
+## Two Signed ISO Editions (Beta 11.0 + 1-Click Signed OTA)
 
-Both ISOs are hosted on **`dl.nfuaos.org/beta10.0`** and **[nfuaos.org](https://nfuaos.org/#download)** with matching GPG signatures &amp; checksums on **[GitHub Releases (`v26.04-beta10.0`)](https://github.com/nfuaos/nfua-os/releases/tag/v26.04-beta10.0)**. Existing installs upgrade in 1 click via **Settings → Updates** or `sudo apt update && sudo apt full-upgrade` (`dl.nfuaos.org/apt-rust`):
+Both ISOs are hosted on **`dl.nfuaos.org/beta11.0`** and **[nfuaos.org](https://nfuaos.org/#download)** with matching GPG signatures &amp; checksums on **[GitHub Releases (`v26.04-beta11.0`)](https://github.com/nfuaos/nfua-os/releases/tag/v26.04-beta11.0)**. Existing installs upgrade in 1 click via **Settings → Updates** or `sudo apt update && sudo apt full-upgrade` (`dl.nfuaos.org/apt-rust`):
 
 | Edition | Filename &amp; Download | Size | SHA-256 | Best For |
 | :--- | :--- | :---: | :--- | :--- |
-| **NVIDIA Edition** | `nfua-os-nvidia-26.04-beta10.0-amd64.iso`<br>[Direct Download (R2 CDN)](https://dl.nfuaos.org/beta10.0/nfua-os-nvidia-26.04-beta10.0-amd64.iso) · [SHA256 &amp; GPG](https://github.com/nfuaos/nfua-os/releases/tag/v26.04-beta10.0) | `2.04 GB (1.90 GiB)` | `ba66b4d593bee28aa25b627586c222e93da86b0e22881e9cdc4fa41d12051ab1` | NVIDIA GTX 16 / RTX 20–50 — `7.3.8-nfua4` kernel + prebuilt MOK-signed `nvidia-595-open` modules + Canonical-signed `7.0.0-48-generic` Secure Boot auto-fallback, Native Glass, Dual-DPI, `nfua-cap`, Silicon Link `nfua-sched`, `NFUA HUD v4.1 & Capture`, and `Latency Probe v1.1` |
-| **AMD &amp; Intel Edition** | `nfua-os-26.04-beta10.0-amd64.iso`<br>[Direct Download (R2 CDN)](https://dl.nfuaos.org/beta10.0/nfua-os-26.04-beta10.0-amd64.iso) · [SHA256 &amp; GPG](https://github.com/nfuaos/nfua-os/releases/tag/v26.04-beta10.0) | `1.69 GB (1.57 GiB)` | `4f495c9470bcdcdc617af59f25401c95d36ec39b8ab00c9ecabce83b52b3966b` | AMD Radeon, Intel Iris Xe / Arc, GTX 10 &amp; older GPUs, laptops, and VMs — `7.3.8-nfua4` + Secure Boot auto-fallback, open-source Mesa / Vulkan, Native Glass, Dual-DPI, `nfua-cap`, Silicon Link `nfua-sched`, `NFUA HUD v4.1 & Capture`, and `Latency Probe v1.1` |
+| **NVIDIA Edition** | `nfua-os-nvidia-26.04-beta11.0-amd64.iso`<br>[Direct Download (R2 CDN)](https://dl.nfuaos.org/beta11.0/nfua-os-nvidia-26.04-beta11.0-amd64.iso) · [SHA256 &amp; GPG](https://github.com/nfuaos/nfua-os/releases/tag/v26.04-beta11.0) | `TBD (building)` | `Pending final Beta 11.0 ISO build & QEMU gate` | NVIDIA GTX 16 / RTX 20–50 — `7.3.8-nfua4` kernel + prebuilt MOK-signed `nvidia-595-open` modules + Canonical-signed `7.0.0-48-generic` Secure Boot auto-fallback, 1-click Graphics Drivers switcher, disposable Btrfs sandbox boot, live `G²` corner roundness, and `NFUA HUD v4.1 & Capture` |
+| **AMD &amp; Intel Edition** | `nfua-os-26.04-beta11.0-amd64.iso`<br>[Direct Download (R2 CDN)](https://dl.nfuaos.org/beta11.0/nfua-os-26.04-beta11.0-amd64.iso) · [SHA256 &amp; GPG](https://github.com/nfuaos/nfua-os/releases/tag/v26.04-beta11.0) | `TBD (building)` | `Pending final Beta 11.0 ISO build & QEMU gate` | AMD Radeon, Intel Iris Xe / Arc, GTX 10 &amp; older GPUs, laptops, and VMs — `7.3.8-nfua4` + Secure Boot auto-fallback, open-source Mesa / Vulkan, redesigned Welcome, disposable Btrfs sandbox boot, live `G²` corner roundness, and `NFUA HUD v4.1 & Capture` |
 
 ---
 
@@ -178,7 +188,7 @@ Tested a game, anti-cheat title, or GPU setup? Share it in [Issues](https://gith
 
 Checked December 2026. If anything below goes out of date, [open an issue](https://github.com/nfuaos/nfua-os/issues) and we'll update it.
 
-| | **NFUA OS (Beta 10.0)** | **CachyOS** | **Bazzite** | **Linux Mint** |
+| | **NFUA OS (Beta 11.0)** | **CachyOS** | **Bazzite** | **Linux Mint** |
 | :--- | :--- | :--- | :--- | :--- |
 | **Base** | Ubuntu 26.04 LTS | Arch (rolling) | Fedora Atomic (immutable) | Ubuntu LTS |
 | **Display Stack** | Custom zero-compositor native display stack + Native Glass &amp; Dual-DPI | KDE / GNOME | KDE / GNOME | Cinnamon / Xfce / MATE |
@@ -224,12 +234,12 @@ The full desktop workspace lives in `apps/` (93 app crates) and `crates/` (10 sh
 
 ### 1. Download &amp; Verify GPG + SHA-256
 
-Download `SHA256SUMS`, `SHA256SUMS.asc`, and `NFUA-RELEASE-KEY.asc` from [`release/`](release/), the [GitHub Release `v26.04-beta10.0`](https://github.com/nfuaos/nfua-os/releases/tag/v26.04-beta10.0), or `https://dl.nfuaos.org/beta10.0/`:
+Download `SHA256SUMS`, `SHA256SUMS.asc`, and `NFUA-RELEASE-KEY.asc` from [`release/`](release/), the [GitHub Release `v26.04-beta11.0`](https://github.com/nfuaos/nfua-os/releases/tag/v26.04-beta11.0), or `https://dl.nfuaos.org/beta11.0/`:
 
 ```bash
-curl -LO https://dl.nfuaos.org/beta10.0/NFUA-RELEASE-KEY.asc
-curl -LO https://dl.nfuaos.org/beta10.0/SHA256SUMS
-curl -LO https://dl.nfuaos.org/beta10.0/SHA256SUMS.asc
+curl -LO https://dl.nfuaos.org/beta11.0/NFUA-RELEASE-KEY.asc
+curl -LO https://dl.nfuaos.org/beta11.0/SHA256SUMS
+curl -LO https://dl.nfuaos.org/beta11.0/SHA256SUMS.asc
 gpg --import NFUA-RELEASE-KEY.asc
 # Expected offline primary key fingerprint:
 # DEF0 17D6 768B 0C7F 5D27 7037 815B 6BD8 8CD3 15D2
@@ -243,7 +253,7 @@ sha256sum -c --ignore-missing SHA256SUMS
 - **Rufus** or **balenaEtcher** on another PC
 - **Linux CLI** (replace `/dev/sdX` with your USB device):
   ```bash
-  sudo dd if=nfua-os-nvidia-26.04-beta10.0-amd64.iso of=/dev/sdX bs=4M status=progress oflag=sync
+  sudo dd if=nfua-os-nvidia-26.04-beta11.0-amd64.iso of=/dev/sdX bs=4M status=progress oflag=sync
   ```
 
 Updates are always **manual** — NFUA OS never silently reboots or forces background upgrades while you play.

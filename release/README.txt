@@ -1,7 +1,7 @@
-NFUA OS 26.04 Beta 10.0 (26.04-beta10.0, amd64)
+NFUA OS 26.04 Beta 11.0 (26.04-beta11.0, amd64)
 ===============================================
 
-Images: nfua-os-26.04-beta10.0-amd64.iso, nfua-os-nvidia-26.04-beta10.0-amd64.iso
+Images: nfua-os-26.04-beta11.0-amd64.iso, nfua-os-nvidia-26.04-beta11.0-amd64.iso
 
 Disclaimer:
   NFUA OS is an independent distribution based on Ubuntu 26.04 LTS and is
@@ -9,7 +9,7 @@ Disclaimer:
   a registered trademark of Canonical Ltd.
 
 Verification (Signing Key Primary Fingerprint: DEF017D6768B0C7F5D277037815B6BD88CD315D2):
-  curl -LO https://pub-ea976d6a36654a42802198bcc9d3f1ef.r2.dev/26.04-beta10.0/NFUA-RELEASE-KEY.asc
+  curl -LO https://dl.nfuaos.org/beta11.0/NFUA-RELEASE-KEY.asc
   gpg --import NFUA-RELEASE-KEY.asc
   gpg --verify SHA256SUMS.asc SHA256SUMS
   sha256sum -c --ignore-missing SHA256SUMS
