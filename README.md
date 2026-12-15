@@ -28,6 +28,7 @@
 
 > [!IMPORTANT]
 > **NFUA OS 26.04 Beta 11.0** (`v26.04-beta11.0`) polishes first-run setup, graphics driver management, safe testing, and day-to-day responsiveness across all 93 apps ([read the Beta 11.0 Patch Notes](https://nfuaos.org/patches#beta-11.0)):
+> - **Uncomposited G² Liquid Glass:** Frosted window titlebars and all 7 taskbar/network flyouts on Modern G² Glass with **NFUA Obsidian** as the default look — `0` idle wakeups, `0.00 ns` game tax, and zero compositor.
 > - **Redesigned First-Run Welcome ("Look &amp; Style"):** Balanced `16:10` theme &amp; appearance cards, live-rendered artwork for all 5 signature wallpapers (Crimson Chevron, Aurora Borealis, Twilight Comets, Midnight Rain, Sakura Night), and clean open-source font antialiasing enabled by default on fresh installs.
 > - **1-Click Graphics Drivers Switcher:** Clean single-card branch picker in **Settings → System → Graphics Drivers** for Open-Kernel NVIDIA, Pre-1600 Proprietary NVIDIA, Secure Boot 595 fallback, and Mesa/AMD/Intel — plus 1-click rollback.
 > - **1-Click Disposable Btrfs Sandbox Boot:** Test risky updates or tweaks inside a disposable Btrfs snapshot from **NFUA Restore** — reboot back clean or promote your changes in 1 click.
@@ -37,6 +38,21 @@
 > - **1-click upgrade on any existing install:** Open **Settings → Updates** or run `sudo apt update && sudo apt full-upgrade`.
 >
 > Found a bug or hardware quirk? [Open an issue](https://github.com/nfuaos/nfua-os/issues/new/choose) or stop by [Discord](https://nfuaos.org/discord).
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/assets/beta11-glass-titlebar.webp" alt="NFUA OS Beta 11.0 Uncomposited G2 Liquid Glass frosted window titlebars and NFUA Obsidian default at 4K 200% HiDPI" width="100%">
+      <br>
+      <sub><strong>Uncomposited G² Liquid Glass Titlebars (Beta 11.0)</strong> — Frosted window titlebars, NFUA Obsidian default, <code>0</code> idle wakeups, and <code>0.00 ns</code> game tax with zero compositor.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/assets/beta11-glass-flyout.webp" alt="NFUA OS Beta 11.0 Uncomposited G2 Liquid Glass network flyout at 200% HiDPI" width="100%">
+      <br>
+      <sub><strong>G² Liquid Glass Taskbar &amp; Network Flyouts (Beta 11.0)</strong> — All 7 taskbar and network flyouts unified on Modern G² Glass with zero compositor overhead.</sub>
+    </td>
+  </tr>
+</table>
 
 <table>
   <tr>
