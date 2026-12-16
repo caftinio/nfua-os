@@ -1,8 +1,0 @@
-build/
-build32/
-logs/
-*.o
-*.so
-__pycache__/
-.pytest_cache/
-tests/bin/
