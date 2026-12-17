@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "NFUA OS installer: disk probe, install plan validator, streaming install engine and CLI"
+description = "VemakuiaOS installer: disk probe, install plan validator, streaming install engine and CLI"
 
 [lib]
 name = "nfua_setup"
@@ -18,8 +18,6 @@ path = "src/main.rs"
 # nfua-common-rs and x11rb are for the wizard UI (src/ui.rs); the engine itself needs only
 # serde, serde_json and libc.
 nfua-common-rs = { path = "../../crates/nfua-common-rs" }
-# Subvolume layout shared with the snapshot engine (constants only).
-nfua-btrfs-rs = { path = "../../crates/nfua-btrfs-rs" }
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
